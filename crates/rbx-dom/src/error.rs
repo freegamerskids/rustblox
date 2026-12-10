@@ -25,6 +25,56 @@ pub enum DomError {
     ParentLocked,
     /// The property cannot be written from the instance tree.
     ReadOnlyProperty(String),
+    /// The property is not scriptable and cannot be read or written through
+    /// the instance tree.
+    NotScriptableProperty(String),
+    /// The class does not declare the property.
+    UnknownProperty {
+        /// The instance's class.
+        class: String,
+        /// The name that was written.
+        property: String,
+    },
+    /// The property's reflected type has no `rbx_variant` representation, so
+    /// the tree cannot accept a value for it.
+    UnsupportedPropertyType {
+        /// The property that was written.
+        property: String,
+        /// Source type category, for example `DataType`.
+        category: String,
+        /// Source type name, for example `TweenInfo`.
+        name: String,
+    },
+    /// The value has the right variant tag but the wrong type for a reflected
+    /// property, and no documented coercion applies.
+    PropertyTypeMismatch {
+        /// The property that was written.
+        property: String,
+        /// The type reflection declares for the property.
+        expected: VariantType,
+        /// The type of the rejected value.
+        actual: VariantType,
+    },
+    /// An enum-typed property was written with a value that is not an item of
+    /// the property's enumeration.
+    InvalidEnumValue {
+        /// The property that was written.
+        property: String,
+        /// The enumeration the property uses.
+        enumeration: String,
+        /// The rejected numeric value.
+        value: u32,
+    },
+    /// A reference property was written with an instance whose class is not
+    /// compatible with the property's reflected class.
+    PropertyReferenceClass {
+        /// The property that was written.
+        property: String,
+        /// The class reflection declares for the property.
+        expected: String,
+        /// The class of the referenced instance.
+        actual: String,
+    },
     /// The value has the wrong type for a built-in property.
     InvalidPropertyType {
         /// The property that was written.
@@ -63,6 +113,44 @@ impl fmt::Display for DomError {
             }
             Self::ParentLocked => f.write_str("the Parent property is locked"),
             Self::ReadOnlyProperty(property) => write!(f, "property {property} is read-only"),
+            Self::NotScriptableProperty(property) => {
+                write!(f, "property {property} is not scriptable")
+            }
+            Self::UnknownProperty { class, property } => {
+                write!(f, "class {class} has no property {property}")
+            }
+            Self::UnsupportedPropertyType {
+                property,
+                category,
+                name,
+            } => write!(
+                f,
+                "property {property} has unsupported {category} type {name}"
+            ),
+            Self::PropertyTypeMismatch {
+                property,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "property {property} expects {expected:?}, got {actual:?}"
+            ),
+            Self::InvalidEnumValue {
+                property,
+                enumeration,
+                value,
+            } => write!(
+                f,
+                "property {property} expects an item of {enumeration}, got {value}"
+            ),
+            Self::PropertyReferenceClass {
+                property,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "property {property} expects a {expected} reference, got {actual}"
+            ),
             Self::InvalidPropertyType {
                 property,
                 expected,

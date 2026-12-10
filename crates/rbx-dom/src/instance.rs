@@ -6,9 +6,10 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rbx_variant::{Attributes, Ref, Variant};
+use rbx_reflection::{PropertyTag, PropertyValueType};
+use rbx_variant::{Attributes, Ref, Variant, VariantType};
 
-use crate::classes::ClassRegistry;
+use crate::classes::{ClassRegistry, PropertyRegistry, ReflectionClasses};
 use crate::error::DomError;
 use crate::event::{Event, EventArgs, Signal, SignalKind};
 
@@ -74,6 +75,118 @@ fn validate_tag(tag: &str) -> Result<(), DomError> {
         Err(DomError::InvalidTag(tag.to_owned()))
     } else {
         Ok(())
+    }
+}
+
+/// The reflected defaults of `class`, excluding the properties the tree
+/// synthesizes and owns itself.
+///
+/// `Name`, `Parent`, `ClassName` and `Archivable` have tree-level semantics
+/// that are more precise than a type-zero fallback, so creation supplies them
+/// itself. Every other property with a representable default is materialised.
+fn reflected_defaults(classes: &dyn ClassRegistry, class: &str) -> Vec<(String, Variant)> {
+    let Some(registry) = classes.property_registry() else {
+        return Vec::new();
+    };
+    registry
+        .property_names(class)
+        .into_iter()
+        .filter(|name| !matches!(*name, "Name" | "Parent" | "ClassName" | "Archivable"))
+        .filter_map(|name| {
+            registry
+                .default_value(class, name)
+                .map(|value| (name.to_owned(), value))
+        })
+        .collect()
+}
+
+/// Validates a write against the reflected property declaration and coerces
+/// documented cross-type assignments.
+///
+/// The returned class name, when present, is the declared class of a
+/// reference property; the caller checks the referent against it.
+fn check_property_value(
+    registry: &dyn PropertyRegistry,
+    class: &str,
+    name: &str,
+    value: Variant,
+) -> Result<(Variant, Option<String>), DomError> {
+    let property = registry
+        .property(class, name)
+        .ok_or_else(|| DomError::UnknownProperty {
+            class: class.to_owned(),
+            property: name.to_owned(),
+        })?;
+    if property.has_tag(PropertyTag::ReadOnly) {
+        return Err(DomError::ReadOnlyProperty(name.to_owned()));
+    }
+    if property.has_tag(PropertyTag::NotScriptable) {
+        return Err(DomError::NotScriptableProperty(name.to_owned()));
+    }
+    let expected = match &property.value_type {
+        PropertyValueType::Variant(ty) => *ty,
+        PropertyValueType::Unsupported(unsupported) => {
+            return Err(DomError::UnsupportedPropertyType {
+                property: name.to_owned(),
+                category: unsupported.category.clone(),
+                name: unsupported.name.clone(),
+            });
+        }
+    };
+    let value = coerce_property_value(
+        name,
+        expected,
+        value,
+        property.enum_name.as_deref(),
+        registry,
+    )?;
+    Ok((value, property.class_name.clone()))
+}
+
+/// Applies the documented property coercions.
+///
+/// Accepted conversions are `Float64`/`Int32`/`Int64` into a `Float32`
+/// property, `Float32`/`Int32`/`Int64` into a `Float64` property, `Int32`
+/// into an `Int64` property, and `Int64` into an `Int32` property only while
+/// the value fits. Every other mismatch is rejected. Enum values must be
+/// declared items of the property's enumeration.
+fn coerce_property_value(
+    property: &str,
+    expected: VariantType,
+    value: Variant,
+    enumeration: Option<&str>,
+    registry: &dyn PropertyRegistry,
+) -> Result<Variant, DomError> {
+    let actual = value.ty();
+    if actual == expected {
+        if let (Some(enumeration), Variant::Enum(enum_value)) = (enumeration, &value)
+            && !registry.enum_has_item(enumeration, enum_value.0)
+        {
+            return Err(DomError::InvalidEnumValue {
+                property: property.to_owned(),
+                enumeration: enumeration.to_owned(),
+                value: enum_value.0,
+            });
+        }
+        return Ok(value);
+    }
+    let mismatch = || DomError::PropertyTypeMismatch {
+        property: property.to_owned(),
+        expected,
+        actual,
+    };
+    match (expected, &value) {
+        (VariantType::Float32, Variant::Float64(value)) => Ok(Variant::Float32(*value as f32)),
+        (VariantType::Float32, Variant::Int32(value)) => Ok(Variant::Float32(*value as f32)),
+        (VariantType::Float32, Variant::Int64(value)) => Ok(Variant::Float32(*value as f32)),
+        (VariantType::Float64, Variant::Float32(value)) => Ok(Variant::Float64(f64::from(*value))),
+        (VariantType::Float64, Variant::Int32(value)) => Ok(Variant::Float64(f64::from(*value))),
+        (VariantType::Float64, Variant::Int64(value)) => Ok(Variant::Float64(*value as f64)),
+        (VariantType::Int64, Variant::Int32(value)) => Ok(Variant::Int64(i64::from(*value))),
+        (VariantType::Int32, Variant::Int64(value)) => i32::try_from(*value)
+            .map(Variant::Int32)
+            .map_err(|_| mismatch()),
+        _ => Err(mismatch()),
     }
 }
 
@@ -148,8 +261,12 @@ impl Inner {
     fn new(classes: Rc<dyn ClassRegistry>, arena: u64) -> Self {
         let root = Ref::new(1).expect("one is a valid instance reference");
         let name = clip_name(&classes.default_name("DataModel"));
+        let defaults = reflected_defaults(&*classes, "DataModel");
         let mut slot = Slot::new("DataModel", name);
         slot.lock = ParentLock::DataModel;
+        for (property, value) in defaults {
+            slot.properties.insert(property, value);
+        }
         let mut slots = HashMap::new();
         slots.insert(root, slot);
         Self {
@@ -182,8 +299,13 @@ impl Inner {
     }
 
     fn insert_slot(&mut self, class: &str, name: String) -> Ref {
+        let defaults = reflected_defaults(&*self.classes, class);
         let id = self.alloc_ref();
-        self.slots.insert(id, Slot::new(class, name));
+        let mut slot = Slot::new(class, name);
+        for (property, value) in defaults {
+            slot.properties.insert(property, value);
+        }
+        self.slots.insert(id, slot);
         id
     }
 
@@ -452,6 +574,28 @@ impl Inner {
             _ => {}
         }
 
+        let class = self.slot(id).class.clone();
+        let (value, expected_reference_class) =
+            if let Some(registry) = self.classes.property_registry() {
+                check_property_value(registry, &class, name, value)?
+            } else {
+                (value, None)
+            };
+        if let Some(expected) = expected_reference_class
+            && let Variant::Ref(Some(referent)) = &value
+        {
+            let Some(target) = self.slots.get(referent) else {
+                return Err(DomError::UnknownReferent(*referent));
+            };
+            if !self.classes.inherits(&target.class, &expected) {
+                return Err(DomError::PropertyReferenceClass {
+                    property: name.to_owned(),
+                    expected,
+                    actual: target.class.clone(),
+                });
+            }
+        }
+
         let name_owned = name.to_owned();
         if self.slot(id).properties.get(name) == Some(&value) {
             return Ok(());
@@ -473,7 +617,18 @@ impl Inner {
             "ClassName" => Some(Variant::String(self.slot(id).class.clone())),
             "Parent" => Some(Variant::Ref(self.slot(id).parent)),
             "Archivable" => Some(Variant::Bool(self.slot(id).archivable())),
-            _ => self.slot(id).properties.get(name).cloned(),
+            _ => {
+                if let Some(registry) = self.classes.property_registry() {
+                    let class = self.slot(id).class.as_str();
+                    let property = registry.property(class, name)?;
+                    if property.has_tag(PropertyTag::NotScriptable)
+                        || property.has_tag(PropertyTag::WriteOnly)
+                    {
+                        return None;
+                    }
+                }
+                self.slot(id).properties.get(name).cloned()
+            }
         }
     }
 
@@ -760,12 +915,25 @@ pub struct Dom {
 impl Dom {
     /// Creates a tree with an unparented `DataModel` root and no other
     /// instances.
+    ///
+    /// Pass [`ReflectionClasses`] to enable reflection-backed class and
+    /// property metadata.
     pub fn new<C: ClassRegistry + 'static>(classes: C) -> Self {
         let arena = NEXT_ARENA.fetch_add(1, Ordering::Relaxed);
         let classes: Rc<dyn ClassRegistry> = Rc::new(classes);
         let inner = Rc::new(RefCell::new(Inner::new(classes, arena)));
         let root = inner.borrow().root;
         Self { inner, root, arena }
+    }
+
+    /// Creates a tree backed by the compiled-in reflection database.
+    ///
+    /// This is the opt-in constructor for property semantics: instances start
+    /// with their reflected defaults, writes are checked against the class's
+    /// property declarations, and unknown or invalid writes return typed
+    /// errors. Equivalent to `Dom::new(ReflectionClasses::default())`.
+    pub fn with_reflection() -> Self {
+        Self::new(ReflectionClasses::default())
     }
 
     /// The `DataModel` root of this tree.
@@ -958,7 +1126,9 @@ impl Instance {
     /// Reads a property variant by name.
     ///
     /// `ClassName` and `Parent` are synthesized; `Archivable` reports its
-    /// default of `true` when it was never written.
+    /// default of `true` when it was never written. With a registry that
+    /// supplies property metadata, unknown, not-scriptable and write-only
+    /// properties return `None`.
     pub fn get_property(&self, name: &str) -> Option<Variant> {
         self.inner.borrow().get_property(self.id, name)
     }
@@ -967,13 +1137,19 @@ impl Instance {
     ///
     /// Built-in names are validated: `Name` clips, `Parent` accepts only a
     /// `Ref`, `Archivable` accepts only a `Bool`, and `ClassName` is
-    /// read-only.
+    /// read-only. With a registry that supplies property metadata, other
+    /// writes must name a declared property and carry a value its reflected
+    /// type accepts; the documented coercions are listed on
+    /// [`PropertyRegistry`].
     pub fn set_property(&self, name: &str, value: Variant) -> Result<(), DomError> {
         self.inner.borrow_mut().set_property(self.id, name, value)
     }
 
     /// The stored property map, without the synthesized `ClassName` and
     /// `Parent` entries.
+    ///
+    /// A reflection-backed tree materialises the class's defaults at creation,
+    /// so this includes those defaults.
     pub fn properties(&self) -> BTreeMap<String, Variant> {
         self.inner.borrow().slot(self.id).properties.clone()
     }

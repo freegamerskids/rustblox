@@ -407,6 +407,7 @@ dependencies = [
 name = "rbx-dom"
 version = "0.1.0"
 dependencies = [
+ "rbx-reflection",
  "rbx-variant",
 ]
 

@@ -7,15 +7,19 @@
 //! deferred signal dispatch are both host decisions.
 //!
 //! Class facts such as inheritance and creatability are supplied through
-//! [`ClassRegistry`]. The tree does not depend on `rbx-reflection`; a
-//! reflection-backed registry can be plugged in when that crate is ready.
+//! [`ClassRegistry`]. [`ReflectionClasses`] answers them from `rbx-reflection`
+//! and adds reflection-backed property semantics: creation materialises the
+//! class defaults, writes are validated against the reflected declaration, and
+//! unsupported names or values return typed [`DomError`]s. A registry that
+//! does not expose property metadata keeps the permissive behaviour used by
+//! [`PermissiveClasses`].
 
 mod classes;
 mod error;
 mod event;
 mod instance;
 
-pub use classes::{ClassRegistry, PermissiveClasses};
+pub use classes::{ClassRegistry, PermissiveClasses, PropertyRegistry, ReflectionClasses};
 pub use error::DomError;
 pub use event::{Event, EventArgs, Signal, SignalKind, SignalTarget, Timing};
 pub use instance::{Dom, Instance};
