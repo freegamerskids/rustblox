@@ -1,5 +1,6 @@
 //! Value types: Vector3, CFrame, Color3, UDim2 and friends. No dependencies on other workspace crates.
 
+mod cframe;
 mod color3;
 mod ranges;
 mod rect;
@@ -8,6 +9,7 @@ mod vector2;
 mod vector3;
 mod vector_int16;
 
+pub use cframe::CFrame;
 pub use color3::{Color3, HexColorError};
 pub use ranges::{
     ColorSequence, ColorSequenceKeypoint, NumberRange, NumberRangeError, NumberSequence,
