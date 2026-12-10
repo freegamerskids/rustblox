@@ -30,8 +30,6 @@ dependencies = [
 name = "rbx-dom"
 version = "0.1.0"
 dependencies = [
- "rbx-math",
- "rbx-reflection",
  "rbx-variant",
 ]
 
