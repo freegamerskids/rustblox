@@ -1,1 +1,107 @@
-//! Renderer: scene extraction from the instance tree and GPU drawing.
+//! CPU-side renderer for rustblox: camera projection, lighting, primitive
+//! geometry, transparency sorting and the immutable render-frame hand-off.
+//!
+//! The crate is deliberately dom-independent. `rbx-dom` maps the instance
+//! tree onto the plain description types re-exported here, and a GPU backend is a
+//! later task that consumes a [`scene::RenderSnapshot`] through
+//! [`backend::RenderBackend`]. Nothing here reads a live `DataModel`, runs
+//! scripts or mutates engine state.
+//!
+//! The numeric contract is `docs/spec/rendering.md`. Camera tangent and
+//! angle values are computed in `f64` from the stored `f32` properties so the
+//! spec's tangent tolerance (`1e-9`) is reachable; exposed positions, sizes
+//! and colours use the engine's `f32` value types.
+
+mod camera;
+mod decal;
+mod lighting;
+mod local_light;
+mod material;
+mod mesh;
+mod post;
+mod quality;
+mod scene;
+mod transparency;
+
+pub mod backend;
+
+pub use camera::{
+    Camera, CameraType, FieldOfViewMode, FovTangents, HeadPose, Insets, OrthographicMode,
+    ProjectedPoint, Projection, ProjectionType, Viewport,
+};
+pub use decal::{
+    DecalUv, FaceBasis, TextureUv, decal_corner_uvs, decal_sample_uv, decal_uv, face_basis,
+    face_coordinates, face_corners, face_normal_direction, texture_st, texture_uv,
+    texture_uv_wrapped,
+};
+pub use lighting::{
+    Atmosphere, Celestial, Fog, LightAttenuationMode, Lighting, LightingSnapshot, ambient_colour,
+    ambient_irradiance, colour_shift, moon_direction, sun_direction, sun_moon,
+};
+pub use local_light::{
+    LightContribution, LocalLight, LocalLightKind, clamp_light_angle, clamp_light_range,
+    face_direction, falloff, spot_cone, surface_light_sample_count,
+};
+pub use material::{Material, MaterialCategory, MaterialProperties};
+pub use mesh::{Bounds, MeshData, MeshError, PartShape, clamp_part_size, primitive_mesh};
+pub use post::{
+    Bloom, Blur, ColorCorrection, ColorGrading, ColorLut, ColorLutError, DepthOfField,
+    GaussianKernel, PostEffect, PostEffectKind, SunRays, TonemapperPreset, combine_blur_sigmas,
+    depth_of_field_strength, exposure_scale, gaussian_kernel, select_blur, srgb_encode,
+    srgb_encode_color, tonemap, tonemap_channel,
+};
+pub use quality::{
+    LightingStyle, PostEffectSupport, QualityLevel, ResolvedQuality, Technology, resolve,
+};
+pub use scene::{
+    Appearance, DecalDraw, DecalPlacement, DrawItem, FrameInput, Geometry, Highlight,
+    HighlightDepthMode, MAX_HIGHLIGHTS, OverlayPlacement, RenderSnapshot, ResampleMode, Scene,
+    ScenePart,
+};
+pub use transparency::{
+    RenderPass, decal_alpha, decal_effective_transparency, effective_transparency,
+};
+
+/// Stable identifier for an instance in a render description.
+///
+/// The integration assigns the value from its own instance registry; the
+/// renderer treats it as opaque. Ids are unique within one `DataModel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct RenderId(pub u64);
+
+/// The spec's `smoothstep(a, b, x)`, `t * t * (3 - 2t)` on a clamped `t`.
+///
+/// When the edges are equal, the function is a step: `0` below `edge0` and
+/// `1` at or above it. This matches the shadow and spot-cone helpers.
+pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if edge0 == edge1 {
+        return if x < edge0 { 0.0 } else { 1.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Clamps a finite value into `[min, max]`, replacing non-finite values with
+/// `fallback`.
+pub(crate) fn finite_clamp(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+/// Returns a finite value, or `fallback` for `NaN` and infinities.
+pub(crate) fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
+/// Multiplies every channel by `scale`.
+pub(crate) fn color_scale(color: rbx_math::Color3, scale: f32) -> rbx_math::Color3 {
+    rbx_math::Color3::new(color.r * scale, color.g * scale, color.b * scale)
+}
+
+/// Component-wise `a + b`.
+pub(crate) fn color_add(a: rbx_math::Color3, b: rbx_math::Color3) -> rbx_math::Color3 {
+    rbx_math::Color3::new(a.r + b.r, a.g + b.g, a.b + b.b)
+}

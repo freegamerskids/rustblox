@@ -2270,3 +2270,83 @@ transmittance is `0.673680`.
 - The render snapshot is per frame. The renderer never reads or writes the
   `DataModel`, never runs scripts and never fires signals. This keeps the
   clean-room boundary between `rbx-render` and `rbx-dom` explicit.
+
+## 7. Implementation notes for `rbx-render`
+
+These notes record how the CPU-side implementation resolves points the spec
+leaves implicit. They do not change the contract above.
+
+- **Dom independence.** `crates/rbx-render` depends only on `rbx-math`. The
+  integration fills plain description values: `ScenePart` (with `RenderId`,
+  full path, creation order, `CFrame`, `Geometry`, `Appearance` and decals),
+  `LocalLight`, `Highlight` and `FrameInput`. `FrameInput::build` returns
+  `None` when no camera is supplied, and otherwise copies the values into an
+  immutable `RenderSnapshot`.
+- **Camera precision.** Stored camera properties and exposed positions remain
+  `f32`, but field-of-view tangents, FOV readbacks and projection arithmetic
+  are evaluated in `f64`. V1's tangent tolerance is `1e-9`, which `f32` cannot
+  represent, and the extra precision also keeps the V2/V5 pixel expectations
+  exact. `Projection` therefore exposes `f64` tangent and half-extent fields.
+- **Screen-point rays.** The formula block in §3.3.6 writes `fx = x + cl + dl`
+  for `ScreenPointToRay`, but the surrounding prose ("subtracts the core inset
+  first") and vector V3 require the core inset to be removed. The
+  implementation follows the prose and V3: `fx = x + dl - cl`,
+  `fy = y + dt - ct`. `WorldToScreenPoint` continues to subtract both insets,
+  as V2 requires. The two directions are therefore not exact inverses; hosts
+  that need the GUI position of a world point should use
+  `WorldToScreenPoint`, and mouse rays should pass GUI coordinates to
+  `ScreenPointToRay`.
+- **Culling.** `Camera::bounds_visible` tests the eight transformed AABB
+  corners against the near plane and the four side planes. The box is culled
+  only when every corner lies outside one plane, so a box that encloses the
+  frustum is kept. The far plane is host-defined and not part of the test.
+- **Snapshot pass classification.** A part with surface effective
+  transparency `>= 1` is normally dropped. If it has a decal or texture whose
+  effective transparency is below `1`, the item is retained with
+  `surface_visible = false`, because §3.11.1 says a decal remains visible on a
+  fully transparent part. Such an item goes to the transparent pass when any
+  visible overlay has alpha below `1`, otherwise to the opaque pass.
+- **Material transparency floors.** `Glass` and `ForceField` apply their floors
+  as a lower bound on the combined effective transparency: `max(t_eff, 0.5)`
+  and `max(t_eff, 0.65)`. A part at `Transparency = 1` therefore remains
+  invisible rather than becoming a minimum-opacity surface.
+- **`Soft` ambient.** `LightingStyle.Soft` adds `0.10` to both `Ambient` and
+  `OutdoorAmbient` before the indoor/outdoor blend. It also disables PBR
+  specular and environment reflections; it does not change the tier or its
+  shadow map resolution.
+- **Light cap and filtering.** The snapshot drops disabled lights and lights
+  with zero brightness or range, then keeps at most
+  `ResolvedQuality::max_local_lights` in integration order. Their `range`,
+  `angle` and `brightness` fields are stored clamped.
+- **Blur selection.** The snapshot keeps at most one `BlurEffect`: the
+  greatest `Size`, with ties resolved by the first effect in input order.
+  `GaussianKernel::weights[0]` is the centre tap and `weights[i]` is the
+  weight for each tap at `±i`; the symmetric kernel sums to one. Depth of
+  field and blur sigmas combine in quadrature through
+  `combine_blur_sigmas`.
+- **Post-effect capability filter.** Effects are filtered by the quality
+  table's support set before ordering. `ColorGradingEffect` follows the
+  `ColorCorrectionEffect` capability because both are colour-stage effects.
+  The remaining effects are stable-sorted by `PostEffect::pass_rank`.
+- **Primitive meshes.** The canonical tessellation constants are 32 longitude
+  and 16 latitude segments for balls, 32 radial segments for cylinders, and
+  32 longitude by 8 latitude segments per capsule hemisphere. The capsule is
+  built as a Y-axis cylinder plus two hemispherical caps; when the size leaves
+  no cylindrical segment it is a sphere of radius `min(Sx, Sz) / 2`, exactly
+  as V14. All generated triangles wind counter-clockwise viewed from outside;
+  the crate's tests check the winding against the vertex normals for every
+  shape.
+- **MeshPart input.** `Geometry::Mesh` expects mesh data already normalised to
+  a unit box centred on the origin, as §3.6.1 directs; the integration scales
+  it linearly onto `Geometry::size`. Mesh LOD selection is left to the asset
+  provider and GPU backend; this CPU layer supplies the full mesh and bounds.
+- **Decal corner UVs.** `DecalDraw::uvs` carries the raw sampling coordinates
+  at the four face corners (`face_corners` order) after rotation, scale and
+  offset. A decal backend must clamp; a texture backend must repeat. Decals
+  are sorted by ascending `ZIndex`, then path, then creation order.
+- **Transparent stability.** Sort keys use `f32::total_cmp`, so non-finite
+  bounds remain deterministic instead of panicking. Path then creation order
+  is the tie-break for both passes, as §3.11.2 requires.
+- **Tests.** The numeric vectors V1–V16 are encoded in
+  `crates/rbx-render/tests/spec_vectors.rs`; module tests cover the remaining
+  edge cases (material value round-trips, mesh validation, quality caps).

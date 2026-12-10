@@ -1,0 +1,921 @@
+//! Primitive mesh generation for every drawn part shape.
+//!
+//! Tessellation follows the canonical geometry in `docs/spec/rendering.md`
+//! §3.5.2: a 12-triangle block, a 32×16 UV sphere for balls, a 32-segment
+//! cylinder, exact planar wedge and corner-wedge triangles, and a Y-axis
+//! capsule. Curved silhouettes stay within the spec's `0.01` stud tolerance at
+//! the default quality level. All triangles are counter-clockwise when viewed
+//! from outside.
+
+use rbx_math::{Vector2, Vector3};
+
+use crate::finite_or;
+
+/// Longitude segments of the ball and capsule.
+const BALL_LONGITUDE_SEGMENTS: usize = 32;
+/// Latitude segments of the ball.
+const BALL_LATITUDE_SEGMENTS: usize = 16;
+/// Radial segments of the cylinder.
+const CYLINDER_RADIAL_SEGMENTS: usize = 32;
+/// Longitude segments of the capsule cap.
+const CAPSULE_LONGITUDE_SEGMENTS: usize = 32;
+/// Latitude segments of one capsule hemisphere.
+const CAPSULE_HEMISPHERE_SEGMENTS: usize = 8;
+
+/// The six primitive part shapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PartShape {
+    /// Axis-aligned box.
+    Block,
+    /// Ellipsoid with smooth normals.
+    Ball,
+    /// X-axis cylinder with flat caps.
+    Cylinder,
+    /// Triangular prism with its slope on the front and top edge.
+    Wedge,
+    /// Rectangular pyramid with its apex above `(+X, +Z)`.
+    CornerWedge,
+    /// Y-axis capsule with hemispherical caps.
+    Capsule,
+}
+
+impl PartShape {
+    /// Maps the `PartType` enum value to a shape.
+    ///
+    /// `0` is `Ball`, `1` `Block`, `2` `Cylinder`, `3` `Wedge`, `4`
+    /// `CornerWedge` and `5` the compatibility `Capsule` value.
+    pub const fn from_enum_value(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Ball),
+            1 => Some(Self::Block),
+            2 => Some(Self::Cylinder),
+            3 => Some(Self::Wedge),
+            4 => Some(Self::CornerWedge),
+            5 => Some(Self::Capsule),
+            _ => None,
+        }
+    }
+
+    /// The `PartType` enum value.
+    pub const fn enum_value(self) -> i32 {
+        match self {
+            Self::Ball => 0,
+            Self::Block => 1,
+            Self::Cylinder => 2,
+            Self::Wedge => 3,
+            Self::CornerWedge => 4,
+            Self::Capsule => 5,
+        }
+    }
+}
+
+/// Clamps every size component to at least `0.001` studs for drawing.
+pub fn clamp_part_size(size: Vector3) -> Vector3 {
+    Vector3::new(
+        finite_or(size.x, 0.001).max(0.001),
+        finite_or(size.y, 0.001).max(0.001),
+        finite_or(size.z, 0.001).max(0.001),
+    )
+}
+
+/// An axis-aligned box, usually a world-space bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Bounds {
+    /// Minimum corner.
+    pub min: Vector3,
+    /// Maximum corner.
+    pub max: Vector3,
+}
+
+impl Bounds {
+    /// Bounds from minimum and maximum corners.
+    pub const fn new(min: Vector3, max: Vector3) -> Self {
+        Self { min, max }
+    }
+
+    /// Bounds centred on `center` with the given full `size`.
+    pub fn from_center_size(center: Vector3, size: Vector3) -> Self {
+        let half = size * 0.5;
+        Self {
+            min: center - half,
+            max: center + half,
+        }
+    }
+
+    /// The box centre.
+    pub fn center(self) -> Vector3 {
+        (self.min + self.max) * 0.5
+    }
+
+    /// The full size along each axis.
+    pub fn size(self) -> Vector3 {
+        self.max - self.min
+    }
+
+    /// The eight corners, in min/max bit order.
+    pub fn corners(self) -> [Vector3; 8] {
+        [
+            Vector3::new(self.min.x, self.min.y, self.min.z),
+            Vector3::new(self.max.x, self.min.y, self.min.z),
+            Vector3::new(self.min.x, self.max.y, self.min.z),
+            Vector3::new(self.max.x, self.max.y, self.min.z),
+            Vector3::new(self.min.x, self.min.y, self.max.z),
+            Vector3::new(self.max.x, self.min.y, self.max.z),
+            Vector3::new(self.min.x, self.max.y, self.max.z),
+            Vector3::new(self.max.x, self.max.y, self.max.z),
+        ]
+    }
+
+    /// The axis-aligned bounds of the eight transformed corners.
+    pub fn transformed(self, cframe: rbx_math::CFrame) -> Self {
+        let mut iterator = self.corners().into_iter().map(|point| cframe * point);
+        let first = iterator.next().unwrap_or_default();
+        iterator.fold(
+            Self {
+                min: first,
+                max: first,
+            },
+            |bounds, point| Self {
+                min: bounds.min.min(point),
+                max: bounds.max.max(point),
+            },
+        )
+    }
+
+    /// Whether `point` lies inside the box, edges inclusive.
+    pub fn contains(self, point: Vector3) -> bool {
+        (self.min.x..=self.max.x).contains(&point.x)
+            && (self.min.y..=self.max.y).contains(&point.y)
+            && (self.min.z..=self.max.z).contains(&point.z)
+    }
+}
+
+/// Why [`MeshData::new`] rejected a mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeshError {
+    /// The position, normal and UV arrays have different lengths.
+    LengthMismatch {
+        /// Number of positions.
+        positions: usize,
+        /// Number of normals.
+        normals: usize,
+        /// Number of UVs.
+        uvs: usize,
+    },
+    /// An index is outside the position array.
+    IndexOutOfRange {
+        /// The offending index.
+        index: u32,
+        /// Number of vertices.
+        vertices: usize,
+    },
+}
+
+impl std::fmt::Display for MeshError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LengthMismatch {
+                positions,
+                normals,
+                uvs,
+            } => write!(
+                formatter,
+                "mesh arrays differ in length: {positions} positions, {normals} normals, {uvs} uvs"
+            ),
+            Self::IndexOutOfRange { index, vertices } => {
+                write!(
+                    formatter,
+                    "mesh index {index} is out of range for {vertices} vertices"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for MeshError {}
+
+/// CPU vertex and index data for one mesh.
+///
+/// Positions, normals and UVs are parallel arrays; `indices` holds triangle
+/// corners in groups of three.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MeshData {
+    /// Vertex positions in part-local studs.
+    pub positions: Vec<Vector3>,
+    /// Vertex normals, unit length where the surface is smooth.
+    pub normals: Vec<Vector3>,
+    /// Texture coordinates.
+    pub uvs: Vec<Vector2>,
+    /// Triangle indices.
+    pub indices: Vec<u32>,
+    /// Local-space axis-aligned bounds of the positions.
+    pub bounds: Bounds,
+}
+
+impl MeshData {
+    /// Builds a mesh, validating parallel-array lengths and indices.
+    pub fn new(
+        positions: Vec<Vector3>,
+        normals: Vec<Vector3>,
+        uvs: Vec<Vector2>,
+        indices: Vec<u32>,
+    ) -> Result<Self, MeshError> {
+        if positions.len() != normals.len() || positions.len() != uvs.len() {
+            return Err(MeshError::LengthMismatch {
+                positions: positions.len(),
+                normals: normals.len(),
+                uvs: uvs.len(),
+            });
+        }
+        let vertices = positions.len();
+        if let Some(&index) = indices.iter().find(|&&index| index as usize >= vertices) {
+            return Err(MeshError::IndexOutOfRange { index, vertices });
+        }
+        Ok(Self::assemble(positions, normals, uvs, indices))
+    }
+
+    fn assemble(
+        positions: Vec<Vector3>,
+        normals: Vec<Vector3>,
+        uvs: Vec<Vector2>,
+        indices: Vec<u32>,
+    ) -> Self {
+        let bounds = positions
+            .iter()
+            .fold(None, |bounds: Option<Bounds>, point| {
+                Some(match bounds {
+                    None => Bounds {
+                        min: *point,
+                        max: *point,
+                    },
+                    Some(bounds) => Bounds {
+                        min: bounds.min.min(*point),
+                        max: bounds.max.max(*point),
+                    },
+                })
+            });
+        Self {
+            positions,
+            normals,
+            uvs,
+            indices,
+            bounds: bounds.unwrap_or_default(),
+        }
+    }
+
+    /// The number of vertices.
+    pub fn vertex_count(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// The number of triangles.
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    /// Whether the mesh has no triangles.
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    /// The three corners of triangle `index`, if it exists.
+    pub fn triangle(&self, index: usize) -> Option<[Vector3; 3]> {
+        let base = index.checked_mul(3)?;
+        let vertices = [
+            *self.indices.get(base)? as usize,
+            *self.indices.get(base + 1)? as usize,
+            *self.indices.get(base + 2)? as usize,
+        ];
+        Some(vertices.map(|vertex| self.positions[vertex]))
+    }
+}
+
+struct MeshBuilder {
+    positions: Vec<Vector3>,
+    normals: Vec<Vector3>,
+    uvs: Vec<Vector2>,
+    indices: Vec<u32>,
+}
+
+impl MeshBuilder {
+    fn with_capacity(vertices: usize, indices: usize) -> Self {
+        Self {
+            positions: Vec::with_capacity(vertices),
+            normals: Vec::with_capacity(vertices),
+            uvs: Vec::with_capacity(vertices),
+            indices: Vec::with_capacity(indices),
+        }
+    }
+
+    fn vertex(&mut self, position: Vector3, normal: Vector3, uv: Vector2) -> u32 {
+        let index = self.positions.len() as u32;
+        self.positions.push(position);
+        self.normals.push(normal);
+        self.uvs.push(uv);
+        index
+    }
+
+    fn triangle(&mut self, a: u32, b: u32, c: u32) {
+        self.indices.extend([a, b, c]);
+    }
+
+    fn quad(&mut self, a: u32, b: u32, c: u32, d: u32) {
+        self.triangle(a, b, c);
+        self.triangle(a, c, d);
+    }
+
+    fn face(&mut self, corners: [Vector3; 4], normal: Vector3, uvs: [Vector2; 4]) {
+        let indices = [
+            self.vertex(corners[0], normal, uvs[0]),
+            self.vertex(corners[1], normal, uvs[1]),
+            self.vertex(corners[2], normal, uvs[2]),
+            self.vertex(corners[3], normal, uvs[3]),
+        ];
+        self.quad(indices[0], indices[1], indices[2], indices[3]);
+    }
+
+    fn finish(self) -> MeshData {
+        MeshData::assemble(self.positions, self.normals, self.uvs, self.indices)
+    }
+}
+
+/// Generates the canonical mesh for a primitive shape and size.
+///
+/// Size components at or below zero are clamped to `0.001` studs.
+pub fn primitive_mesh(shape: PartShape, size: Vector3) -> MeshData {
+    let size = clamp_part_size(size);
+    match shape {
+        PartShape::Block => block_mesh(size),
+        PartShape::Ball => ellipsoid_mesh(size),
+        PartShape::Cylinder => cylinder_mesh(size),
+        PartShape::Wedge => wedge_mesh(size),
+        PartShape::CornerWedge => corner_wedge_mesh(size),
+        PartShape::Capsule => capsule_mesh(size),
+    }
+}
+
+fn block_mesh(size: Vector3) -> MeshData {
+    let half = size * 0.5;
+    let mut builder = MeshBuilder::with_capacity(24, 36);
+    let y_axis = Vector3::Y_AXIS;
+    let x_axis = Vector3::X_AXIS;
+    let z_axis = Vector3::Z_AXIS;
+    let uv = [
+        Vector2::new(0.0, 1.0),
+        Vector2::new(0.0, 0.0),
+        Vector2::new(1.0, 0.0),
+        Vector2::new(1.0, 1.0),
+    ];
+    let (hx, hy, hz) = (half.x, half.y, half.z);
+    builder.face(
+        [
+            Vector3::new(hx, -hy, -hz),
+            Vector3::new(hx, hy, -hz),
+            Vector3::new(hx, hy, hz),
+            Vector3::new(hx, -hy, hz),
+        ],
+        x_axis,
+        uv,
+    );
+    builder.face(
+        [
+            Vector3::new(-hx, -hy, hz),
+            Vector3::new(-hx, hy, hz),
+            Vector3::new(-hx, hy, -hz),
+            Vector3::new(-hx, -hy, -hz),
+        ],
+        -x_axis,
+        uv,
+    );
+    builder.face(
+        [
+            Vector3::new(-hx, hy, -hz),
+            Vector3::new(-hx, hy, hz),
+            Vector3::new(hx, hy, hz),
+            Vector3::new(hx, hy, -hz),
+        ],
+        y_axis,
+        uv,
+    );
+    builder.face(
+        [
+            Vector3::new(-hx, -hy, hz),
+            Vector3::new(-hx, -hy, -hz),
+            Vector3::new(hx, -hy, -hz),
+            Vector3::new(hx, -hy, hz),
+        ],
+        -y_axis,
+        uv,
+    );
+    builder.face(
+        [
+            Vector3::new(-hx, -hy, hz),
+            Vector3::new(hx, -hy, hz),
+            Vector3::new(hx, hy, hz),
+            Vector3::new(-hx, hy, hz),
+        ],
+        z_axis,
+        uv,
+    );
+    builder.face(
+        [
+            Vector3::new(hx, -hy, -hz),
+            Vector3::new(-hx, -hy, -hz),
+            Vector3::new(-hx, hy, -hz),
+            Vector3::new(hx, hy, -hz),
+        ],
+        -z_axis,
+        uv,
+    );
+    builder.finish()
+}
+
+struct RingVertex {
+    position: Vector3,
+    normal: Vector3,
+    v: f32,
+}
+
+fn ellipsoid_normal(position: Vector3, radii: Vector3) -> Vector3 {
+    let rx = radii.x * radii.x;
+    let ry = radii.y * radii.y;
+    let rz = radii.z * radii.z;
+    Vector3::new(position.x / rx, position.y / ry, position.z / rz).unit()
+}
+
+fn ellipsoid_ring(
+    i: usize,
+    latitude_segments: usize,
+    radii: Vector3,
+    longitude_segments: usize,
+) -> Vec<RingVertex> {
+    let phi = -std::f64::consts::FRAC_PI_2
+        + std::f64::consts::PI * (i as f64) / (latitude_segments as f64);
+    let cos_phi = phi.cos();
+    let sin_phi = phi.sin();
+    let v = 1.0 - (i as f32) / (latitude_segments as f32);
+    (0..=longitude_segments)
+        .map(|j| {
+            let theta = 2.0 * std::f64::consts::PI * (j as f64) / (longitude_segments as f64);
+            let position = Vector3::new(
+                (radii.x as f64 * cos_phi * theta.cos()) as f32,
+                (radii.y as f64 * sin_phi) as f32,
+                (radii.z as f64 * cos_phi * theta.sin()) as f32,
+            );
+            RingVertex {
+                normal: ellipsoid_normal(position, radii),
+                position,
+                v,
+            }
+        })
+        .collect()
+}
+
+fn bands(
+    builder: &mut MeshBuilder,
+    longitude_segments: usize,
+    lower_index: u32,
+    upper_index: u32,
+    lower_is_pole: bool,
+    upper_is_pole: bool,
+) {
+    for j in 0..longitude_segments {
+        let a = lower_index + j as u32;
+        let b = a + 1;
+        let d = upper_index + j as u32;
+        let c = d + 1;
+        if !upper_is_pole {
+            builder.triangle(a, d, c);
+        }
+        if !lower_is_pole {
+            builder.triangle(a, c, b);
+        }
+    }
+}
+
+fn add_ring_with_u(builder: &mut MeshBuilder, ring: &[RingVertex]) -> u32 {
+    let base = builder.positions.len() as u32;
+    let last = ring.len().saturating_sub(1);
+    for (index, vertex) in ring.iter().enumerate() {
+        let u = if last == 0 {
+            0.0
+        } else {
+            index as f32 / last as f32
+        };
+        builder.vertex(vertex.position, vertex.normal, Vector2::new(u, vertex.v));
+    }
+    base
+}
+
+fn ellipsoid_mesh(size: Vector3) -> MeshData {
+    let radii = size * 0.5;
+    let rings: Vec<Vec<RingVertex>> = (0..=BALL_LATITUDE_SEGMENTS)
+        .map(|i| ellipsoid_ring(i, BALL_LATITUDE_SEGMENTS, radii, BALL_LONGITUDE_SEGMENTS))
+        .collect();
+    let mut builder = MeshBuilder::with_capacity(
+        rings.len() * (BALL_LONGITUDE_SEGMENTS + 1),
+        BALL_LATITUDE_SEGMENTS * BALL_LONGITUDE_SEGMENTS * 6,
+    );
+    let mut bases = Vec::with_capacity(rings.len());
+    for ring in &rings {
+        bases.push(add_ring_with_u(&mut builder, ring));
+    }
+    for i in 0..BALL_LATITUDE_SEGMENTS {
+        bands(
+            &mut builder,
+            BALL_LONGITUDE_SEGMENTS,
+            bases[i],
+            bases[i + 1],
+            i == 0,
+            i + 1 == BALL_LATITUDE_SEGMENTS,
+        );
+    }
+    builder.finish()
+}
+
+fn cylinder_mesh(size: Vector3) -> MeshData {
+    let half = size * 0.5;
+    let (hx, ry, rz) = (half.x, half.y, half.z);
+    let segments = CYLINDER_RADIAL_SEGMENTS;
+    let mut builder =
+        MeshBuilder::with_capacity((segments + 1) * 2 + segments * 2 + 2, segments * 12);
+    let side_normal = |theta: f64| {
+        let y = ry as f64 * theta.cos();
+        let z = rz as f64 * theta.sin();
+        let normal = Vector3::new(
+            0.0,
+            (y / (ry as f64 * ry as f64)) as f32,
+            (z / (rz as f64 * rz as f64)) as f32,
+        );
+        normal.unit()
+    };
+    let side_point = |x: f32, theta: f64| {
+        Vector3::new(
+            x,
+            (ry as f64 * theta.cos()) as f32,
+            (rz as f64 * theta.sin()) as f32,
+        )
+    };
+    let mut left = Vec::with_capacity(segments + 1);
+    let mut right = Vec::with_capacity(segments + 1);
+    for j in 0..=segments {
+        let theta = 2.0 * std::f64::consts::PI * (j as f64) / (segments as f64);
+        let normal = side_normal(theta);
+        let u = j as f32 / segments as f32;
+        left.push((side_point(-hx, theta), normal, Vector2::new(u, 0.0)));
+        right.push((side_point(hx, theta), normal, Vector2::new(u, 1.0)));
+    }
+    let left_base = builder.positions.len() as u32;
+    for (position, normal, uv) in &left {
+        builder.vertex(*position, *normal, *uv);
+    }
+    let right_base = builder.positions.len() as u32;
+    for (position, normal, uv) in &right {
+        builder.vertex(*position, *normal, *uv);
+    }
+    for j in 0..segments {
+        let a = left_base + j as u32;
+        let b = a + 1;
+        let d = right_base + j as u32;
+        let c = d + 1;
+        builder.quad(a, b, c, d);
+    }
+    cap(&mut builder, hx, ry, rz, segments, 1.0, Vector3::X_AXIS);
+    cap(&mut builder, -hx, ry, rz, segments, -1.0, -Vector3::X_AXIS);
+    builder.finish()
+}
+
+fn cap(
+    builder: &mut MeshBuilder,
+    x: f32,
+    ry: f32,
+    rz: f32,
+    segments: usize,
+    facing: f32,
+    normal: Vector3,
+) {
+    let center = builder.vertex(Vector3::new(x, 0.0, 0.0), normal, Vector2::new(0.5, 0.5));
+    let rim_base = builder.positions.len() as u32;
+    for j in 0..=segments {
+        let theta = 2.0 * std::f64::consts::PI * (j as f64) / (segments as f64);
+        let y = (ry as f64 * theta.cos()) as f32;
+        let z = (rz as f64 * theta.sin()) as f32;
+        let u = 0.5 + y / (ry * 2.0);
+        let v = 0.5 - z / (rz * 2.0);
+        builder.vertex(Vector3::new(x, y, z), normal, Vector2::new(u, v));
+    }
+    for j in 0..segments {
+        let a = rim_base + j as u32;
+        let b = a + 1;
+        if facing > 0.0 {
+            builder.triangle(center, a, b);
+        } else {
+            builder.triangle(center, b, a);
+        }
+    }
+}
+
+fn wedge_mesh(size: Vector3) -> MeshData {
+    let half = size * 0.5;
+    let (hx, hy, hz) = (half.x, half.y, half.z);
+    let slope = Vector3::new(0.0, hz, -hy).unit();
+    let mut builder = MeshBuilder::with_capacity(18, 24);
+    let uv = [
+        Vector2::new(0.0, 1.0),
+        Vector2::new(0.0, 0.0),
+        Vector2::new(1.0, 0.0),
+        Vector2::new(1.0, 1.0),
+    ];
+    // Bottom, normal -Y.
+    builder.face(
+        [
+            Vector3::new(-hx, -hy, -hz),
+            Vector3::new(hx, -hy, -hz),
+            Vector3::new(hx, -hy, hz),
+            Vector3::new(-hx, -hy, hz),
+        ],
+        -Vector3::Y_AXIS,
+        uv,
+    );
+    // Vertical back face at +Z.
+    builder.face(
+        [
+            Vector3::new(-hx, -hy, hz),
+            Vector3::new(hx, -hy, hz),
+            Vector3::new(hx, hy, hz),
+            Vector3::new(-hx, hy, hz),
+        ],
+        Vector3::Z_AXIS,
+        uv,
+    );
+    // Sloped front face from the bottom-front edge to the top-back edge.
+    builder.face(
+        [
+            Vector3::new(-hx, -hy, -hz),
+            Vector3::new(-hx, hy, hz),
+            Vector3::new(hx, hy, hz),
+            Vector3::new(hx, -hy, -hz),
+        ],
+        slope,
+        uv,
+    );
+    // Triangular sides.
+    builder.triangle_face(
+        [
+            Vector3::new(hx, -hy, -hz),
+            Vector3::new(hx, hy, hz),
+            Vector3::new(hx, -hy, hz),
+        ],
+        Vector3::X_AXIS,
+        uv,
+    );
+    builder.triangle_face(
+        [
+            Vector3::new(-hx, -hy, -hz),
+            Vector3::new(-hx, -hy, hz),
+            Vector3::new(-hx, hy, hz),
+        ],
+        -Vector3::X_AXIS,
+        uv,
+    );
+    builder.finish()
+}
+
+fn corner_wedge_mesh(size: Vector3) -> MeshData {
+    let half = size * 0.5;
+    let (hx, hy, hz) = (half.x, half.y, half.z);
+    let mut builder = MeshBuilder::with_capacity(15, 21);
+    let a = Vector3::new(-hx, -hy, -hz);
+    let b = Vector3::new(hx, -hy, -hz);
+    let c = Vector3::new(hx, -hy, hz);
+    let d = Vector3::new(-hx, -hy, hz);
+    let apex = Vector3::new(hx, hy, hz);
+    let uv = [
+        Vector2::new(0.0, 1.0),
+        Vector2::new(0.0, 0.0),
+        Vector2::new(1.0, 0.0),
+        Vector2::new(1.0, 1.0),
+    ];
+    // Bottom rectangle.
+    builder.face([a, b, c, d], -Vector3::Y_AXIS, uv);
+    // Vertical back (+Z) triangle.
+    builder.triangle_face([d, c, apex], Vector3::Z_AXIS, uv);
+    // Vertical right (+X) triangle.
+    builder.triangle_face([b, apex, c], Vector3::X_AXIS, uv);
+    // Sloped front (-Z) triangle.
+    builder.triangle_face([a, apex, b], Vector3::new(0.0, hz, -hy).unit(), uv);
+    // Sloped left (-X) triangle.
+    builder.triangle_face([a, d, apex], Vector3::new(-hy, hx, 0.0).unit(), uv);
+    builder.finish()
+}
+
+impl MeshBuilder {
+    fn triangle_face(&mut self, corners: [Vector3; 3], normal: Vector3, uvs: [Vector2; 4]) {
+        let indices = [
+            self.vertex(corners[0], normal, uvs[0]),
+            self.vertex(corners[1], normal, uvs[1]),
+            self.vertex(corners[2], normal, uvs[2]),
+        ];
+        self.triangle(indices[0], indices[1], indices[2]);
+    }
+}
+
+fn capsule_mesh(size: Vector3) -> MeshData {
+    let radius = size.x.min(size.z) * 0.5;
+    let half_length = (size.y * 0.5 - radius).max(0.0);
+    if half_length <= 1e-5 {
+        let diameter = radius * 2.0;
+        return ellipsoid_mesh(Vector3::new(diameter, diameter, diameter));
+    }
+    let longitude = CAPSULE_LONGITUDE_SEGMENTS;
+    let hemispheres = CAPSULE_HEMISPHERE_SEGMENTS;
+    let mut rings: Vec<Vec<RingVertex>> = Vec::new();
+    let mut kinds: Vec<RingKind> = Vec::new();
+    rings.push(capsule_ring(
+        -half_length - radius,
+        0.0,
+        longitude,
+        0.0,
+        Some(-half_length),
+    ));
+    kinds.push(RingKind::Pole);
+    for i in 1..=hemispheres {
+        let phi = -std::f64::consts::FRAC_PI_2
+            + std::f64::consts::FRAC_PI_2 * (i as f64) / (hemispheres as f64);
+        let y = -half_length + (radius as f64 * phi.sin()) as f32;
+        let ring_radius = (radius as f64 * phi.cos()) as f32;
+        rings.push(capsule_ring(
+            y,
+            ring_radius,
+            longitude,
+            (i as f32) / (hemispheres as f32 + 1.0) * 0.5,
+            Some(-half_length),
+        ));
+        kinds.push(RingKind::Curved);
+    }
+    rings.push(capsule_ring(half_length, radius, longitude, 0.5, None));
+    kinds.push(RingKind::Cylinder);
+    for i in 1..=hemispheres {
+        let phi = std::f64::consts::FRAC_PI_2 * (i as f64) / (hemispheres as f64);
+        let y = half_length + (radius as f64 * phi.sin()) as f32;
+        let ring_radius = (radius as f64 * phi.cos()) as f32;
+        rings.push(capsule_ring(
+            y,
+            ring_radius,
+            longitude,
+            if i == hemispheres {
+                1.0
+            } else {
+                0.5 + (i as f32) / (hemispheres as f32 + 1.0) * 0.5
+            },
+            Some(half_length),
+        ));
+        kinds.push(if i == hemispheres {
+            RingKind::Pole
+        } else {
+            RingKind::Curved
+        });
+    }
+    let mut builder =
+        MeshBuilder::with_capacity(rings.len() * (longitude + 1), rings.len() * longitude * 6);
+    let mut bases = Vec::with_capacity(rings.len());
+    for ring in &rings {
+        bases.push(add_ring_with_u(&mut builder, ring));
+    }
+    for i in 0..rings.len() - 1 {
+        bands(
+            &mut builder,
+            longitude,
+            bases[i],
+            bases[i + 1],
+            matches!(kinds[i], RingKind::Pole),
+            matches!(kinds[i + 1], RingKind::Pole),
+        );
+    }
+    builder.finish()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RingKind {
+    Pole,
+    Curved,
+    Cylinder,
+}
+
+fn capsule_ring(
+    y: f32,
+    ring_radius: f32,
+    longitude: usize,
+    v: f32,
+    normal_center: Option<f32>,
+) -> Vec<RingVertex> {
+    let mut ring = Vec::with_capacity(longitude + 1);
+    for j in 0..=longitude {
+        let theta = 2.0 * std::f64::consts::PI * (j as f64) / (longitude as f64);
+        let position = Vector3::new(
+            (ring_radius as f64 * theta.cos()) as f32,
+            y,
+            (ring_radius as f64 * theta.sin()) as f32,
+        );
+        let normal = match normal_center {
+            Some(center) => Vector3::new(position.x, position.y - center, position.z).unit(),
+            None => Vector3::new(position.x, 0.0, position.z).unit(),
+        };
+        ring.push(RingVertex {
+            position,
+            normal,
+            v,
+        });
+    }
+    ring
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Bounds, MeshData, PartShape, primitive_mesh};
+    use rbx_math::Vector3;
+
+    fn mesh(shape: PartShape, size: Vector3) -> MeshData {
+        primitive_mesh(shape, size)
+    }
+
+    #[test]
+    fn mesh_data_validates_arrays_and_indices() {
+        assert!(MeshData::new(vec![Vector3::ZERO], vec![Vector3::Y_AXIS], vec![], vec![]).is_err());
+        assert!(
+            MeshData::new(
+                vec![Vector3::ZERO],
+                vec![Vector3::Y_AXIS],
+                vec![rbx_math::Vector2::ZERO],
+                vec![0, 0, 1],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn block_has_twelve_triangles_and_six_normals() {
+        let data = mesh(PartShape::Block, Vector3::new(4.0, 2.0, 2.0));
+        assert_eq!(data.triangle_count(), 12);
+        assert_eq!(data.vertex_count(), 24);
+        let mut normals: Vec<(i32, i32, i32)> = data
+            .normals
+            .iter()
+            .map(|n| (n.x as i32, n.y as i32, n.z as i32))
+            .collect();
+        normals.sort_unstable();
+        normals.dedup();
+        assert_eq!(normals.len(), 6);
+        let bounds = Bounds::from_center_size(Vector3::ZERO, Vector3::new(4.0, 2.0, 2.0));
+        assert_eq!(data.bounds, bounds);
+    }
+
+    #[test]
+    fn every_primitive_winds_outward() {
+        let shapes = [
+            PartShape::Block,
+            PartShape::Ball,
+            PartShape::Cylinder,
+            PartShape::Wedge,
+            PartShape::CornerWedge,
+            PartShape::Capsule,
+        ];
+        for shape in shapes {
+            let data = primitive_mesh(shape, Vector3::new(4.0, 2.0, 2.0));
+            for triangle in 0..data.triangle_count() {
+                let base = triangle * 3;
+                let indices = [
+                    data.indices[base] as usize,
+                    data.indices[base + 1] as usize,
+                    data.indices[base + 2] as usize,
+                ];
+                let corners = indices.map(|index| data.positions[index]);
+                let geometric = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+                if geometric.magnitude() < 1e-9 {
+                    continue;
+                }
+                let average = (data.normals[indices[0]]
+                    + data.normals[indices[1]]
+                    + data.normals[indices[2]])
+                    / 3.0;
+                assert!(
+                    geometric.dot(average) >= 0.0,
+                    "{shape:?} triangle {triangle} winds against its normals"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sphere_contains_axis_points() {
+        let data = mesh(PartShape::Ball, Vector3::new(4.0, 2.0, 2.0));
+        assert!(data.triangle_count() > 0);
+        let x_point = Vector3::new(2.0, 0.0, 0.0);
+        let index = data
+            .positions
+            .iter()
+            .position(|p| (*p - x_point).magnitude() < 1e-6)
+            .unwrap();
+        assert!((data.normals[index] - Vector3::new(1.0, 0.0, 0.0)).magnitude() < 1e-6);
+    }
+}

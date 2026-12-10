@@ -486,7 +486,6 @@ dependencies = [
 name = "rbx-render"
 version = "0.1.0"
 dependencies = [
- "rbx-dom",
  "rbx-math",
 ]
 

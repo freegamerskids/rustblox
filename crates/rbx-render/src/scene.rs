@@ -1,0 +1,716 @@
+//! Plain scene descriptions, the render-frame hand-off and draw ordering.
+//!
+//! The integration maps the instance tree onto [`ScenePart`], [`LocalLight`]
+//! and [`Highlight`] values and fills [`FrameInput`]; [`RenderSnapshot`] is
+//! the immutable copy the renderer and a later GPU backend consume. Opaque
+//! draw items come first, sorted front-to-back by view depth; transparent
+//! items follow, sorted back-to-front by squared distance to the part centre.
+
+use std::sync::Arc;
+
+use rbx_math::{CFrame, Color3, NormalId, Vector2, Vector3};
+
+use crate::RenderId;
+use crate::camera::{Camera, Projection, Viewport};
+use crate::decal::{DecalUv, TextureUv, decal_uv, face_corners, texture_st};
+use crate::lighting::{Lighting, LightingSnapshot};
+use crate::local_light::LocalLight;
+use crate::material::Material;
+use crate::mesh::{Bounds, MeshData, PartShape, clamp_part_size};
+use crate::post::{PostEffect, PostEffectKind};
+use crate::quality::{QualityLevel, ResolvedQuality};
+use crate::transparency::{decal_effective_transparency, effective_transparency};
+
+/// The maximum number of `Highlight` instances a client draws.
+pub const MAX_HIGHLIGHTS: usize = 255;
+
+/// Geometry source for a drawn part.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Geometry {
+    /// A primitive generated from a [`PartShape`] and size.
+    Primitive {
+        /// Primitive shape.
+        shape: PartShape,
+        /// Part size in studs.
+        size: Vector3,
+    },
+    /// An imported mesh with its bind-pose bounds normalised to a unit box.
+    ///
+    /// The renderer maps the normalised mesh linearly onto `size`, so
+    /// non-uniform sizes stretch it.
+    Mesh {
+        /// Mesh data in normalised local coordinates.
+        mesh: Arc<MeshData>,
+        /// Part size in studs.
+        size: Vector3,
+    },
+}
+
+impl Default for Geometry {
+    fn default() -> Self {
+        Self::Primitive {
+            shape: PartShape::Block,
+            size: Vector3::new(4.0, 1.0, 2.0),
+        }
+    }
+}
+
+impl Geometry {
+    /// The local-space bounds, centred on the part origin.
+    pub fn local_bounds(&self) -> Bounds {
+        let size = match self {
+            Self::Primitive { size, .. } | Self::Mesh { size, .. } => clamp_part_size(*size),
+        };
+        Bounds::from_center_size(Vector3::ZERO, size)
+    }
+
+    /// The part size used for bounds and decal faces.
+    pub fn size(&self) -> Vector3 {
+        match self {
+            Self::Primitive { size, .. } | Self::Mesh { size, .. } => clamp_part_size(*size),
+        }
+    }
+
+    /// The primitive shape, when this geometry is a primitive.
+    pub fn shape(&self) -> Option<PartShape> {
+        match self {
+            Self::Primitive { shape, .. } => Some(*shape),
+            Self::Mesh { .. } => None,
+        }
+    }
+}
+
+/// The appearance properties that affect drawing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Appearance {
+    /// Linear albedo tint.
+    pub color: Color3,
+    /// Visual material category.
+    pub material: Material,
+    /// Visual transparency in `[0, 1]`.
+    pub transparency: f32,
+    /// Client-only local transparency multiplier.
+    pub local_transparency_modifier: f32,
+    /// Environment reflection strength in `[0, 1]`.
+    pub reflectance: f32,
+    /// Whether the part is a shadow caster.
+    pub cast_shadow: bool,
+    /// Whether back faces are drawn.
+    pub double_sided: bool,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            color: Color3::new(0.639, 0.635, 0.647),
+            material: Material::Plastic,
+            transparency: 0.0,
+            local_transparency_modifier: 0.0,
+            reflectance: 0.0,
+            cast_shadow: true,
+            double_sided: false,
+        }
+    }
+}
+
+impl Appearance {
+    /// The effective transparency for drawing, including the material floor.
+    ///
+    /// `Glass` is never more opaque than `0.5` and `ForceField` never more
+    /// opaque than `0.65`; both still become invisible at transparency `1`.
+    pub fn effective_transparency(self) -> f32 {
+        let base = effective_transparency(self.transparency, self.local_transparency_modifier);
+        base.max(self.material.transparency_floor())
+    }
+
+    /// Clamped reflectance.
+    pub fn reflectance_value(self) -> f32 {
+        crate::finite_clamp(self.reflectance, 0.0, 1.0, 0.0)
+    }
+
+    /// Whether the part casts a shadow on the current tier.
+    pub fn casts_shadow(self) -> bool {
+        self.cast_shadow && self.material.casts_shadow()
+    }
+}
+
+/// How a decal or texture image is filtered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ResampleMode {
+    /// Bilinear filtering.
+    #[default]
+    Default,
+    /// Nearest-neighbour sampling.
+    Pixelated,
+}
+
+/// The placement rule for an overlay.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OverlayPlacement {
+    /// A `Decal`: stretches to the face and clamps outside `[0, 1]`.
+    Decal(DecalUv),
+    /// A `Texture`: repeats in studs.
+    Texture(TextureUv),
+}
+
+impl Default for OverlayPlacement {
+    fn default() -> Self {
+        Self::Decal(DecalUv::default())
+    }
+}
+
+/// A `Decal` or `Texture` child of a part.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecalPlacement {
+    /// Stable instance id.
+    pub id: RenderId,
+    /// Full instance path, used for deterministic ordering.
+    pub path: String,
+    /// Creation order, the final deterministic tie-break.
+    pub creation_order: u64,
+    /// Parent face.
+    pub face: NormalId,
+    /// Decal stretch or texture repeat placement.
+    pub placement: OverlayPlacement,
+    /// Multiplicative albedo tint.
+    pub color: Color3,
+    /// The overlay's own transparency in `[0, 1]`.
+    pub transparency: f32,
+    /// The overlay's client-only local transparency multiplier.
+    pub local_transparency_modifier: f32,
+    /// Ordering among overlays on the same face; lower draws first.
+    pub z_index: i32,
+    /// Filtering mode.
+    pub resample_mode: ResampleMode,
+    /// Host asset key for the albedo image, if any.
+    pub texture_id: Option<u64>,
+}
+
+impl Default for DecalPlacement {
+    fn default() -> Self {
+        Self {
+            id: RenderId::default(),
+            path: String::new(),
+            creation_order: 0,
+            face: NormalId::Front,
+            placement: OverlayPlacement::default(),
+            color: Color3::new(1.0, 1.0, 1.0),
+            transparency: 0.0,
+            local_transparency_modifier: 0.0,
+            z_index: 1,
+            resample_mode: ResampleMode::Default,
+            texture_id: None,
+        }
+    }
+}
+
+impl DecalPlacement {
+    /// The overlay's effective transparency, including the parent part's
+    /// local modifier but not its visual transparency.
+    pub fn effective_transparency(&self, parent_local_transparency_modifier: f32) -> f32 {
+        decal_effective_transparency(
+            self.transparency,
+            self.local_transparency_modifier,
+            parent_local_transparency_modifier,
+        )
+    }
+
+    /// The four face-corner sampling coordinates for this overlay.
+    pub fn corner_uvs(&self, part_size: Vector3) -> [Vector2; 4] {
+        face_corners(self.face, part_size).map(|corner| match self.placement {
+            OverlayPlacement::Decal(params) => decal_uv(self.face, part_size, corner, params),
+            OverlayPlacement::Texture(params) => texture_st(self.face, part_size, corner, params),
+        })
+    }
+}
+
+/// A drawn part description supplied by the integration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScenePart {
+    /// Stable instance id.
+    pub id: RenderId,
+    /// Full instance path, used for deterministic ordering.
+    pub path: String,
+    /// Creation order, the final deterministic tie-break.
+    pub creation_order: u64,
+    /// Part local-to-world transform.
+    pub cframe: CFrame,
+    /// Primitive or imported-mesh geometry.
+    pub geometry: Geometry,
+    /// Colour, material and transparency.
+    pub appearance: Appearance,
+    /// Child decals and textures.
+    pub decals: Vec<DecalPlacement>,
+}
+
+impl Default for ScenePart {
+    fn default() -> Self {
+        Self {
+            id: RenderId::default(),
+            path: String::new(),
+            creation_order: 0,
+            cframe: CFrame::IDENTITY,
+            geometry: Geometry::default(),
+            appearance: Appearance::default(),
+            decals: Vec::new(),
+        }
+    }
+}
+
+impl ScenePart {
+    /// A part with the given identity, path, transform and geometry.
+    pub fn new(id: RenderId, path: impl Into<String>, cframe: CFrame, geometry: Geometry) -> Self {
+        Self {
+            id,
+            path: path.into(),
+            cframe,
+            geometry,
+            ..Self::default()
+        }
+    }
+}
+
+/// A `Highlight` overlay description.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Highlight {
+    /// Stable instance id.
+    pub id: RenderId,
+    /// Whether the highlight draws. Disabled highlights still consume a slot.
+    pub enabled: bool,
+    /// Interior colour.
+    pub fill_color: Color3,
+    /// Interior transparency in `[0, 1]`.
+    pub fill_transparency: f32,
+    /// Outline colour.
+    pub outline_color: Color3,
+    /// Outline transparency in `[0, 1]`.
+    pub outline_transparency: f32,
+    /// Depth-testing mode.
+    pub depth_mode: HighlightDepthMode,
+    /// Outline width in pixels, clamped to `[1, 16]`.
+    pub line_thickness: f32,
+}
+
+impl Default for Highlight {
+    fn default() -> Self {
+        Self {
+            id: RenderId::default(),
+            enabled: true,
+            fill_color: Color3::new(1.0, 0.0, 0.0),
+            fill_transparency: 0.5,
+            outline_color: Color3::new(1.0, 1.0, 1.0),
+            outline_transparency: 0.0,
+            depth_mode: HighlightDepthMode::AlwaysOnTop,
+            line_thickness: 1.0,
+        }
+    }
+}
+
+impl Highlight {
+    /// The highlight with its numeric ranges clamped.
+    pub fn clamped(self) -> Self {
+        Self {
+            fill_transparency: crate::finite_clamp(self.fill_transparency, 0.0, 1.0, 0.5),
+            outline_transparency: crate::finite_clamp(self.outline_transparency, 0.0, 1.0, 0.0),
+            line_thickness: crate::finite_clamp(self.line_thickness, 1.0, 16.0, 1.0),
+            ..self
+        }
+    }
+}
+
+/// Whether a highlight ignores scene depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HighlightDepthMode {
+    /// Drawn after all scene geometry with depth testing disabled.
+    #[default]
+    AlwaysOnTop,
+    /// Hidden by nearer geometry.
+    Occluded,
+}
+
+/// The drawable scene supplied by the integration.
+#[derive(Debug, Clone, Default)]
+pub struct Scene {
+    /// Parts in the order the integration walked them; sorting is internal.
+    pub parts: Vec<ScenePart>,
+    /// Valid local lights.
+    pub lights: Vec<LocalLight>,
+    /// Highlights in depth-first order; the first [`MAX_HIGHLIGHTS`] consume
+    /// slots even when disabled.
+    pub highlights: Vec<Highlight>,
+}
+
+/// One decal or texture ready for drawing.
+#[derive(Debug, Clone)]
+pub struct DecalDraw {
+    /// Stable instance id.
+    pub id: RenderId,
+    /// Full instance path.
+    pub path: String,
+    /// Creation order.
+    pub creation_order: u64,
+    /// Parent face.
+    pub face: NormalId,
+    /// Placement parameters.
+    pub placement: OverlayPlacement,
+    /// Albedo tint.
+    pub color: Color3,
+    /// Ordering among decals on the same face.
+    pub z_index: i32,
+    /// Filtering mode.
+    pub resample_mode: ResampleMode,
+    /// Host asset key for the albedo image.
+    pub texture_id: Option<u64>,
+    /// Face-corner sampling coordinates.
+    pub uvs: [Vector2; 4],
+    /// Effective transparency after the local-modifier combination.
+    pub effective_transparency: f32,
+    /// Opacity `1 - effective_transparency`.
+    pub alpha: f32,
+}
+
+/// One part surface and its overlays in a sorted pass.
+#[derive(Debug, Clone)]
+pub struct DrawItem {
+    /// Stable instance id.
+    pub id: RenderId,
+    /// Full instance path.
+    pub path: String,
+    /// Creation order.
+    pub creation_order: u64,
+    /// Part local-to-world transform.
+    pub cframe: CFrame,
+    /// Geometry source.
+    pub geometry: Geometry,
+    /// Appearance properties.
+    pub appearance: Appearance,
+    /// Whether the part surface itself is visible. A fully transparent part
+    /// with visible decals keeps an item with this flag false.
+    pub surface_visible: bool,
+    /// Surface effective transparency.
+    pub effective_transparency: f32,
+    /// World-space axis-aligned bounds.
+    pub bounds: Bounds,
+    /// View-space depth of the bounds centre, used for opaque ordering.
+    pub sort_depth: f32,
+    /// Squared distance from the camera to the bounds centre, used for
+    /// transparent ordering.
+    pub sort_distance_squared: f32,
+    /// Decals in ascending `ZIndex` order.
+    pub decals: Vec<DecalDraw>,
+}
+
+impl DrawItem {
+    /// The world-space centre of the bounds.
+    pub fn center(&self) -> Vector3 {
+        self.bounds.center()
+    }
+
+    /// Whether the item belongs in the transparent pass.
+    pub fn is_transparent(&self) -> bool {
+        if self.surface_visible {
+            self.effective_transparency > 0.0
+        } else {
+            self.decals.iter().any(|decal| decal.alpha < 1.0)
+        }
+    }
+}
+
+/// Everything the scheduler hands the renderer for one frame.
+#[derive(Debug, Clone)]
+pub struct FrameInput {
+    /// Monotonic client render counter.
+    pub frame_index: u64,
+    /// Wall-clock inter-frame duration in seconds.
+    pub frame_delta: f32,
+    /// The current camera, or `None` for no render.
+    pub camera: Option<Camera>,
+    /// Drawable scene.
+    pub scene: Scene,
+    /// Lighting state.
+    pub lighting: Lighting,
+    /// Quality level; `Automatic` resolves to `10`.
+    pub quality: QualityLevel,
+    /// Enabled post effects in depth-first order, `Lighting` descendants
+    /// first and then camera descendants.
+    pub post_effects: Vec<PostEffect>,
+}
+
+impl Default for FrameInput {
+    fn default() -> Self {
+        Self {
+            frame_index: 0,
+            frame_delta: 0.0,
+            camera: None,
+            scene: Scene::default(),
+            lighting: Lighting::default(),
+            quality: QualityLevel::AUTOMATIC,
+            post_effects: Vec::new(),
+        }
+    }
+}
+
+impl FrameInput {
+    /// Builds the immutable snapshot, or `None` when the camera is missing.
+    pub fn build(&self) -> Option<RenderSnapshot> {
+        let camera = self.camera?;
+        let render_cframe = camera.render_cframe();
+        let projection = camera.projection();
+        let resolved = crate::quality::resolve(self.quality, self.lighting.technology);
+        let lighting = self.lighting.snapshot(self.quality);
+        let camera_position = render_cframe.position();
+        let mut opaque = Vec::new();
+        let mut transparent = Vec::new();
+        for part in &self.scene.parts {
+            let surface_transparency = part.appearance.effective_transparency();
+            let surface_visible = surface_transparency < 1.0;
+            let mut decals: Vec<DecalDraw> = part
+                .decals
+                .iter()
+                .filter_map(|decal| {
+                    let transparency =
+                        decal.effective_transparency(part.appearance.local_transparency_modifier);
+                    if transparency >= 1.0 {
+                        return None;
+                    }
+                    Some(DecalDraw {
+                        id: decal.id,
+                        path: decal.path.clone(),
+                        creation_order: decal.creation_order,
+                        face: decal.face,
+                        placement: decal.placement,
+                        color: decal.color,
+                        z_index: decal.z_index,
+                        resample_mode: decal.resample_mode,
+                        texture_id: decal.texture_id,
+                        uvs: decal.corner_uvs(part.geometry.size()),
+                        effective_transparency: transparency,
+                        alpha: 1.0 - transparency,
+                    })
+                })
+                .collect();
+            decals.sort_by(|left, right| {
+                left.z_index
+                    .cmp(&right.z_index)
+                    .then_with(|| left.path.cmp(&right.path))
+                    .then_with(|| left.creation_order.cmp(&right.creation_order))
+            });
+            if !surface_visible && decals.is_empty() {
+                continue;
+            }
+            let bounds = part.geometry.local_bounds().transformed(part.cframe);
+            if !camera.bounds_visible(bounds) {
+                continue;
+            }
+            let center = bounds.center();
+            let sort_depth = camera.world_to_view_space(center).z;
+            let offset = center - camera_position;
+            let item = DrawItem {
+                id: part.id,
+                path: part.path.clone(),
+                creation_order: part.creation_order,
+                cframe: part.cframe,
+                geometry: part.geometry.clone(),
+                appearance: part.appearance,
+                surface_visible,
+                effective_transparency: surface_transparency,
+                bounds,
+                sort_depth,
+                sort_distance_squared: offset.dot(offset),
+                decals,
+            };
+            if item.is_transparent() {
+                transparent.push(item);
+            } else {
+                opaque.push(item);
+            }
+        }
+        opaque.sort_by(|left, right| {
+            left.sort_depth
+                .total_cmp(&right.sort_depth)
+                .then_with(|| left.path.cmp(&right.path))
+                .then_with(|| left.creation_order.cmp(&right.creation_order))
+        });
+        transparent.sort_by(|left, right| {
+            right
+                .sort_distance_squared
+                .total_cmp(&left.sort_distance_squared)
+                .then_with(|| left.path.cmp(&right.path))
+                .then_with(|| left.creation_order.cmp(&right.creation_order))
+        });
+        let lights = self
+            .scene
+            .lights
+            .iter()
+            .filter(|light| {
+                light.enabled && light.brightness_value() > 0.0 && light.range_value() > 0.0
+            })
+            .take(resolved.max_local_lights as usize)
+            .map(|light| LocalLight {
+                range: light.range_value(),
+                angle: light.angle_value(),
+                brightness: light.brightness_value(),
+                ..*light
+            })
+            .collect();
+        let highlights = self
+            .scene
+            .highlights
+            .iter()
+            .take(MAX_HIGHLIGHTS)
+            .filter(|highlight| highlight.enabled)
+            .map(|highlight| highlight.clamped())
+            .collect();
+        let allowed: Vec<PostEffect> = self
+            .post_effects
+            .iter()
+            .copied()
+            .filter(|effect| resolved.post_effects.allows(effect.kind()))
+            .collect();
+        // Only the greatest BlurEffect.Size is applied; ties keep the first
+        // effect in depth-first order.
+        let blurs: Vec<crate::post::Blur> = allowed
+            .iter()
+            .filter_map(|effect| match effect {
+                PostEffect::Blur(blur) => Some(*blur),
+                _ => None,
+            })
+            .collect();
+        let winning_blur = crate::post::select_blur(&blurs);
+        let mut post_effects: Vec<PostEffect> = allowed
+            .into_iter()
+            .filter(|effect| !matches!(effect, PostEffect::Blur(_)))
+            .collect();
+        if let Some(blur) = winning_blur {
+            post_effects.push(PostEffect::Blur(blur));
+        }
+        post_effects.sort_by_key(|effect| effect.pass_rank());
+        Some(RenderSnapshot {
+            frame_index: self.frame_index,
+            frame_delta: crate::finite_or(self.frame_delta, 0.0).max(0.0),
+            camera,
+            render_cframe,
+            projection,
+            viewport: camera.viewport,
+            lighting,
+            quality: resolved,
+            opaque,
+            transparent,
+            lights,
+            highlights,
+            post_effects,
+        })
+    }
+
+    /// Whether the quality level allows an effect class.
+    pub fn allows_effect(&self, kind: PostEffectKind) -> bool {
+        crate::quality::resolve(self.quality, self.lighting.technology)
+            .post_effects
+            .allows(kind)
+    }
+}
+
+/// The immutable render-frame hand-off.
+#[derive(Debug, Clone)]
+pub struct RenderSnapshot {
+    /// Monotonic client render counter.
+    pub frame_index: u64,
+    /// Wall-clock inter-frame duration in seconds.
+    pub frame_delta: f32,
+    /// Camera properties copied from the dom.
+    pub camera: Camera,
+    /// Camera CFrame used for this frame, including the VR head offset.
+    pub render_cframe: CFrame,
+    /// Resolved projection for `viewport`.
+    pub projection: Projection,
+    /// Fullscreen size and GUI insets.
+    pub viewport: Viewport,
+    /// Lighting values affecting drawing.
+    pub lighting: LightingSnapshot,
+    /// Resolved lighting tier and quality caps.
+    pub quality: ResolvedQuality,
+    /// Opaque draw items, sorted front-to-back.
+    pub opaque: Vec<DrawItem>,
+    /// Transparent draw items, sorted back-to-front.
+    pub transparent: Vec<DrawItem>,
+    /// Enabled local lights.
+    pub lights: Vec<LocalLight>,
+    /// Enabled highlights, at most [`MAX_HIGHLIGHTS`] slots.
+    pub highlights: Vec<Highlight>,
+    /// Enabled post effects in canonical pass order.
+    pub post_effects: Vec<PostEffect>,
+}
+
+impl RenderSnapshot {
+    /// The camera position used for this frame.
+    pub fn camera_position(&self) -> Vector3 {
+        self.render_cframe.position()
+    }
+
+    /// Opaque items followed by transparent items, the draw order.
+    pub fn draw_items(&self) -> impl Iterator<Item = &DrawItem> {
+        self.opaque.iter().chain(self.transparent.iter())
+    }
+
+    /// The total number of part draw items.
+    pub fn draw_item_count(&self) -> usize {
+        self.opaque.len() + self.transparent.len()
+    }
+
+    /// Whether there is no scene geometry to draw.
+    pub fn is_empty(&self) -> bool {
+        self.opaque.is_empty() && self.transparent.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Appearance, FrameInput, Geometry, Highlight, Scene, ScenePart};
+    use crate::RenderId;
+    use rbx_math::Vector3;
+
+    #[test]
+    fn fully_transparent_part_without_decals_is_not_drawn() {
+        let part = ScenePart {
+            id: RenderId(1),
+            path: "Workspace.Part".to_owned(),
+            geometry: Geometry::Primitive {
+                shape: crate::PartShape::Block,
+                size: Vector3::new(1.0, 1.0, 1.0),
+            },
+            appearance: Appearance {
+                transparency: 1.0,
+                ..Appearance::default()
+            },
+            ..ScenePart::default()
+        };
+        let input = FrameInput {
+            camera: Some(crate::Camera::default()),
+            scene: Scene {
+                parts: vec![part],
+                ..Scene::default()
+            },
+            ..FrameInput::default()
+        };
+        let snapshot = input.build().unwrap();
+        assert_eq!(snapshot.draw_item_count(), 0);
+    }
+
+    #[test]
+    fn missing_camera_produces_no_snapshot() {
+        assert!(FrameInput::default().build().is_none());
+    }
+
+    #[test]
+    fn highlight_defaults_match_spec() {
+        let highlight = Highlight::default();
+        assert_eq!(highlight.fill_color, rbx_math::Color3::new(1.0, 0.0, 0.0));
+        assert_eq!(highlight.fill_transparency, 0.5);
+        assert_eq!(highlight.line_thickness, 1.0);
+    }
+
+    #[test]
+    fn block_defaults_to_studio_size() {
+        assert_eq!(Geometry::default().size(), Vector3::new(4.0, 1.0, 2.0));
+    }
+}
