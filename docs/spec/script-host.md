@@ -2532,3 +2532,60 @@ not know raises a typed world-query error rather than returning `nil`.
 **Wiring.** `player::engine::Engine` installs a `PhysicsWorldProvider` over
 the same tree at construction, so a loaded place can issue world queries
 without further setup. Tests clear the provider to exercise the typed error.
+
+### 14.7 Network service boundary (`rbx-script::net`)
+
+`rbx-script` owns the script-facing half of replication through the
+`NetworkService` trait. A context with no installed service still resolves the
+remote members and signals, but calling a remote method raises
+`ScriptError::Network(NetworkError::NoService)`; the `Players` signals simply
+never fire.
+
+**Value model.** `RemoteArgs` is a host-neutral tuple of `RemoteValue`s plus a
+`RemoteGraph` arena of `RemoteTable`s. The host converts Luau values in
+`values_to_remote` and back in `remote_args_to_values`: nil, booleans, numbers,
+strings, buffers, tables, instance references, enum items and datatype
+userdata cross; functions, threads, native vectors, light userdata,
+`RBXScriptSignal`/`RBXScriptConnection` userdata and unknown values become
+`nil`. Table conversion preserves alias identity, rejects cycles with
+`NetworkError::CyclicTable`, rejects `nil` keys, and omits entries whose value
+converted to `nil`. The depth limit is `MAX_REMOTE_TABLE_DEPTH` (128). The
+service (not the host) converts the graph to and from its wire model.
+
+**Members and signals.** `RemoteEvent` and `UnreliableRemoteEvent` get
+`FireServer`, `FireClient` and `FireAllClients`; `RemoteFunction` gets
+`InvokeServer` and `InvokeClient`, implemented by a Lua prelude wrapper that
+parks the calling thread on the `remote_call` yield after the Rust begin helper
+queued the invocation and returned its token. `OnServerInvoke` and
+`OnClientInvoke` are host-owned callback properties (they are `Callback`
+members in the API dump, not reflected properties): reading returns the
+assigned function or `nil`, assigning stores it and tells the service whether
+the matching side has a callback, and `nil` clears it. `OnServerEvent` and
+`OnClientEvent` use the ordinary named-signal path; connecting or
+disconnecting the signal re-evaluates the live handler count and tells the
+service, so its missing-handler queue follows script connections.
+
+**Players.** `Players.LocalPlayer` is a host-owned read-only property: on a
+client it returns the service's local player handle, on the server it is
+`nil`. Assigning it raises a read-only error. `Players.PlayerAdded` and
+`Players.PlayerRemoving` are the ordinary named signals; the integration layer
+fires them with `NetworkEvent::PlayerAdded`/`PlayerRemoving`, the latter with a
+`PlayerExitReason` item.
+
+**Callbacks and results.** An incoming invocation starts a fresh host thread
+with the callback and the converted argument tuple (the sending `Player` is
+prepended on the server). The thread records the invocation token; when the
+callback returns, the host converts the return tuple and answers the service;
+when it raises, the host sends the error text. The caller's parked thread is
+resumed with the result tuple, or failed with the error text. Callback threads
+may yield (`task.wait`, for example) because the response is sent at their
+completion rather than at dispatch. Cancelling or disabling a script drops its
+parked call, so a late result is ignored.
+
+**Frame hooks and tree occurrences.** `frame::run_frame` calls the service's
+`receive` before `PreAnimation` and `send` after the `Heartbeat` drain. A
+service that reports `consumes_dom_events` (the replication server does) makes
+`host::flush` leave tree occurrences in the `Dom` queue after the emission
+observer dispatched them; that service drains the queue at its send point.
+The default is `false`, so a client context or a context without a network
+service keeps the previous flush behaviour.

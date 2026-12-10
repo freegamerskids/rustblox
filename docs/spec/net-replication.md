@@ -3376,3 +3376,84 @@ here; a later subsystem owns them. Streaming follows a part subtree and does
 not group unanchored assembly siblings. The join snapshot is ordered by the
 server tree, not by the script-visible phases of 3.7.3; `PersistentLoaded`
 and the `Loaded` ordering are exposed as client events for the script host.
+
+### Script host integration (`rbx-script` and `player::engine::net`)
+
+The script host reaches the network layer through the `NetworkService` trait in
+`rbx-script`. `RemoteEvent` and `UnreliableRemoteEvent` expose `FireServer`,
+`FireClient` and `FireAllClients`; `RemoteFunction` exposes `InvokeServer` and
+`InvokeClient`; `Players.LocalPlayer` is host-owned on the client. The trait is
+installed with `ScriptContext::set_network_service`; without one, remote calls
+raise a typed `NetworkError::NoService` and no network signal fires.
+
+**Values.** The trait carries `RemoteArgs`, a host-neutral tuple of
+`RemoteValue`s with a `RemoteGraph` table arena. Nil, booleans, numbers,
+strings, buffers, tables, instance handles, enum items and datatypes are
+represented; functions, threads, unsupported userdata and native vectors become
+`nil`, a table entry whose value becomes `nil` is omitted, a `nil` key is
+rejected and a cyclic table raises before anything is sent. Keys that have no
+remote representation (functions, threads, native vectors, unsupported
+userdata) become the kind text `rbx_net` assigns them. `player` converts
+each graph to and from `rbx_net::{NetGraph, NetValue}` one for one, so table
+identity and sharing survive one message. Instance handles become net ids on
+the authoritative side and resolve against the receiver's replicas; an
+unresolved identity becomes `nil`. Enum values travel by enumeration name and
+number, not by the sender's local item name.
+
+**Remote events.** A connection to `OnServerEvent` or `OnClientEvent` registers
+the remote with `rbx_net`, so the missing-handler queues drain when a handler
+connects. Reliable and unreliable events use the same signal; the
+`UnreliableRemoteEvent` class selects the unreliable lane. Handlers start in
+message order and obey `SignalBehavior`. `FireClient` with a disconnected
+player and `FireAllClients` with no clients are no-ops; `InvokeClient` on a
+disconnected player raises on the caller.
+
+**Remote functions.** `InvokeServer`/`InvokeClient` take their argument snapshot,
+queue the invocation, and yield the calling thread on a parked call token.
+The callback runs on its own thread, so it may yield; its return tuple (or its
+error text) answers the caller when it completes. Assigning `OnServerInvoke`
+or `OnClientInvoke` marks the callback ready for the matching side and drains
+queued invocations; assigning `nil` unmarks it. A callback assigned on the
+wrong side is stored locally but has no remote effect. An error in a callback
+is reported on the responder and raised on the caller's thread.
+
+**Players.** The session emits `Players.PlayerAdded` and
+`Players.PlayerRemoving` from `rbx_net`'s connection events.
+`PlayerRemoving` carries the `PlayerExitReason` item before the `Player` is
+destroyed at the send point; the current transport reports only local closes,
+so the reason is always `Unknown`. `Players.LocalPlayer` is the client's own
+`Player` replica and is never replicated as a property; it is `nil` on the
+server. Client scripts do not observe `PlayerAdded` for their own player, per
+3.14.2.
+
+**Session order.** `player::engine::Session` creates every `Player` and
+completes each client's join snapshot before it starts the server scripts. That
+makes server remote-handler and callback registration cover every connected
+client (the `rbx-net` handler sets are per client slot). The queued
+`ClientConnected` events fire `PlayerAdded` at the first receive phase after
+boot. Each client then boots over its replica; `StarterPlayerScripts` is
+exported from the server tree and imported into a client-only `PlayerScripts`
+container, and a `LocalScript` in `ReplicatedFirst` runs directly from the
+replica.
+
+**Frame points.** The host calls the service's `receive` at the start of
+`ScriptContext::advance`, dispatches the resulting events, and calls `send`
+after the `Heartbeat` drain. Received events therefore precede the same frame's
+`PreAnimation`; under `Deferred` their handlers queue and run at that point.
+The server service reports `consumes_dom_events`, so the script host leaves
+tree occurrences in the `Dom` queue instead of discarding them: the
+replication server drains the queue at its send point and sees script property
+and structure writes. Client-side writes remain local.
+
+**Tree handles.** `player` builds the script host and the network endpoint over
+one tree through `rbx-dom`'s `Dom` handle clone: a clone shares the arena,
+event hub and observer, reports the same `identity()`, and keeps
+`is_same_tree` true across handles. It does not fork the tree.
+
+Not covered by the script boundary in this revision: client-side
+`PlayerAdded`/`PlayerRemoving` for other players, character lifecycle,
+`Players:GetPlayers`/`GetPlayerFromCharacter`, streaming foci driven by
+scripts, and network ownership script APIs. Those remain with later
+integrations; the session tests cover the remote event, remote function
+(both directions and a yielding callback), unreliable event, player signals,
+property replication and CLI output.
