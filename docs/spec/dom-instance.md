@@ -1770,3 +1770,137 @@ source-backed behaviour.
    `DataModel`. `Instance:AddTag`/`RemoveTag`/`HasTag`/`GetTags` and the
    `CollectionService` queries operate on the same per-instance set. Cloning
    the `DataModel` or a service raises instead of copying it (10.7 item 42).
+
+## 13. Reflection-backed classes and properties (`rbx-dom`)
+
+This section records the implementation choices for the bridge between the
+instance tree and `docs/spec/reflection.md`. It adds no source-backed engine
+behaviour; the class and default facts themselves are specified there.
+
+### 13.1 `ReflectionClasses`
+
+`ReflectionClasses` is the `ClassRegistry` implementation backed by the
+compiled-in reflection database:
+
+- `is_known(class)` is true exactly when the database has a descriptor for the
+  class;
+- `inherits(class, base)` is the database's `is_a` walk, so `Part` inherits
+  `BasePart`, `PVInstance`, `Instance` and `Object` as in reflection vector
+  C-3, and the walk remains case-sensitive (C-5);
+- `is_creatable(class)` is the database rule: the class must descend from
+  `Instance`, must not carry `NotCreatable`, and must not carry `Service`;
+- `is_service(class)` is the database `Service` tag;
+- `default_name(class)` is the database's `Name` default, which is the class
+  name when no override is stored. Service name overrides remain the open
+  question listed in reflection §6.3, so a `Workspace` service is named
+  `Workspace`.
+
+The default constructor uses the embedded database. A caller may pass another
+`'static` database to `ReflectionClasses::new`; the tree never decodes or
+stores one itself.
+
+### 13.2 Opt-in property semantics
+
+Property metadata is exposed through `ClassRegistry::property_registry`, which
+returns `None` by default. `PermissiveClasses` keeps that default, so existing
+hosts and tests keep the permissive rule: any property name may be written with
+any value, and reads return whatever was stored. `Dom::new(ReflectionClasses)`
+and the convenience constructor `Dom::with_reflection()` opt into the semantics
+below.
+
+### 13.3 Defaults at creation
+
+Creating an instance with a reflection-backed registry materialises the
+effective reflection default of every property applicable to the class. The
+tree owns four properties and supplies them itself instead of taking a
+type-zero fallback:
+
+| Property | Creation value |
+|---|---|
+| `Name` | the registry's `default_name`, clipped to 100 scalar values |
+| `Parent` | `nil` |
+| `ClassName` | the instance's class |
+| `Archivable` | `true` |
+
+For every other property, the value is `PropertyRegistry::default_value`,
+which is reflection's nearest-override-then-type-zero resolution (reflection
+§4.5). Empirical consequences against the committed database:
+
+- `Part.Anchored` is `false` through the `Bool` zero value;
+- `Part.Shape` is `Enum(PartType.Block)` (numeric value 1) through the stored
+  `Part` override;
+- `Part.Name` is `"Part"`.
+
+A property with no representable default, notably an enum property without a
+stored override, is left unset and reads as `None`. Because the committed data
+does not publish fixture-sourced defaults on non-creatable declaring classes,
+`Part.Size` resolves to the `Vector3` zero value rather than the Studio
+fixture's `(4, 1, 2)`. This is the D4 gap in reflection §4.9, not a new
+decision.
+
+The `DataModel` root created by `Dom::new` is initialised the same way; its
+`Name` is still the registry's default name.
+
+### 13.4 Writes
+
+With property metadata present, a write that is not one of the tree's four
+built-ins is checked against the class's effective property declaration.
+Failures are typed `DomError` values and leave the stored properties and event
+queue unchanged:
+
+| Condition | Error |
+|---|---|
+| the class does not declare the property | `UnknownProperty { class, property }` |
+| the property carries `ReadOnly` | `ReadOnlyProperty(property)` |
+| the property carries `NotScriptable` | `NotScriptableProperty(property)` |
+| the declared type has no `rbx_variant` mapping | `UnsupportedPropertyType { property, category, name }` |
+| the value type cannot be coerced to the declared type | `PropertyTypeMismatch { property, expected, actual }` |
+| an enum value is not a declared item | `InvalidEnumValue { property, enumeration, value }` |
+| a class-typed reference names an instance of an incompatible class | `PropertyReferenceClass { property, expected, actual }` |
+| a reference names no instance in this tree | `UnknownReferent(referent)` |
+
+`WriteOnly` does not block a write; it blocks reads (13.5). The tree does not
+enforce read or write security labels; that is the identity policy in
+reflection §4.9 D6.
+
+The accepted coercions are deliberately narrow and lossless where documented:
+
+| Declared type | Accepted value and conversion |
+|---|---|
+| `Float32` | `Float32` unchanged; `Float64`, `Int32`, `Int64` converted with `as f32` |
+| `Float64` | `Float64` unchanged; `Float32`, `Int32`, `Int64` converted with `as`/`From` |
+| `Int64` | `Int64` unchanged; `Int32` widened with `From` |
+| `Int32` | `Int32` unchanged; `Int64` accepted only when it fits `i32` |
+| `Enum` | `Enum` only, and the numeric value must be an item of the property's enum |
+| `Ref` | `Ref` only; `nil` is accepted |
+
+No other conversion is performed: `Bool` is not an integer, floats do not
+become integers, `Color3` is not accepted for a `Color3uint8` property, and a
+different variant tag is always a `PropertyTypeMismatch`. For a reference
+property whose declaration names a class, a non-`nil` referent must exist in
+the same tree and its own class must inherit the declared class. A reference
+property with no declared class (`InstanceRef`-shaped data) is only
+type-checked.
+
+### 13.5 Reads and the stored map
+
+`get_property` still synthesizes `ClassName`, `Parent` and `Archivable`.
+Against a reflected declaration it returns `None` for an unknown property and
+for a property carrying `NotScriptable` or `WriteOnly`; `ReadOnly` properties
+remain readable. Values coerced on write are stored in their converted form,
+so a `Float64` written to a `Float32` property reads back as `Float32`.
+
+`properties()` is the low-level stored map, not the script-visible view: in a
+reflection-backed tree it includes the defaults materialised at creation and
+the stored values of not-scriptable properties. Format writers that need
+scriptability rules must consult reflection themselves.
+
+### 13.6 Verification
+
+`crates/rbx-dom/tests/reflection.rs` covers the acceptance facts against the
+committed database: `Part` defaults (`Anchored == false`, `Shape ==
+PartType.Block`), wrong-type rejection, unknown-property rejection,
+non-creatable and service classes, `is_a("Part", "BasePart")`, the numeric and
+enum coercions, read-only and not-scriptable refusal, dangling references, and
+the unchanged `PermissiveClasses` behaviour.
+
