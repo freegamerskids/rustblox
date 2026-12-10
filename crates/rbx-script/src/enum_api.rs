@@ -3,7 +3,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use mlua::{AnyUserData, Function, Lua, MetaMethod, UserData, UserDataFields, UserDataMethods, Value};
+use mlua::{
+    AnyUserData, Function, Lua, MetaMethod, UserData, UserDataFields, UserDataMethods, Value,
+};
 
 use crate::error::ScriptError;
 use crate::host::HostState;
@@ -132,11 +134,7 @@ pub(crate) fn enum_value(
     if let Some(cached) = cached {
         return Ok(cached);
     }
-    let known = host
-        .borrow()
-        .metadata
-        .enum_items(name)
-        .is_some();
+    let known = host.borrow().metadata.enum_items(name).is_some();
     if !known {
         return Err(ScriptError::UnknownMember {
             class: "Enum".to_owned(),
@@ -209,23 +207,14 @@ pub(crate) fn item_by_value(
             return Ok(Value::UserData(item));
         }
     }
-    Err(ScriptError::UnsupportedValue(format!(
-        "enum value {value}"
-    )))
+    Err(ScriptError::UnsupportedValue(format!("enum value {value}")))
 }
 
 /// Installs the enum namespace's member functions into the context.
-pub(crate) fn install(
-    lua: &Lua,
-    host: &Rc<RefCell<HostState>>,
-) -> Result<(), ScriptError> {
+pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
     let get_items = lua.create_function(|lua, this: AnyUserData| {
         let (name, host) = enum_self(&this)?;
-        let items = host
-            .borrow()
-            .metadata
-            .enum_items(&name)
-            .unwrap_or_default();
+        let items = host.borrow().metadata.enum_items(&name).unwrap_or_default();
         let table = lua.create_table()?;
         for (index, (item_name, _)) in items.iter().enumerate() {
             let item = item_value(lua, &host, &name, item_name)?;

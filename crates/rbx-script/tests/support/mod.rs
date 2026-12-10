@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use rbx_dom::{ClassRegistry, Instance};
 use rbx_script::{ScriptContext, ScriptContextKind, ScriptMetadata};
-use rbx_variant::{EnumValue, ProtectedString, Variant};
+use rbx_variant::{CFrame, EnumValue, ProtectedString, Variant, Vector3};
 
 /// Metadata for the script-host fixture: the classes and enums the vectors use.
 #[derive(Debug, Clone, Copy, Default)]
@@ -32,10 +32,7 @@ impl ClassRegistry for FixtureMetadata {
             return true;
         }
         if class == "LocalScript" {
-            return matches!(
-                base,
-                "Script" | "BaseScript" | "LuaSourceContainer"
-            );
+            return matches!(base, "Script" | "BaseScript" | "LuaSourceContainer");
         }
         if class == "Script" {
             return matches!(base, "BaseScript" | "LuaSourceContainer");
@@ -69,6 +66,8 @@ impl ScriptMetadata for FixtureMetadata {
             ("Script" | "LocalScript" | "ModuleScript", "Source") => {
                 Some(Variant::ProtectedString(ProtectedString(String::new())))
             }
+            ("Part", "Size") => Some(Variant::Vector3(Vector3::ZERO)),
+            ("Part", "CFrame") => Some(Variant::CFrame(CFrame::IDENTITY)),
             _ => None,
         }
     }

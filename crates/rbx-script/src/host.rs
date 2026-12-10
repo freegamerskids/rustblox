@@ -108,7 +108,11 @@ pub(crate) enum DeferredJob {
         suppress_error_signal: bool,
     },
     /// Resume a `Signal:Wait` waiter.
-    ResumeWaiter { connection: u64, thread: u64, args: Vec<Value> },
+    ResumeWaiter {
+        connection: u64,
+        thread: u64,
+        args: Vec<Value>,
+    },
 }
 
 /// A thread queued for a plain resumption.
@@ -353,10 +357,10 @@ impl HostState {
         if let Some(state) = self.script_states.get(&referent) {
             return state.enabled;
         }
-        if let Some(instance) = self.dom.instance(referent) {
-            if let Some(Variant::Bool(disabled)) = instance.get_property("Disabled") {
-                return !disabled;
-            }
+        if let Some(instance) = self.dom.instance(referent)
+            && let Some(Variant::Bool(disabled)) = instance.get_property("Disabled")
+        {
+            return !disabled;
         }
         true
     }
@@ -422,6 +426,10 @@ impl ClassRegistry for MetadataRegistry {
 
     fn default_name(&self, class: &str) -> String {
         self.0.default_name(class)
+    }
+
+    fn property_registry(&self) -> Option<&dyn rbx_dom::PropertyRegistry> {
+        self.0.property_registry()
     }
 }
 
@@ -584,7 +592,6 @@ impl ScriptContext {
         instance.destroy()?;
         flush(&self.lua, &self.state)
     }
-
 }
 
 /// The scripts that should receive an initial start job, in preorder, with the
@@ -625,11 +632,7 @@ pub(crate) fn is_eligible(host: &HostState, instance: &Instance) -> bool {
     {
         return false;
     }
-    if host
-        .metadata
-        .inherits(&class, "LocalScript")
-        || class == "LocalScript"
-    {
+    if host.metadata.inherits(&class, "LocalScript") || class == "LocalScript" {
         if host.kind != ScriptContextKind::Client {
             return false;
         }
@@ -679,10 +682,7 @@ pub(crate) fn is_eligible(host: &HostState, instance: &Instance) -> bool {
         return false;
     }
     match host.run_context(instance) {
-        0 => {
-            host.kind == ScriptContextKind::Server
-                && (in_workspace || in_server_script_service)
-        }
+        0 => host.kind == ScriptContextKind::Server && (in_workspace || in_server_script_service),
         1 => host.kind == ScriptContextKind::Server,
         2 => host.kind == ScriptContextKind::Client,
         3 => host.kind == ScriptContextKind::Plugin && in_actor,
@@ -691,10 +691,7 @@ pub(crate) fn is_eligible(host: &HostState, instance: &Instance) -> bool {
 }
 
 /// Pops deferred jobs and runnable threads until both queues are empty.
-pub(crate) fn drain_workpoint(
-    lua: &Lua,
-    host: &Rc<RefCell<HostState>>,
-) -> Result<(), ScriptError> {
+pub(crate) fn drain_workpoint(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
     loop {
         let job = {
             let mut state = host.borrow_mut();
@@ -709,10 +706,10 @@ pub(crate) fn drain_workpoint(
             state.runnable.pop_front()
         };
         if let Some(runnable) = runnable {
-            if let Some(parallel) = runnable.parallel {
-                if let Some(thread) = host.borrow_mut().threads.get_mut(&runnable.thread) {
-                    thread.parallel = parallel;
-                }
+            if let Some(parallel) = runnable.parallel
+                && let Some(thread) = host.borrow_mut().threads.get_mut(&runnable.thread)
+            {
+                thread.parallel = parallel;
             }
             resume_thread(lua, host, runnable.thread, MultiValue::new(), None)?;
             continue;
@@ -743,20 +740,12 @@ fn run_deferred_job(
             let mut start = Vec::with_capacity(args.len() + 1);
             start.push(Value::Function(handler));
             start.extend(args);
-            let thread = create_function_thread(
-                lua,
-                host,
-                start,
-                depth,
-                script,
-                false,
-                None,
-                Vec::new(),
-            )?;
-            if suppress_error_signal {
-                if let Some(record) = host.borrow_mut().threads.get_mut(&thread) {
-                    record.suppress_error_signal = true;
-                }
+            let thread =
+                create_function_thread(lua, host, start, depth, script, false, None, Vec::new())?;
+            if suppress_error_signal
+                && let Some(record) = host.borrow_mut().threads.get_mut(&thread)
+            {
+                record.suppress_error_signal = true;
             }
             resume_thread(lua, host, thread, MultiValue::new(), None)
         }
@@ -770,6 +759,7 @@ fn run_deferred_job(
 
 /// Creates a not-yet-started thread whose first resume runs `start` through
 /// the error-capturing wrapper.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_function_thread(
     lua: &Lua,
     host: &Rc<RefCell<HostState>>,
@@ -891,7 +881,7 @@ pub(crate) fn resume_thread(
     }
     let args = match pending {
         Some(mut values) => {
-            values.extend(args.into_iter());
+            values.extend(args);
             MultiValue::from_vec(values)
         }
         None => args,
@@ -913,7 +903,11 @@ pub(crate) fn resume_thread(
             }
         }
         Err(error) => {
-            let script = host.borrow().threads.get(&id).and_then(|thread| thread.script);
+            let script = host
+                .borrow()
+                .threads
+                .get(&id)
+                .and_then(|thread| thread.script);
             let trace = format!("stack traceback:\n\t[C]: in ?\n{error}");
             fail_thread(
                 lua,
@@ -949,7 +943,11 @@ fn interpret_wrapped_result(
             Some(Value::String(trace)) => trace.to_str()?.to_string(),
             _ => String::from("stack traceback:\n\t[C]: in ?"),
         };
-        let script = host.borrow().threads.get(&id).and_then(|thread| thread.script);
+        let script = host
+            .borrow()
+            .threads
+            .get(&id)
+            .and_then(|thread| thread.script);
         fail_thread(lua, host, id, script, error, trace);
         Ok(())
     }
@@ -1065,10 +1063,10 @@ fn handle_yield(
             Ok(())
         }
         "phase" => {
-            let parallel = matches!(
-                payload.first(),
-                Some(Value::String(value)) if value.as_bytes().as_ref() == b"desync"
-            );
+            let parallel = match payload.first() {
+                Some(Value::String(value)) => value.to_str().is_ok_and(|kind| kind == "desync"),
+                _ => false,
+            };
             let mut state = host.borrow_mut();
             if let Some(thread) = state.threads.get_mut(&id) {
                 thread.parallel = parallel;
@@ -1081,7 +1079,11 @@ fn handle_yield(
         }
         "signal_wait" | "require" => Ok(()),
         _ => {
-            let script = host.borrow().threads.get(&id).and_then(|thread| thread.script);
+            let script = host
+                .borrow()
+                .threads
+                .get(&id)
+                .and_then(|thread| thread.script);
             let message = lua.create_string("script yielded unexpectedly")?;
             fail_thread(
                 lua,
@@ -1105,10 +1107,7 @@ fn number_value(value: &Value) -> Option<f64> {
 }
 
 /// The Luau thread handle for a scheduler thread id.
-pub(crate) fn thread_value(
-    host: &Rc<RefCell<HostState>>,
-    id: u64,
-) -> Result<Thread, ScriptError> {
+pub(crate) fn thread_value(host: &Rc<RefCell<HostState>>, id: u64) -> Result<Thread, ScriptError> {
     host.borrow()
         .threads
         .get(&id)
@@ -1212,11 +1211,7 @@ fn sort_due(timers: &mut [Timer]) {
     });
 }
 
-fn run_timer(
-    lua: &Lua,
-    host: &Rc<RefCell<HostState>>,
-    timer: Timer,
-) -> Result<(), ScriptError> {
+fn run_timer(lua: &Lua, host: &Rc<RefCell<HostState>>, timer: Timer) -> Result<(), ScriptError> {
     let now = host.borrow().time;
     let elapsed = (now - timer.start).max(0.0);
     let args = match timer.kind {
@@ -1412,10 +1407,7 @@ pub(crate) fn report_compile_error(
 }
 
 /// Flushes every pending DOM occurrence.
-pub(crate) fn flush(
-    lua: &Lua,
-    host: &Rc<RefCell<HostState>>,
-) -> Result<(), ScriptError> {
+pub(crate) fn flush(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
     loop {
         let events = {
             let state = host.borrow();
@@ -1643,4 +1635,3 @@ pub(crate) mod tasks {
         }
     }
 }
-

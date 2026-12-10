@@ -267,10 +267,7 @@ fn t4_container_and_run_context_matrix() {
         r#"print("local-rf")"#,
     );
     client.boot();
-    assert_eq!(
-        client.printed_lines(),
-        vec!["local-rf", "client-rs"]
-    );
+    assert_eq!(client.printed_lines(), vec!["local-rf", "client-rs"]);
 
     // A LocalScript cannot take a non-Legacy run context.
     let local = client
@@ -734,29 +731,18 @@ print("after")
     context.boot();
     assert_eq!(
         context.printed_lines(),
-        vec![
-            "before",
-            "firing",
-            "wait1 10 20",
-            "wait2 10 20",
-            "after",
-        ]
+        vec!["before", "firing", "wait1 10 20", "wait2 10 20", "after",]
     );
 
-    let source_deferred = format!("workspace.SignalBehavior = Enum.SignalBehavior.Deferred\n{source_immediate}");
+    let source_deferred =
+        format!("workspace.SignalBehavior = Enum.SignalBehavior.Deferred\n{source_immediate}");
     let mut context = new_context(ScriptContextKind::Server);
     let sss = service(&mut context, "ServerScriptService");
     make_script(&mut context, &sss, "S", "Script", &source_deferred);
     context.boot();
     assert_eq!(
         context.printed_lines(),
-        vec![
-            "before",
-            "firing",
-            "after",
-            "wait1 10 20",
-            "wait2 10 20",
-        ]
+        vec!["before", "firing", "after", "wait1 10 20", "wait2 10 20",]
     );
 }
 
@@ -888,7 +874,12 @@ print("again", (pcall(task.cancel, t)))
     context.advance(2.0);
     assert_eq!(
         context.printed_lines(),
-        vec!["scheduled suspended", "cancelled dead", "self false", "again false"]
+        vec![
+            "scheduled suspended",
+            "cancelled dead",
+            "self false",
+            "again false"
+        ]
     );
 }
 
@@ -1093,10 +1084,184 @@ print("connected", c2.Connected)
     );
     context.boot();
     context.advance(0.0);
+    assert_eq!(context.printed_lines(), vec!["connected false", "c2", "c2"]);
+}
+
+#[test]
+fn vector3_and_cframe_properties_round_trip() {
+    let mut context = new_context(ScriptContextKind::Server);
+    let sss = service(&mut context, "ServerScriptService");
+    make_script(
+        &mut context,
+        &sss,
+        "S",
+        "Script",
+        r#"
+local part = Instance.new("Part")
+part.Name = "P"
+part.Parent = workspace
+part.Size = Vector3.new(4, 2, 1)
+part.CFrame = CFrame.new(1, 2, 3)
+print(typeof(part.Size), typeof(part.CFrame))
+print(part.Size == Vector3.new(4, 2, 1), part.CFrame == CFrame.new(1, 2, 3))
+print(part.Size.X, part.CFrame.Position.Y)
+"#,
+    );
+    context.boot();
     assert_eq!(
         context.printed_lines(),
-        vec!["connected false", "c2", "c2"]
+        vec!["Vector3 CFrame", "true true", "4 2"]
+    );
+    let part = context
+        .data_model()
+        .find_first_child("Workspace", false)
+        .and_then(|workspace| workspace.find_first_child("P", false))
+        .expect("part");
+    match part.get_property("Size") {
+        Some(Variant::Vector3(size)) => {
+            assert_eq!(size, rbx_variant::Vector3::new(4.0, 2.0, 1.0));
+        }
+        other => panic!("Size stored as {other:?}"),
+    }
+    match part.get_property("CFrame") {
+        Some(Variant::CFrame(cframe)) => {
+            assert_eq!(cframe, rbx_variant::CFrame::new(1.0, 2.0, 3.0));
+        }
+        other => panic!("CFrame stored as {other:?}"),
+    }
+}
+
+#[test]
+fn t19_global_environment_and_typeof() {
+    let mut context = new_context(ScriptContextKind::Server);
+    let sss = service(&mut context, "ServerScriptService");
+    make_script(
+        &mut context,
+        &sss,
+        "S",
+        "Script",
+        r#"
+print(type(game), typeof(game))
+print(game == workspace.Parent, workspace == game:GetService("Workspace"))
+print(typeof(script), typeof(Instance.new("Folder")))
+print(type(Instance.new), type(task.spawn))
+local be = Instance.new("BindableEvent")
+print(typeof(be.Event), typeof(be.Event:Connect(function() end)))
+print(typeof(Vector2.new(1, 2)), typeof(Vector3.new(1, 2, 3)))
+print(typeof(CFrame.new()), typeof(Color3.new(1, 0, 0)))
+print(typeof(UDim.new(1, 2)), typeof(UDim2.new(1, 2, 3, 4)))
+print(typeof(Rect.new(0, 0, 1, 1)), typeof(NumberRange.new(1, 2)))
+print(typeof(NumberSequence.new(0)), typeof(ColorSequence.new(Color3.new(1, 0, 0))))
+print(typeof(Ray.new()), typeof(Region3.new()))
+print(typeof(Enum.Material.Plastic), Enum.Material.Plastic.Name,
+    Enum.Material.Plastic.Value)
+print(typeof(_G), typeof(shared), _G ~= nil)
+"#,
+    );
+    context.boot();
+    assert_eq!(
+        context.printed_lines(),
+        vec![
+            "userdata Instance",
+            "true true",
+            "Instance Instance",
+            "function function",
+            "RBXScriptSignal RBXScriptConnection",
+            "Vector2 Vector3",
+            "CFrame Color3",
+            "UDim UDim2",
+            "Rect NumberRange",
+            "NumberSequence ColorSequence",
+            "Ray Region3",
+            "EnumItem Plastic 256",
+            "table table true",
+        ]
     );
 }
 
+#[test]
+fn require_while_desynchronized_raises() {
+    let mut context = new_context(ScriptContextKind::Server);
+    let workspace = service(&mut context, "Workspace");
+    let actor = context.new_instance("Actor", Some(&workspace)).unwrap();
+    let script = make_script(
+        &mut context,
+        &actor,
+        "S",
+        "Script",
+        r#"
+task.desynchronize()
+local ok = pcall(require, script.M)
+print("parallel require", ok)
+task.synchronize()
+print("done")
+"#,
+    );
+    make_script(
+        &mut context,
+        &script,
+        "M",
+        "ModuleScript",
+        r#"return "value""#,
+    );
+    context.boot();
+    assert_eq!(
+        context.printed_lines(),
+        vec!["parallel require false", "done"]
+    );
+}
 
+#[test]
+fn destroyed_running_module_errors_its_requester() {
+    let mut context = new_context(ScriptContextKind::Server);
+    let sss = service(&mut context, "ServerScriptService");
+    let replicated_storage = service(&mut context, "ReplicatedStorage");
+    let module = make_script(
+        &mut context,
+        &replicated_storage,
+        "M",
+        "ModuleScript",
+        r#"
+print("M start")
+task.wait(10)
+print("M end")
+return "value"
+"#,
+    );
+    make_script(
+        &mut context,
+        &sss,
+        "S",
+        "Script",
+        r#"
+local ok, err = pcall(require, game.ReplicatedStorage.M)
+print("require", ok, typeof(err))
+"#,
+    );
+    context.boot();
+    context.destroy(&module).unwrap();
+    context.advance(10.0);
+    assert_eq!(
+        context.printed_lines(),
+        vec!["M start", "require false string"]
+    );
+}
+
+#[test]
+fn compile_error_is_reported_without_a_thread() {
+    let mut context = new_context(ScriptContextKind::Server);
+    let sss = service(&mut context, "ServerScriptService");
+    make_script(
+        &mut context,
+        &sss,
+        "Broken",
+        "Script",
+        "this is not valid lua !",
+    );
+    context.boot();
+    assert!(context.printed_lines().is_empty());
+    let errors = context.errors();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].message.contains("Broken"));
+    assert!(errors[0].script.is_some());
+}

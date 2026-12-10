@@ -2317,3 +2317,112 @@ an observed fact.
   only to make the interface concrete. Where the tracker and the public
   reference disagree, the public reference wins for behaviour and the
   disagreement is an open question.
+
+## 14. Host implementation notes (rustblox)
+
+This section records choices the implementation had to make where sections
+1-13 leave an option open, plus three misprints found in the vectors. It is
+part of the canonical rustblox behaviour.
+
+### 14.1 Integration surfaces
+
+- **Metadata.** `rbx-script` cannot depend on `rbx-reflection`, so the host
+  takes a `ScriptMetadata` object that extends `rbx_dom::ClassRegistry`. It
+  supplies class defaults, enum declarations, property enum names and declared
+  property types, and forwards `ClassRegistry::property_registry` so a
+  reflection-backed tree keeps its default materialisation and write
+  validation. Tests use a fixed fixture with only the classes and enums the
+  vectors name.
+- **One VM per context.** `ScriptContext` owns one `mlua::Lua` created with the
+  safe standard libraries and puts it in sandbox mode after the host globals
+  are installed: the shared global table is read-only, and each chunk gets a
+  writable environment table whose `__index` is that global table. Global
+  assignments therefore stay per chunk, while `_G` and `shared` are separate
+  per-context tables.
+- **Datatype bridge.** `convert::variant_to_lua` and `convert::lua_to_variant`
+  handle nil, booleans, numbers, strings, `Ref` and enum items themselves. Every
+  other `Variant` type is delegated to `crate::datatypes`, whose constructor
+  tables are registered once per VM. The Lua-to-variant direction uses the
+  declared property type when metadata supplies one and otherwise infers the
+  type from the userdata's `__type` name.
+- **Scheduler driver.** `ScriptContext::boot` queues one start job per eligible
+  enabled script in `DataModel` preorder and runs the initial resumption point.
+  `ScriptContext::advance(seconds)` adds `seconds` to the simulated clock and
+  runs exactly one scheduler frame. A frame computes
+  `simDelta = min(round(frameDelta * 240), 16) / 240` and fires the phases in
+  the order of section 3.5 (or the server order of that section), draining the
+  deferred and runnable queues after each phase.
+- **Timer snapshot.** Due timers are snapshotted when the waiting phase starts.
+  A timer registered during an earlier phase of the same frame therefore runs
+  in that frame's waiting phase, while a `task.wait(0)` or `task.delay(0)`
+  registered *during* the waiting phase runs at the next frame. This is what
+  T16's driver relies on.
+- **Zero-duration elapsed time.** A `task.wait(0)` resumed in the same
+  scheduler point as its call reports `1e-6` seconds rather than exactly zero.
+  The observable contract is that elapsing is greater than zero (V4); the
+  simulated clock has no finer resolution in this host.
+- **Nested execution.** `task.spawn` and the module thread started by `require`
+  are resumed nested inside the caller's slice, as sections 8.1 and 5.2
+  describe. A module that yields leaves its requester suspended; a module that
+  returns synchronously hands its value back without a scheduler round-trip.
+- **Legacy scheduling.** `wait`, `spawn` and `delay` share the timer machinery
+  and use the documented 29 ms minimum. On a server their timers run at the
+  combined waiting phase before task waiters; on a client they run after the
+  render events.
+- **Depth limit.** The generation depth is stored on each thread and each
+  queued entry. A depth-11 occurrence or `task.defer` raises before anything is
+  delivered or queued. The limit is checked only when an occurrence has at
+  least one live connection; an occurrence with no listeners is a no-op rather
+  than an error.
+- **Errors.** `ScriptContext.Error` is an ordinary named signal, so it obeys
+  `SignalBehavior`. Handler threads for `Error` are marked so an error raised
+  inside the handler is logged without re-firing `Error`. Compile failures push
+  an error record and fire `Error` with the failing container, and create no
+  thread.
+- **Watchdog.** `ScriptContext:SetTimeout` is not exposed in this revision. The
+  spec says the host *may* expose it; no vector depends on it.
+- **Optional globals.** `settings`, `UserSettings`, `plugin` and `loadstring`
+  are not exposed by this revision. They are outside the host vectors; the
+  provider table in 9.1 still records who would own them.
+
+### 14.2 Known vector misprints
+
+Three vectors in section 11 are inconsistent with Luau semantics or with
+`docs/spec/dom-instance.md`. Tests in `crates/rbx-script/tests/` assert the
+following canonical behaviour and the deviations are recorded here.
+
+1. **T3** omits `removed B`. `B:Destroy()` detaches `B` from `Workspace`, and
+   `docs/spec/dom-instance.md` section 8.3 and its V6 vector require
+   `Workspace.ChildRemoved(B)` for that removal. A's listener on `workspace` is
+   not attached to `B`'s signals, so it survives and prints `removed B`. The
+   host follows the DOM contract; the test expects
+   `A start, B start, removed A, removed B, A resumed`.
+2. **T13** expects `wait2 10` for
+   `print("wait2", be.Event:Wait())`. `Wait` returns every event argument and a
+   call in the last argument position expands to all its results, so the line
+   is `wait2 10 20`. The test asserts `10 20`.
+3. **T17** writes `print("self", pcall(task.cancel, coroutine.running()))`.
+   `pcall` returns `false` plus the error object, and because the call is the
+   last argument its results expand, so the engine would print the error text
+   as well. The test parenthesises the `pcall` calls
+   (`print("self", (pcall(...)))`) so the vector's expected `self false` line
+   is meaningful.
+
+### 14.3 Remaining open questions
+
+1. **Immediate `Destroying` state.** The DOM records occurrences after the
+   mutating operation returns; the host drains that queue and cannot interleave
+   a handler between `Destroying` and the detach. Immediate handlers therefore
+   observe the post-detach state, unlike `dom-instance.md` V5's description.
+   Fixing this needs an emission callback in the shared DOM contract. Event
+   order is unaffected.
+2. **Module error attribution.** If a module raises and the requester does not
+   catch it, the uncaught report is attributed to the requester's thread;
+   the message already carries the module chunk name. Section 10.2 decision 68
+   asks for the module instance, which needs error provenance tracking across
+   `require`.
+3. **Deferred `Error` recursion.** The suppression flag lives on the handler
+   thread, so an immediate `Error` handler cannot recurse. A deferred `Error`
+   handler that yields and later raises is still suppressed, but a *new*
+   occurrence enqueued from it would not be distinguishable. No vector covers
+   this.

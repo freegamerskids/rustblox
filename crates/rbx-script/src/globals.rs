@@ -8,7 +8,7 @@ use mlua::{Function, Lua, MultiValue, Table, Value};
 
 use crate::enum_api;
 use crate::error::{OutputKind, OutputRecord, ScriptError};
-use crate::host::{yield_marker, HostState};
+use crate::host::{HostState, yield_marker};
 use crate::instance_api::{self, HostHandle};
 use crate::{require, signal_api, task};
 
@@ -91,11 +91,9 @@ return {
 "#;
 
 /// Installs every global, library member and host helper.
-pub(crate) fn install(
-    lua: &Lua,
-    host: &Rc<RefCell<HostState>>,
-) -> Result<(), ScriptError> {
+pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
     lua.set_app_data(HostHandle(Rc::clone(host)));
+    crate::datatypes::register(lua)?;
     let helper: Function = lua.load(HELPER_SOURCE).eval()?;
     let empty: Function = lua.load("return function() end").eval()?;
     {
@@ -147,9 +145,7 @@ pub(crate) fn install(
                 .functions
                 .instance_from_existing
                 .clone()
-                .ok_or_else(|| {
-                    ScriptError::Lua("Instance.fromExisting is missing".to_owned())
-                })?,
+                .ok_or_else(|| ScriptError::Lua("Instance.fromExisting is missing".to_owned()))?,
         )?;
     }
     globals.set("Instance", instance_table)?;
@@ -183,24 +179,19 @@ pub(crate) fn install(
         .clone()
         .ok_or_else(|| ScriptError::Lua("signal wait begin is missing".to_owned()))?;
     let (sync_begin, desync_begin) = task::install_phase_checks(lua, host)?;
-    let prelude: Table = lua
-        .load(PRELUDE_SOURCE)
-        .call((
-            yield_marker(),
-            require_begin,
-            wait_begin,
-            sync_begin,
-            desync_begin,
-        ))?;
+    let prelude: Table = lua.load(PRELUDE_SOURCE).call((
+        yield_marker(),
+        require_begin,
+        wait_begin,
+        sync_begin,
+        desync_begin,
+    ))?;
     let signal_wait: Function = prelude.get("signal_wait")?;
     let require_factory: Function = prelude.get("make_require")?;
     {
         let mut state = host.borrow_mut();
         state.signal_wait_method = Some(signal_wait.clone());
-        state
-            .functions
-            .signal_methods
-            .insert("Wait", signal_wait);
+        state.functions.signal_methods.insert("Wait", signal_wait);
         state.functions.require_factory = Some(require_factory);
     }
 
@@ -211,10 +202,7 @@ pub(crate) fn install(
 }
 
 /// Installs the deprecated `spawn` and `delay` globals.
-fn legacy_globals(
-    lua: &Lua,
-    host: &Rc<RefCell<HostState>>,
-) -> Result<(), ScriptError> {
+fn legacy_globals(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
     let spawn_host = Rc::clone(host);
     let spawn = lua.create_function(move |lua, target: Value| {
         let Value::Function(function) = target else {
@@ -239,14 +227,17 @@ fn legacy_globals(
             let seq = state.next_seq();
             (now, seq)
         };
-        spawn_host.borrow_mut().legacy_timers.push(crate::host::Timer {
-            due: now + 0.029,
-            seq,
-            thread: id,
-            start: now,
-            kind: crate::host::TimerKind::LegacySpawn,
-            args: Vec::new(),
-        });
+        spawn_host
+            .borrow_mut()
+            .legacy_timers
+            .push(crate::host::Timer {
+                due: now + 0.029,
+                seq,
+                thread: id,
+                start: now,
+                kind: crate::host::TimerKind::LegacySpawn,
+                args: Vec::new(),
+            });
         Ok(Value::Thread(crate::host::thread_value(&spawn_host, id)?))
     })?;
     let delay_host = Rc::clone(host);
@@ -285,14 +276,17 @@ fn legacy_globals(
             let seq = state.next_seq();
             (now, seq)
         };
-        delay_host.borrow_mut().legacy_timers.push(crate::host::Timer {
-            due: now + duration.max(0.029),
-            seq,
-            thread: id,
-            start: now,
-            kind: crate::host::TimerKind::LegacyDelay,
-            args: Vec::new(),
-        });
+        delay_host
+            .borrow_mut()
+            .legacy_timers
+            .push(crate::host::Timer {
+                due: now + duration.max(0.029),
+                seq,
+                thread: id,
+                start: now,
+                kind: crate::host::TimerKind::LegacyDelay,
+                args: Vec::new(),
+            });
         Ok(Value::Thread(crate::host::thread_value(&delay_host, id)?))
     })?;
     let globals = lua.globals();

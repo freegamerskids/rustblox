@@ -8,8 +8,8 @@ use rbx_variant::Ref;
 
 use crate::error::ScriptError;
 use crate::host::{
-    self, drain_workpoint, resume_due_legacy_timers, resume_due_task_timers,
-    resume_due_timers, HostState, RenderBinding, ScriptContextKind,
+    self, HostState, RenderBinding, ScriptContextKind, drain_workpoint, resume_due_legacy_timers,
+    resume_due_task_timers, resume_due_timers,
 };
 use crate::instance_api::InstanceData;
 use crate::signal_api;
@@ -255,9 +255,7 @@ pub(crate) fn install_run_service(
             ));
         }
         let mut state = unbind_host.borrow_mut();
-        state
-            .render_bindings
-            .retain(|binding| binding.name != name);
+        state.render_bindings.retain(|binding| binding.name != name);
         Ok(())
     })?;
     let mut state = host.borrow_mut();

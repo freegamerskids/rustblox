@@ -228,7 +228,11 @@ end)
         for _ in 0..10 {
             context.advance(1.0 / rate);
         }
-        assert_eq!(context.printed_lines(), vec![expected.to_owned()], "rate {rate}");
+        assert_eq!(
+            context.printed_lines(),
+            vec![expected.to_owned()],
+            "rate {rate}"
+        );
     }
 }
 

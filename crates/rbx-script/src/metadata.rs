@@ -28,6 +28,16 @@ pub trait ScriptMetadata: ClassRegistry {
         None
     }
 
+    /// The declared variant type of a property, used to convert script values.
+    ///
+    /// The default derives the type from [`Self::default_property`]. A
+    /// reflection-backed implementation overrides this from the property
+    /// descriptor so properties without a representable default still convert.
+    fn property_type(&self, class: &str, property: &str) -> Option<rbx_variant::VariantType> {
+        self.default_property(class, property)
+            .map(|value| value.ty())
+    }
+
     /// The enum type of a property, used to display stored `Enum` values.
     fn property_enum(&self, _class: &str, _property: &str) -> Option<String> {
         None

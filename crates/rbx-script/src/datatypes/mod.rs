@@ -248,6 +248,7 @@ pub(super) fn required_userdata<T: Clone + 'static>(
 }
 
 /// Reads an optional userdata argument; `nil` and absence become `None`.
+#[allow(dead_code)]
 pub(super) fn optional_userdata<T: Clone + 'static>(
     args: &[Value],
     index: usize,

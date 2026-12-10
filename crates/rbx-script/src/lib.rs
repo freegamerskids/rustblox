@@ -12,6 +12,7 @@
 //! `docs/spec/script-host.md`.
 
 mod convert;
+mod datatypes;
 mod enum_api;
 mod error;
 mod frame;

@@ -4,14 +4,16 @@ use std::cell::RefCell;
 use std::hash::Hash;
 use std::rc::Rc;
 
-use mlua::{AnyUserData, Function, Lua, MetaMethod, UserData, UserDataFields, UserDataMethods, Value};
-use rbx_dom::{EventArgs, Event, Signal, SignalKind, SignalTarget};
+use mlua::{
+    AnyUserData, Function, Lua, MetaMethod, UserData, UserDataFields, UserDataMethods, Value,
+};
+use rbx_dom::{Event, EventArgs, Signal, SignalKind, SignalTarget};
 use rbx_variant::Ref;
 
 use crate::error::ScriptError;
 use crate::host::{
-    self, cancel_script, create_function_thread, next_depth, resume_thread, ConnectionHandler,
-    ConnectionRecord, DeferredJob, HostState,
+    self, ConnectionHandler, ConnectionRecord, DeferredJob, HostState, cancel_script,
+    create_function_thread, next_depth, resume_thread,
 };
 use crate::instance_api::instance_value;
 
@@ -157,10 +159,10 @@ impl UserData for SignalData {
             {
                 return Ok(Value::Function(function));
             }
-            if key == "Wait" {
-                if let Some(function) = this.host.borrow().signal_wait_method.clone() {
-                    return Ok(Value::Function(function));
-                }
+            if key == "Wait"
+                && let Some(function) = this.host.borrow().signal_wait_method.clone()
+            {
+                return Ok(Value::Function(function));
             }
             Err(mlua::Error::RuntimeError(format!(
                 "{key} is not a valid member of RBXScriptSignal"
@@ -366,7 +368,6 @@ pub(crate) fn fire_signal(
             if record.once {
                 record.kind_mark_dead();
                 let signal = record.signal.clone();
-                let connection = connection;
                 if let Some(order) = state.connections.get_mut(&signal) {
                     order.retain(|candidate| *candidate != connection);
                 }
@@ -392,10 +393,8 @@ pub(crate) fn fire_signal(
                     None,
                     Vec::new(),
                 )?;
-                if suppress {
-                    if let Some(record) = host.borrow_mut().threads.get_mut(&thread) {
-                        record.suppress_error_signal = true;
-                    }
+                if suppress && let Some(record) = host.borrow_mut().threads.get_mut(&thread) {
+                    record.suppress_error_signal = true;
                 }
                 resume_thread(lua, host, thread, mlua::MultiValue::new(), None)?;
             }
@@ -555,18 +554,16 @@ fn register_connection(
         .entry(signal.clone())
         .or_default()
         .push(id);
-    state
-        .connection_records
-        .insert(
-            id,
-            ConnectionRecord {
-                signal,
-                handler,
-                once,
-                live: true,
-                script,
-            },
-        );
+    state.connection_records.insert(
+        id,
+        ConnectionRecord {
+            signal,
+            handler,
+            once,
+            live: true,
+            script,
+        },
+    );
     drop(state);
     Ok(lua.create_userdata(ConnectionData {
         id,
@@ -589,8 +586,9 @@ fn disconnect(host: &Rc<RefCell<HostState>>, id: u64) {
         order.retain(|candidate| *candidate != id);
     }
     state.deferred.retain(|job| match job {
-        DeferredJob::Call { connection, .. }
-        | DeferredJob::ResumeWaiter { connection, .. } => *connection != id,
+        DeferredJob::Call { connection, .. } | DeferredJob::ResumeWaiter { connection, .. } => {
+            *connection != id
+        }
         _ => true,
     });
 }
@@ -608,61 +606,49 @@ pub(crate) fn wait_begin(
             "Wait must be called from a script thread",
         ))?
     };
-    register_connection(
-        lua,
-        host,
-        signal,
-        ConnectionHandler::Waiter(id),
-        true,
-    )?;
+    register_connection(lua, host, signal, ConnectionHandler::Waiter(id), true)?;
     Ok(())
 }
 
 /// Installs signal and connection member functions.
 pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
-    let connect = lua.create_function(
-        |lua, (this, handler): (AnyUserData, Value)| {
-            let (signal, host) = signal_self(&this)?;
-            let function = expect_function(&handler, "Connect")?;
-            let connection = register_connection(
-                lua,
-                &host,
-                signal,
-                ConnectionHandler::Function(function),
-                false,
-            )?;
-            Ok(Value::UserData(connection))
-        },
-    )?;
-    let once = lua.create_function(
-        |lua, (this, handler): (AnyUserData, Value)| {
-            let (signal, host) = signal_self(&this)?;
-            let function = expect_function(&handler, "Once")?;
-            let connection = register_connection(
-                lua,
-                &host,
-                signal,
-                ConnectionHandler::Function(function),
-                true,
-            )?;
-            Ok(Value::UserData(connection))
-        },
-    )?;
-    let connect_parallel = lua.create_function(
-        |lua, (this, handler): (AnyUserData, Value)| {
-            let (signal, host) = signal_self(&this)?;
-            require_actor(&host)?;
-            let function = expect_function(&handler, "ConnectParallel")?;
-            let connection = register_connection(
-                lua,
-                &host,
-                signal,
-                ConnectionHandler::Function(function),
-                false,
-            )?;
-            Ok(Value::UserData(connection))
-        },
-    )?;
+    let connect = lua.create_function(|lua, (this, handler): (AnyUserData, Value)| {
+        let (signal, host) = signal_self(&this)?;
+        let function = expect_function(&handler, "Connect")?;
+        let connection = register_connection(
+            lua,
+            &host,
+            signal,
+            ConnectionHandler::Function(function),
+            false,
+        )?;
+        Ok(Value::UserData(connection))
+    })?;
+    let once = lua.create_function(|lua, (this, handler): (AnyUserData, Value)| {
+        let (signal, host) = signal_self(&this)?;
+        let function = expect_function(&handler, "Once")?;
+        let connection = register_connection(
+            lua,
+            &host,
+            signal,
+            ConnectionHandler::Function(function),
+            true,
+        )?;
+        Ok(Value::UserData(connection))
+    })?;
+    let connect_parallel = lua.create_function(|lua, (this, handler): (AnyUserData, Value)| {
+        let (signal, host) = signal_self(&this)?;
+        require_actor(&host)?;
+        let function = expect_function(&handler, "ConnectParallel")?;
+        let connection = register_connection(
+            lua,
+            &host,
+            signal,
+            ConnectionHandler::Function(function),
+            false,
+        )?;
+        Ok(Value::UserData(connection))
+    })?;
     let disconnect_function = lua.create_function(|_, this: AnyUserData| {
         let (id, host) = connection_self(&this)?;
         disconnect(&host, id);
@@ -674,10 +660,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         Ok(())
     })?;
     let mut state = host.borrow_mut();
-    state
-        .functions
-        .signal_methods
-        .insert("Connect", connect);
+    state.functions.signal_methods.insert("Connect", connect);
     state.functions.signal_methods.insert("Once", once);
     state
         .functions

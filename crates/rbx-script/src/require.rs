@@ -9,18 +9,29 @@ use rbx_variant::Ref;
 
 use crate::error::ScriptError;
 use crate::globals;
-use crate::host::{self, create_function_thread, resume_thread, HostState, ModulePhase};
+use crate::host::{self, HostState, ModulePhase, create_function_thread, resume_thread};
 use crate::instance_api::InstanceData;
 
 /// Installs `require`'s Rust half and returns the function the Lua wrapper
 /// calls.
-pub(crate) fn install(
-    lua: &Lua,
-    _host: &Rc<RefCell<HostState>>,
-) -> Result<Function, ScriptError> {
-    Ok(lua.create_function(
-        move |lua, (script, target): (AnyUserData, Value)| {
+pub(crate) fn install(lua: &Lua, _host: &Rc<RefCell<HostState>>) -> Result<Function, ScriptError> {
+    Ok(
+        lua.create_function(move |lua, (script, target): (AnyUserData, Value)| {
             let (instance, host) = instance_self(&script)?;
+            let parallel = {
+                let state = host.borrow();
+                state
+                    .active
+                    .last()
+                    .and_then(|id| state.threads.get(id))
+                    .is_some_and(|thread| thread.parallel)
+            };
+            if parallel {
+                return Ok(MultiValue::from_vec(vec![
+                    Value::String(lua.create_string("error")?),
+                    Value::String(lua.create_string("require is not allowed in a parallel phase")?),
+                ]));
+            }
             let outcome = resolve_target(lua, &host, &instance, &target)
                 .and_then(|module| require_module(lua, &host, &module));
             match outcome {
@@ -30,8 +41,8 @@ pub(crate) fn install(
                     Value::String(lua.create_string(error.to_string())?),
                 ])),
             }
-        },
-    )?)
+        })?,
+    )
 }
 
 fn instance_self(this: &AnyUserData) -> mlua::Result<(Instance, Rc<RefCell<HostState>>)> {
@@ -101,10 +112,7 @@ fn resolve_path(
             .parent()
             .ok_or_else(|| ScriptError::InvalidRequirePath(path.to_owned()))?;
         let mut tail = path;
-        loop {
-            let Some(next) = tail.strip_prefix("../") else {
-                break;
-            };
+        while let Some(next) = tail.strip_prefix("../") {
             current = current
                 .parent()
                 .ok_or_else(|| ScriptError::InvalidRequirePath(path.to_owned()))?;
@@ -372,4 +380,3 @@ pub(crate) fn destroy_module(
     }
     Ok(())
 }
-

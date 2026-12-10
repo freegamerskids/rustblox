@@ -7,8 +7,7 @@ use mlua::{Lua, Table, Thread, Value};
 
 use crate::error::ScriptError;
 use crate::host::{
-    self, next_depth, push_deferred, tasks, DeferredJob, HostState, Timer,
-    TimerKind,
+    self, DeferredJob, HostState, Timer, TimerKind, next_depth, push_deferred, tasks,
 };
 use crate::signal_api;
 
@@ -38,13 +37,7 @@ pub(crate) fn install(
         };
         let script = defer_host.borrow().current_script();
         let thread = tasks::schedule(lua, &defer_host, target, depth, script)?;
-        push_deferred(
-            &defer_host,
-            DeferredJob::RunThread {
-                thread,
-                args: rest,
-            },
-        );
+        push_deferred(&defer_host, DeferredJob::RunThread { thread, args: rest });
         let value = host::thread_value(&defer_host, thread)?;
         Ok(Value::Thread(value))
     })?;
@@ -187,7 +180,7 @@ fn cancel_thread(
                 "cannot cancel a dead thread",
             ));
         }
-        if state.active.iter().any(|active| *active == id) {
+        if state.active.contains(&id) {
             return Err(ScriptError::InvalidThreadState(
                 "cannot cancel a running thread",
             ));
@@ -195,4 +188,3 @@ fn cancel_thread(
     }
     host::kill_thread(lua, host, id)
 }
-

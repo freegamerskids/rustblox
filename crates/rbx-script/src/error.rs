@@ -42,7 +42,7 @@ pub enum ScriptError {
         expected: &'static str,
     },
     /// A host value type has no Luau bridge yet.
-    DatatypeNotBridged(&'static str),
+    DatatypeNotBridged(String),
     /// The instance tree rejected the operation.
     Dom(DomError),
     /// A requester reached a module that is already on its require stack.
@@ -106,9 +106,7 @@ impl fmt::Display for ScriptError {
             }
             Self::WrongContext(message) => formatter.write_str(message),
             Self::InvalidThreadState(message) => formatter.write_str(message),
-            Self::Reentrancy => {
-                formatter.write_str("Maximum re-entrancy depth (10) exceeded")
-            }
+            Self::Reentrancy => formatter.write_str("Maximum re-entrancy depth (10) exceeded"),
             Self::Lua(message) => formatter.write_str(message),
             Self::UnsupportedValue(message) => {
                 write!(formatter, "unsupported value: {message}")
