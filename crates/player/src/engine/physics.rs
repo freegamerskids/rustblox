@@ -355,7 +355,7 @@ impl PhysicsWorldProvider {
         let c0 = self.cframe_property(instance, "C0");
         let c1 = self.cframe_property(instance, "C1");
         let transform = self.cframe_property(instance, "Transform");
-        let enabled = self.bool_property(instance, "Enabled", true);
+        let enabled = self.bool_property(instance, "Enabled");
         let mut desc = JointDesc::new(kind, part0, part1);
         desc.enabled = enabled;
         desc.c0 = c0;
@@ -398,20 +398,20 @@ impl PhysicsWorldProvider {
         PartState {
             shape: self.part_shape(instance, &class),
             cframe: self.cframe_property(instance, "CFrame"),
-            size: self.vector_property(instance, "Size", Vector3::new(4.0, 1.0, 2.0)),
+            size: self.vector_property(instance, "Size"),
             material: self.material_property(instance),
             kind: self.part_kind(&class),
             name: instance.name(),
-            anchored: self.bool_property(instance, "Anchored", false),
-            can_collide: self.bool_property(instance, "CanCollide", true),
-            can_query: self.bool_property(instance, "CanQuery", true),
-            can_touch: self.bool_property(instance, "CanTouch", true),
-            massless: self.bool_property(instance, "Massless", false),
-            root_priority: self.integer_property(instance, "RootPriority", 0),
+            anchored: self.bool_property(instance, "Anchored"),
+            can_collide: self.bool_property(instance, "CanCollide"),
+            can_query: self.bool_property(instance, "CanQuery"),
+            can_touch: self.bool_property(instance, "CanTouch"),
+            massless: self.bool_property(instance, "Massless"),
+            root_priority: self.integer_property(instance, "RootPriority"),
             custom_physical_properties: self.custom_properties(instance),
             collision_group: self
                 .string_property(instance, "CollisionGroup")
-                .unwrap_or_else(|| "Default".to_owned()),
+                .unwrap_or_default(),
         }
     }
 
@@ -447,7 +447,7 @@ impl PhysicsWorldProvider {
 
     fn material_property(&self, instance: &Instance) -> Material {
         let Some(value) = self.enum_property(instance, "Material") else {
-            return Material::Plastic;
+            return Material::default();
         };
         let name = self.metadata.enum_items("Material").and_then(|items| {
             items
@@ -456,7 +456,7 @@ impl PhysicsWorldProvider {
                 .map(|(name, _)| name)
         });
         name.and_then(|name| Material::from_name(&name))
-            .unwrap_or(Material::Plastic)
+            .unwrap_or_default()
     }
 
     fn material_enum_value(&self, material: Material) -> u32 {
@@ -500,27 +500,24 @@ impl PhysicsWorldProvider {
         }
     }
 
-    fn vector_property(&self, instance: &Instance, property: &str, default: Vector3) -> Vector3 {
+    fn vector_property(&self, instance: &Instance, property: &str) -> Vector3 {
         match self.variant(instance, property) {
             Some(Variant::Vector3(vector)) => vector,
-            _ => default,
+            _ => Vector3::ZERO,
         }
     }
 
-    fn bool_property(&self, instance: &Instance, property: &str, default: bool) -> bool {
-        match self.variant(instance, property) {
-            Some(Variant::Bool(value)) => value,
-            _ => default,
-        }
+    fn bool_property(&self, instance: &Instance, property: &str) -> bool {
+        matches!(self.variant(instance, property), Some(Variant::Bool(true)))
     }
 
-    fn integer_property(&self, instance: &Instance, property: &str, default: i32) -> i32 {
+    fn integer_property(&self, instance: &Instance, property: &str) -> i32 {
         match self.variant(instance, property) {
             Some(Variant::Int32(value)) => value,
             Some(Variant::Int64(value)) => value as i32,
             Some(Variant::Float64(value)) => value as i32,
             Some(Variant::Enum(value)) => value.0 as i32,
-            _ => default,
+            _ => 0,
         }
     }
 
