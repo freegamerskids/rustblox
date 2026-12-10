@@ -1,8 +1,10 @@
 //! The backend-facing renderer interface.
 //!
-//! A GPU backend is a later task. This trait is the seam: it consumes the
-//! immutable [`RenderSnapshot`] and never reads the
-//! `DataModel`.
+//! This trait is the seam for render backends: it consumes the immutable
+//! [`RenderSnapshot`] and never reads the `DataModel`. The default-on `gpu`
+//! feature provides a wgpu backend that consumes the same snapshot with its
+//! own explicit target, so it exposes extra entry points rather than
+//! implementing this trait.
 
 use crate::scene::RenderSnapshot;
 

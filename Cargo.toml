@@ -27,6 +27,9 @@ rbx-gui = { path = "crates/rbx-gui" }
 
 # External crates: declare versions here only, reference with `.workspace = true`.
 base64 = "0.23"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+wgpu = "31"
 lz4_flex = { version = "0.14", features = ["safe-decode"] }
 mlua = { version = "0.12.3", features = ["luau", "vendored"] }
 postcard = { version = "1", features = ["use-std"] }

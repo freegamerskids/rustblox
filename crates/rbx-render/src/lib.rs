@@ -2,10 +2,11 @@
 //! geometry, transparency sorting and the immutable render-frame hand-off.
 //!
 //! The crate is deliberately dom-independent. `rbx-dom` maps the instance
-//! tree onto the plain description types re-exported here, and a GPU backend is a
-//! later task that consumes a [`scene::RenderSnapshot`] through
-//! [`backend::RenderBackend`]. Nothing here reads a live `DataModel`, runs
-//! scripts or mutates engine state.
+//! tree onto the plain description types re-exported here. The optional
+//! default-on `gpu` feature adds a wgpu backend in [`gpu`] that consumes the
+//! same immutable snapshot; [`backend::RenderBackend`] remains the seam for
+//! other backends. Nothing here reads a live `DataModel`, runs scripts or
+//! mutates engine state.
 //!
 //! The numeric contract is `docs/spec/rendering.md`. Camera tangent and
 //! angle values are computed in `f64` from the stored `f32` properties so the
@@ -24,6 +25,10 @@ mod scene;
 mod transparency;
 
 pub mod backend;
+
+/// The wgpu backend, enabled by the default-on `gpu` feature.
+#[cfg(feature = "gpu")]
+pub mod gpu;
 
 pub use camera::{
     Camera, CameraType, FieldOfViewMode, FovTangents, HeadPose, Insets, OrthographicMode,

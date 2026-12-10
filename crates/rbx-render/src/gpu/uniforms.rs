@@ -1,0 +1,563 @@
+//! Host-shareable uniform data and the CPU packing for one frame.
+//!
+//! Every struct here mirrors a WGSL struct field for field. The layout tests
+//! in [`crate::gpu::shaders`] compare the struct sizes and the shader
+//! interfaces, so a mismatch fails without a GPU.
+
+use bytemuck::{Pod, Zeroable};
+use rbx_math::{Color3, Vector3};
+
+use crate::decal::face_basis;
+use crate::local_light::{LocalLight, LocalLightKind, surface_light_sample_count};
+use crate::material::MaterialCategory;
+use crate::post::{Bloom, PostEffect, TonemapperPreset};
+use crate::scene::{DrawItem, Geometry, RenderSnapshot};
+use crate::{finite_clamp, finite_or};
+
+use super::math::{Mat4, sun_light_matrix, view_projection};
+
+/// The maximum number of local lights a frame uploads.
+pub(crate) const MAX_LIGHTS: usize = 32;
+/// The maximum number of depth-of-field effects a frame uploads.
+pub(crate) const MAX_DOF_EFFECTS: usize = 8;
+/// The maximum number of colour-correction effects a frame uploads.
+pub(crate) const MAX_CORRECTIONS: usize = 32;
+/// The half-angle size of the default sun sprite, in degrees.
+const SUN_ANGULAR_HALF_DEGREES: f32 = 10.5;
+/// The half-angle size of the default moon sprite, in degrees.
+const MOON_ANGULAR_HALF_DEGREES: f32 = 5.5;
+
+fn color4(color: Color3) -> [f32; 4] {
+    [
+        finite_or(color.r, 0.0),
+        finite_or(color.g, 0.0),
+        finite_or(color.b, 0.0),
+        0.0,
+    ]
+}
+
+fn color4_with(color: Color3, value: f32) -> [f32; 4] {
+    let mut packed = color4(color);
+    packed[3] = value;
+    packed
+}
+
+/// Per-frame scene uniforms, mirroring `FrameUniforms` in `scene.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct FrameUniforms {
+    pub view_proj: [[f32; 4]; 4],
+    pub inv_view_proj: [[f32; 4]; 4],
+    pub camera_position: [f32; 4],
+    pub sun_direction: [f32; 4],
+    pub moon_direction: [f32; 4],
+    pub sun_radiance: [f32; 4],
+    pub moon_radiance: [f32; 4],
+    pub sun_color: [f32; 4],
+    pub ambient: [f32; 4],
+    pub outdoor_ambient: [f32; 4],
+    pub color_shift_top: [f32; 4],
+    pub color_shift_bottom: [f32; 4],
+    pub fog_color: [f32; 4],
+    pub fog_params: [f32; 4],
+    pub atmosphere_color: [f32; 4],
+    pub atmosphere_decay: [f32; 4],
+    pub atmosphere_params: [f32; 4],
+    pub shadow_params: [f32; 4],
+    pub light_view_proj: [[f32; 4]; 4],
+    pub light_count: [u32; 4],
+    pub lighting_params: [f32; 4],
+    pub sky_params: [f32; 4],
+}
+
+/// Per-draw uniforms, mirroring `DrawUniforms` in `scene.wgsl` and
+/// `shadow.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct DrawUniforms {
+    pub model: [[f32; 4]; 4],
+    pub normal_matrix: [[f32; 4]; 3],
+    pub albedo: [f32; 4],
+    pub material: [f32; 4],
+    pub emission: [f32; 4],
+    pub flags: [u32; 4],
+}
+
+/// One local light, mirroring `LocalLight` in `scene.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct LightUniform {
+    pub position: [f32; 4],
+    pub axis: [f32; 4],
+    pub color: [f32; 4],
+    pub corner: [f32; 4],
+    pub u_axis: [f32; 4],
+    pub v_axis: [f32; 4],
+    pub padding: [f32; 4],
+}
+
+/// Sun-shadow uniforms, mirroring `ShadowUniforms` in `shadow.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct ShadowUniforms {
+    pub light_view_proj: [[f32; 4]; 4],
+}
+
+/// Blur uniforms, mirroring `BlurUniforms` in `blur.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct BlurUniforms {
+    pub inv_view_proj: [[f32; 4]; 4],
+    pub camera_position: [f32; 4],
+    pub params: [f32; 4],
+    pub texel: [f32; 4],
+    pub dof_count: [f32; 4],
+    pub dof_effects: [[f32; 4]; MAX_DOF_EFFECTS],
+}
+
+/// Bloom uniforms, mirroring `BloomUniforms` in `bloom.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct BloomUniforms {
+    pub params: [f32; 4],
+    pub texel_dir: [f32; 4],
+}
+
+/// Fullscreen copy/add uniforms, mirroring `FullscreenUniforms` in
+/// `fullscreen.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct FullscreenUniforms {
+    pub params: [f32; 4],
+}
+
+/// Sun-ray uniforms, mirroring `SunRaysUniforms` in `sun_rays.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct SunRaysUniforms {
+    pub sun_screen: [f32; 4],
+    pub params: [f32; 4],
+    pub sun_color: [f32; 4],
+}
+
+/// One colour correction, mirroring `Correction` in `tonemap.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct CorrectionUniform {
+    pub params: [f32; 4],
+    pub tint: [f32; 4],
+}
+
+/// Tonemap uniforms, mirroring `TonemapUniforms` in `tonemap.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct TonemapUniforms {
+    pub params: [f32; 4],
+    pub corrections: [CorrectionUniform; MAX_CORRECTIONS],
+}
+
+/// The per-frame values that are not part of the snapshot but come from the
+/// shadow and target setup.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShadowState {
+    pub enabled: bool,
+    pub size: u32,
+    pub filter_radius: f32,
+    pub matrix: Mat4,
+}
+
+/// Packs everything the scene, sky and shadow shaders need.
+pub(crate) fn frame_uniforms(snapshot: &RenderSnapshot, shadow: ShadowState) -> FrameUniforms {
+    let view_proj = view_projection(
+        snapshot.render_cframe,
+        snapshot.projection,
+        snapshot.camera.near_plane_z,
+    );
+    let inv_view_proj = view_proj.inverse().unwrap_or(Mat4::IDENTITY);
+    let camera_position = snapshot.camera_position();
+    let celestial = snapshot.lighting.celestial;
+    let lighting = snapshot.lighting;
+    let fog = lighting.fog.normalized();
+    let atmosphere = lighting.atmosphere;
+    let shadow_enabled = shadow.enabled;
+    let texel = if shadow.size > 0 {
+        1.0 / shadow.size as f32
+    } else {
+        0.0
+    };
+    let (atmosphere_color, atmosphere_decay, atmosphere_params, fog_params) =
+        if let Some(atmosphere) = atmosphere {
+            (
+                color4_with(atmosphere.color, atmosphere.offset_clamped()),
+                color4_with(atmosphere.decay, atmosphere.glare_clamped()),
+                [
+                    atmosphere.haze_clamped(),
+                    lighting.environment_diffuse_scale,
+                    lighting.environment_specular_scale,
+                    if lighting.specular { 1.0 } else { 0.0 },
+                ],
+                [
+                    fog.end,
+                    1.0,
+                    atmosphere.start_distance_clamped(),
+                    atmosphere.density_clamped(),
+                ],
+            )
+        } else {
+            (
+                color4(fog.color),
+                color4(Color3::new(0.0, 0.0, 0.0)),
+                [
+                    0.0,
+                    lighting.environment_diffuse_scale,
+                    lighting.environment_specular_scale,
+                    if lighting.specular { 1.0 } else { 0.0 },
+                ],
+                [fog.end, 0.0, 0.0, 0.0],
+            )
+        };
+    let sun_cos_radius = (SUN_ANGULAR_HALF_DEGREES.to_radians()).cos();
+    let moon_cos_radius = (MOON_ANGULAR_HALF_DEGREES.to_radians()).cos();
+    FrameUniforms {
+        view_proj: view_proj.columns,
+        inv_view_proj: inv_view_proj.columns,
+        camera_position: [camera_position.x, camera_position.y, camera_position.z, 0.0],
+        sun_direction: [
+            celestial.sun_direction.x,
+            celestial.sun_direction.y,
+            celestial.sun_direction.z,
+            celestial.sun_visibility,
+        ],
+        moon_direction: [
+            celestial.moon_direction.x,
+            celestial.moon_direction.y,
+            celestial.moon_direction.z,
+            celestial.moon_visibility,
+        ],
+        sun_radiance: color4(celestial.sun_radiance),
+        moon_radiance: color4(celestial.moon_radiance),
+        sun_color: color4(celestial.sun_color),
+        ambient: color4_with(lighting.ambient, lighting.ambient_occlusion_intensity),
+        outdoor_ambient: color4_with(
+            lighting.outdoor_ambient,
+            if lighting.global_shadows { 1.0 } else { 0.0 },
+        ),
+        color_shift_top: color4(lighting.color_shift_top),
+        color_shift_bottom: color4(lighting.color_shift_bottom),
+        fog_color: color4_with(fog.color, fog.start),
+        fog_params,
+        atmosphere_color,
+        atmosphere_decay,
+        atmosphere_params,
+        shadow_params: [
+            shadow.filter_radius,
+            if shadow_enabled { 1.0 } else { 0.0 },
+            texel,
+            0.05,
+        ],
+        light_view_proj: shadow.matrix.columns,
+        light_count: [snapshot.lights.len().min(MAX_LIGHTS) as u32, 0, 0, 0],
+        lighting_params: [
+            lighting.attenuation.enum_value() as f32,
+            finite_or(lighting.brightness, 0.0).max(0.0),
+            lighting.technology.enum_value() as f32,
+            0.0,
+        ],
+        sky_params: [
+            sun_cos_radius,
+            moon_cos_radius,
+            0.0,
+            if lighting.specular { 1.0 } else { 0.0 },
+        ],
+    }
+}
+
+fn mesh_scale(item: &DrawItem) -> Vector3 {
+    match &item.geometry {
+        Geometry::Primitive { .. } => Vector3::new(1.0, 1.0, 1.0),
+        Geometry::Mesh { mesh, size } => {
+            let bounds = mesh.bounds.size();
+            let size = crate::mesh::clamp_part_size(*size);
+            Vector3::new(
+                size.x / bounds.x.max(0.001),
+                size.y / bounds.y.max(0.001),
+                size.z / bounds.z.max(0.001),
+            )
+        }
+    }
+}
+
+/// Packs one draw item's model, material and emission values.
+pub(crate) fn draw_uniforms(item: &DrawItem) -> DrawUniforms {
+    let appearance = item.appearance;
+    let material = appearance.material.properties();
+    let scale = mesh_scale(item);
+    let model = match &item.geometry {
+        Geometry::Primitive { .. } => Mat4::from_cframe(item.cframe),
+        Geometry::Mesh { mesh, .. } => Mat4::from_cframe_scale(item.cframe, scale)
+            .mul(Mat4::translation(-mesh.bounds.center())),
+    };
+    let normal_matrix = Mat4::normal_matrix(item.cframe, scale);
+    let opacity = if item.surface_visible {
+        (1.0 - item.effective_transparency).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let albedo = Color3::new(
+        appearance.color.r * material.albedo_multiplier,
+        appearance.color.g * material.albedo_multiplier,
+        appearance.color.b * material.albedo_multiplier,
+    );
+    let mut emission = Color3::new(0.0, 0.0, 0.0);
+    let mut unlit = false;
+    let mut additive = false;
+    match appearance.material.category() {
+        MaterialCategory::Emissive => match appearance.material {
+            crate::material::Material::Neon => {
+                emission = Color3::new(albedo.r * 2.0, albedo.g * 2.0, albedo.b * 2.0);
+                unlit = true;
+            }
+            crate::material::Material::ForceField => {
+                emission = albedo;
+                additive = true;
+            }
+            _ => {}
+        },
+        MaterialCategory::Lava => {
+            emission = Color3::new(albedo.r * 0.15, albedo.g * 0.15, albedo.b * 0.15);
+        }
+        _ => {}
+    }
+    DrawUniforms {
+        model: model.columns,
+        normal_matrix,
+        albedo: [albedo.r, albedo.g, albedo.b, opacity],
+        material: [
+            material.roughness,
+            material.metalness,
+            appearance.reflectance_value(),
+            material.reflection_response,
+        ],
+        emission: [
+            emission.r,
+            emission.g,
+            emission.b,
+            if unlit { 1.0 } else { 0.0 },
+        ],
+        flags: [
+            if appearance.double_sided { 1 } else { 0 },
+            if additive { 1 } else { 0 },
+            0,
+            0,
+        ],
+    }
+}
+
+fn light_kind(kind: LocalLightKind) -> f32 {
+    match kind {
+        LocalLightKind::Point => 0.0,
+        LocalLightKind::Spot => 1.0,
+        LocalLightKind::SurfacePart => 2.0,
+        LocalLightKind::SurfaceAttachment => 3.0,
+    }
+}
+
+/// Packs one local light for the shader's capped light list.
+pub(crate) fn light_uniform(light: &LocalLight, quality_level: u8) -> LightUniform {
+    let brightness = light.brightness_value();
+    let color = Color3::new(
+        light.color.r * brightness,
+        light.color.g * brightness,
+        light.color.b * brightness,
+    );
+    let axis = light.axis();
+    let position = light.position();
+    let mut packed = LightUniform {
+        position: [position.x, position.y, position.z, light.range_value()],
+        axis: [axis.x, axis.y, axis.z, light.angle_value()],
+        color: [color.r, color.g, color.b, light_kind(light.kind)],
+        corner: [0.0; 4],
+        u_axis: [0.0; 4],
+        v_axis: [0.0; 4],
+        padding: [0.0; 4],
+    };
+    if light.kind == LocalLightKind::SurfacePart {
+        let basis = face_basis(light.face, light.parent_size);
+        let corner = light.cframe * basis.corner;
+        let u_axis = light.cframe.vector_to_world_space(basis.u_axis);
+        let v_axis = light.cframe.vector_to_world_space(basis.v_axis);
+        packed.corner = [
+            corner.x,
+            corner.y,
+            corner.z,
+            surface_light_sample_count(quality_level) as f32,
+        ];
+        packed.u_axis = [u_axis.x, u_axis.y, u_axis.z, basis.u_size];
+        packed.v_axis = [v_axis.x, v_axis.y, v_axis.z, basis.v_size];
+    }
+    packed
+}
+
+/// The camera-space sun screen position and its visibility for sun rays.
+pub(crate) fn sun_screen_position(
+    snapshot: &RenderSnapshot,
+    view_proj: &Mat4,
+) -> Option<(f32, f32)> {
+    let celestial = snapshot.lighting.celestial;
+    if celestial.sun_visibility <= 0.0 || celestial.sun_direction.y <= -0.1045 {
+        return None;
+    }
+    let camera = snapshot.camera_position();
+    let point = camera + celestial.sun_direction * 1000.0;
+    let clip = view_proj.transform_point(point);
+    if clip[3] <= 1.0e-6 {
+        return None;
+    }
+    let x = clip[0] / clip[3];
+    let y = clip[1] / clip[3];
+    let u = x * 0.5 + 0.5;
+    let v = 0.5 - y * 0.5;
+    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+        return None;
+    }
+    Some((u, v))
+}
+
+/// The blur/depth-of-field uniforms for a target size.
+pub(crate) fn blur_uniforms(snapshot: &RenderSnapshot, width: u32, height: u32) -> BlurUniforms {
+    let mut dof_effects = [[0.0_f32; 4]; MAX_DOF_EFFECTS];
+    let mut dof_count = 0_usize;
+    let mut blur_sigma = 0.0_f32;
+    for effect in &snapshot.post_effects {
+        match effect {
+            PostEffect::DepthOfField(dof) => {
+                if dof_count < MAX_DOF_EFFECTS {
+                    dof_effects[dof_count] = [
+                        finite_or(dof.focus_distance, 0.05),
+                        finite_or(dof.in_focus_radius, 10.0).max(0.0),
+                        finite_or(dof.near_intensity, 0.75),
+                        finite_or(dof.far_intensity, 0.75),
+                    ];
+                    dof_count += 1;
+                }
+            }
+            PostEffect::Blur(blur) => {
+                blur_sigma = blur.sigma().max(blur_sigma);
+            }
+            _ => {}
+        }
+    }
+    let view_proj = view_projection(
+        snapshot.render_cframe,
+        snapshot.projection,
+        snapshot.camera.near_plane_z,
+    );
+    let camera = snapshot.camera_position();
+    BlurUniforms {
+        inv_view_proj: view_proj.inverse().unwrap_or(Mat4::IDENTITY).columns,
+        camera_position: [camera.x, camera.y, camera.z, 0.0],
+        params: [1.0, 0.0, blur_sigma, if dof_count > 0 { 1.0 } else { 0.0 }],
+        texel: [
+            1.0 / width.max(1) as f32,
+            1.0 / height.max(1) as f32,
+            0.0,
+            0.0,
+        ],
+        dof_count: [dof_count as f32, 0.0, 0.0, 0.0],
+        dof_effects,
+    }
+}
+
+/// The enabled bloom effects in snapshot order.
+pub(crate) fn bloom_effects(snapshot: &RenderSnapshot) -> Vec<Bloom> {
+    snapshot
+        .post_effects
+        .iter()
+        .filter_map(|effect| match effect {
+            PostEffect::Bloom(bloom) => Some(*bloom),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The enabled sun-ray effects in snapshot order.
+pub(crate) fn sun_ray_effects(snapshot: &RenderSnapshot) -> Vec<crate::post::SunRays> {
+    snapshot
+        .post_effects
+        .iter()
+        .filter_map(|effect| match effect {
+            PostEffect::SunRays(rays) => Some(*rays),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the frame needs the depth-of-field/blur pass.
+pub(crate) fn needs_blur(snapshot: &RenderSnapshot) -> bool {
+    snapshot
+        .post_effects
+        .iter()
+        .any(|effect| matches!(effect, PostEffect::DepthOfField(_) | PostEffect::Blur(_)))
+}
+
+/// Packs the tonemap, colour-grading and colour-correction parameters.
+pub(crate) fn tonemap_uniforms(snapshot: &RenderSnapshot) -> TonemapUniforms {
+    let mut preset = TonemapperPreset::Default;
+    for effect in &snapshot.post_effects {
+        if let PostEffect::ColorGrading(grading) = effect {
+            preset = grading.tonemapper_preset;
+            break;
+        }
+    }
+    let mut corrections = [CorrectionUniform::zeroed(); MAX_CORRECTIONS];
+    let mut count = 0_usize;
+    for effect in &snapshot.post_effects {
+        if let PostEffect::ColorCorrection(correction) = effect {
+            if count >= MAX_CORRECTIONS {
+                break;
+            }
+            corrections[count] = CorrectionUniform {
+                params: [
+                    finite_or(correction.saturation, 0.0).max(-1.0),
+                    finite_clamp(correction.contrast, -1.0, 1.0, 0.0),
+                    finite_clamp(correction.brightness, -1.0, 1.0, 0.0),
+                    0.0,
+                ],
+                tint: [
+                    finite_or(correction.tint.r, 1.0),
+                    finite_or(correction.tint.g, 1.0),
+                    finite_or(correction.tint.b, 1.0),
+                    0.0,
+                ],
+            };
+            count += 1;
+        }
+    }
+    TonemapUniforms {
+        params: [
+            snapshot.lighting.exposure_scale(),
+            if preset == TonemapperPreset::Retro {
+                1.0
+            } else {
+                0.0
+            },
+            count as f32,
+            0.0,
+        ],
+        corrections,
+    }
+}
+
+/// Builds the shadow state for a snapshot and chosen shadow map size.
+pub(crate) fn shadow_state(snapshot: &RenderSnapshot, size: u32) -> ShadowState {
+    let enabled = size > 0 && snapshot.lighting.shadow_filter_radius > 0.0;
+    let focus = snapshot.camera.focus_position();
+    let sun = snapshot.lighting.celestial.sun_direction;
+    let matrix = sun_light_matrix(focus, sun).unwrap_or(Mat4::IDENTITY);
+    ShadowState {
+        enabled,
+        size: if enabled { size } else { 0 },
+        filter_radius: snapshot.lighting.shadow_filter_radius.max(1.0),
+        matrix,
+    }
+}

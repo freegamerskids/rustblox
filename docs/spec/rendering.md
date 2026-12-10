@@ -2350,3 +2350,73 @@ leaves implicit. They do not change the contract above.
 - **Tests.** The numeric vectors V1–V16 are encoded in
   `crates/rbx-render/tests/spec_vectors.rs`; module tests cover the remaining
   edge cases (material value round-trips, mesh validation, quality caps).
+
+### GPU backend (wgpu)
+
+- **Feature gate.** `rbx-render` has a default-on `gpu` feature; disabling it
+  builds only the CPU layer and removes the `wgpu`, `bytemuck` and `pollster`
+  dependencies. wgpu compiles and the default tests run without a GPU adapter.
+- **Device setup.** `gpu::request_device` and `gpu::open_default_device`
+  create an instance, a high-performance adapter and a device with the default
+  limits. `GpuRenderer::new` takes an owned device and queue.
+  `render_to_rgba(snapshot, width, height)` allocates offscreen targets,
+  renders and returns tightly packed RGBA8 rows. A windowed host configures
+  its own surface through `gpu::configure_surface`, then calls
+  `render_to_surface` to acquire and present; `render_to_view` is the raw
+  texture-view hook. The target size must match the camera's fullscreen
+  `Viewport.full_size`, because the snapshot's projection is used unchanged.
+- **Targets and colour.** The scene and intermediate post images are
+  `Rgba16Float`, depth is `Depth32Float`, and the display image is
+  `Rgba8Unorm` holding sRGB-encoded values written by the display shader. The
+  final blit decodes for an sRGB surface format and copies encoded values to a
+  linear format, so `render_to_rgba` needs no format-dependent post-processing.
+- **Shader authoring and layouts.** Every WGSL file under
+  `crates/rbx-render/shaders/` is authored for this crate from the formulas in
+  this spec. `common.wgsl` is a shared prelude assembled into each pass
+  module. Bind-group layouts come from one Rust binding table, and a default
+  test parses and validates every assembled module with naga, compares its
+  resource interface with that table and pins the uniform struct sizes.
+- **Mesh upload.** Primitive meshes are generated at their clamped size and
+  cached by shape and size bits. Imported meshes are keyed by the address of
+  their shared allocation and normalized onto the part size; the cache keeps
+  the allocation alive so the key cannot be reused. The cache is bounded at
+  512 entries and drops everything when full.
+- **Passes.** Opaque items follow the snapshot's front-to-back order and write
+  depth. Transparent items follow the snapshot's back-to-front order with
+  premultiplied alpha, depth testing and no depth write. `ForceField` uses an
+  additive pipeline. Back faces are culled unless `DoubleSided`; the shadow
+  pass culls front faces.
+- **Shading.** The scene shader implements §3.10 with the sun and moon, both
+  local-light falloffs, the spot cone, the 3×3 `SurfaceLight` samples at
+  quality 8 and above, the colour shifts, the Legacy wrapped diffuse and the
+  snapshot's `specular`/environment flags. Ambient occlusion is not computed:
+  `occ = 0` and `ao = 1`, so the indoor/outdoor split always picks the outdoor
+  ambient (or `Ambient` when `GlobalShadows` is false) and no per-pixel
+  occlusion darkening is added.
+- **Shadows.** The sun shadow map is a single orthographic `Depth32Float`
+  target centred on `Focus.Position`, covering the 512-stud cube at the
+  quality table's resolution and filtered with a 12-tap Poisson disk scaled by
+  the snapshot's filter radius. Only opaque casters are drawn; partially
+  transparent casters do not attenuate the sun shadow at this tier, and
+  local-light shadow maps are not implemented.
+- **Post effects.** The fixed order is depth of field plus blur (sigmas
+  combined in quadrature into a separable Gaussian capped at 32 taps per
+  side), bloom (bright pass, separable Gaussian, additive accumulation), sun
+  rays (32 directions by 8 depth-occluded steps), exposure, tonemap and
+  `ColorGrading`, then up to 32 `ColorCorrectionEffect` instances, then the
+  display encode. `ColorLut` data is not part of the snapshot and is not
+  applied.
+- **Sky and assets.** The snapshot carries no `Sky`, texture or LUT payload,
+  so the backend draws the procedural sky from §3.13 (gradient, deterministic
+  star sheet at the default density, sun and moon discs) and samples the same
+  sky for `Reflectance` and the environment terms. Decals, textures,
+  `SurfaceAppearance` maps and `Highlight` overlays need host asset or
+  geometry payloads the snapshot does not carry; the backend draws the parent
+  surfaces but not the overlay images. Glass refraction and the animated
+  `ForceField` pattern are not implemented; both render as blended surfaces.
+- **GPU tests.** `gpu::tests::renders_a_lit_cube_offscreen` renders a lit cube
+  offscreen and checks opaque alpha, centre luminance and that the cube differs
+  from the sky. `gpu::tests::renders_post_effects_and_transparency` renders
+  every post-effect class plus `Glass` and `ForceField` items, and a sky-only
+  frame aimed at the sun for the sun-ray pass. Both are `#[ignore]`d with a
+  reason; the default tests need no GPU.

@@ -1,0 +1,529 @@
+//! Render pipelines and their bind-group layouts.
+
+use std::collections::HashMap;
+
+use wgpu::{
+    BindGroupLayout, BlendComponent, BlendFactor, BlendOperation, BlendState, ColorTargetState,
+    ColorWrites, CompareFunction, DepthBiasState, DepthStencilState, FragmentState,
+    MultisampleState, PipelineLayout, PrimitiveState, RenderPipeline, RenderPipelineDescriptor,
+    ShaderModule, StencilState, TextureFormat, VertexBufferLayout, VertexState,
+};
+
+use super::mesh_cache::vertex_layout;
+use super::shaders;
+
+/// The HDR scene and post-effect format.
+pub(crate) const HDR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+/// The scene depth format.
+pub(crate) const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
+/// The offscreen display format.
+pub(crate) const FINAL_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
+
+fn premultiplied_blend() -> BlendState {
+    BlendState {
+        color: BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::OneMinusSrcAlpha,
+            operation: BlendOperation::Add,
+        },
+        alpha: BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::OneMinusSrcAlpha,
+            operation: BlendOperation::Add,
+        },
+    }
+}
+
+fn additive_blend() -> BlendState {
+    BlendState {
+        color: BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::One,
+            operation: BlendOperation::Add,
+        },
+        alpha: BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::One,
+            operation: BlendOperation::Add,
+        },
+    }
+}
+
+/// The bind-group layouts shared by the pipelines.
+#[derive(Debug)]
+pub(crate) struct PassLayouts {
+    pub frame: BindGroupLayout,
+    pub draw: BindGroupLayout,
+    pub shadow: BindGroupLayout,
+    pub blur: BindGroupLayout,
+    pub bloom: BindGroupLayout,
+    pub fullscreen: BindGroupLayout,
+    pub sun_rays: BindGroupLayout,
+    pub tonemap: BindGroupLayout,
+}
+
+impl PassLayouts {
+    /// Builds the layouts from the shader binding tables.
+    pub fn new(device: &wgpu::Device) -> Self {
+        let mut scene =
+            shaders::create_bind_group_layouts(device, shaders::shader("scene")).into_iter();
+        let frame = scene.next().expect("scene shader has a frame group");
+        let draw = scene.next().expect("scene shader has a draw group");
+        let shadow = only_layout(shaders::create_bind_group_layouts(
+            device,
+            shaders::shader("shadow"),
+        ));
+        let blur = only_layout(shaders::create_bind_group_layouts(
+            device,
+            shaders::shader("blur"),
+        ));
+        let bloom = only_layout(shaders::create_bind_group_layouts(
+            device,
+            shaders::shader("bloom"),
+        ));
+        let fullscreen = only_layout(shaders::create_bind_group_layouts(
+            device,
+            shaders::shader("fullscreen"),
+        ));
+        let sun_rays = only_layout(shaders::create_bind_group_layouts(
+            device,
+            shaders::shader("sun_rays"),
+        ));
+        let tonemap = only_layout(shaders::create_bind_group_layouts(
+            device,
+            shaders::shader("tonemap"),
+        ));
+        Self {
+            frame,
+            draw,
+            shadow,
+            blur,
+            bloom,
+            fullscreen,
+            sun_rays,
+            tonemap,
+        }
+    }
+}
+
+fn only_layout(mut layouts: Vec<BindGroupLayout>) -> BindGroupLayout {
+    layouts
+        .drain(..)
+        .next()
+        .expect("every pass shader declares a bind group")
+}
+
+/// The mesh pipelines for the three surface blend modes.
+#[derive(Debug)]
+pub(crate) struct ScenePipelines {
+    pub opaque: RenderPipeline,
+    pub opaque_double: RenderPipeline,
+    pub transparent: RenderPipeline,
+    pub transparent_double: RenderPipeline,
+    pub additive: RenderPipeline,
+    pub additive_double: RenderPipeline,
+}
+
+/// Every pipeline the backend owns.
+#[derive(Debug)]
+pub(crate) struct Pipelines {
+    pub scene: ScenePipelines,
+    pub shadow: RenderPipeline,
+    pub sky: RenderPipeline,
+    pub blur: RenderPipeline,
+    pub bloom: RenderPipeline,
+    pub fullscreen_add: RenderPipeline,
+    pub sun_rays: RenderPipeline,
+    pub tonemap: RenderPipeline,
+    fullscreen_layout: PipelineLayout,
+    final_pipelines: HashMap<TextureFormat, RenderPipeline>,
+}
+
+struct PipelineRequest<'a> {
+    label: &'a str,
+    layout: &'a PipelineLayout,
+    vertex: &'a ShaderModule,
+    fragment: Option<&'a ShaderModule>,
+    buffers: &'a [Option<VertexBufferLayout<'a>>],
+    depth: Option<DepthStencilState>,
+    blend: Option<BlendState>,
+    format: TextureFormat,
+    cull: Option<wgpu::Face>,
+}
+
+fn create_pipeline(device: &wgpu::Device, request: PipelineRequest<'_>) -> RenderPipeline {
+    let PipelineRequest {
+        label,
+        layout,
+        vertex,
+        fragment,
+        buffers,
+        depth,
+        blend,
+        format,
+        cull,
+    } = request;
+    let targets = [Some(ColorTargetState {
+        format,
+        blend,
+        write_mask: ColorWrites::ALL,
+    })];
+    let fragment = fragment.map(|module| FragmentState {
+        module,
+        entry_point: Some("fs_main"),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        targets: &targets,
+    });
+    device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: VertexState {
+            module: vertex,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers,
+        },
+        primitive: PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: cull,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: depth,
+        multisample: MultisampleState::default(),
+        fragment,
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn depth_state(write: bool, compare: CompareFunction, bias: DepthBiasState) -> DepthStencilState {
+    DepthStencilState {
+        format: DEPTH_FORMAT,
+        depth_write_enabled: Some(write),
+        depth_compare: Some(compare),
+        stencil: StencilState::default(),
+        bias,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mesh_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &PipelineLayout,
+    vertex: &ShaderModule,
+    fragment: &ShaderModule,
+    blend: Option<BlendState>,
+    depth_write: bool,
+    cull: Option<wgpu::Face>,
+) -> RenderPipeline {
+    let buffers = [Some(vertex_layout())];
+    create_pipeline(
+        device,
+        PipelineRequest {
+            label,
+            layout,
+            vertex,
+            fragment: Some(fragment),
+            buffers: &buffers,
+            depth: Some(depth_state(
+                depth_write,
+                CompareFunction::Less,
+                DepthBiasState::default(),
+            )),
+            blend,
+            format: HDR_FORMAT,
+            cull,
+        },
+    )
+}
+
+fn fullscreen_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &PipelineLayout,
+    vertex: &ShaderModule,
+    fragment: &ShaderModule,
+    format: TextureFormat,
+    blend: Option<BlendState>,
+) -> RenderPipeline {
+    create_pipeline(
+        device,
+        PipelineRequest {
+            label,
+            layout,
+            vertex,
+            fragment: Some(fragment),
+            buffers: &[],
+            depth: None,
+            blend,
+            format,
+            cull: None,
+        },
+    )
+}
+
+impl Pipelines {
+    /// Compiles every pipeline.
+    pub fn new(device: &wgpu::Device, layouts: &PassLayouts) -> Self {
+        let scene_module = shaders::create_module(device, shaders::shader("scene"));
+        let shadow_module = shaders::create_module(device, shaders::shader("shadow"));
+        let sky_module = shaders::create_module(device, shaders::shader("sky"));
+        let blur_module = shaders::create_module(device, shaders::shader("blur"));
+        let bloom_module = shaders::create_module(device, shaders::shader("bloom"));
+        let fullscreen_module = shaders::create_module(device, shaders::shader("fullscreen"));
+        let sun_rays_module = shaders::create_module(device, shaders::shader("sun_rays"));
+        let tonemap_module = shaders::create_module(device, shaders::shader("tonemap"));
+        let scene_layout = pipeline_layout(
+            device,
+            "rbx-render scene",
+            &[layouts.frame.clone(), layouts.draw.clone()],
+        );
+        let shadow_layout = pipeline_layout(
+            device,
+            "rbx-render shadow",
+            &[layouts.shadow.clone(), layouts.draw.clone()],
+        );
+        let sky_layout = pipeline_layout(
+            device,
+            "rbx-render sky",
+            std::slice::from_ref(&layouts.frame),
+        );
+        let blur_layout = pipeline_layout(
+            device,
+            "rbx-render blur",
+            std::slice::from_ref(&layouts.blur),
+        );
+        let bloom_layout = pipeline_layout(
+            device,
+            "rbx-render bloom",
+            std::slice::from_ref(&layouts.bloom),
+        );
+        let fullscreen_layout = pipeline_layout(
+            device,
+            "rbx-render fullscreen",
+            std::slice::from_ref(&layouts.fullscreen),
+        );
+        let sun_rays_layout = pipeline_layout(
+            device,
+            "rbx-render sun rays",
+            std::slice::from_ref(&layouts.sun_rays),
+        );
+        let tonemap_layout = pipeline_layout(
+            device,
+            "rbx-render tonemap",
+            std::slice::from_ref(&layouts.tonemap),
+        );
+        let scene = ScenePipelines {
+            opaque: mesh_pipeline(
+                device,
+                "rbx-render opaque single",
+                &scene_layout,
+                &scene_module,
+                &scene_module,
+                None,
+                true,
+                Some(wgpu::Face::Back),
+            ),
+            opaque_double: mesh_pipeline(
+                device,
+                "rbx-render opaque double",
+                &scene_layout,
+                &scene_module,
+                &scene_module,
+                None,
+                true,
+                None,
+            ),
+            transparent: mesh_pipeline(
+                device,
+                "rbx-render transparent single",
+                &scene_layout,
+                &scene_module,
+                &scene_module,
+                Some(premultiplied_blend()),
+                false,
+                Some(wgpu::Face::Back),
+            ),
+            transparent_double: mesh_pipeline(
+                device,
+                "rbx-render transparent double",
+                &scene_layout,
+                &scene_module,
+                &scene_module,
+                Some(premultiplied_blend()),
+                false,
+                None,
+            ),
+            additive: mesh_pipeline(
+                device,
+                "rbx-render additive single",
+                &scene_layout,
+                &scene_module,
+                &scene_module,
+                Some(additive_blend()),
+                false,
+                Some(wgpu::Face::Back),
+            ),
+            additive_double: mesh_pipeline(
+                device,
+                "rbx-render additive double",
+                &scene_layout,
+                &scene_module,
+                &scene_module,
+                Some(additive_blend()),
+                false,
+                None,
+            ),
+        };
+        let shadow_buffers = [Some(vertex_layout())];
+        let shadow = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render shadow",
+                layout: &shadow_layout,
+                vertex: &shadow_module,
+                fragment: None,
+                buffers: &shadow_buffers,
+                depth: Some(depth_state(
+                    true,
+                    CompareFunction::Less,
+                    DepthBiasState {
+                        constant: 2,
+                        slope_scale: 2.0,
+                        clamp: 0.0,
+                    },
+                )),
+                blend: None,
+                format: HDR_FORMAT,
+                cull: Some(wgpu::Face::Front),
+            },
+        );
+        let sky = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render sky",
+                layout: &sky_layout,
+                vertex: &sky_module,
+                fragment: Some(&sky_module),
+                buffers: &[],
+                depth: Some(depth_state(
+                    false,
+                    CompareFunction::Always,
+                    DepthBiasState::default(),
+                )),
+                blend: None,
+                format: HDR_FORMAT,
+                cull: None,
+            },
+        );
+        let blur = fullscreen_pipeline(
+            device,
+            "rbx-render blur",
+            &blur_layout,
+            &blur_module,
+            &blur_module,
+            HDR_FORMAT,
+            None,
+        );
+        let bloom = fullscreen_pipeline(
+            device,
+            "rbx-render bloom",
+            &bloom_layout,
+            &bloom_module,
+            &bloom_module,
+            HDR_FORMAT,
+            None,
+        );
+        let fullscreen_copy = fullscreen_pipeline(
+            device,
+            "rbx-render final copy",
+            &fullscreen_layout,
+            &fullscreen_module,
+            &fullscreen_module,
+            FINAL_FORMAT,
+            None,
+        );
+        let mut final_pipelines = HashMap::new();
+        final_pipelines.insert(FINAL_FORMAT, fullscreen_copy);
+        let fullscreen_add = fullscreen_pipeline(
+            device,
+            "rbx-render fullscreen add",
+            &fullscreen_layout,
+            &fullscreen_module,
+            &fullscreen_module,
+            HDR_FORMAT,
+            Some(additive_blend()),
+        );
+        let sun_rays = fullscreen_pipeline(
+            device,
+            "rbx-render sun rays",
+            &sun_rays_layout,
+            &sun_rays_module,
+            &sun_rays_module,
+            HDR_FORMAT,
+            Some(additive_blend()),
+        );
+        let tonemap = fullscreen_pipeline(
+            device,
+            "rbx-render tonemap",
+            &tonemap_layout,
+            &tonemap_module,
+            &tonemap_module,
+            FINAL_FORMAT,
+            None,
+        );
+        Self {
+            scene,
+            shadow,
+            sky,
+            blur,
+            bloom,
+            fullscreen_add,
+            sun_rays,
+            tonemap,
+            fullscreen_layout,
+            final_pipelines,
+        }
+    }
+
+    /// The final blit pipeline for a host target format.
+    pub fn final_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        format: TextureFormat,
+    ) -> RenderPipeline {
+        if let Some(pipeline) = self.final_pipelines.get(&format) {
+            return pipeline.clone();
+        }
+        let module = shaders::create_module(device, shaders::shader("fullscreen"));
+        let pipeline = fullscreen_pipeline(
+            device,
+            "rbx-render final target",
+            &self.fullscreen_layout,
+            &module,
+            &module,
+            format,
+            None,
+        );
+        self.final_pipelines.insert(format, pipeline.clone());
+        pipeline
+    }
+}
+
+fn pipeline_layout(
+    device: &wgpu::Device,
+    label: &str,
+    layouts: &[BindGroupLayout],
+) -> PipelineLayout {
+    let entries: Vec<Option<&BindGroupLayout>> = layouts.iter().map(Some).collect();
+    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &entries,
+        immediate_size: 0,
+    })
+}
