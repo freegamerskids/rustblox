@@ -451,7 +451,6 @@ dependencies = [
 name = "rbx-physics"
 version = "0.1.0"
 dependencies = [
- "rbx-dom",
  "rbx-math",
 ]
 

@@ -1536,3 +1536,86 @@ is stated.
 - **Streaming.** A client may not have streamed a distant part, so a query
   may miss it. That is a replication/streaming property, not a query rule
   [S19].
+
+## 7. Implementation notes (this repository)
+
+`crates/rbx-physics` implements sections 3.2–3.5, 3.7 and 3.11 without
+depending on `rbx-dom`. Parts are plain records keyed by a creation-ordered
+`PartId`; the instance-tree integration maps `BasePart` instances to those ids
+and resolves query filter instances to part-id sets before calling the crate.
+
+- **Material rows and clamps.** The 45 rows of 3.3 are a `Material` enum with a
+  `defaults()` row. `PhysicalProperties::clamped` applies the 3.2.1 ranges on
+  assignment and on resolution. `blended_friction` and `blended_elasticity`
+  return `0` for a zero combined weight (open question 2).
+- **Size.** `Size` is clamped to `[0.001, 2048]` on creation or assignment;
+  `physical_size` then raises each component to `0.05`. Volume, inertia,
+  geometry, extents and query boxes all use the physical size.
+- **Shapes.** Volumes and centres of mass are the formulas of 3.4. Block, ball,
+  cylinder and capsule inertia tensors are diagonal. The wedge and
+  corner-wedge tensors are integrated over the canonical solids of 3.4 and, about
+  the centre of mass, carry the products of inertia those solids actually have;
+  the "off-diagonal terms are zero in the local frame" sentence holds about the
+  local origin for the wedge but not about its centre of mass. Following open
+  question 23, the implementation pins mass and centre of mass for those two
+  shapes, not inertia. The reserved capsule uses the section's volume with a
+  closed-form cylinder-plus-hemispheres tensor.
+- **Assemblies.** Joint activation follows 3.5.2 in ascending joint order; a
+  joint made inactive by a cycle or by two anchored endpoints activates again
+  once the conflict is removed. An anchored assembly's pose is projected from
+  its anchored part through the active joints, which reproduces vectors A15–A17
+  and updates part `CFrame`s without a solver. `Motor` is treated as a weld
+  with its fixed frames; `CurrentAngle` is solver-owned. Writing `CFrame` moves
+  the whole assembly rigidly; writing `Position` moves one part and records the
+  new relative frame on active recorded-frame joints (A18, A19).
+  `ApplyImpulse`, `ApplyImpulseAtPosition`, `ApplyAngularImpulse` and
+  `GetVelocityAtPosition` are implemented from the assembly mass and inertia.
+  Merging and splitting velocity blending (open question 14) is solver-owned.
+- **Root selection and vector A4.** The 3.5.3 total order is used when an
+  assembly is formed, but the selected root is kept while the assembly's part
+  set is unchanged. Vector A4 requires this: after A1 is observed, setting the
+  root's `Massless` to true must not make the other part the root, while vector
+  A8 requires a non-massless part to win when the component is first formed
+  with a massless part. A per-property total order cannot satisfy both, so the
+  crate elects a root at formation or membership change and treats later
+  `Massless`, `RootPriority`, size or name writes as derived-value updates.
+  Callers that need a fresh election rebuild the component.
+- **Collision groups.** The registry holds 32 slots including `Default`, reuses
+  freed slots, and keeps the matrix with the slot through a rename. All mutators
+  are server-side; the crate has no client concept and never checks a caller.
+  Parts keep an unregistered name and resolve it to `Default` for both collision
+  pairs and query filters. `CollisionGroupsAreCollidable` still returns `true`
+  for an unregistered name, as 3.7.2 requires; the part-level resolver is a
+  separate method.
+- **Queries.** `QueryFilter::include`/`exclude` are resolved part-id sets:
+  `None` means no restriction, `Some(empty)` includes nothing, and a part is a
+  descendant-or-self root. The legacy `FilterDescendantsInstances`/`FilterType`
+  union and `AddToFilter` live in the script host. Results are sorted by
+  ascending id; `MaxParts` truncates after that order. Cast ties within `1e-4`
+  pick the lower id. A ray that starts inside a part, and a cast shape that
+  initially intersects a part, ignore that part. `Raycast` with `Margin > 0`
+  becomes a sphere cast and is subject to the 256-stud radius cap; the
+  15,000-stud ray cap still applies to its travel. Shape casts clamp travel to
+  1,024 studs and are sized against 512 if they can grow. `SizeGradient` is
+  applied over the (clamped) travel, which reproduces C4.
+- **Bounds query world of 4.10.** The expected sets omit the query block `Q`,
+  but 3.11.1 has no self-exclusion for bounds queries. The test world for O1–O3
+  and O6–O14 therefore contains only `p1`–`p8`, and `Q` is added only for O4,
+  O5, O15 and O16, where `GetPartsInPart` excludes it as the query part. An
+  implementation returns `Q` from a bounds query when `Q` is an eligible part
+  of the queried world; the vectors' expected sets should be read with that in
+  mind.
+- **Tolerances.** `1e-4` studs is the contact tolerance for collision pairs and
+  for "touching counts" in overlap inclusion. The cast's initial-overlap test
+  and conservative advancement use `1e-5`; a hit reports the first travel where
+  the exact convex separation reaches that tolerance. Overlap tolerance is
+  clamped to `[0, 0.05]` and applied as a uniform Minkowski expansion for
+  `GetPartsInPart`, `size + 2·Tolerance` for a box, and `radius + Tolerance` for
+  a sphere.
+- **Support points.** For a direction with exact-zero components, a polyhedral
+  shape returns the centroid of its support face or edge as the GJK support
+  point. Every point of a support set is valid; the centroid choice keeps flat
+  and edge contacts convergent.
+- **Out of scope here.** Gravity, the fall plane, touch state, sleep, collision
+  response and the constraint solver are owned by later tasks. Terrain is not
+  modelled, so `IgnoreWater` has no effect and no query returns a terrain cell.
