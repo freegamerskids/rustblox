@@ -11,4 +11,4 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-rbx-dom.workspace = true
+rbx-math.workspace = true

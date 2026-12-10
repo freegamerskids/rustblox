@@ -2006,3 +2006,51 @@ Each entry states the canonical rustblox choice made above.
 - The numeric vectors assume a synthetic mixer clock and a content provider
   that can supply a deterministic asset of a known duration and waveform.
   Tests must not use the network, wall-clock timing or real audio hardware.
+
+## 12. Implementation notes (rustblox)
+
+`crates/rbx-audio` implements this spec without `rbx-dom`: instances are
+plain structs keyed by `u64`, and decoded audio enters through the
+`SampleSource` trait. The notes below record choices the numeric sections do
+not pin down.
+
+- **Legacy stage order.** `legacy_stages` builds, in order, the sound's enabled
+  effects by descending `Priority`, `Sound.Volume`, each group's effects and
+  volume from nearest to root, and the rolloff gain. Ties inside one node keep
+  child-list order.
+- **Level detection in the offline mixer.** The compressor, limiter and gate
+  read the peak absolute sample of the current interleaved frame (the sidechain
+  frame for a compressor with a connected `Sidechain`). The gate advances by
+  `1 / sample_rate` per frame and ramps linearly over `Attack`/`Release`.
+- **Legacy effects without published transfer functions.** Chorus, distortion,
+  echo, flange, pitch shift, reverb and tremolo keep their properties,
+  defaults, priority and bypass semantics but pass the signal through in the
+  offline mixer. The equalizer's one-pole band split and the equalizer,
+  compressor, limiter and gate gains follow 6.5.
+- **Channel mapping.** Output buffers are interleaved; a source channel maps to
+  the output channel with the same index and unmatched output channels stay
+  silent. The graph mixer defaults to mono and its channel count is
+  configurable.
+- **Derived wire connectivity.** `Connected` is recomputed from wire properties
+  and the node tree. Wires are considered in ascending creation id order, so a
+  cycle is rejected for the later wire and the earlier edge survives.
+  `Sidechain` edges participate. Recomputing after a wire is removed can
+  connect a previously cycle-blocked wire.
+- **`WiringChanged` delivery.** Source endpoint first, then target. An endpoint
+  that has been destroyed or removed receives no event; the surviving endpoint
+  still does.
+- **Spatial coupling in the offline graph.** A listener's output is the sum of
+  the streams arriving at every emitter's `Input`, weighted by that emitter's
+  audibility for the listener. Evaluator memoisation is per frame; a spatial
+  path that feeds a listener back into one of its own emitters contributes
+  silence for that frame instead of recursing.
+- **Scheduled player state.** `AudioPlayer.IsPlaying` is true while a scheduled
+  `Play` is pending. Cancelling the only pending `Play` clears it. A scheduled
+  `Stop` keeps `IsPlaying` true until its mixer time arrives.
+- **Asset replacement.** Replacing a legacy `Sound` asset clears the scripted
+  seek position along with the live position, because the new asset has not
+  been seeked within. The spec's `Play()` rule then starts the new asset at its
+  region start.
+- **Loop event bound.** One `advance` call materialises at most 1,000,000
+  `DidLoop`/`Looped` events. A larger (pathological) step still advances the
+  loop counter fully and emits one event carrying the final count.
