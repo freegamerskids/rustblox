@@ -9,13 +9,20 @@
 //! The module is deliberately independent of the command line: the `player`
 //! binary, tests and later GUI work all drive the same [`Engine`].
 
+mod gui;
 mod metadata;
 mod net;
 mod physics;
+mod scene;
 
+pub use gui::{
+    DeliveredGuiAction, GuiActionKind, GuiScene, MonospaceFontMetrics, PlayerGuiHitTest,
+    collect_screen_guis, player_gui_roots,
+};
 pub use metadata::ReflectionMetadata;
 pub use net::{Session, SessionError, SessionErrorRecord, SessionOutput};
 pub use physics::PhysicsWorldProvider;
+pub use scene::{SceneSettings, build_frame_input, build_snapshot};
 
 use std::fmt;
 use std::io::{self, Write};

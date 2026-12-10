@@ -22,3 +22,4 @@ rbx-render.workspace = true
 rbx-net.workspace = true
 rbx-audio.workspace = true
 rbx-input.workspace = true
+rbx-gui.workspace = true

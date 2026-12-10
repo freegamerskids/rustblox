@@ -871,6 +871,7 @@ dependencies = [
  "rbx-audio",
  "rbx-dom",
  "rbx-formats",
+ "rbx-gui",
  "rbx-input",
  "rbx-math",
  "rbx-net",
