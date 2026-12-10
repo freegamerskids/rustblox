@@ -433,7 +433,8 @@ validated as Base64. It is an opaque key.
 
 **`BinaryString`** is the Base64 body of the element. It is used for opaque
 byte payloads (for example serialized attribute or tag blobs). The XML layer
-does not interpret the bytes.
+does not interpret the bytes; their layouts are specified in
+`formats-attributes.md`.
 
 **`SharedString`** (property) has as its text the key of a definition in the
 file-level `SharedStrings` section. The key is matched literally after trimming

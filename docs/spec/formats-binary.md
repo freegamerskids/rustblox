@@ -18,7 +18,8 @@ Out of scope:
   serialized name). The container only carries names and type IDs.
 - The internal layout of blob properties that are stored as `String` values:
   `AttributesSerialize` (attributes), `Tags` (collection-service tags) and
-  `MaterialColors` (terrain palette). Those blobs have their own formats.
+  `MaterialColors` (terrain palette). `AttributesSerialize` and `Tags` are
+  specified in `formats-attributes.md`; the other blobs have their own formats.
 - Luau bytecode semantics. The container only carries bytecode as opaque
   bytes; it must never be executed without a valid signature.
 
