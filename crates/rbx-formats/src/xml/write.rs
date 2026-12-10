@@ -118,6 +118,18 @@ fn write_property<'tree, W: Write>(
     value: &'tree rbx_variant::Variant,
 ) -> Result<(), XmlError> {
     use rbx_variant::Variant;
+    // `Tags` is declared as a `SharedString` property by reflection, but the
+    // XML wire form is the opaque NUL-delimited blob, not a shared-string key.
+    if name == "Tags"
+        && let Variant::SharedString(bytes) = value
+    {
+        return write_leaf(
+            writer,
+            "BinaryString",
+            name,
+            &STANDARD.encode(bytes.as_bytes()),
+        );
+    }
     match value {
         Variant::Bool(value) => {
             write_leaf(writer, "bool", name, if *value { "true" } else { "false" })

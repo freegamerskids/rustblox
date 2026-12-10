@@ -34,23 +34,26 @@
 //! # Attributes and tags
 //!
 //! Attributes and tags are serialized as the blob-valued `AttributesSerialize`
-//! and `Tags` properties. Their wire layouts are outside
-//! `docs/spec/formats-binary.md` and `docs/spec/formats-xml.md`; this module
-//! implements the public "Roblox Attributes Binary Format" write-up (the
-//! `rojo-rbx/rbx-dom` `docs/attributes.md`, MIT) and the NUL-delimited tag
-//! list documented by the same project. The input may already be decoded as
+//! and `Tags` properties. Their layouts are specified in
+//! `docs/spec/formats-attributes.md`. The input may already be decoded as
 //! [`Variant::Attributes`] or [`Variant::Tags`]; raw `BinaryString`,
 //! `SharedString` and `String` values are accepted as well.
 //!
 //! A blob that cannot be decoded completely, or whose values the live tree
-//! cannot store, is preserved verbatim as an ordinary stored property and the
-//! live attribute map or tag list is left empty. A successful import replaces
-//! the live set: entries not named by the blob are removed, which matters only
-//! for an instance obtained from `GetService` rather than created by the
-//! import. On export, a preserved raw property wins over the live map.
-//! Otherwise non-empty attributes are written as `BinaryString` (the
+//! cannot store, is preserved verbatim as an ordinary stored property when the
+//! instance tree accepts hidden property writes. A reflection-backed tree
+//! ([`rbx_dom::ReflectionClasses`]) rejects the `NotScriptable` `Tags` and
+//! `AttributesSerialize` rows, so the original bytes cannot be kept there; the
+//! rejection is reported as a [`ImportNote::PropertyRejected`]. A successful
+//! import replaces the live set: entries not named by the blob are removed,
+//! which matters only for an instance obtained from `GetService` rather than
+//! created by the import. On export, a preserved raw property wins over the
+//! live map. Otherwise non-empty attributes are written as `BinaryString` (the
 //! reflection-declared stored type) and non-empty tags as `SharedString` (also
 //! the reflection-declared stored type); empty maps and lists are omitted.
+//! Reflection-backed creation materialises empty blobs for both properties;
+//! export ignores a stored blob that equals that reflection default so it
+//! cannot shadow the live map.
 //!
 //! # References
 //!
@@ -73,11 +76,16 @@
 //! not expose as loadable. An unknown class (one missing from the database)
 //! keeps every property except the structural and special names above; the
 //! instance tree's own class registry decides whether the class can be
-//! created, and a permissive registry is required to keep it. If an instance
-//! cannot be created, its whole subtree is skipped and reported. On export, a
-//! known class applies the save-form policy above; an unknown class writes
-//! every stored property verbatim. Duplicate children, missing items and
-//! cycles are reported and never panic.
+//! created, and [`rbx_dom::PermissiveClasses`] is required to keep it. If an
+//! instance cannot be created, its whole subtree is skipped and reported. On
+//! export, a known class applies the save-form policy above; an unknown class
+//! writes every stored property verbatim. Duplicate children, missing items
+//! and cycles are reported and never panic.
+//!
+//! With [`rbx_dom::ReflectionClasses`] the tree also validates property
+//! writes. A file value equal to the materialised creation default is skipped
+//! silently, even for `NotScriptable` and `ReadOnly` rows; a different value
+//! for those rows is reported as [`ImportNote::PropertyRejected`].
 //!
 //! # Deliberate limitations
 //!
@@ -97,11 +105,17 @@
 //! - A `DataModel` cannot be imported as an item. Export accepts any instance,
 //!   but a place save normally passes the `DataModel`'s children so the file
 //!   roots are services, not the model container.
+//! - A reflection-backed tree cannot write a `NotScriptable` or `ReadOnly`
+//!   serialized property. Only a value equal to the creation default survives
+//!   there; a lossless loader needs a dom-level load mode that bypasses
+//!   script-visible write rules.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use rbx_dom::{ClassRegistry, Dom, DomError, Instance};
-use rbx_reflection::{ReflectionDatabase, SerializedConversion, SerializedForm};
+use rbx_dom::{Dom, DomError, Instance};
+use rbx_reflection::{
+    PropertyDescriptor, PropertyTag, ReflectionDatabase, SerializedConversion, SerializedForm,
+};
 use rbx_variant::{Attributes, Content, Ref, SharedString, Variant};
 
 use crate::{Item, Tree};
@@ -111,40 +125,6 @@ mod rotations;
 
 #[cfg(test)]
 mod tests;
-
-/// A [`rbx_dom::ClassRegistry`] backed by the compiled-in reflection database.
-///
-/// Pass it to [`Dom::new`] when the instance tree should know real class
-/// hierarchies, creatability and service flags. For example, `Instance.new`
-/// then refuses abstract classes and services, and `DataModel:GetService`
-/// creates the services a place file references.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ReflectionClasses;
-
-impl ClassRegistry for ReflectionClasses {
-    fn is_known(&self, class: &str) -> bool {
-        rbx_reflection::database().class(class).is_some()
-    }
-
-    fn inherits(&self, class: &str, base: &str) -> bool {
-        rbx_reflection::database().is_a(class, base)
-    }
-
-    fn is_creatable(&self, class: &str) -> bool {
-        rbx_reflection::database().is_creatable(class)
-    }
-
-    fn is_service(&self, class: &str) -> bool {
-        rbx_reflection::database().is_service(class)
-    }
-
-    fn default_name(&self, class: &str) -> String {
-        match rbx_reflection::database().default_value(class, "Name") {
-            Some(Variant::String(name)) => name,
-            _ => class.to_owned(),
-        }
-    }
-}
 
 /// What an import did with the serialized forest.
 ///
@@ -288,7 +268,7 @@ pub fn tree_to_dom(tree: &Tree, dom: &Dom, parent: Option<&Instance>) -> ImportR
         report,
     };
     importer.run();
-    importer.finish()
+    importer.report
 }
 
 /// Serializes `roots` and their `Archivable` descendants into a [`Tree`].
@@ -390,6 +370,17 @@ struct Importer<'a> {
 
 impl<'a> Importer<'a> {
     fn run(&mut self) {
+        self.create_all();
+        let referents = self.reference_map();
+        self.populate(&referents);
+        self.attach();
+    }
+
+    /// Creates every reachable instance without writing any property.
+    ///
+    /// Every instance exists before any property is written, so a reference
+    /// may point forwards and a reflection-backed tree can validate it.
+    fn create_all(&mut self) {
         let tree = self.tree;
         let mut queue = VecDeque::new();
         for root in &tree.roots {
@@ -428,12 +419,34 @@ impl<'a> Importer<'a> {
                 self.report.skipped.push(ImportSkip::Duplicate { referent });
                 continue;
             }
-            self.apply_properties(referent, item, &instance);
             self.created.insert(referent, instance);
             self.order.push((referent, parent_referent));
             for child in &item.children {
                 queue.push_back((*child, Some(referent)));
             }
+        }
+    }
+
+    /// The serialized-to-live referent mapping for every created item.
+    fn reference_map(&self) -> HashMap<Ref, Ref> {
+        self.created
+            .iter()
+            .map(|(referent, instance)| (*referent, instance.referent()))
+            .collect()
+    }
+
+    /// Writes properties, tags and attributes once every instance exists.
+    fn populate(&mut self, referents: &HashMap<Ref, Ref>) {
+        let tree = self.tree;
+        for index in 0..self.order.len() {
+            let referent = self.order[index].0;
+            let Some(item) = tree.items.get(&referent) else {
+                continue;
+            };
+            let Some(instance) = self.created.get(&referent).cloned() else {
+                continue;
+            };
+            self.apply_properties(referent, item, &instance, referents);
         }
     }
 
@@ -452,7 +465,14 @@ impl<'a> Importer<'a> {
     }
 
     /// Applies `Name`, ordinary properties, aliases, tags and attributes.
-    fn apply_properties(&mut self, referent: Ref, item: &Item, instance: &Instance) {
+    fn apply_properties(
+        &mut self,
+        referent: Ref,
+        item: &Item,
+        instance: &Instance,
+        referents: &HashMap<Ref, Ref>,
+    ) {
+        let stored = instance.properties();
         if let Some(value) = item.properties.get("Name")
             && let Err(error) = instance.set_property("Name", value.clone())
         {
@@ -465,11 +485,18 @@ impl<'a> Importer<'a> {
         }
         self.apply_tags(referent, item, instance);
         self.apply_attributes(referent, item, instance);
-        self.apply_ordinary_properties(referent, item, instance);
+        self.apply_ordinary_properties(referent, item, instance, &stored, referents);
     }
 
     /// Writes canonical properties, then serialized aliases.
-    fn apply_ordinary_properties(&mut self, referent: Ref, item: &Item, instance: &Instance) {
+    fn apply_ordinary_properties(
+        &mut self,
+        referent: Ref,
+        item: &Item,
+        instance: &Instance,
+        stored: &BTreeMap<String, Variant>,
+        referents: &HashMap<Ref, Ref>,
+    ) {
         let database = rbx_reflection::database();
         let known_class = database.class(&item.class).is_some();
         let mut aliases = Vec::new();
@@ -479,7 +506,8 @@ impl<'a> Importer<'a> {
                 continue;
             }
             if !known_class {
-                if let Err(error) = instance.set_property(name, value.clone()) {
+                let value = resolve_import_value(value, referents);
+                if let Err(error) = instance.set_property(name, value) {
                     self.reject(referent, item, name, error);
                 }
                 continue;
@@ -490,7 +518,11 @@ impl<'a> Importer<'a> {
             }
             match database.property(&item.class, name) {
                 Some(descriptor) if descriptor.can_load => {
-                    if let Err(error) = instance.set_property(name, value.clone()) {
+                    let value = resolve_import_value(value, referents);
+                    if write_is_blocked(descriptor) && stored.get(name) == Some(&value) {
+                        continue;
+                    }
+                    if let Err(error) = instance.set_property(name, value) {
                         self.reject(referent, item, name, error);
                     }
                 }
@@ -506,7 +538,15 @@ impl<'a> Importer<'a> {
             let Some(converted) = self.convert_for_import(referent, form, value) else {
                 continue;
             };
-            if let Err(error) = instance.set_property(&form.target, converted) {
+            let value = resolve_import_value(&converted, referents);
+            if database
+                .property(&item.class, &form.target)
+                .is_some_and(write_is_blocked)
+                && stored.get(&form.target) == Some(&value)
+            {
+                continue;
+            }
+            if let Err(error) = instance.set_property(&form.target, value) {
                 self.reject(referent, item, &form.target, error);
             }
         }
@@ -635,21 +675,6 @@ impl<'a> Importer<'a> {
         });
     }
 
-    /// Attaches live instances and rewrites references.
-    fn finish(mut self) -> ImportReport {
-        self.attach();
-        let referents: HashMap<Ref, Ref> = self
-            .created
-            .iter()
-            .map(|(referent, instance)| (*referent, instance.referent()))
-            .collect();
-        let imported = self.report.imported.clone();
-        for instance in &imported {
-            self.remap_instance(instance, &referents);
-        }
-        self.report
-    }
-
     /// Attaches created instances in creation order.
     ///
     /// A parent is always attached before its children, so a failure discards
@@ -704,28 +729,6 @@ impl<'a> Importer<'a> {
             }
         }
     }
-
-    /// Rewrites instance references in one imported instance.
-    fn remap_instance(&mut self, instance: &Instance, referents: &HashMap<Ref, Ref>) {
-        let referent = instance.referent();
-        let class = instance.class_name();
-        for (name, value) in instance.properties() {
-            if matches!(name.as_str(), "Parent" | "ClassName") {
-                continue;
-            }
-            let Some(remapped) = remap_imported_value(&value, referents) else {
-                continue;
-            };
-            if let Err(error) = instance.set_property(&name, remapped) {
-                self.report.notes.push(ImportNote::PropertyRejected {
-                    referent,
-                    class: class.clone(),
-                    property: name,
-                    error,
-                });
-            }
-        }
-    }
 }
 
 /// Names handled outside ordinary reflection lookup.
@@ -734,6 +737,35 @@ fn is_structural_or_blob(name: &str) -> bool {
         name,
         "Name" | "Archivable" | "Tags" | "AttributesSerialize" | "Parent" | "ClassName"
     )
+}
+
+/// Whether the instance tree refuses a write to this property.
+///
+/// A reflection-backed tree rejects both tags, so a file value that already
+/// equals the materialised default is skipped silently instead of being
+/// reported as a failure.
+fn write_is_blocked(descriptor: &PropertyDescriptor) -> bool {
+    descriptor.has_tag(PropertyTag::ReadOnly) || descriptor.has_tag(PropertyTag::NotScriptable)
+}
+
+/// Rewrites references in a value about to be written, if it has any.
+fn resolve_import_value(value: &Variant, referents: &HashMap<Ref, Ref>) -> Variant {
+    remap_imported_value(value, referents).unwrap_or_else(|| value.clone())
+}
+
+/// A stored blob property only when it is not the reflection default.
+///
+/// Reflection-backed creation materialises empty `Tags` and
+/// `AttributesSerialize` defaults. Those must not shadow the live tag set or
+/// attribute map during export.
+fn stored_blob<'a>(
+    database: &ReflectionDatabase,
+    class: &str,
+    stored: &'a BTreeMap<String, Variant>,
+    property: &str,
+) -> Option<&'a Variant> {
+    let value = stored.get(property)?;
+    (database.default_value(class, property).as_ref() != Some(value)).then_some(value)
 }
 
 /// Restores the attribute map that existed before a failed blob application.
@@ -807,7 +839,7 @@ fn export_properties(
     let mut properties = BTreeMap::new();
     properties.insert("Name".to_owned(), Variant::String(instance.name()));
 
-    match stored.get("Tags") {
+    match stored_blob(database, &class, &stored, "Tags") {
         Some(raw) => {
             properties.insert("Tags".to_owned(), raw.clone());
         }
@@ -822,7 +854,7 @@ fn export_properties(
             }
         }
     }
-    match stored.get("AttributesSerialize") {
+    match stored_blob(database, &class, &stored, "AttributesSerialize") {
         Some(raw) => {
             properties.insert("AttributesSerialize".to_owned(), raw.clone());
         }

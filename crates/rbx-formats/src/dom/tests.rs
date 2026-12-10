@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rbx_dom::PermissiveClasses;
+use rbx_dom::{PermissiveClasses, ReflectionClasses};
 use rbx_math::{
     BrickColor, CFrame, Color3, ColorSequence, ColorSequenceKeypoint, NumberRange, NumberSequence,
     NumberSequenceKeypoint, Rect, UDim, UDim2, Vector2, Vector3,
@@ -46,6 +46,13 @@ fn attribute_blob(name: &str, type_id: u8, value: &[u8]) -> Vec<u8> {
     blob.push(type_id);
     blob.extend_from_slice(value);
     blob
+}
+
+/// Parses space-separated two-digit hexadecimal bytes.
+fn hex(text: &str) -> Vec<u8> {
+    text.split_whitespace()
+        .map(|byte| u8::from_str_radix(byte, 16).expect("two hexadecimal digits"))
+        .collect()
 }
 
 #[test]
@@ -456,7 +463,7 @@ fn services_are_created_through_the_reflection_registry() {
         .insert(folder, named_item(folder, "Folder", "Child"));
     tree.items.insert(part, named_item(part, "Part", "Thing"));
 
-    let dom = Dom::new(ReflectionClasses);
+    let dom = Dom::new(ReflectionClasses::default());
     let report = tree_to_dom(&tree, &dom, Some(&dom.root()));
     assert!(report.skipped.is_empty(), "{:?}", report.skipped);
     assert_eq!(report.roots.len(), 2);
@@ -484,7 +491,7 @@ fn services_are_created_through_the_reflection_registry() {
 
 #[test]
 fn importing_a_reused_service_replaces_its_tags_and_attributes() {
-    let dom = Dom::new(ReflectionClasses);
+    let dom = Dom::new(ReflectionClasses::default());
     let workspace = dom
         .root()
         .get_service("Workspace")
@@ -658,6 +665,353 @@ fn a_foreign_parent_is_rejected_without_touching_its_tree() {
     assert!(report.notes.contains(&ImportNote::ForeignParent {
         parent: foreign_parent.referent(),
     }));
+}
+
+#[test]
+fn reflection_backed_import_resolves_forward_references_and_maps_aliases() {
+    let folder = reference(1);
+    let part = reference(2);
+    let link = reference(3);
+
+    let mut tree = Tree {
+        roots: vec![folder, link],
+        ..Tree::default()
+    };
+    let mut folder_item = named_item(folder, "Folder", "Root");
+    folder_item.children = vec![part];
+    tree.items.insert(folder, folder_item);
+
+    let mut part_item = named_item(part, "Part", "Brick");
+    part_item.properties.insert(
+        "size".to_owned(),
+        Variant::Vector3(Vector3::new(4.0, 1.0, 2.0)),
+    );
+    part_item.properties.insert(
+        "Color3uint8".to_owned(),
+        Variant::Color3uint8(Color3uint8 {
+            r: 255,
+            g: 128,
+            b: 0,
+        }),
+    );
+    part_item
+        .properties
+        .insert("Anchored".to_owned(), Variant::Bool(true));
+    part_item.properties.insert(
+        "Tags".to_owned(),
+        Variant::SharedString(SharedString::new(attributes::encode_tags(&[
+            "Enemy".to_owned()
+        ]))),
+    );
+    let mut attributes = Attributes::new();
+    attributes.insert("Health".to_owned(), Variant::Float64(50.0));
+    part_item.properties.insert(
+        "AttributesSerialize".to_owned(),
+        Variant::BinaryString(attributes::encode_attributes(&attributes).expect("encode")),
+    );
+    tree.items.insert(part, part_item);
+
+    let mut link_item = named_item(link, "ObjectValue", "Link");
+    link_item
+        .properties
+        .insert("Value".to_owned(), Variant::Ref(Some(part)));
+    tree.items.insert(link, link_item);
+
+    let dom = Dom::new(ReflectionClasses::default());
+    let report = tree_to_dom(&tree, &dom, None);
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+
+    let brick = find(&report, "Brick");
+    assert_eq!(
+        brick.get_property("Size"),
+        Some(Variant::Vector3(Vector3::new(4.0, 1.0, 2.0)))
+    );
+    assert_eq!(
+        brick.get_property("Color"),
+        Some(Variant::Color3(Color3::from_rgb(255.0, 128.0, 0.0)))
+    );
+    assert_eq!(brick.get_property("Anchored"), Some(Variant::Bool(true)));
+    assert_eq!(brick.tags(), vec!["Enemy".to_owned()]);
+    assert_eq!(brick.get_attribute("Health"), Some(Variant::Float64(50.0)));
+    assert_eq!(
+        find(&report, "Link").get_property("Value"),
+        Some(Variant::Ref(Some(brick.referent())))
+    );
+
+    let round_trip = dom_to_tree(&report.roots);
+    let brick_item = &round_trip.items[&reference(2)];
+    assert_eq!(
+        brick_item.properties.get("size"),
+        Some(&Variant::Vector3(Vector3::new(4.0, 1.0, 2.0)))
+    );
+    assert_eq!(
+        brick_item.properties.get("Color3uint8"),
+        Some(&Variant::Color3uint8(Color3uint8 {
+            r: 255,
+            g: 128,
+            b: 0
+        }))
+    );
+    assert_eq!(
+        brick_item.properties.get("Tags"),
+        Some(&Variant::SharedString(SharedString::new(
+            attributes::encode_tags(&["Enemy".to_owned()])
+        )))
+    );
+    assert_eq!(
+        round_trip.items[&reference(3)].properties.get("Value"),
+        Some(&Variant::Ref(Some(reference(2))))
+    );
+}
+
+#[test]
+fn reflection_backed_trees_report_hidden_blob_rejections() {
+    let folder = reference(1);
+    let mut tree = Tree {
+        roots: vec![folder],
+        ..Tree::default()
+    };
+    let mut item = named_item(folder, "Folder", "Blob");
+    item.properties
+        .insert("Tags".to_owned(), Variant::BinaryString(vec![0xFF]));
+    tree.items.insert(folder, item);
+
+    let dom = Dom::new(ReflectionClasses::default());
+    let report = tree_to_dom(&tree, &dom, None);
+    assert!(report.skipped.is_empty());
+    assert!(report.notes.iter().any(|note| matches!(
+        note,
+        ImportNote::MalformedBlob { referent, property }
+            if *referent == folder && property == "Tags"
+    )));
+    assert!(report.notes.iter().any(|note| matches!(
+        note,
+        ImportNote::PropertyRejected { referent, property, .. }
+            if *referent == folder && property == "Tags"
+    )));
+    assert!(find(&report, "Blob").tags().is_empty());
+
+    let round_trip = dom_to_tree(&report.roots);
+    assert_eq!(round_trip.items[&reference(1)].properties.get("Tags"), None);
+}
+
+/// A reflection-backed demo forest: a Folder with a Part child and an
+/// `ObjectValue` that references the Folder.
+fn demo_dom() -> (Dom, Instance, Instance) {
+    let dom = Dom::new(ReflectionClasses::default());
+    let root = dom.new_instance("Folder").expect("Folder");
+    root.set_name("Root").expect("name");
+    let brick = dom
+        .new_instance_with_parent("Part", Some(&root))
+        .expect("Part");
+    brick.set_name("Brick").expect("name");
+    brick
+        .set_property("Size", Variant::Vector3(Vector3::new(4.0, 1.0, 2.0)))
+        .expect("Size");
+    brick
+        .set_property(
+            "Color",
+            Variant::Color3(Color3::from_rgb(255.0, 128.0, 0.0)),
+        )
+        .expect("Color");
+    brick
+        .set_property("Anchored", Variant::Bool(true))
+        .expect("Anchored");
+    brick.add_tag("Enemy").expect("tag");
+    brick.add_tag("Boss").expect("tag");
+    brick
+        .set_attribute("Health", Variant::Float64(50.0))
+        .expect("attribute");
+    brick
+        .set_attribute("Label", Variant::String("hi".to_owned()))
+        .expect("attribute");
+
+    let link = dom.new_instance("ObjectValue").expect("ObjectValue");
+    link.set_name("Link").expect("name");
+    link.set_property("Value", Variant::Ref(Some(root.referent())))
+        .expect("Value");
+    (dom, root, link)
+}
+
+#[test]
+fn dom_tree_xml_tree_dom_round_trip() {
+    let (_dom, root, link) = demo_dom();
+    let tree = dom_to_tree([&root, &link]);
+
+    let mut document = Vec::new();
+    crate::xml::write(&tree, &mut document).expect("XML write");
+    let text = String::from_utf8(document.clone()).expect("UTF-8 XML");
+    assert!(text.contains("<BinaryString name=\"Tags\">RW5lbXkAQm9zcw==</BinaryString>"));
+    assert!(!text.contains("<SharedString name=\"Tags\">"));
+    let parsed = crate::xml::read(&document).expect("XML read");
+
+    let second = Dom::new(ReflectionClasses::default());
+    let report = tree_to_dom(&parsed, &second, None);
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    let round_trip = dom_to_tree(&report.roots);
+    assert_eq!(round_trip, tree);
+}
+
+#[test]
+fn dom_tree_binary_tree_dom_round_trip() {
+    let (_dom, root, link) = demo_dom();
+    let tree = dom_to_tree([&root, &link]);
+
+    let mut document = Vec::new();
+    crate::binary::write(&tree, &mut document).expect("binary write");
+    let parsed = crate::binary::read(&document).expect("binary read");
+
+    let second = Dom::new(ReflectionClasses::default());
+    let report = tree_to_dom(&parsed, &second, None);
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    let round_trip = dom_to_tree(&report.roots);
+    assert_eq!(round_trip, tree);
+}
+
+#[test]
+fn spec_attribute_and_tag_vectors_decode() {
+    assert_eq!(
+        attributes::decode_attributes(&hex("00 00 00 00")),
+        Ok(Attributes::new())
+    );
+
+    let mut expected = Attributes::new();
+    expected.insert("On".to_owned(), Variant::Bool(true));
+    assert_eq!(
+        attributes::decode_attributes(&hex("01 00 00 00 02 00 00 00 4F 6E 03 01")),
+        Ok(expected)
+    );
+
+    let mut expected = Attributes::new();
+    expected.insert("N".to_owned(), Variant::Float64(1.5));
+    assert_eq!(
+        attributes::decode_attributes(&hex(
+            "01 00 00 00 01 00 00 00 4E 06 00 00 00 00 00 00 F8 3F"
+        )),
+        Ok(expected)
+    );
+
+    let mut expected = Attributes::new();
+    expected.insert("S".to_owned(), Variant::String("hi".to_owned()));
+    assert_eq!(
+        attributes::decode_attributes(&hex("01 00 00 00 01 00 00 00 53 02 02 00 00 00 68 69")),
+        Ok(expected)
+    );
+
+    let mut expected = Attributes::new();
+    expected.insert(
+        "U".to_owned(),
+        Variant::UDim(UDim {
+            scale: 0.5,
+            offset: -100,
+        }),
+    );
+    assert_eq!(
+        attributes::decode_attributes(&hex(
+            "01 00 00 00 01 00 00 00 55 09 00 00 00 3F 9C FF FF FF"
+        )),
+        Ok(expected)
+    );
+
+    let mut expected = Attributes::new();
+    expected.insert(
+        "V".to_owned(),
+        Variant::Vector3(Vector3::new(1.0, 2.0, 3.0)),
+    );
+    assert_eq!(
+        attributes::decode_attributes(&hex(
+            "01 00 00 00 01 00 00 00 56 11 00 00 80 3F 00 00 00 40 00 00 40 40"
+        )),
+        Ok(expected)
+    );
+
+    let mut expected = Attributes::new();
+    expected.insert("C".to_owned(), Variant::CFrame(CFrame::new(1.0, 2.0, 3.0)));
+    assert_eq!(
+        attributes::decode_attributes(&hex(
+            "01 00 00 00 01 00 00 00 43 14 00 00 80 3F 00 00 00 40 00 00 40 40 02"
+        )),
+        Ok(expected)
+    );
+
+    let mut expected = Attributes::new();
+    expected.insert(
+        "B".to_owned(),
+        Variant::BrickColor(BrickColor::from_number(194)),
+    );
+    assert_eq!(
+        attributes::decode_attributes(&hex("01 00 00 00 01 00 00 00 42 0E C2 00 00 00")),
+        Ok(expected)
+    );
+
+    let mut expected = Attributes::new();
+    expected.insert("A".to_owned(), Variant::Bool(false));
+    expected.insert("B".to_owned(), Variant::Float64(-2.5));
+    assert_eq!(
+        attributes::decode_attributes(&hex("02 00 00 00 \
+             01 00 00 00 41 03 00 \
+             01 00 00 00 42 06 00 00 00 00 00 00 04 C0")),
+        Ok(expected)
+    );
+
+    let mut expected = Attributes::new();
+    expected.insert(
+        "N".to_owned(),
+        Variant::NumberSequence(
+            NumberSequence::from_keypoints(vec![
+                NumberSequenceKeypoint::new_with_envelope(0.0, 0.0, 0.0).expect("keypoint"),
+                NumberSequenceKeypoint::new_with_envelope(1.0, 2.0, 0.25).expect("keypoint"),
+            ])
+            .expect("sequence"),
+        ),
+    );
+    assert_eq!(
+        attributes::decode_attributes(&hex("01 00 00 00 \
+             01 00 00 00 4E \
+             17 \
+             02 00 00 00 \
+             00 00 00 00 00 00 00 00 00 00 00 00 \
+             00 00 80 3E 00 00 80 3F 00 00 00 40")),
+        Ok(expected)
+    );
+
+    assert_eq!(
+        attributes::decode_tags(&hex("41 00 42")),
+        Ok(vec!["A".to_owned(), "B".to_owned()])
+    );
+    assert_eq!(
+        attributes::decode_tags(&hex("41 00 00 42 00")),
+        Ok(vec!["A".to_owned(), "B".to_owned()])
+    );
+    assert_eq!(attributes::decode_tags(&[]), Ok(Vec::new()));
+
+    assert_eq!(
+        attributes::decode_attributes(&hex("01 00 00 00")),
+        Err(attributes::AttributeError::Truncated)
+    );
+    assert_eq!(
+        attributes::decode_attributes(&hex("01 00 00 00 01 00 00 00 41 02 05 00 00 00 68")),
+        Err(attributes::AttributeError::Truncated)
+    );
+    assert_eq!(
+        attributes::decode_attributes(&hex("01 00 00 00 01 00 00 00 41 01 00")),
+        Err(attributes::AttributeError::UnexpectedType(0x01))
+    );
+    assert_eq!(
+        attributes::decode_attributes(&hex("01 00 00 00 01 00 00 00 41 03 00 00")),
+        Err(attributes::AttributeError::TrailingBytes)
+    );
+    assert_eq!(
+        attributes::decode_attributes(&hex("02 00 00 00 \
+             02 00 00 00 4F 6E 03 01 \
+             02 00 00 00 4F 6E 03 01")),
+        Err(attributes::AttributeError::DuplicateName)
+    );
+    assert_eq!(
+        attributes::decode_tags(&hex("41 FF")),
+        Err(attributes::AttributeError::InvalidUtf8)
+    );
 }
 
 #[test]
