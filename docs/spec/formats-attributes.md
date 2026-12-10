@@ -59,6 +59,11 @@ type. Their names, stored types and flags come from the reflection database:
 - A file may omit either property. An absent property and a present empty blob
   both mean "no attributes" / "no tags". Writers in this project omit the
   property when the live set is empty.
+- Both properties are `NotScriptable`. Script-facing writes refuse them; a
+  deserializer restores and clears them through `Instance::load_property` and
+  `Instance::clear_property_for_load` (see `dom-instance.md` §14). Loader
+  writes still check that the property exists and that the value has the
+  declared type.
 - The blob length is the surrounding property value's length; neither blob
   begins with a length that includes the whole blob.
 
@@ -243,19 +248,24 @@ importing a `Tree` and encodes them while exporting:
 - Input may already be semantic (`Variant::Attributes`, `Variant::Tags`) or a
   raw `BinaryString`, `SharedString` or `String`.
 - Decoding is strict. If any record cannot be decoded or stored, the live
-  attribute map or tag set is left empty and the original property value is
-  preserved verbatim, when the live tree permits storing hidden properties.
-  A reflection-backed `rbx-dom` tree rejects the `NotScriptable`
-  `AttributesSerialize` and `Tags` properties on write; there the rejection
-  is reported and the blob is dropped.
+  attribute map or tag set is left empty and the blob is kept as a raw
+  property through `Instance::load_property`. Loader writes accept the
+  `NotScriptable` carrier. When the instance tree validates property types and
+  the incoming carrier differs from the reflected stored type (the XML reader
+  supplies a `BinaryString` for `Tags`, while reflection declares
+  `SharedString`), import rewraps the same bytes in the declared carrier. The
+  decision is reported as a malformed-blob note.
 - Import replaces the live set: entries not named by the blob are removed.
-  This matters when the destination is an existing service instance.
+  This matters when the destination is an existing service instance. A
+  successful decode also clears the stored blob with
+  `Instance::clear_property_for_load`, so only a malformed or host-written raw
+  value can reach export.
 - Export writes non-empty attributes under `AttributesSerialize` as
   `BinaryString` and non-empty tags under `Tags` as `SharedString`, matching
-  the reflection-declared stored types. A preserved raw property wins over
-  the live map. A stored blob equal to the reflection default (an empty
-  `SharedString` or `BinaryString` materialised at instance creation) is
-  ignored.
+  the reflection-declared stored types. A stored non-empty raw property wins
+  over the live map. A stored blob that carries no entries is not serialized
+  data; export ignores it, so the empty blobs materialised at creation cannot
+  shadow the live set.
 - Rotation selectors use the shared 24-entry table in
   `crates/rbx-formats/src/dom/rotations.rs`.
 - Attribute `Int32`/`Float32` values become `Float64`; `EnumItem` values and
@@ -433,3 +443,8 @@ A zero-length blob (the property present with zero bytes) is the empty set.
 12. **CFrame special-rotation table.** The 24 selectors are shared with the
     binary property format. Whether attribute blobs ever contain selectors
     outside that set is unverified; they are rejected here.
+13. **Raw carrier normalisation.** A malformed `Tags` blob read from XML
+    arrives as `BinaryString` while reflection declares `SharedString`. The
+    bridge rewraps the same bytes in the declared carrier when the tree
+    validates writes. Whether a future loader should expose the original
+    carrier form is an API question, not a wire-format one.
