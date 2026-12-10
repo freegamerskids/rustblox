@@ -1539,10 +1539,11 @@ is stated.
 
 ## 7. Implementation notes (this repository)
 
-`crates/rbx-physics` implements sections 3.2–3.5, 3.7 and 3.11 without
-depending on `rbx-dom`. Parts are plain records keyed by a creation-ordered
-`PartId`; the instance-tree integration maps `BasePart` instances to those ids
-and resolves query filter instances to part-id sets before calling the crate.
+`crates/rbx-physics` implements sections 3.2–3.11 without depending on
+`rbx-dom`. Parts are plain records keyed by a creation-ordered `PartId`; the
+instance-tree integration maps `BasePart` instances to those ids and resolves
+query filter instances to part-id sets before calling the crate. The simulation
+half has its own notes in 7.1.
 
 - **Material rows and clamps.** The 45 rows of 3.3 are a `Material` enum with a
   `defaults()` row. `PhysicalProperties::clamped` applies the 3.2.1 ranges on
@@ -1616,9 +1617,10 @@ and resolves query filter instances to part-id sets before calling the crate.
   shape returns the centroid of its support face or edge as the GJK support
   point. Every point of a support set is valid; the centroid choice keeps flat
   and edge contacts convergent.
-- **Out of scope here.** Gravity, the fall plane, touch state, sleep, collision
-  response and the constraint solver are owned by later tasks. Terrain is not
-  modelled, so `IgnoreWater` has no effect and no query returns a terrain cell.
+- **Out of scope here.** Terrain is not modelled, so `IgnoreWater` has no
+  effect and no query returns a terrain cell. Gravity, the fall plane, touch
+  state, sleep, collision response and the constraint catalogue live in the
+  crate and are described in 7.1.
 - **Script-layer mapping (`player::engine`).** `PhysicsWorldProvider`
   implements the `WorldQueries` trait of `docs/spec/script-host.md` section
   14.6. It mirrors every `BasePart` that descends from the `Workspace` service,
@@ -1628,14 +1630,10 @@ and resolves query filter instances to part-id sets before calling the crate.
   through its two attachments' parent parts. A part's class chooses the shape
   for the wedge classes and `Part.Shape` for plain parts; other `BasePart`
   classes start as blocks.
-- **Engine defaults at the loader boundary.** The reflection database stores
-  only defaults that differ from the type's zero value. The load registry in
-  `player::engine` therefore supplies the physical defaults itself:
-  `CanCollide`, `CanQuery` and `CanTouch` are `true`; `Anchored` and
-  `Massless` are `false`; `CollisionGroup` is `"Default"`; `RootPriority` is
-  `0`; `Material` is `Plastic` (enum value 256); `Part`-family `Size` is
-  `(4, 1, 2)`; and a rigid joint's `Enabled` is `true`. Without these a fresh
-  part would read as unqueryable and a fresh weld would not join its parts.
+- **Engine defaults.** Physical defaults (`CanCollide`, `CanQuery` and
+  `CanTouch` true, `CollisionGroup` `"Default"`, `Material` Plastic, `Part`
+  `Size` `(4, 1, 2)`, joint `Enabled` true) come from the curated default
+  overrides in the reflection database; see `docs/spec/reflection.md`.
 - **Lazy reconciliation.** The provider walks the tree before every query and
   every derived-property read and applies only the fields that differ from
   its previous DOM-derived snapshot. It therefore observes every mutation made
@@ -1662,3 +1660,143 @@ and resolves query filter instances to part-id sets before calling the crate.
   fixture. It covers a raycast's instance, position, normal, distance and
   material; include/exclude filtering; `GetPartsInPart`; and the assembly mass,
   center of mass, root part and `GetMass` of a welded pair.
+
+### 7.1 Simulation implementation (this revision)
+
+The simulation half is a hand-written sequential-impulse solver on the crate's
+own support functions; it adds no dependency. Rapier was evaluated and
+rejected: the weighted per-pair friction/elasticity blend of 3.3 cannot be
+expressed through per-collider combine rules, the rigid bodies are assemblies
+whose non-diagonal inertia and part offsets come from 3.5, and the sleep,
+touch and wake rules of 3.8 and 3.10 are observable engine behaviour rather
+than a generic rigid-body library's policy.
+
+- **Worldstep and schedule.** `BASE_TIMESTEP` is `1/240 s` and a frame runs at
+  most `MAX_WORLDSTEPS_PER_FRAME` (16) worldsteps. `World::step(sim_delta)`
+  accumulates the delta at 1/240 s resolution, floors it to whole worldsteps
+  and discards the remainder when the cap is reached, exactly as
+  `frame-pipeline.md` requires; `World::step_worldsteps(count)` runs an exact
+  count (also capped) without touching the accumulator. `PhysicsSteppingMethod`
+  resolves `Default` to `Adaptive`; an island advances at its `SolverRate`
+  (240 Hz by default), a due 120 Hz island advances `2/240 s`, a due 60 Hz
+  island `4/240 s`, and mechanisms joined by constraints or contacts use the
+  highest rate involved. `World::set_island_rate` exposes the per-island
+  choice; automatic rate selection remains a host policy.
+- **Integration.** Semi-implicit Euler: the velocity gains `g·dt`, moves the
+  centre of mass, and the orientation advances by `|ω|·dt` about `ω`. A free
+  fall from rest after `n` steps has velocity `-g·n·dt` and displacement
+  `-g·dt²·n(n+1)/2`; the spec pins only the velocity, so this integrator is the
+  canonical one. Gravity is an acceleration, independent of mass; anchored
+  assemblies ignore it. There is no drag or angular damping.
+- **Contact generation.** Ball–ball, ball–capsule and ball–solid are analytic
+  (the solid's closest surface point and outward normal). Every other pair
+  uses a separating-axis test over the face normals and edge directions of both
+  solids; a cylinder or capsule adds radially sampled directions around its
+  axis and the best angle is refined by a local search, because a curved side
+  has no finite face set. The axis with the largest projection gap is the
+  contact normal. Contact points come from the support feature on the contact
+  side, clipped by the other surface and its lateral extent, giving the
+  four-point manifold of a box on a box, one or two points on a curved side,
+  and four rim points on a cylinder cap. Inner shapes such as a cylinder side are therefore exact up to the
+  angle refinement (well below `1e-4` studs for the vectors here); the exact
+  cylinder support function is used throughout, not a polygonised cylinder.
+- **Contact response.** Friction and elasticity are the 3.3 blends of the
+  specific part pair. Normal impulses of a manifold are solved together as a
+  small linear complementarity problem with an active set: a per-point
+  Gauss–Seidel sweep is too slow to converge when four corners of a resting box
+  couple through the body rotation, which showed up as jitter and a body that
+  never slept. Friction is solved per point against `μ·λ_normal` along two
+  tangents. Restitution applies only when the approach speed exceeds
+  `1 stud/s`; slower contacts settle without a bounce. Penetration is removed
+  by a position-only correction with `5e-4 studs` of slop, not by a velocity
+  bias, so a resting assembly's post-solve velocity and acceleration stay below
+  the sleep thresholds. Twelve velocity iterations and three projection
+  iterations are used.
+- **Assemblies as bodies.** One body per assembly: centre of mass, orientation
+  from the root part, world inverse inertia from the assembly tensor, and one
+  local frame per part. Poses are written back to the part records after the
+  frame's worldsteps, so queries and touch state see end-of-frame transforms.
+  Body and offset rotations are orthonormalised on every rebuild; without that,
+  the float drift of a rotating assembly compounded through `inverse·frame`.
+  When a rigid joint merges assemblies whose parts carried different
+  velocities, the merged velocity is the mass-weighted mean linear velocity and
+  the inertia-weighted mean angular velocity about the new centre of mass; a
+  split leaves each assembly with its old velocity (Decision 3.5.5).
+- **Sleep.** The thresholds of 3.10.1, a `0.5 s` dwell, and `GetNumAwakeParts`
+  counting awake (not sleep-checking or sleeping) assemblies. "Acceleration" is
+  the change in the post-solve velocity per simulated second, which is what
+  lets a body resting on a floor qualify even though gravity acts every step.
+  Actuated constraints connected to an assembly halve the two velocity
+  thresholds (Decision 3.10.4). Sleeping bodies are static in the solve; their
+  contacts are still generated, and a contacting awake assembly faster than
+  `1 stud/s` wakes them. Sleep-checking follows active constraints and uses the
+  0.48/0.59 neighbour thresholds; a constrained awake neighbour that is slower
+  keeps the assembly checking, and a sleeping neighbour returns it to
+  sleeping. Anchored assemblies are always `Sleeping` and never counted.
+  Velocities are zeroed when an assembly falls asleep.
+- **Touch.** Pair state is keyed by the ordered id pair and holds only "exact
+  contact", "bounds overlap" and "Touched outstanding" flags. A disallowed pair
+  (`CanTouch` false, a `NoCollisionConstraint`, a non-colliding group when
+  `TouchesUseCollisionGroups` is true, or the same assembly) is cleared
+  silently. `Touched` fires when exact contact starts; `TouchEnded` only when
+  the bounds separate and a `Touched` is outstanding, so contact loss while the
+  bounds still overlap does not end the touch and re-contact fires `Touched`
+  again (C7). Transitions are collected over the frame's worldsteps,
+  `Touched`/`TouchEnded` on the lower id first, pairs ordered by (lower id,
+  higher id). Teleports (`set_cframe`, `set_position`, size or shape writes and
+  part creation) update the cached state silently and clear the outstanding
+  flag, so no event is raised; `GetTouchingParts` is a live snapshot requiring
+  `CanCollide` on both parts and no `NoCollisionConstraint`. Gravity, the fall
+  plane and touch use the part position, not the assembly centre.
+- **Fall plane.** Removal happens once at the end of a `step` call, not between
+  its worldsteps, and the report lists the removed ids in ascending order.
+  Anchored parts are removed by the height check; the dom layer performs the
+  `Parent = nil` write and the "last part in a model" cleanup of 3.6.1 (G12).
+- **Constraint catalogue.** This revision implements `BallSocketConstraint`
+  (coincident origins, optional tilt cone and twist range), `HingeConstraint`
+  (origin plus two perpendicular angular locks, limits, motor and servo),
+  `PrismaticConstraint` (two perpendicular linear locks, a full rotation lock,
+  limits, motor and servo), `RopeConstraint` (maximum distance; the winch is a
+  one-way pull), `RodConstraint` (fixed distance), `SpringConstraint` (stiffness,
+  damping, force cap, optional length limits), `AlignPosition`,
+  `AlignOrientation`, `LinearVelocity`, `AngularVelocity`, `VectorForce` and
+  `Torque`. Attachments are plain frames on a part (`Bone` is the same type).
+  Every constraint is inactive when a link is missing, when the two links are
+  on one assembly, or when a two-attachment class lacks its second link.
+  Limits and targets use degrees, motor angular velocities radians per second.
+  Servo laws are solver-owned: the target is clamped to the limits, the desired
+  rate is `responsiveness × error` clamped by the speed property, and the
+  impulse is capped by the force/torque property; motor acceleration caps are
+  converted to an impulse through the effective mass. Reaction flags apply the
+  equal and opposite impulse or torque to the second assembly. Distance
+  constraints clamp exactly in the projection pass, so a rope never stays
+  measurably longer than its length. The `Constraint.active` flag is refreshed
+  by every step; `World::constraint_active` answers the same question directly.
+- **Angle and position signs.** `CurrentAngle` is the twist of
+  `Attachment0⁻¹·Attachment1` about `Attachment0`'s X axis, in degrees;
+  `CurrentPosition` is the anchor offset projected on that axis, in studs;
+  positive motor velocity increases the angle or the position. These
+  conventions are canonical because the public pages do not state them.
+- **Defaults.** Constraint defaults are canonical and usable (for example a
+  `10000` RMU·stud²/s² torque cap for the hinge and align servos) rather than
+  the engine's unpublished values; serialisation defaults remain owned by the
+  reflection database (open question 24).
+- **Determinism.** Bodies, part pairs and constraints are visited in ascending
+  id order; every ordered container is a `Vec` or a `BTreeMap`/`BTreeSet`, never
+  a hash-map iteration. Manifold points follow the support-feature order.
+  Repeated runs of the same scene are asserted bit-identical in the crate's
+  tests.
+- **Vector caveats.** T1's "`Touched` exactly once" holds only when the
+  blended elasticity is zero. With the material table's Plastic row the blend
+  is `0.5`, the block bounces, loses exact contact and fires `Touched` again,
+  which 3.8.1 and C7 explicitly allow; the T1 harness should use zero
+  elasticity (the crate's test does). J4, J5, J10–J12 assert steady states only;
+  the intermediate motor and servo trajectories are solver-owned.
+- **Not in this revision.** `CylindricalConstraint`,
+  `TorsionSpringConstraint`, `UniversalConstraint`, `PlaneConstraint`,
+  `AnimationConstraint` and the deprecated body movers (`BodyPosition`,
+  `BodyGyro`, `BodyVelocity`, `BodyAngularVelocity`, `BodyForce`,
+  `BodyThrust`, `RocketPropulsion`) are not simulated. `RigidConstraint` is
+  the assembly-forming `JointKind::RigidConstraint`, `NoCollisionConstraint`
+  is the pair filter of 3.7, and `Motor` remains a rigid joint whose
+  `CurrentAngle` is solver-owned but not actuated.

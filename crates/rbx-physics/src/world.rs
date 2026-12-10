@@ -13,10 +13,12 @@ use std::cell::RefCell;
 use rbx_math::{CFrame, Vector3};
 
 use crate::assembly::{Assembly, AssemblySet, build};
+use crate::attachment::Attachment;
 use crate::bvh::Bvh;
 use crate::collision::{
     CollisionGroupError, CollisionGroups, NoCollisionConstraint, NoCollisionId,
 };
+use crate::constraint::Constraint;
 use crate::joint::{Joint, JointDesc, JointId};
 use crate::mat3::Mat3;
 use crate::material::{Material, PhysicalProperties};
@@ -30,8 +32,11 @@ pub struct World {
     pub(crate) joints: Vec<Option<Joint>>,
     pub(crate) no_collision: Vec<Option<NoCollisionConstraint>>,
     pub(crate) groups: CollisionGroups,
-    assemblies: AssemblySet,
-    assemblies_dirty: bool,
+    pub(crate) attachments: Vec<Option<Attachment>>,
+    pub(crate) constraints: Vec<Option<Constraint>>,
+    pub(crate) assemblies: AssemblySet,
+    pub(crate) assemblies_dirty: bool,
+    pub(crate) simulation: crate::simulation::Simulation,
     bvh: RefCell<Option<Bvh>>,
 }
 
@@ -43,8 +48,11 @@ impl World {
             joints: Vec::new(),
             no_collision: Vec::new(),
             groups: CollisionGroups::new(),
+            attachments: Vec::new(),
+            constraints: Vec::new(),
             assemblies: AssemblySet::default(),
             assemblies_dirty: false,
+            simulation: crate::simulation::Simulation::default(),
             bvh: RefCell::new(None),
         }
     }
@@ -57,6 +65,7 @@ impl World {
         let id = PartId::from_raw(self.parts.len() as u32);
         self.parts.push(Some(Part::from_desc(id, desc)));
         self.invalidate();
+        self.mark_silent(id);
         id
     }
 
@@ -70,10 +79,16 @@ impl World {
             return false;
         }
         for joint in &mut self.joints {
-            if joint
+            if let Some(removed) = joint
                 .as_ref()
-                .is_some_and(|joint| joint.part0 == id || joint.part1 == id)
+                .filter(|joint| joint.part0 == id || joint.part1 == id)
             {
+                let other = if removed.part0 == id {
+                    removed.part1
+                } else {
+                    removed.part0
+                };
+                self.simulation.woken.insert(other);
                 *joint = None;
             }
         }
@@ -85,6 +100,36 @@ impl World {
                 *constraint = None;
             }
         }
+        let removed_attachments: std::collections::BTreeSet<u32> = self
+            .attachments
+            .iter()
+            .flatten()
+            .filter(|attachment| attachment.part == id)
+            .map(|attachment| attachment.id().raw())
+            .collect();
+        for attachment in &mut self.attachments {
+            if attachment
+                .as_ref()
+                .is_some_and(|attachment| attachment.part == id)
+            {
+                *attachment = None;
+            }
+        }
+        for constraint in &mut self.constraints {
+            let remove = constraint.as_ref().is_some_and(|constraint| {
+                [constraint.attachment0(), constraint.attachment1()]
+                    .into_iter()
+                    .flatten()
+                    .any(|attachment| removed_attachments.contains(&attachment.raw()))
+            });
+            if remove {
+                *constraint = None;
+            }
+        }
+        self.clear_touch_for(id);
+        self.simulation.woken.remove(&id);
+        self.simulation.silent.remove(&id);
+        self.simulation.island_rates.remove(&id);
         self.invalidate();
         true
     }
@@ -121,15 +166,17 @@ impl World {
             .assemblies
             .of(id)
             .map_or_else(|| vec![id], |assembly| assembly.parts().to_vec());
-        for member in members {
+        for member in &members {
             if let Some(part) = self.parts[member.slot()].as_mut() {
                 part.cframe = delta * part.cframe;
             }
+            self.mark_silent(*member);
         }
         if let Some(part) = self.parts[id.slot()].as_mut() {
             part.cframe = cframe;
         }
         self.mark_spatial();
+        self.wake_part(id);
         true
     }
 
@@ -179,6 +226,8 @@ impl World {
             }
         }
         self.mark_spatial();
+        self.wake_part(id);
+        self.mark_silent(id);
         true
     }
 
@@ -188,6 +237,8 @@ impl World {
             Some(part) => {
                 part.size = clamp_size(size);
                 self.mark_spatial();
+                self.wake_part(id);
+                self.mark_silent(id);
                 true
             }
             None => false,
@@ -200,6 +251,8 @@ impl World {
             Some(part) => {
                 part.shape = shape;
                 self.mark_spatial();
+                self.wake_part(id);
+                self.mark_silent(id);
                 true
             }
             None => false,
@@ -212,6 +265,7 @@ impl World {
             Some(part) => {
                 part.material = material;
                 self.mark_derived();
+                self.wake_part(id);
                 true
             }
             None => false,
@@ -228,6 +282,7 @@ impl World {
             Some(part) => {
                 part.custom_physical_properties = properties.map(PhysicalProperties::clamped);
                 self.mark_derived();
+                self.wake_part(id);
                 true
             }
             None => false,
@@ -240,6 +295,8 @@ impl World {
             Some(part) => {
                 part.anchored = anchored;
                 self.mark_derived();
+                self.wake_part(id);
+                self.mark_silent(id);
                 true
             }
             None => false,
@@ -251,6 +308,7 @@ impl World {
         match self.parts.get_mut(id.slot()).and_then(Option::as_mut) {
             Some(part) => {
                 part.can_collide = can_collide;
+                self.wake_part(id);
                 true
             }
             None => false,
@@ -269,10 +327,18 @@ impl World {
     }
 
     /// Sets whether the part can generate touch events.
+    ///
+    /// Disabling it clears the part's cached touch pairs silently, so no
+    /// `TouchEnded` is synthesized.
     pub fn set_can_touch(&mut self, id: PartId, can_touch: bool) -> bool {
         match self.parts.get_mut(id.slot()).and_then(Option::as_mut) {
             Some(part) => {
                 part.can_touch = can_touch;
+                self.wake_part(id);
+                self.mark_silent(id);
+                if !can_touch {
+                    self.clear_touch_for(id);
+                }
                 true
             }
             None => false,
@@ -286,6 +352,7 @@ impl World {
             Some(part) => {
                 part.massless = massless;
                 self.mark_derived();
+                self.wake_part(id);
                 true
             }
             None => false,
@@ -298,6 +365,7 @@ impl World {
             Some(part) => {
                 part.root_priority = priority.clamp(-127, 127) as i8;
                 self.mark_derived();
+                self.wake_part(id);
                 true
             }
             None => false,
@@ -310,6 +378,8 @@ impl World {
         match self.parts.get_mut(id.slot()).and_then(Option::as_mut) {
             Some(part) => {
                 part.collision_group = group.into();
+                self.wake_part(id);
+                self.mark_silent(id);
                 true
             }
             None => false,
@@ -322,6 +392,7 @@ impl World {
             Some(part) => {
                 part.name = name.into();
                 self.mark_derived();
+                self.wake_part(id);
                 true
             }
             None => false,
@@ -334,6 +405,7 @@ impl World {
             Some(part) => {
                 part.kind = kind;
                 self.mark_derived();
+                self.wake_part(id);
                 true
             }
             None => false,
@@ -375,6 +447,7 @@ impl World {
                     part.angular_velocity = angular;
                 }
             }
+            self.simulation.woken.insert(member);
         }
         true
     }
@@ -414,6 +487,9 @@ impl World {
         };
         let angular = inverse * impulse;
         self.add_angular_velocity(&assembly, angular);
+        for part in assembly.parts() {
+            self.simulation.woken.insert(*part);
+        }
         true
     }
 
@@ -436,6 +512,9 @@ impl World {
         }
         let linear = impulse / mass;
         self.add_linear_velocity(&assembly, linear);
+        for part in assembly.parts() {
+            self.simulation.woken.insert(*part);
+        }
         if let Some(position) = position {
             let lever = position - assembly.center_of_mass();
             if let Some(inverse) = assembly.inertia().inverse() {
@@ -500,6 +579,8 @@ impl World {
             active: false,
         }));
         self.mark_derived();
+        self.simulation.woken.insert(desc.part0);
+        self.simulation.woken.insert(desc.part1);
         Some(id)
     }
 
@@ -528,7 +609,11 @@ impl World {
         {
             Some(joint) => {
                 joint.enabled = enabled;
+                let first = joint.part0;
+                let second = joint.part1;
                 self.mark_derived();
+                self.simulation.woken.insert(first);
+                self.simulation.woken.insert(second);
                 true
             }
             None => false,
@@ -544,7 +629,11 @@ impl World {
         {
             Some(joint) => {
                 joint.transform = transform;
+                let first = joint.part0;
+                let second = joint.part1;
                 self.mark_derived();
+                self.simulation.woken.insert(first);
+                self.simulation.woken.insert(second);
                 true
             }
             None => false,
@@ -556,9 +645,11 @@ impl World {
         let Some(slot) = self.joints.get_mut(id.raw() as usize) else {
             return false;
         };
-        if slot.take().is_none() {
+        let Some(joint) = slot.take() else {
             return false;
-        }
+        };
+        self.simulation.woken.insert(joint.part0);
+        self.simulation.woken.insert(joint.part1);
         self.mark_derived();
         true
     }
@@ -570,6 +661,8 @@ impl World {
         let id = NoCollisionId::from_raw(self.no_collision.len() as u32);
         self.no_collision
             .push(Some(NoCollisionConstraint::new(id, part0, part1)));
+        self.simulation.woken.insert(part0);
+        self.simulation.woken.insert(part1);
         self.mark_derived();
         Some(id)
     }
@@ -595,6 +688,10 @@ impl World {
         {
             Some(constraint) => {
                 constraint.enabled = enabled;
+                let first = constraint.part0;
+                let second = constraint.part1;
+                self.simulation.woken.insert(first);
+                self.simulation.woken.insert(second);
                 self.mark_derived();
                 true
             }
@@ -607,9 +704,11 @@ impl World {
         let Some(slot) = self.no_collision.get_mut(id.raw() as usize) else {
             return false;
         };
-        if slot.take().is_none() {
+        let Some(constraint) = slot.take() else {
             return false;
-        }
+        };
+        self.simulation.woken.insert(constraint.part0);
+        self.simulation.woken.insert(constraint.part1);
         self.mark_derived();
         true
     }
@@ -626,12 +725,20 @@ impl World {
 
     /// Registers a collision group.
     pub fn register_collision_group(&mut self, name: &str) -> Result<(), CollisionGroupError> {
-        self.groups.register(name)
+        let result = self.groups.register(name);
+        if result.is_ok() {
+            self.wake_all();
+        }
+        result
     }
 
     /// Unregisters a collision group.
     pub fn unregister_collision_group(&mut self, name: &str) -> Result<(), CollisionGroupError> {
-        self.groups.unregister(name)
+        let result = self.groups.unregister(name);
+        if result.is_ok() {
+            self.wake_all();
+        }
+        result
     }
 
     /// Renames a collision group.
@@ -640,7 +747,11 @@ impl World {
         from: &str,
         to: &str,
     ) -> Result<(), CollisionGroupError> {
-        self.groups.rename(from, to)
+        let result = self.groups.rename(from, to);
+        if result.is_ok() {
+            self.wake_all();
+        }
+        result
     }
 
     /// Sets whether two collision groups may collide.
@@ -650,7 +761,11 @@ impl World {
         second: &str,
         collidable: bool,
     ) -> Result<(), CollisionGroupError> {
-        self.groups.set_collidable(first, second, collidable)
+        let result = self.groups.set_collidable(first, second, collidable);
+        if result.is_ok() {
+            self.wake_all();
+        }
+        result
     }
 
     /// Whether two collision groups are stored as collidable.
@@ -715,6 +830,7 @@ impl World {
         let previous = std::mem::take(&mut self.assemblies);
         let (assemblies, positions_changed) = build(&mut self.parts, &mut self.joints, &previous);
         self.assemblies = assemblies;
+        self.blend_assembly_velocities();
         for assembly in self.assemblies.assemblies() {
             if !assembly.anchored() {
                 continue;

@@ -222,6 +222,19 @@ impl CollisionGroups {
         self.parts_collidable(part_group, query_group)
     }
 
+    /// The matrix slot of a group name; an unregistered name resolves to the
+    /// `Default` slot.
+    pub fn slot_of(&self, name: &str) -> usize {
+        self.lookup.get(name).copied().unwrap_or(0)
+    }
+
+    /// The stored collidability of two matrix slots.
+    pub fn slots_collidable(&self, first: usize, second: usize) -> bool {
+        let first = first.min(MAX_COLLISION_GROUPS - 1);
+        let second = second.min(MAX_COLLISION_GROUPS - 1);
+        self.matrix[first][second]
+    }
+
     fn reset_matrix_line(&mut self, slot: usize) {
         for index in 0..MAX_COLLISION_GROUPS {
             self.matrix[slot][index] = true;

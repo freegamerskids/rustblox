@@ -1,7 +1,7 @@
-//! Rigid-body physics: part mass properties, assemblies, collision grouping
-//! and spatial queries.
+//! Rigid-body physics: part mass properties, assemblies, collision grouping,
+//! spatial queries and the simulation pipeline.
 //!
-//! This crate implements the non-solver half of `docs/spec/physics.md`:
+//! This crate implements `docs/spec/physics.md`:
 //!
 //! - the material physical-property table and pairwise blending
 //!   ([`Material`], [`PhysicalProperties`], [`blended_friction`],
@@ -12,18 +12,24 @@
 //!   centre of mass and inertia ([`World`], [`Assembly`], [`Joint`]);
 //! - collision groups and no-collision pair filtering ([`CollisionGroups`]);
 //! - raycasts, shape casts and overlap queries over a [`World`] with a lazy
-//!   bounding-volume broadphase ([`World::raycast`] and friends).
+//!   bounding-volume broadphase ([`World::raycast`] and friends);
+//! - the fixed-timestep simulation: gravity, the fall plane, contact response,
+//!   the sleep state machine, touch tracking and the constraint catalogue
+//!   ([`World::step`], [`StepReport`], [`SleepState`], [`TouchEvent`],
+//!   [`ConstraintKind`]).
 //!
-//! The constraint solver, gravity, sleep and touch simulation are a later
-//! task. Parts are plain records with ids: this crate does not depend on the
+//! Parts are plain records with ids: this crate does not depend on the
 //! instance tree, and the `rbx-dom` integration maps `BasePart` instances to
 //! [`PartId`]s.
 
 mod aabb;
 mod assembly;
+mod attachment;
 mod bvh;
 mod cast;
 mod collision;
+mod constraint;
+mod contact;
 mod convex;
 mod joint;
 mod mat3;
@@ -31,15 +37,35 @@ mod material;
 mod part;
 mod query;
 mod shape;
+mod simulation;
 mod solid;
+mod solver;
 mod world;
 
 pub use aabb::Aabb;
 pub use assembly::Assembly;
+pub use attachment::{Attachment, AttachmentId};
 pub use collision::{
     CollisionGroupError, CollisionGroups, DEFAULT_GROUP, MAX_COLLISION_GROUPS,
     NoCollisionConstraint, NoCollisionId,
 };
+pub use constraint::{
+    ActuatorType, AlignMode, AlignOrientation, AlignPosition, AlignType, AngularVelocity,
+    BallSocket, Constraint, ConstraintDesc, ConstraintId, ConstraintKind, ForceLimitMode, Hinge,
+    LinearVelocity, Prismatic, RelativeTo, Rod, Rope, Spring, Torque, VectorForce,
+    VelocityConstraintMode,
+};
+pub use contact::{CONTACT_TOLERANCE, ContactPoint, MAX_CONTACT_POINTS, Manifold};
+
+/// Builds the contact manifold of two shapes; a convenience re-export used by
+/// integration code and tests.
+pub fn contact_manifold(
+    first: &CollisionShape,
+    second: &CollisionShape,
+    tolerance: f32,
+) -> Option<Manifold> {
+    contact::manifold(first, second, tolerance)
+}
 pub use joint::{Joint, JointDesc, JointId, JointKind};
 pub use mat3::Mat3;
 pub use material::{
@@ -56,5 +82,16 @@ pub use shape::{
     LocalRayHit, MAX_SIZE_COMPONENT, MIN_PHYSICAL_SIZE_COMPONENT, MIN_SIZE_COMPONENT, PartShape,
     clamp_size, clamp_size_component, physical_size,
 };
+pub use simulation::{
+    DEFAULT_AIR_DENSITY, DEFAULT_FALLEN_PARTS_DESTROY_HEIGHT, DEFAULT_GRAVITY, FALL_HEIGHT_LIMIT,
+    PhysicsError, PhysicsSteppingMethod, SolverRate, StepReport, TouchEvent, TouchKind,
+    hinge_angle_degrees,
+};
 pub use solid::CollisionShape;
+pub use solver::{
+    BASE_TIMESTEP, MAX_WORLDSTEPS_PER_FRAME, RESTITUTION_VELOCITY_THRESHOLD, SLEEP_DWELL_SECONDS,
+    SLEEP_LINEAR_ACCELERATION, SLEEP_LINEAR_VELOCITY, SLEEP_NEIGHBOUR_LINEAR_VELOCITY,
+    SLEEP_NEIGHBOUR_ROTATIONAL_VELOCITY, SLEEP_ROTATIONAL_ACCELERATION, SLEEP_ROTATIONAL_VELOCITY,
+    SleepState, WAKE_ACCELERATION, WAKE_CONTACT_SPEED,
+};
 pub use world::World;
