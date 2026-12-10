@@ -1733,3 +1733,107 @@ what rustblox implements; the original may differ.
     is content for an enabled automatic axis. The reference discusses text
     content but not images. The original may treat the image as having no
     intrinsic content size. Tests use text or explicit sizes.
+
+## 13. Implementation notes (`rbx-gui`)
+
+These notes record how the first `rbx-gui` implementation resolves the points
+the behaviour sections leave implicit. They are implementation notes, not new
+observable rules; section 11 remains the acceptance contract.
+
+1. **Node model.** A `Gui` owns layers; each layer owns a tree of `Node`
+   values keyed by `NodeId`. `GuiObject` nodes carry `ObjectNode`; modifier
+   classes are children of the object they affect, exactly as in the instance
+   tree. A layer collector has no `Position`/`Size` of its own. A later
+   integration maps `rbx-dom` instances onto these descriptions.
+
+2. **Layer order.** 3D layers (`SurfaceGui`, `BillboardGui`) paint before
+   `ScreenGui` layers, because the renderer composites projected canvases with
+   world geometry. Screen layers paint in ascending `DisplayOrder`, ties by
+   insertion. The hit list is the reverse of the global paint order. This is a
+   layer-integration decision; the spec leaves 3D layer order to the renderer.
+
+3. **Layer hit clipping.** Every layer's hit test is clipped to its canvas
+   rectangle. For `ScreenGui` this is the inset content rectangle, which is why
+   a point in the top bar is not over a default layer even when a child extends
+   into it. Zero-area canvases cannot be hit. Rendering clipping by the layer
+   canvas is only added for `SurfaceGui`/`BillboardGui` when
+   `ClipsDescendants` is true.
+
+4. **Rotation composition.** `AbsolutePosition` and `AbsoluteSize` remain
+   layout-space values and exclude rotation. Each resolved object also stores a
+   `render_center`: a child's layout centre is rotated about its parent's
+   rendered centre by the parent's absolute rotation, recursively. The rendered
+   quad is centred on `render_center` and rotated by `AbsoluteRotation`.
+   Hit testing and every draw command use that quad. This implements the
+   renderer-side composition described in section 4.2.
+
+5. **`UIPageLayout` advance.** Section 6.7's literal formula advances a
+   vertical page by `C.height + Padding`, but vector P2 requires `310` for a
+   `300x200` parent with `Padding = 10`, i.e. `max(C.width, C.height) +
+   Padding`. The implementation uses the maximum extent on the main axis for
+   both directions. A static layout uses the direct page index; the
+   `shortest_page_delta` helper reports the signed shortest distance for a
+   circular animated transition, and the final positions are always the static
+   ones.
+
+6. **Grid vector GR6.** The vector's expected block origin is the centred one
+   (`(15, 45)` after `10` padding), so the test configures
+   `HorizontalAlignment = Center` and `VerticalAlignment = Center`. The engine
+   always honours the declared alignment; `Left`/`Top` would place the block
+   at the content origin.
+
+7. **Text measurement.** Glyph advances come from a `FontMetrics` provider;
+   the crate ships no font tables. The acceptance tests use a deterministic
+   monospace provider whose advance is `cluster_count * size * 0.5`. Heights,
+   line counts, clipping and alignment are exact; widths in the text vectors are
+   symbolic and are asserted through the same provider. `TextBounds` is the
+   retained-line extent and excludes padding and alignment. An empty string
+   reports zero bounds and `TextFits = true`.
+
+8. **`UIScale` and text.** `UIScale` multiplies `AbsoluteSize` and also the
+   glyph size, line height, `UITextSizeConstraint` bounds and fixed-size
+   `UIStroke` thickness. Text layout is therefore run with a scale multiplier;
+   the reported `TextBounds` and effective font size are in post-scale pixels.
+
+9. **`UIStroke` and gradients.** An `UIStroke` may carry a gradient field
+   equivalent to a `UIGradient` child of the stroke. A `Contextual` stroke on a
+   text object is attached to the emitted text lines as a glyph outline instead
+   of a border band; `Border` strokes and strokes on non-text objects emit a
+   stroke band. A `UIGradient` on a `ScrollingFrame` or `TextBox` is ignored, as
+   section 9.3 states.
+
+10. **`ScrollingFrame` observability.** The layout pass stores the clamped
+    `CanvasPosition` in `ResolvedObject::canvas_position`; the description's raw
+    value is not mutated. `AbsoluteCanvasSize`, `AbsoluteWindowSize` and the
+    canvas translation are exposed on the resolved object. Layout children are
+    resolved in canvas coordinates and then translated by `-CanvasPosition`.
+
+11. **Constraint and layout conflicts.** A layout assigns a slot size in
+    unscaled units (the slot size divided by the item's `UIScale`), after which
+    `UISizeConstraint` and `UIAspectRatioConstraint` run, then `UIScale`
+    multiplies. This keeps SC6 (`100x100` constrained, then `UIScale = 2`)
+    equal to `200x200` and makes constraints override grid, table, page and
+    flex-assigned sizes.
+
+12. **Draw list.** `DrawCommand` is a flat, paint-ordered list:
+    - `Clip(ClipCommand)` sets the active `ClipRegion` (indexed into
+      `GuiLayout::clips`) for following commands;
+    - `Rect(RectDraw)` is a solid fill with rounded corners;
+    - `Gradient(GradientDraw)` replaces the solid fill of the same node when a
+      `UIGradient` is present;
+    - `Image(ImageDraw)` carries the destination quad, the element clip quad,
+      the source rectangle, colour, transparency and corner radii; tile and
+      nine-slice layouts emit one command per piece;
+    - `Text(TextDraw)` carries positioned styled runs for one line, the
+      node-relative rotation and pivot, and an optional glyph gradient or
+      contextual stroke;
+    - `Stroke(StrokeDraw)` carries the outer and inner rotated edges of a band,
+      its join, position and optional gradient.
+    Renderers composite commands in order. Text run positions are layer-space
+    coordinates in the unrotated frame; the renderer rotates each line about
+    `pivot` (the object's rendered centre) by `rotation`.
+
+13. **Hit list shape.** `GuiLayout::hit_test(point)` returns resolved objects
+    front-most first; `hit_ids(point)` returns their `NodeId`s. The `player`
+    integration maps those ids to `rbx_input::GuiTarget` values and implements
+    `GuiHitTest`. Sink decisions stay in `rbx-input`.

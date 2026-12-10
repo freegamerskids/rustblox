@@ -1,0 +1,667 @@
+//! Text measurement, wrapping, truncation and alignment.
+
+use rbx_math::Vector2;
+
+use crate::enums::{TextTruncate, TextXAlignment, TextYAlignment};
+use crate::node::{TextProps, TextSizeConstraint};
+use crate::rich_text::{StyledCluster, TextStyle, parse};
+
+/// A deterministic font-measurement provider.
+///
+/// The engine's font rasterisation, fallback chain and shaping are renderer
+/// data. The layout only needs the advance of one shaped grapheme cluster in
+/// a given style, so tests and platform fonts supply this trait.
+pub trait FontMetrics {
+    /// The advance width of `cluster` in `style`.
+    fn advance(&self, cluster: &str, style: &TextStyle) -> f32;
+}
+
+/// Where a line's glyphs start inside the content box.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TextLineOrigin {
+    /// The line's left edge relative to the content box origin.
+    pub x: f32,
+    /// The line's top edge relative to the content box origin.
+    pub y: f32,
+}
+
+/// One laid-out line of styled grapheme clusters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextLine {
+    /// The clusters in visual order.
+    pub clusters: Vec<StyledCluster>,
+    /// The sum of the clusters' advances.
+    pub width: f32,
+    /// The line's height, `max cluster size * LineHeight`.
+    pub height: f32,
+    /// The line's top-left corner inside the content box.
+    pub origin: TextLineOrigin,
+    /// Draw runs after alignment and `MaxVisibleGraphemes` filtering.
+    pub runs: Vec<TextRun>,
+}
+
+/// One drawable run of glyphs with a uniform style.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextRun {
+    /// The text to shape, after uppercase or small-capital rendering.
+    pub text: String,
+    /// The run's style.
+    pub style: TextStyle,
+    /// The run's top-left corner relative to the content box origin.
+    pub position: Vector2,
+    /// The run's advance width.
+    pub width: f32,
+}
+
+/// The measured result of laying text out in a content box.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TextLayout {
+    /// The string with rich-text markup removed and escapes decoded.
+    pub content_text: String,
+    /// The effective font size used for unstyled clusters.
+    pub effective_text_size: f32,
+    /// The line-spacing multiplier after clamping.
+    pub line_height: f32,
+    /// The measured glyph extent, excluding alignment and padding.
+    pub text_bounds: Vector2,
+    /// Whether all text was rendered at the requested size without clipping
+    /// or ellipsis truncation.
+    pub text_fits: bool,
+    /// The rendered lines.
+    pub lines: Vec<TextLine>,
+    /// Whether any line was ellipsis-truncated.
+    pub truncated: bool,
+    /// The number of lines dropped because they exceeded the content height.
+    pub dropped_lines: usize,
+}
+
+const EPSILON: f32 = 1e-4;
+
+impl TextLayout {
+    /// Measures `props` in a content box of `content_size`.
+    ///
+    /// `constraint` limits the integer size search for `TextScaled`.
+    /// `unbounded_height` measures wrapping without dropping lines, which is
+    /// what an `AutomaticSize = Y` label needs.
+    pub fn compute(
+        props: &TextProps,
+        content_size: Vector2,
+        constraint: Option<TextSizeConstraint>,
+        unbounded_height: bool,
+        font: &dyn FontMetrics,
+    ) -> Self {
+        Self::compute_scaled(props, content_size, constraint, unbounded_height, 1.0, font)
+    }
+
+    /// Measures `props` after applying an outer `UIScale` multiplier to every
+    /// glyph size, line height and text-size constraint bound.
+    pub fn compute_scaled(
+        props: &TextProps,
+        content_size: Vector2,
+        constraint: Option<TextSizeConstraint>,
+        unbounded_height: bool,
+        scale: f32,
+        font: &dyn FontMetrics,
+    ) -> Self {
+        let scale = if scale > 0.0 { scale } else { 1.0 };
+        let (min_size, max_size) = size_range(constraint);
+        let min_size = min_size * scale;
+        let max_size = max_size * scale;
+        let multiplier = props.line_height.clamp(1.0, 3.0);
+        let requested = (props.text_size * scale).clamp(min_size, max_size);
+        let range = (min_size, max_size);
+        if props.text_scaled {
+            let min_integer = min_size.floor() as i32;
+            let max_integer = max_size.floor() as i32;
+            let mut best: Option<Self> = None;
+            let mut chosen = min_integer;
+            for size in (min_integer..=max_integer).rev() {
+                let candidate = Self::layout_at(
+                    props,
+                    content_size,
+                    size as f32,
+                    multiplier,
+                    range,
+                    true,
+                    unbounded_height,
+                    scale,
+                    font,
+                );
+                if candidate.text_fits {
+                    chosen = size;
+                    best = Some(candidate);
+                    break;
+                }
+            }
+            let mut result = best.unwrap_or_else(|| {
+                Self::layout_at(
+                    props,
+                    content_size,
+                    min_integer as f32,
+                    multiplier,
+                    range,
+                    true,
+                    unbounded_height,
+                    scale,
+                    font,
+                )
+            });
+            result.effective_text_size = chosen as f32;
+            result.text_fits = result.text_fits && (chosen as f32) >= requested;
+            result
+        } else {
+            Self::layout_at(
+                props,
+                content_size,
+                requested,
+                multiplier,
+                range,
+                props.wrapped,
+                unbounded_height,
+                scale,
+                font,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_at(
+        props: &TextProps,
+        content_size: Vector2,
+        text_size: f32,
+        multiplier: f32,
+        range: (f32, f32),
+        wrapped: bool,
+        unbounded_height: bool,
+        scale: f32,
+        font: &dyn FontMetrics,
+    ) -> Self {
+        let mut base = base_style(props);
+        if let Some(stroke) = &mut base.stroke {
+            stroke.thickness *= scale;
+        }
+        let parsed = parse(props.displayed_text(), props.rich_text, &base, range);
+        if parsed.clusters.is_empty() {
+            return Self {
+                content_text: parsed.content_text,
+                effective_text_size: text_size,
+                line_height: multiplier,
+                text_fits: true,
+                ..Self::default()
+            };
+        }
+        let clusters: Vec<MeasuredCluster> = parsed
+            .clusters
+            .iter()
+            .map(|cluster| {
+                let mut style = cluster.style.clone();
+                style.size = Some(
+                    style
+                        .size
+                        .map_or(text_size, |size| size * scale)
+                        .clamp(range.0, range.1),
+                );
+                if let Some(stroke) = &mut style.stroke {
+                    stroke.thickness *= scale;
+                }
+                let width = if cluster.line_break {
+                    0.0
+                } else {
+                    font.advance(&cluster.text, &style)
+                };
+                MeasuredCluster {
+                    text: cluster.text.clone(),
+                    style,
+                    line_break: cluster.line_break,
+                    width,
+                }
+            })
+            .collect();
+
+        let mut segments: Vec<Vec<MeasuredCluster>> = vec![Vec::new()];
+        for cluster in clusters {
+            if cluster.line_break {
+                segments.push(Vec::new());
+            } else {
+                segments
+                    .last_mut()
+                    .expect("segments always has one entry")
+                    .push(cluster);
+            }
+        }
+        let mut lines: Vec<Vec<MeasuredCluster>> = Vec::new();
+        for segment in segments {
+            if wrapped {
+                lines.extend(wrap_segment(&segment, content_size.x));
+            } else {
+                lines.push(segment);
+            }
+        }
+
+        let mut retained: Vec<(Vec<MeasuredCluster>, f32, f32)> = Vec::new();
+        let mut running_height = 0.0;
+        let mut dropped_lines = 0;
+        for (index, line) in lines.iter().enumerate() {
+            let height = line_height(line, text_size, multiplier);
+            if !unbounded_height && running_height + height > content_size.y + EPSILON {
+                dropped_lines = lines.len() - index;
+                break;
+            }
+            running_height += height;
+            retained.push((line.clone(), height, running_height - height));
+        }
+
+        let mut truncated = false;
+        if props.truncate != TextTruncate::None {
+            let last = retained.len().saturating_sub(1);
+            for (index, (line, _, _)) in retained.iter_mut().enumerate() {
+                if wrapped && index != last {
+                    continue;
+                }
+                let width = line_width(line);
+                if width > content_size.x + EPSILON {
+                    let ellipsis_width = font.advance("...", &base_with_size(&base, text_size));
+                    let cut = truncate_line(
+                        line,
+                        content_size.x,
+                        ellipsis_width,
+                        props.truncate,
+                        &base_with_size(&base, text_size),
+                        font,
+                    );
+                    *line = cut;
+                    truncated = true;
+                }
+            }
+        }
+
+        let text_width = retained
+            .iter()
+            .map(|(line, _, _)| line_width(line))
+            .fold(0.0, f32::max);
+        let text_height = retained.iter().map(|(_, height, _)| *height).sum::<f32>();
+        let text_bounds = Vector2::new(text_width, text_height);
+        let fits = dropped_lines == 0
+            && !truncated
+            && retained
+                .iter()
+                .all(|(line, _, _)| line_width(line) <= content_size.x + EPSILON);
+
+        let block_y = match props.y_alignment {
+            TextYAlignment::Top => 0.0,
+            TextYAlignment::Center => (content_size.y - text_height) * 0.5,
+            TextYAlignment::Bottom => content_size.y - text_height,
+        };
+        let mut visible_budget = props.max_visible_graphemes;
+        let mut rendered_lines = Vec::with_capacity(retained.len());
+        for (line, height, y) in retained {
+            let width = line_width(&line);
+            let x = match props.x_alignment {
+                TextXAlignment::Left => 0.0,
+                TextXAlignment::Center => (content_size.x - width) * 0.5,
+                TextXAlignment::Right => content_size.x - width,
+            };
+            let origin = TextLineOrigin { x, y: block_y + y };
+            let runs = build_runs(&line, origin, &mut visible_budget);
+            rendered_lines.push(TextLine {
+                clusters: line
+                    .into_iter()
+                    .map(|cluster| StyledCluster {
+                        text: cluster.text,
+                        style: cluster.style,
+                        line_break: false,
+                    })
+                    .collect(),
+                width,
+                height,
+                origin,
+                runs,
+            });
+        }
+
+        Self {
+            content_text: parsed.content_text,
+            effective_text_size: text_size,
+            line_height: multiplier,
+            text_bounds,
+            text_fits: fits,
+            lines: rendered_lines,
+            truncated,
+            dropped_lines,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MeasuredCluster {
+    text: String,
+    style: TextStyle,
+    line_break: bool,
+    width: f32,
+}
+
+fn base_style(props: &TextProps) -> TextStyle {
+    let mut style = TextStyle::base(&props.font, props.color, props.transparency);
+    style.stroke = props.stroke.map(Into::into);
+    style.direction = props.direction;
+    style
+}
+
+fn base_with_size(base: &TextStyle, size: f32) -> TextStyle {
+    let mut style = base.clone();
+    style.size = Some(size);
+    style
+}
+
+fn size_range(constraint: Option<TextSizeConstraint>) -> (f32, f32) {
+    match constraint {
+        Some(constraint) => {
+            let min = constraint.min_text_size.max(1.0).floor();
+            let max = constraint.max_text_size.max(1.0).floor();
+            if min > max { (max, max) } else { (min, max) }
+        }
+        None => (1.0, 100.0),
+    }
+}
+
+fn line_height(line: &[MeasuredCluster], text_size: f32, multiplier: f32) -> f32 {
+    let largest = line
+        .iter()
+        .map(|cluster| cluster.style.size.unwrap_or(text_size))
+        .fold(text_size, f32::max);
+    largest * multiplier
+}
+
+fn line_width(line: &[MeasuredCluster]) -> f32 {
+    line.iter().map(|cluster| cluster.width).sum()
+}
+
+fn is_whitespace(cluster: &MeasuredCluster) -> bool {
+    cluster.text.chars().all(char::is_whitespace)
+}
+
+fn wrap_segment(clusters: &[MeasuredCluster], width: f32) -> Vec<Vec<MeasuredCluster>> {
+    if clusters.is_empty() {
+        return vec![Vec::new()];
+    }
+    if width <= 0.0 {
+        return clusters
+            .iter()
+            .map(|cluster| vec![cluster.clone()])
+            .collect();
+    }
+    let mut lines: Vec<Vec<MeasuredCluster>> = Vec::new();
+    let mut current: Vec<MeasuredCluster> = Vec::new();
+    let mut current_width = 0.0;
+    for cluster in clusters {
+        if current.is_empty() {
+            current.push(cluster.clone());
+            current_width = cluster.width;
+            continue;
+        }
+        if current_width + cluster.width <= width + EPSILON {
+            current.push(cluster.clone());
+            current_width += cluster.width;
+            continue;
+        }
+        if is_whitespace(cluster) {
+            lines.push(std::mem::take(&mut current));
+            current_width = 0.0;
+            continue;
+        }
+        if let Some(space) = current.iter().rposition(is_whitespace) {
+            let tail = current.split_off(space + 1);
+            while current.last().is_some_and(is_whitespace) {
+                current.pop();
+            }
+            lines.push(std::mem::take(&mut current));
+            current = tail;
+            current_width = line_width(&current);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current_width = 0.0;
+        }
+        if current_width + cluster.width > width + EPSILON && !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+            current_width = 0.0;
+        }
+        current.push(cluster.clone());
+        current_width += cluster.width;
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn truncate_line(
+    line: &[MeasuredCluster],
+    width: f32,
+    ellipsis_width: f32,
+    mode: TextTruncate,
+    base: &TextStyle,
+    font: &dyn FontMetrics,
+) -> Vec<MeasuredCluster> {
+    if ellipsis_width > width {
+        return Vec::new();
+    }
+    let limit = width - ellipsis_width;
+    let mut used = 0.0;
+    let mut cut = 0;
+    for cluster in line.iter() {
+        if used + cluster.width > limit + EPSILON {
+            break;
+        }
+        used += cluster.width;
+        cut += 1;
+    }
+    if mode == TextTruncate::AtEnd
+        && let Some(space) = line[..cut].iter().rposition(is_whitespace)
+    {
+        cut = space;
+        while cut > 0 && is_whitespace(&line[cut - 1]) {
+            cut -= 1;
+        }
+    }
+    let mut result: Vec<MeasuredCluster> = line[..cut].to_vec();
+    let ellipsis_style = result
+        .first()
+        .map(|cluster| cluster.style.clone())
+        .unwrap_or_else(|| base.clone());
+    let mut ellipsis = base.clone();
+    ellipsis.size = ellipsis_style.size;
+    let ellipsis_advance = font.advance("...", &ellipsis);
+    result.push(MeasuredCluster {
+        text: "...".to_string(),
+        style: ellipsis,
+        line_break: false,
+        width: ellipsis_advance,
+    });
+    result
+}
+
+fn build_runs(
+    line: &[MeasuredCluster],
+    origin: TextLineOrigin,
+    visible_budget: &mut i32,
+) -> Vec<TextRun> {
+    let mut runs: Vec<TextRun> = Vec::new();
+    let mut x = 0.0;
+    for cluster in line {
+        if *visible_budget == 0 {
+            break;
+        }
+        let rendered = cluster.style.render_text(&cluster.text);
+        if *visible_budget > 0 {
+            *visible_budget -= 1;
+        }
+        let position = Vector2::new(origin.x + x, origin.y);
+        if let Some(run) = runs.last_mut()
+            && run.style == cluster.style
+            && run.position.y == position.y
+        {
+            run.text.push_str(&rendered);
+            run.width += cluster.width;
+            x += cluster.width;
+            continue;
+        }
+        runs.push(TextRun {
+            text: rendered,
+            style: cluster.style.clone(),
+            position,
+            width: cluster.width,
+        });
+        x += cluster.width;
+    }
+    runs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FontMetrics, TextLayout};
+    use crate::node::{TextProps, TextSizeConstraint};
+    use crate::rich_text::TextStyle as Style;
+    use rbx_math::Vector2;
+
+    /// Every grapheme advances by half the font size.
+    #[derive(Debug, Default)]
+    struct Monospace;
+
+    impl FontMetrics for Monospace {
+        fn advance(&self, cluster: &str, style: &Style) -> f32 {
+            let size = style.size.unwrap_or(8.0);
+            cluster.chars().count() as f32 * size * 0.5
+        }
+    }
+
+    fn props(text: &str, size: f32) -> TextProps {
+        TextProps {
+            text: text.to_string(),
+            text_size: size,
+            line_height: 1.0,
+            x_alignment: crate::enums::TextXAlignment::Left,
+            y_alignment: crate::enums::TextYAlignment::Top,
+            ..TextProps::default()
+        }
+    }
+
+    #[test]
+    fn single_line_bounds_and_fit() {
+        let layout = TextLayout::compute(
+            &props("abc", 20.0),
+            Vector2::new(200.0, 50.0),
+            None,
+            false,
+            &Monospace,
+        );
+        assert_eq!(layout.text_bounds, Vector2::new(30.0, 20.0));
+        assert!(layout.text_fits);
+        assert_eq!(layout.lines.len(), 1);
+    }
+
+    #[test]
+    fn explicit_newlines_and_vertical_alignment() {
+        let mut label = props("a\nbc", 20.0);
+        label.y_alignment = crate::enums::TextYAlignment::Center;
+        let layout =
+            TextLayout::compute(&label, Vector2::new(200.0, 50.0), None, false, &Monospace);
+        assert_eq!(layout.text_bounds, Vector2::new(20.0, 40.0));
+        assert_eq!(layout.lines[0].origin.y, 5.0);
+        assert_eq!(layout.lines[1].origin.y, 25.0);
+    }
+
+    #[test]
+    fn wrapping_drops_lines_that_do_not_fit() {
+        let mut label = props("aa bb cc dd ee ff", 20.0);
+        label.wrapped = true;
+        let layout = TextLayout::compute(&label, Vector2::new(60.0, 50.0), None, false, &Monospace);
+        assert_eq!(layout.lines.len(), 2);
+        assert_eq!(layout.text_bounds.y, 40.0);
+        assert!(!layout.text_fits);
+        assert_eq!(layout.dropped_lines, 1);
+    }
+
+    #[test]
+    fn truncation_keeps_width_and_reports_not_fitting() {
+        let mut label = props("abcdefghijklmnopqrst", 20.0);
+        label.truncate = crate::enums::TextTruncate::AtEnd;
+        let layout =
+            TextLayout::compute(&label, Vector2::new(100.0, 50.0), None, false, &Monospace);
+        assert!(layout.truncated);
+        assert!(layout.text_bounds.x <= 100.0);
+        assert!(!layout.text_fits);
+        assert!(
+            layout.lines[0]
+                .runs
+                .last()
+                .expect("run")
+                .text
+                .ends_with("...")
+        );
+    }
+
+    #[test]
+    fn max_visible_graphemes_does_not_change_bounds() {
+        let mut label = props("abcdef", 20.0);
+        label.max_visible_graphemes = 2;
+        let layout =
+            TextLayout::compute(&label, Vector2::new(200.0, 50.0), None, false, &Monospace);
+        assert_eq!(layout.text_bounds, Vector2::new(60.0, 20.0));
+        let drawn: String = layout.lines[0]
+            .runs
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(drawn, "ab");
+    }
+
+    #[test]
+    fn text_scaled_picks_the_largest_fitting_integer() {
+        let mut label = props("aaaa", 8.0);
+        label.text_scaled = true;
+        let constraint = TextSizeConstraint {
+            id: crate::node::NodeId(1),
+            min_text_size: 20.0,
+            max_text_size: 40.0,
+        };
+        let layout = TextLayout::compute(
+            &label,
+            Vector2::new(200.0, 50.0),
+            Some(constraint),
+            false,
+            &Monospace,
+        );
+        assert!(layout.effective_text_size >= 20.0);
+        assert!(layout.effective_text_size <= 40.0);
+        assert!(layout.text_fits);
+        assert!(layout.text_bounds.x <= 200.0);
+        assert!(layout.text_bounds.y <= 50.0);
+    }
+
+    #[test]
+    fn rich_text_bounds_use_styled_advances() {
+        let mut label = props("<b>Hi</b> <font color=\"#FF0000\">there</font>", 20.0);
+        label.rich_text = true;
+        let layout =
+            TextLayout::compute(&label, Vector2::new(300.0, 50.0), None, false, &Monospace);
+        assert_eq!(layout.content_text, "Hi there");
+        assert_eq!(layout.text_bounds.x, 80.0);
+        assert_eq!(
+            layout.lines[0].runs[0].style.font.weight,
+            crate::enums::FontWeight::BOLD
+        );
+        assert_eq!(
+            layout.lines[0].runs[2].style.color,
+            Some(rbx_math::Color3::new(1.0, 0.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn unbounded_height_retains_every_wrapped_line() {
+        let mut label = props("aa bb cc dd ee ff", 20.0);
+        label.wrapped = true;
+        let layout = TextLayout::compute(&label, Vector2::new(60.0, 0.0), None, true, &Monospace);
+        assert_eq!(layout.dropped_lines, 0);
+        assert_eq!(layout.text_bounds.y, 60.0);
+    }
+}

@@ -12,3 +12,4 @@ workspace = true
 
 [dependencies]
 rbx-math.workspace = true
+unicode-segmentation.workspace = true

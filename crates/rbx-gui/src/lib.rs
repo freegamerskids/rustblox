@@ -1,1 +1,47 @@
-//! 2D GUI layout, paint order and hit testing over plain node descriptions (dom-independent).
+//! 2D GUI layout, paint order and hit testing over plain node descriptions.
+//!
+//! The crate is independent of `rbx-dom`: a caller maps instances onto
+//! [`node::Gui`], supplies a viewport and a [`text::FontMetrics`] provider,
+//! and receives a flat, ordered [`draw::DrawCommand`] list plus the
+//! reverse-paint-ordered hit list. The observable contract is
+//! `docs/spec/gui-layout.md`.
+
+pub mod draw;
+pub mod enums;
+pub mod geometry;
+pub mod gradient;
+pub mod image;
+pub mod layout;
+pub mod node;
+pub mod rich_text;
+pub mod text;
+
+pub use draw::{
+    ClipCommand, ClipId, DrawCommand, DrawList, GradientDraw, ImageDraw, PlacedRun, RectDraw,
+    StrokeDraw, TextDraw,
+};
+pub use enums::{
+    ApplyStrokeMode, AspectType, AutomaticSize, BorderStrokePosition, DominantAxis, FillDirection,
+    FontFace, FontFamily, FontWeight, GradientType, GuiKind, HorizontalAlignment,
+    ItemLineAlignment, LineJoinMode, ScaleType, ScreenInsets, ScrollBarInset, ScrollingDirection,
+    SortOrder, StartCorner, StrokeSizingMode, SurfaceGuiSizingMode, TableMajorAxis, TextDirection,
+    TextTruncate, TextXAlignment, TextYAlignment, TileMode, UIFlexAlignment, UIFlexMode,
+    VerticalAlignment, ZIndexBehavior,
+};
+pub use geometry::{ClipRegion, CornerRadii, Edges, RotatedRect, StrokeGeometry};
+pub use gradient::GradientPaint;
+pub use image::{ImageLayout, ImagePlacement};
+pub use layout::{
+    GuiLayout, LayerClass, ResolvedLayer, ResolvedObject, ResolvedStroke, jump_page_index,
+    next_page_index, previous_page_index, shortest_page_delta,
+};
+pub use node::{
+    AspectRatioConstraint, Background, BillboardGui, Border, Content, Corner, FlexItem, Gradient,
+    GridLayout, Gui, ImageProps, Insets, Layer, ListLayout, Node, NodeId, ObjectNode, Padding,
+    PageLayout, Scale, ScreenGui, ScrollingProps, SizeConstraint, Stroke, SurfaceGui, TableLayout,
+    TextBoxProps, TextProps, TextSizeConstraint, TextStroke, Viewport,
+};
+pub use rich_text::{
+    MarkStyle, RichText, StyledCluster, TextStrokeStyle, TextStyle, parse as parse_rich_text,
+};
+pub use text::{FontMetrics, TextLayout, TextLine, TextLineOrigin, TextRun};
