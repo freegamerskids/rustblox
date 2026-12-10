@@ -2130,3 +2130,45 @@ With `Speed = 2`, one update of `simDelta = 0.1` advances by 0.2. With
   original engine's curve is only known through measurements, the test
   tolerance is the contract; bit-for-bit equality with the original engine is
   not promised.
+
+## 14. Implementation notes (`rbx-anim`)
+
+The crate `rbx-anim` implements this spec over plain ids, independently of
+`rbx-dom`. These notes record the choices its public surface makes where the
+spec leaves the Rust mapping open. They do not change any behaviour above.
+
+- **Argument model.** `TweenInfo::from_args` takes `Optional<T>` arguments so
+  a host can distinguish an omitted argument from an explicitly supplied
+  `nil`. `TweenInfo::new` is the all-defaults constructor; `from_parts` takes
+  all six values.
+- **Property access.** `TweenService` advances through a `PropertySource`
+  trait (`read`, `write`, `exists`); the host maps instance ids and property
+  names. `PropertyStore` is the in-memory implementation. A `ChannelSpec`
+  validates the goal against the property's declared `PropertyKind`, returning
+  `TypeMismatch` before `UnsupportedType` in the order of section 6.1.
+- **Write suppression.** Each channel remembers the value it last observed
+  (the captured start at `Play`, then the last written value) and skips a
+  write when the computed value is unchanged, matching the equal-value rule
+  of section 6.7.
+- **Time comparisons.** Boundary tests (leg end, loop wrap, fade end) use a
+  `1e-5` second tolerance so that an endpoint reached by many `f32` additions
+  still clamps or wraps on the intended update. Reported times remain within
+  the `1e-6` second accumulation budget of section 11 after clamping.
+- **`Stop(0)`.** A zero-length stop fade sets `WeightCurrent = 0` and fires
+  `Stopped` and `Ended` in the `Stop` call.
+- **Pose-to-joint matching.** A channel path whose terminal pose name equals
+  `Part1` is preferred when its parent pose name equals `Part0` (section 9.1);
+  when no parent-qualified channel exists, a top-level pose named `Part1` is
+  matched instead. This accepts flat keyframe pose sets such as the V13/V15
+  rigs while keeping the parent-qualified rule authoritative.
+- **Root channels.** Top-level (single-name) channels that matched no joint
+  feed the root blend; the same priority budget applies, and
+  `root_motion_weight` is the consumed budget clamped to `[0, 1]`.
+- **Joint output.** `Animator::advance` returns `Motor6D.Transform` values
+  keyed by `Part1` name. `Rig::apply_transforms` walks the joints in their
+  stored depth-first order and applies the section 9.6 equation, so a child
+  joint reads the updated `Part0.CFrame`.
+- **Loading.** `Animator::load_animation` takes an already resolved
+  `KeyframeSequence`; asset resolution and the `Workspace` requirement of
+  section 7.1 belong to the host. The sequence is snapshotted and validated
+  (`InvalidAnimationData`) at that call.
