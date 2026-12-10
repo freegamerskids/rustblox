@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use mlua::{AnyUserData, Lua, Value};
-use rbx_variant::Ref;
+use rbx_variant::{Ref, Variant};
 
 use crate::error::ScriptError;
 use crate::host::{
@@ -63,6 +63,7 @@ pub(crate) fn run_frame(
         )?;
     }
     drain_workpoint(lua, host)?;
+    run_physics(lua, host, sim_delta)?;
     if let Some(run_service) = run_service {
         fire(
             lua,
@@ -118,6 +119,119 @@ pub(crate) fn run_frame(
     }
 
     host.borrow_mut().sim_time += sim_delta;
+    Ok(())
+}
+
+/// Runs the installed physics step and applies its tree writes, fall-plane
+/// removals and touch transitions.
+///
+/// The provider borrow is dropped before any tree write or signal dispatch, so
+/// a `Changed` or touch handler may query the world without re-entering a
+/// borrowed provider.
+fn run_physics(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    sim_delta: f64,
+) -> Result<(), ScriptError> {
+    let step = host.borrow().physics.clone();
+    let Some(step) = step else {
+        return Ok(());
+    };
+    let mut output = {
+        let mut state = host.borrow_mut();
+        std::mem::take(&mut state.physics_output)
+    };
+    output.clear();
+    step.borrow_mut().step(sim_delta, &mut output);
+    let result = apply_physics_output(lua, host, &output);
+    host.borrow_mut().physics_output = output;
+    result
+}
+
+/// Applies the writes, removals and touches of one physics step.
+fn apply_physics_output(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    output: &crate::PhysicsStepOutput,
+) -> Result<(), ScriptError> {
+    for write in &output.writes {
+        apply_physics_write(host, *write)?;
+    }
+    for referent in &output.removed {
+        let instance = host.borrow().instance(*referent);
+        if let Some(instance) = instance {
+            instance.set_parent(None).map_err(ScriptError::Dom)?;
+        }
+    }
+    for touch in &output.touches {
+        if host.borrow().instance(touch.part).is_none() {
+            continue;
+        }
+        let Some(other) = host.borrow().instance(touch.other) else {
+            continue;
+        };
+        let name = match touch.kind {
+            crate::TouchKind::Touched => "Touched",
+            crate::TouchKind::TouchEnded => "TouchEnded",
+        };
+        let other = Value::UserData(crate::instance_api::instance_value(lua, host, &other)?);
+        signal_api::fire_named(lua, host, touch.part, name, vec![other])?;
+    }
+    Ok(())
+}
+
+/// Applies one pose or velocity write unless a script changed the property
+/// after the step computed it.
+fn apply_physics_write(
+    host: &Rc<RefCell<HostState>>,
+    write: crate::PhysicsWrite,
+) -> Result<(), ScriptError> {
+    let (part, property, previous, value) = match write {
+        crate::PhysicsWrite::CFrame {
+            part,
+            previous,
+            value,
+        } => (
+            part,
+            "CFrame",
+            Variant::CFrame(previous),
+            Variant::CFrame(value),
+        ),
+        crate::PhysicsWrite::LinearVelocity {
+            part,
+            previous,
+            value,
+        } => (
+            part,
+            "AssemblyLinearVelocity",
+            Variant::Vector3(previous),
+            Variant::Vector3(value),
+        ),
+        crate::PhysicsWrite::AngularVelocity {
+            part,
+            previous,
+            value,
+        } => (
+            part,
+            "AssemblyAngularVelocity",
+            Variant::Vector3(previous),
+            Variant::Vector3(value),
+        ),
+    };
+    let Some(instance) = host.borrow().instance(part) else {
+        return Ok(());
+    };
+    let metadata = host.borrow().metadata.clone();
+    let current = instance
+        .get_property(property)
+        .or_else(|| metadata.default_property(&instance.class_name(), property))
+        .unwrap_or_else(|| previous.clone());
+    if current != previous {
+        return Ok(());
+    }
+    instance
+        .set_property(property, value)
+        .map_err(ScriptError::Dom)?;
     Ok(())
 }
 

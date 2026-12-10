@@ -12,14 +12,16 @@ use std::rc::Rc;
 use mlua::{AnyUserData, Function, Lua, Table, Value};
 use rbx_dom::Instance;
 use rbx_math::{CFrame, Vector3};
-use rbx_variant::Ref;
+use rbx_variant::{Ref, Variant};
 
 use crate::datatypes;
 use crate::datatypes::query::{OverlapParamsData, RaycastParamsData, RaycastResultData};
 use crate::error::ScriptError;
 use crate::host::{self, HostState};
 use crate::instance_api;
-use crate::world::{OverlapQuery, RaycastQuery, WorldQueries, WorldQueryError, WorldRaycastResult};
+use crate::world::{
+    AssemblyVelocity, OverlapQuery, RaycastQuery, WorldQueries, WorldQueryError, WorldRaycastResult,
+};
 
 /// The `Workspace` query functions and the `BasePart:GetMass` method.
 const WORLD_METHODS: [&str; 8] = [
@@ -31,6 +33,14 @@ const WORLD_METHODS: [&str; 8] = [
     "GetPartBoundsInBox",
     "GetPartBoundsInRadius",
     "GetMass",
+];
+
+/// The `BasePart` methods answered by the provider.
+const BASE_METHODS: [&str; 4] = [
+    "GetMass",
+    "ApplyImpulse",
+    "ApplyImpulseAtPosition",
+    "ApplyAngularImpulse",
 ];
 
 /// The derived `BasePart` properties the provider answers.
@@ -204,9 +214,74 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
             Ok(mass)
         })?,
     ));
+    functions.push((
+        "ApplyImpulse",
+        lua.create_function(|_, (this, impulse): (AnyUserData, Value)| {
+            let (instance, host) = instance_self(&this)?;
+            require_base_part(&host, &instance, "ApplyImpulse")?;
+            let impulse = vector(&impulse, "ApplyImpulse")?;
+            let referent = instance.referent();
+            apply_impulse(&host, &instance, "ApplyImpulse", |provider| {
+                provider.apply_impulse(referent, impulse)
+            })
+        })?,
+    ));
+    functions.push((
+        "ApplyImpulseAtPosition",
+        lua.create_function(
+            |_, (this, impulse, position): (AnyUserData, Value, Value)| {
+                let (instance, host) = instance_self(&this)?;
+                require_base_part(&host, &instance, "ApplyImpulseAtPosition")?;
+                let impulse = vector(&impulse, "ApplyImpulseAtPosition")?;
+                let position = vector(&position, "ApplyImpulseAtPosition")?;
+                let referent = instance.referent();
+                apply_impulse(&host, &instance, "ApplyImpulseAtPosition", |provider| {
+                    provider.apply_impulse_at_position(referent, impulse, position)
+                })
+            },
+        )?,
+    ));
+    functions.push((
+        "ApplyAngularImpulse",
+        lua.create_function(|_, (this, impulse): (AnyUserData, Value)| {
+            let (instance, host) = instance_self(&this)?;
+            require_base_part(&host, &instance, "ApplyAngularImpulse")?;
+            let impulse = vector(&impulse, "ApplyAngularImpulse")?;
+            let referent = instance.referent();
+            apply_impulse(&host, &instance, "ApplyAngularImpulse", |provider| {
+                provider.apply_angular_impulse(referent, impulse)
+            })
+        })?,
+    ));
     let mut state = host.borrow_mut();
     for (name, function) in functions {
         state.functions.world_methods.insert(name, function);
+    }
+    Ok(())
+}
+
+/// Runs one impulse method and mirrors the resulting assembly velocity back
+/// into the tree, so reading the property immediately sees the new value.
+fn apply_impulse(
+    host: &Rc<RefCell<HostState>>,
+    instance: &Instance,
+    member: &str,
+    call: impl FnOnce(&mut dyn WorldQueries) -> Result<AssemblyVelocity, WorldQueryError>,
+) -> mlua::Result<()> {
+    let provider = provider(host).map_err(mlua::Error::from)?;
+    let velocity = call(&mut *provider.borrow_mut())
+        .map_err(|error| mlua::Error::from(ScriptError::WorldQuery(error)))?;
+    for (property, value) in [
+        ("AssemblyLinearVelocity", velocity.linear),
+        ("AssemblyAngularVelocity", velocity.angular),
+    ] {
+        instance
+            .set_property(property, Variant::Vector3(value))
+            .map_err(|error| {
+                mlua::Error::from(ScriptError::WorldQuery(WorldQueryError::Backend(format!(
+                    "{member} could not write {property}: {error}"
+                ))))
+            })?;
     }
     Ok(())
 }
@@ -221,7 +296,7 @@ pub(crate) fn member_function(
     let function = state.functions.world_methods.get(key)?.clone();
     let metadata = state.metadata.clone();
     drop(state);
-    let allowed = if key == "GetMass" {
+    let allowed = if BASE_METHODS.contains(&key) {
         host::is_a(metadata.as_ref(), class, "BasePart")
     } else {
         WORLD_METHODS.contains(&key) && host::is_a(metadata.as_ref(), class, "WorldRoot")
@@ -398,6 +473,22 @@ fn instance_ref(value: &Value, member: &str) -> mlua::Result<Ref> {
             "{member} expects an Instance, got {}",
             datatypes::describe(other)
         ))),
+    }
+}
+
+fn require_base_part(
+    host: &Rc<RefCell<HostState>>,
+    instance: &Instance,
+    member: &str,
+) -> mlua::Result<()> {
+    let class = instance.class_name();
+    let metadata = host.borrow().metadata.clone();
+    if host::is_a(metadata.as_ref(), &class, "BasePart") {
+        Ok(())
+    } else {
+        Err(mlua::Error::RuntimeError(format!(
+            "{member} is not a valid member of {class}"
+        )))
     }
 }
 

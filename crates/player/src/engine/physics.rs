@@ -1,16 +1,26 @@
-//! Physics-backed implementation of the script host's world queries.
+//! Physics-backed implementation of the script host's world queries and
+//! simulation.
 //!
 //! [`PhysicsWorldProvider`] mirrors every `BasePart` under `Workspace` into an
-//! [`rbx_physics::World`], mirrors the rigid joints that connect them, and
-//! answers [`WorldQueries`] from that world.
+//! [`rbx_physics::World`], mirrors the rigid joints, attachments, constraints
+//! and no-collision pairs that connect them, and answers [`WorldQueries`] from
+//! that world. At the frame's physics row it also runs [`PhysicsStep`]: the
+//! world advances by the frame's simulation delta and the resulting poses and
+//! assembly velocities are written back to the tree.
 //!
-//! The mirror is reconciled lazily: every query and derived-property read
-//! walks the instance tree first. That sees every change made through the
-//! tree, whether from Luau or from host tooling, without requiring a second
-//! emission observer (the script host already owns the tree's observer). The
-//! walk only applies fields that differ from the previous DOM-derived
-//! snapshot, so an assembly pose computed by the physics layer is not
-//! overwritten on the next read.
+//! The mirror is reconciled lazily: every query, derived-property read and
+//! physics step walks the instance tree first. That sees every change made
+//! through the tree, whether from Luau or from host tooling, without requiring
+//! a second emission observer (the script host already owns the tree's
+//! observer). The walk only applies fields that differ from the previous
+//! DOM-derived snapshot, so an assembly pose computed by the physics layer is
+//! not overwritten on the next read.
+//!
+//! Write-back updates the snapshot as it produces each write. A later frame
+//! therefore compares the tree against the pose the simulation itself wrote,
+//! not the pre-step pose, so a simulated move is never mistaken for a script
+//! teleport. A script write that lands after the step is preserved: the host
+//! skips a physics write whose previous value no longer matches the tree.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -19,12 +29,17 @@ use std::rc::Rc;
 use rbx_dom::{Dom, Instance};
 use rbx_math::{CFrame, Vector3};
 use rbx_physics::{
-    JointDesc, JointId, JointKind, Material, OverlapParams as PhysicsOverlapParams, PartId,
-    PartKind, PartShape, PhysicalProperties as PhysicsProperties, QueryError,
-    QueryFilter as PhysicsQueryFilter, RaycastParams as PhysicsRaycastParams, World,
+    ActuatorType, AlignMode, AlignOrientation, AlignPosition, AlignType, AngularVelocity,
+    AttachmentId, BallSocket, ConstraintDesc, ConstraintId, ConstraintKind, ForceLimitMode, Hinge,
+    JointDesc, JointId, JointKind, LinearVelocity as PhysicsLinearVelocity, Material,
+    NoCollisionId, OverlapParams as PhysicsOverlapParams, PartId, PartKind, PartShape,
+    PhysicalProperties as PhysicsProperties, Prismatic, QueryError,
+    QueryFilter as PhysicsQueryFilter, RaycastParams as PhysicsRaycastParams, RelativeTo, Rod,
+    Rope, Spring, Torque as PhysicsTorque, VectorForce, VelocityConstraintMode, World,
 };
 use rbx_script::{
-    OverlapQuery, QueryFilter, RaycastQuery, ScriptMetadata, WorldQueries, WorldQueryError,
+    AssemblyVelocity, OverlapQuery, PhysicsStep, PhysicsStepOutput, PhysicsWrite, QueryFilter,
+    RaycastQuery, ScriptMetadata, TouchKind, TouchTransition, WorldQueries, WorldQueryError,
     WorldRaycastResult,
 };
 use rbx_variant::{Ref, Variant};
@@ -37,6 +52,9 @@ pub struct PhysicsWorldProvider {
     parts: HashMap<Ref, MirroredPart>,
     by_id: HashMap<PartId, Ref>,
     joints: HashMap<Ref, MirroredJoint>,
+    attachments: HashMap<Ref, MirroredAttachment>,
+    constraints: HashMap<Ref, MirroredConstraint>,
+    no_collisions: HashMap<Ref, MirroredNoCollision>,
 }
 
 impl fmt::Debug for PhysicsWorldProvider {
@@ -45,6 +63,8 @@ impl fmt::Debug for PhysicsWorldProvider {
             .debug_struct("PhysicsWorldProvider")
             .field("parts", &self.parts.len())
             .field("joints", &self.joints.len())
+            .field("attachments", &self.attachments.len())
+            .field("constraints", &self.constraints.len())
             .finish_non_exhaustive()
     }
 }
@@ -60,6 +80,26 @@ struct MirroredPart {
 struct MirroredJoint {
     id: JointId,
     signature: JointSignature,
+}
+
+/// One attachment mirrored into the physics world.
+struct MirroredAttachment {
+    id: AttachmentId,
+    part: PartId,
+    cframe: CFrame,
+}
+
+/// One constraint mirrored into the physics world.
+struct MirroredConstraint {
+    id: ConstraintId,
+    desc: ConstraintDesc,
+}
+
+/// One no-collision exception mirrored into the physics world.
+struct MirroredNoCollision {
+    id: NoCollisionId,
+    part0: PartId,
+    part1: PartId,
 }
 
 /// The DOM-derived physical state of one part.
@@ -82,6 +122,8 @@ struct PartState {
     root_priority: i32,
     custom_physical_properties: Option<PhysicsProperties>,
     collision_group: String,
+    linear_velocity: Vector3,
+    angular_velocity: Vector3,
 }
 
 impl PartState {
@@ -101,8 +143,8 @@ impl PartState {
             root_priority: self.root_priority.clamp(-127, 127) as i8,
             custom_physical_properties: self.custom_physical_properties,
             collision_group: self.collision_group.clone(),
-            assembly_linear_velocity: Vector3::ZERO,
-            assembly_angular_velocity: Vector3::ZERO,
+            assembly_linear_velocity: self.linear_velocity,
+            assembly_angular_velocity: self.angular_velocity,
         }
     }
 }
@@ -126,16 +168,91 @@ struct JointCandidate {
     desc: JointDesc,
 }
 
+/// The instance categories one reconciliation walk collects.
+#[derive(Default)]
+struct Collected {
+    parts: Vec<Instance>,
+    joints: Vec<Instance>,
+    attachments: Vec<Instance>,
+    constraints: Vec<Instance>,
+    no_collisions: Vec<Instance>,
+}
+
 impl PhysicsWorldProvider {
     /// Creates a provider over the same tree the script host uses.
     pub fn new(dom: Rc<Dom>, metadata: Rc<dyn ScriptMetadata>) -> Self {
-        Self {
+        let provider = Self {
             dom,
             metadata,
             world: World::new(),
             parts: HashMap::new(),
             by_id: HashMap::new(),
             joints: HashMap::new(),
+            attachments: HashMap::new(),
+            constraints: HashMap::new(),
+            no_collisions: HashMap::new(),
+        };
+        provider.materialize_workspace_defaults();
+        provider
+    }
+
+    /// Replaces a type-zero `Workspace` physical setting with the value the
+    /// physics model documents.
+    ///
+    /// The reflection database materialises a type-zero default for every
+    /// property without a curated override, so a fresh `Workspace` would
+    /// otherwise read `Gravity = 0`, `FallenPartsDestroyHeight = 0` and
+    /// `FallHeightEnabled = false`, contradicting `docs/spec/physics.md`
+    /// section 3.6. The patch runs only while the reflected default still is
+    /// that placeholder, so curated overrides take over automatically. A
+    /// place that serialises the type-zero value itself is indistinguishable
+    /// from one that omitted it; a script write after construction is always
+    /// honoured because the patch never runs again.
+    fn materialize_workspace_defaults(&self) {
+        let Ok(Some(workspace)) = self.dom.root().find_service("Workspace") else {
+            return;
+        };
+        let patch = |property: &str, placeholder: Variant, default: Variant| {
+            if self.metadata.default_property("Workspace", property) != Some(placeholder.clone()) {
+                return;
+            }
+            match workspace.get_property(property) {
+                Some(value) if value == placeholder => {
+                    let _ = workspace.set_property(property, default);
+                }
+                None => {
+                    let _ = workspace.set_property(property, default);
+                }
+                _ => {}
+            }
+        };
+        // The enabled flag is patched only when the destroy height is also the
+        // untouched placeholder: a place that disabled the plane normally
+        // carries a real height, and that value is preserved.
+        let height_untouched = matches!(
+            workspace.get_property("FallenPartsDestroyHeight"),
+            None | Some(Variant::Float32(0.0))
+        );
+        let enabled_untouched = matches!(
+            workspace.get_property("FallHeightEnabled"),
+            None | Some(Variant::Bool(false))
+        );
+        patch(
+            "Gravity",
+            Variant::Float32(0.0),
+            Variant::Float32(rbx_physics::DEFAULT_GRAVITY),
+        );
+        patch(
+            "FallenPartsDestroyHeight",
+            Variant::Float32(0.0),
+            Variant::Float32(rbx_physics::DEFAULT_FALLEN_PARTS_DESTROY_HEIGHT),
+        );
+        if height_untouched && enabled_untouched {
+            patch(
+                "FallHeightEnabled",
+                Variant::Bool(false),
+                Variant::Bool(true),
+            );
         }
     }
 
@@ -151,14 +268,15 @@ impl PhysicsWorldProvider {
 
     /// Reconciles the mirror with the instance tree.
     fn sync(&mut self) {
-        let mut part_instances = Vec::new();
-        let mut joint_instances = Vec::new();
+        let mut collected = Collected::default();
         let workspace = self.dom.root().find_service("Workspace").ok().flatten();
         if let Some(workspace) = workspace {
-            self.collect(&workspace, &mut part_instances, &mut joint_instances);
+            self.collect(&workspace, &mut collected);
+            self.sync_workspace(&workspace);
         }
 
-        let states: Vec<(Ref, Instance, PartState)> = part_instances
+        let states: Vec<(Ref, Instance, PartState)> = collected
+            .parts
             .into_iter()
             .map(|instance| {
                 let state = self.part_state(&instance);
@@ -224,7 +342,10 @@ impl PhysicsWorldProvider {
             }
         }
 
-        self.sync_joints(&joint_instances);
+        self.sync_attachments(&collected.attachments);
+        self.sync_joints(&collected.joints);
+        self.sync_no_collisions(&collected.no_collisions);
+        self.sync_constraints(&collected.constraints);
     }
 
     /// Applies the non-frame property changes from `old` to `new`.
@@ -270,22 +391,164 @@ impl PhysicsWorldProvider {
         if old.kind != new.kind {
             self.world.set_kind(id, new.kind);
         }
+        if old.linear_velocity != new.linear_velocity {
+            self.world
+                .set_assembly_linear_velocity(id, new.linear_velocity);
+        }
+        if old.angular_velocity != new.angular_velocity {
+            self.world
+                .set_assembly_angular_velocity(id, new.angular_velocity);
+        }
     }
 
-    /// Walks `instance`'s children, collecting mirrored parts and joints.
-    fn collect(&self, instance: &Instance, parts: &mut Vec<Instance>, joints: &mut Vec<Instance>) {
+    /// Runs one frame of simulation and fills the host's step output.
+    fn step_frame(&mut self, sim_delta: f64, output: &mut PhysicsStepOutput) {
+        output.clear();
+        self.sync();
+        let delta = if sim_delta.is_finite() && sim_delta > 0.0 {
+            sim_delta as f32
+        } else {
+            0.0
+        };
+        let report = self.world.step(delta);
+        self.write_back(output);
+        self.remove_fallen(&report.fell, output);
+        for event in &report.touch_events {
+            let (Some(part), Some(other)) = (
+                self.by_id.get(&event.part).copied(),
+                self.by_id.get(&event.other).copied(),
+            ) else {
+                continue;
+            };
+            let kind = match event.kind {
+                rbx_physics::TouchKind::Touched => TouchKind::Touched,
+                rbx_physics::TouchKind::TouchEnded => TouchKind::TouchEnded,
+            };
+            output.touches.push(TouchTransition { part, other, kind });
+        }
+    }
+
+    /// Queues every pose and velocity the world changed since the last
+    /// write-back, and records the new values in the DOM-derived snapshot.
+    fn write_back(&mut self, output: &mut PhysicsStepOutput) {
+        for id in self.world.parts().map(|part| part.id()).collect::<Vec<_>>() {
+            let Some(referent) = self.by_id.get(&id).copied() else {
+                continue;
+            };
+            let Some(part) = self.world.part(id) else {
+                continue;
+            };
+            let cframe = part.cframe();
+            let linear = part.assembly_linear_velocity();
+            let angular = part.assembly_angular_velocity();
+            let Some(mirrored) = self.parts.get_mut(&referent) else {
+                continue;
+            };
+            if mirrored.state.cframe != cframe {
+                output.writes.push(PhysicsWrite::CFrame {
+                    part: referent,
+                    previous: mirrored.state.cframe,
+                    value: cframe,
+                });
+                mirrored.state.cframe = cframe;
+            }
+            if mirrored.state.linear_velocity != linear {
+                output.writes.push(PhysicsWrite::LinearVelocity {
+                    part: referent,
+                    previous: mirrored.state.linear_velocity,
+                    value: linear,
+                });
+                mirrored.state.linear_velocity = linear;
+            }
+            if mirrored.state.angular_velocity != angular {
+                output.writes.push(PhysicsWrite::AngularVelocity {
+                    part: referent,
+                    previous: mirrored.state.angular_velocity,
+                    value: angular,
+                });
+                mirrored.state.angular_velocity = angular;
+            }
+        }
+    }
+
+    /// Removes parts the fall plane dropped, and the models they emptied.
+    fn remove_fallen(&mut self, fell: &[PartId], output: &mut PhysicsStepOutput) {
+        let mut fallen = Vec::with_capacity(fell.len());
+        for id in fell {
+            let Some(referent) = self.by_id.get(id).copied() else {
+                continue;
+            };
+            if let Some(mirrored) = self.parts.remove(&referent) {
+                self.by_id.remove(&mirrored.id);
+            }
+            self.attachments
+                .retain(|_, attachment| attachment.part != *id);
+            self.joints
+                .retain(|_, joint| joint.signature.part0 != *id && joint.signature.part1 != *id);
+            fallen.push(referent);
+        }
+        output.removed.extend(fallen.iter().copied());
+
+        let fallen_set: HashSet<Ref> = fallen.iter().copied().collect();
+        let mut models: Vec<Ref> = Vec::new();
+        for referent in &fallen {
+            let Some(instance) = self.dom.instance(*referent) else {
+                continue;
+            };
+            let mut current = instance.parent();
+            while let Some(ancestor) = current {
+                if self.is_a(&ancestor.class_name(), "Model")
+                    && !models.contains(&ancestor.referent())
+                    && self.model_has_no_remaining_parts(&ancestor, &fallen_set)
+                {
+                    models.push(ancestor.referent());
+                }
+                current = ancestor.parent();
+            }
+        }
+        output.removed.extend(models);
+    }
+
+    /// Whether every `BasePart` below `model` is one of the fallen parts.
+    fn model_has_no_remaining_parts(&self, model: &Instance, fallen: &HashSet<Ref>) -> bool {
+        model.descendants().iter().all(|descendant| {
+            !self.is_a(&descendant.class_name(), "BasePart")
+                || fallen.contains(&descendant.referent())
+        })
+    }
+
+    /// The mirrored assembly velocity of a part.
+    fn assembly_velocity(&self, id: PartId) -> Option<AssemblyVelocity> {
+        let part = self.world.part(id)?;
+        Some(AssemblyVelocity {
+            linear: part.assembly_linear_velocity(),
+            angular: part.assembly_angular_velocity(),
+        })
+    }
+
+    /// Walks `instance`'s children, collecting the mirrored instances.
+    fn collect(&self, instance: &Instance, collected: &mut Collected) {
         for child in instance.children() {
             let class = child.class_name();
             if self.is_a(&class, "WorldModel") {
                 continue;
             }
             if class != "Terrain" && self.is_a(&class, "BasePart") {
-                parts.push(child.clone());
+                collected.parts.push(child.clone());
             }
             if joint_kind(&self.metadata, &class).is_some() {
-                joints.push(child.clone());
+                collected.joints.push(child.clone());
             }
-            self.collect(&child, parts, joints);
+            if self.is_a(&class, "Attachment") {
+                collected.attachments.push(child.clone());
+            }
+            if self.is_a(&class, "Constraint") {
+                collected.constraints.push(child.clone());
+            }
+            if self.is_a(&class, "NoCollisionConstraint") {
+                collected.no_collisions.push(child.clone());
+            }
+            self.collect(&child, collected);
         }
     }
 
@@ -332,6 +595,479 @@ impl PhysicsWorldProvider {
             if let Some(joint) = self.joints.remove(&referent) {
                 self.world.remove_joint(joint.id);
             }
+        }
+    }
+
+    /// Mirrors the `Workspace` physical settings the provider owns.
+    ///
+    /// Properties that are absent from the tree keep the world's documented
+    /// defaults; `TouchesUseCollisionGroups` and `PhysicsSteppingMethod` are
+    /// not script-readable and therefore stay at those defaults.
+    fn sync_workspace(&mut self, workspace: &Instance) {
+        if let Some(gravity) = self.number_property(workspace, "Gravity")
+            && gravity != self.world.gravity()
+        {
+            let _ = self.world.set_gravity(gravity);
+        }
+        if let Some(height) = self.number_property(workspace, "FallenPartsDestroyHeight") {
+            let clamped = height.clamp(
+                -rbx_physics::FALL_HEIGHT_LIMIT,
+                rbx_physics::FALL_HEIGHT_LIMIT,
+            );
+            if clamped != self.world.fallen_parts_destroy_height() {
+                let _ = self.world.set_fallen_parts_destroy_height(height);
+            }
+        }
+        if let Some(enabled) = self.bool_property_optional(workspace, "FallHeightEnabled")
+            && enabled != self.world.fall_height_enabled()
+        {
+            self.world.set_fall_height_enabled(enabled);
+        }
+    }
+
+    /// Mirrors the `Attachment` instances under mirrored parts.
+    fn sync_attachments(&mut self, instances: &[Instance]) {
+        let mut seen = HashSet::new();
+        for instance in instances {
+            let Some(parent) = instance.parent() else {
+                continue;
+            };
+            if !self.is_a(&parent.class_name(), "BasePart") {
+                continue;
+            }
+            let Some(part) = self.part_id(parent.referent()) else {
+                continue;
+            };
+            let referent = instance.referent();
+            seen.insert(referent);
+            let cframe = self.cframe_property(instance, "CFrame");
+            let rebuild = match self.attachments.get(&referent) {
+                Some(existing) => {
+                    existing.part != part || self.world.attachment(existing.id).is_none()
+                }
+                None => true,
+            };
+            if rebuild {
+                if let Some(existing) = self.attachments.remove(&referent) {
+                    self.world.remove_attachment(existing.id);
+                }
+                if let Some(id) = self.world.add_attachment(part, cframe) {
+                    self.attachments
+                        .insert(referent, MirroredAttachment { id, part, cframe });
+                }
+            } else if let Some(existing) = self.attachments.get_mut(&referent)
+                && existing.cframe != cframe
+            {
+                self.world.set_attachment_cframe(existing.id, cframe);
+                existing.cframe = cframe;
+            }
+        }
+        let stale: Vec<Ref> = self
+            .attachments
+            .keys()
+            .filter(|referent| !seen.contains(referent))
+            .copied()
+            .collect();
+        for referent in stale {
+            if let Some(attachment) = self.attachments.remove(&referent) {
+                self.world.remove_attachment(attachment.id);
+            }
+        }
+    }
+
+    /// Mirrors the no-collision exceptions.
+    fn sync_no_collisions(&mut self, instances: &[Instance]) {
+        let mut seen = HashSet::new();
+        for instance in instances {
+            let referent = instance.referent();
+            let candidate = self
+                .referent_property(instance, "Part0")
+                .and_then(|part| self.part_id(part))
+                .zip(
+                    self.referent_property(instance, "Part1")
+                        .and_then(|part| self.part_id(part)),
+                )
+                .filter(|_| self.bool_or(instance, "Enabled", true));
+            let Some((part0, part1)) = candidate else {
+                continue;
+            };
+            seen.insert(referent);
+            let rebuild = match self.no_collisions.get(&referent) {
+                Some(existing) => {
+                    existing.part0 != part0
+                        || existing.part1 != part1
+                        || self.world.no_collision(existing.id).is_none()
+                }
+                None => true,
+            };
+            if !rebuild {
+                continue;
+            }
+            if let Some(existing) = self.no_collisions.remove(&referent) {
+                self.world.remove_no_collision(existing.id);
+            }
+            if let Some(id) = self.world.add_no_collision(part0, part1) {
+                self.no_collisions
+                    .insert(referent, MirroredNoCollision { id, part0, part1 });
+            }
+        }
+        let stale: Vec<Ref> = self
+            .no_collisions
+            .keys()
+            .filter(|referent| !seen.contains(referent))
+            .copied()
+            .collect();
+        for referent in stale {
+            if let Some(existing) = self.no_collisions.remove(&referent) {
+                self.world.remove_no_collision(existing.id);
+            }
+        }
+    }
+
+    /// Mirrors the mechanical constraints and movers.
+    fn sync_constraints(&mut self, instances: &[Instance]) {
+        let mut seen = HashSet::new();
+        for instance in instances {
+            let referent = instance.referent();
+            let Some(desc) = self.constraint_desc(instance) else {
+                continue;
+            };
+            seen.insert(referent);
+            let rebuild = match self.constraints.get(&referent) {
+                Some(existing) => {
+                    existing.desc != desc || self.world.constraint(existing.id).is_none()
+                }
+                None => true,
+            };
+            if !rebuild {
+                continue;
+            }
+            if let Some(existing) = self.constraints.remove(&referent) {
+                self.world.remove_constraint(existing.id);
+            }
+            if let Some(id) = self.world.add_constraint(&desc) {
+                self.constraints
+                    .insert(referent, MirroredConstraint { id, desc });
+            }
+        }
+        let stale: Vec<Ref> = self
+            .constraints
+            .keys()
+            .filter(|referent| !seen.contains(referent))
+            .copied()
+            .collect();
+        for referent in stale {
+            if let Some(constraint) = self.constraints.remove(&referent) {
+                self.world.remove_constraint(constraint.id);
+            }
+        }
+    }
+
+    /// Reads one constraint instance into a physics description.
+    fn constraint_desc(&self, instance: &Instance) -> Option<ConstraintDesc> {
+        let class = instance.class_name();
+        let kind = self.constraint_kind(instance, &class)?;
+        Some(ConstraintDesc {
+            kind,
+            attachment0: self
+                .referent_property(instance, "Attachment0")
+                .and_then(|attachment| self.attachment_id(attachment)),
+            attachment1: self
+                .referent_property(instance, "Attachment1")
+                .and_then(|attachment| self.attachment_id(attachment)),
+            enabled: self.bool_or(instance, "Enabled", true),
+        })
+    }
+
+    /// Maps one constraint or mover class to its parameters.
+    fn constraint_kind(&self, instance: &Instance, class: &str) -> Option<ConstraintKind> {
+        if self.is_a(class, "HingeConstraint") {
+            let mut hinge = Hinge::default();
+            hinge.limits_enabled = self.bool_or(instance, "LimitsEnabled", hinge.limits_enabled);
+            hinge.lower_angle = self.number_or(instance, "LowerAngle", hinge.lower_angle);
+            hinge.upper_angle = self.number_or(instance, "UpperAngle", hinge.upper_angle);
+            hinge.restitution = self.number_or(instance, "Restitution", hinge.restitution);
+            hinge.actuator_type = self.actuator_type(instance, hinge.actuator_type);
+            hinge.angular_velocity =
+                self.number_or(instance, "AngularVelocity", hinge.angular_velocity);
+            hinge.motor_max_torque =
+                self.number_or(instance, "MotorMaxTorque", hinge.motor_max_torque);
+            hinge.motor_max_acceleration = self.number_or(
+                instance,
+                "MotorMaxAcceleration",
+                hinge.motor_max_acceleration,
+            );
+            hinge.target_angle = self.number_or(instance, "TargetAngle", hinge.target_angle);
+            hinge.angular_speed = self.number_or(instance, "AngularSpeed", hinge.angular_speed);
+            hinge.servo_max_torque =
+                self.number_or(instance, "ServoMaxTorque", hinge.servo_max_torque);
+            hinge.angular_responsiveness = self.number_or(
+                instance,
+                "AngularResponsiveness",
+                hinge.angular_responsiveness,
+            );
+            return Some(ConstraintKind::Hinge(hinge));
+        }
+        if self.is_a(class, "BallSocketConstraint") {
+            let mut ball = BallSocket::default();
+            ball.limits_enabled = self.bool_or(instance, "LimitsEnabled", ball.limits_enabled);
+            ball.upper_angle = self.number_or(instance, "UpperAngle", ball.upper_angle);
+            ball.twist_limits_enabled =
+                self.bool_or(instance, "TwistLimitsEnabled", ball.twist_limits_enabled);
+            ball.twist_lower_angle =
+                self.number_or(instance, "TwistLowerAngle", ball.twist_lower_angle);
+            ball.twist_upper_angle =
+                self.number_or(instance, "TwistUpperAngle", ball.twist_upper_angle);
+            ball.restitution = self.number_or(instance, "Restitution", ball.restitution);
+            ball.max_friction_torque =
+                self.number_or(instance, "MaxFrictionTorque", ball.max_friction_torque);
+            return Some(ConstraintKind::BallSocket(ball));
+        }
+        if self.is_a(class, "PrismaticConstraint") {
+            let mut prismatic = Prismatic::default();
+            prismatic.limits_enabled =
+                self.bool_or(instance, "LimitsEnabled", prismatic.limits_enabled);
+            prismatic.lower_limit = self.number_or(instance, "LowerLimit", prismatic.lower_limit);
+            prismatic.upper_limit = self.number_or(instance, "UpperLimit", prismatic.upper_limit);
+            prismatic.restitution = self.number_or(instance, "Restitution", prismatic.restitution);
+            prismatic.actuator_type = self.actuator_type(instance, prismatic.actuator_type);
+            prismatic.velocity = self.number_or(instance, "Velocity", prismatic.velocity);
+            prismatic.motor_max_force =
+                self.number_or(instance, "MotorMaxForce", prismatic.motor_max_force);
+            prismatic.motor_max_acceleration = self.number_or(
+                instance,
+                "MotorMaxAcceleration",
+                prismatic.motor_max_acceleration,
+            );
+            prismatic.target_position =
+                self.number_or(instance, "TargetPosition", prismatic.target_position);
+            prismatic.speed = self.number_or(instance, "Speed", prismatic.speed);
+            prismatic.servo_max_force =
+                self.number_or(instance, "ServoMaxForce", prismatic.servo_max_force);
+            prismatic.linear_responsiveness = self.number_or(
+                instance,
+                "LinearResponsiveness",
+                prismatic.linear_responsiveness,
+            );
+            return Some(ConstraintKind::Prismatic(prismatic));
+        }
+        if self.is_a(class, "RopeConstraint") {
+            let mut rope = Rope::default();
+            rope.length = self.number_or(instance, "Length", rope.length);
+            rope.restitution = self.number_or(instance, "Restitution", rope.restitution);
+            rope.winch_enabled = self.bool_or(instance, "WinchEnabled", rope.winch_enabled);
+            rope.winch_target = self.number_or(instance, "WinchTarget", rope.winch_target);
+            rope.winch_speed = self.number_or(instance, "WinchSpeed", rope.winch_speed);
+            rope.winch_responsiveness =
+                self.number_or(instance, "WinchResponsiveness", rope.winch_responsiveness);
+            rope.winch_force = self.number_or(instance, "WinchForce", rope.winch_force);
+            return Some(ConstraintKind::Rope(rope));
+        }
+        if self.is_a(class, "RodConstraint") {
+            let mut rod = Rod::default();
+            rod.length = self.number_or(instance, "Length", rod.length);
+            rod.limits_enabled = self.bool_or(instance, "LimitsEnabled", rod.limits_enabled);
+            rod.limit_angle0 = self.number_or(instance, "LimitAngle0", rod.limit_angle0);
+            rod.limit_angle1 = self.number_or(instance, "LimitAngle1", rod.limit_angle1);
+            return Some(ConstraintKind::Rod(rod));
+        }
+        if self.is_a(class, "SpringConstraint") {
+            let mut spring = Spring::default();
+            spring.free_length = self.number_or(instance, "FreeLength", spring.free_length);
+            spring.stiffness = self.number_or(instance, "Stiffness", spring.stiffness);
+            spring.damping = self.number_or(instance, "Damping", spring.damping);
+            spring.max_force = self.number_or(instance, "MaxForce", spring.max_force);
+            spring.limits_enabled = self.bool_or(instance, "LimitsEnabled", spring.limits_enabled);
+            spring.min_length = self.number_or(instance, "MinLength", spring.min_length);
+            spring.max_length = self.number_or(instance, "MaxLength", spring.max_length);
+            return Some(ConstraintKind::Spring(spring));
+        }
+        if self.is_a(class, "AlignPosition") {
+            let mut align = AlignPosition::default();
+            align.mode = self.align_mode(instance, align.mode);
+            align.position = self.vector_property(instance, "Position");
+            align.max_force = self.number_or(instance, "MaxForce", align.max_force);
+            align.max_velocity = self.number_or(instance, "MaxVelocity", align.max_velocity);
+            align.responsiveness = self.number_or(instance, "Responsiveness", align.responsiveness);
+            align.rigidity_enabled =
+                self.bool_or(instance, "RigidityEnabled", align.rigidity_enabled);
+            align.force_limit_mode = self.force_limit_mode(instance, align.force_limit_mode);
+            align.max_axes_force = self.vector_or(instance, "MaxAxesForce", align.max_axes_force);
+            align.force_relative_to =
+                self.relative_to(instance, "ForceRelativeTo", align.force_relative_to);
+            align.apply_at_center_of_mass = self.bool_or(
+                instance,
+                "ApplyAtCenterOfMass",
+                align.apply_at_center_of_mass,
+            );
+            align.reaction_force_enabled = self.bool_or(
+                instance,
+                "ReactionForceEnabled",
+                align.reaction_force_enabled,
+            );
+            return Some(ConstraintKind::AlignPosition(align));
+        }
+        if self.is_a(class, "AlignOrientation") {
+            let mut align = AlignOrientation::default();
+            align.mode = self.align_mode(instance, align.mode);
+            align.align_type = self.align_type(instance, align.align_type);
+            align.cframe = self.cframe_property(instance, "CFrame");
+            align.primary_axis = self.vector_or(instance, "PrimaryAxis", align.primary_axis);
+            align.secondary_axis = self.vector_or(instance, "SecondaryAxis", align.secondary_axis);
+            align.look_at_position =
+                self.vector_or(instance, "LookAtPosition", align.look_at_position);
+            align.max_torque = self.number_or(instance, "MaxTorque", align.max_torque);
+            align.max_angular_velocity =
+                self.number_or(instance, "MaxAngularVelocity", align.max_angular_velocity);
+            align.responsiveness = self.number_or(instance, "Responsiveness", align.responsiveness);
+            align.rigidity_enabled =
+                self.bool_or(instance, "RigidityEnabled", align.rigidity_enabled);
+            align.reaction_torque_enabled = self.bool_or(
+                instance,
+                "ReactionTorqueEnabled",
+                align.reaction_torque_enabled,
+            );
+            return Some(ConstraintKind::AlignOrientation(align));
+        }
+        if self.is_a(class, "LinearVelocity") {
+            let mut velocity = PhysicsLinearVelocity::default();
+            velocity.velocity_constraint_mode =
+                self.velocity_constraint_mode(instance, velocity.velocity_constraint_mode);
+            velocity.line_direction =
+                self.vector_or(instance, "LineDirection", velocity.line_direction);
+            velocity.line_velocity =
+                self.number_or(instance, "LineVelocity", velocity.line_velocity);
+            velocity.plane_velocity = self
+                .vector2_property(instance, "PlaneVelocity")
+                .unwrap_or(velocity.plane_velocity);
+            velocity.primary_tangent_axis = self.vector_or(
+                instance,
+                "PrimaryTangentAxis",
+                velocity.primary_tangent_axis,
+            );
+            velocity.secondary_tangent_axis = self.vector_or(
+                instance,
+                "SecondaryTangentAxis",
+                velocity.secondary_tangent_axis,
+            );
+            velocity.vector_velocity =
+                self.vector_or(instance, "VectorVelocity", velocity.vector_velocity);
+            velocity.relative_to = self.relative_to(instance, "RelativeTo", velocity.relative_to);
+            velocity.force_limits_enabled = self.bool_or(
+                instance,
+                "ForceLimitsEnabled",
+                velocity.force_limits_enabled,
+            );
+            velocity.force_limit_mode = self.force_limit_mode(instance, velocity.force_limit_mode);
+            velocity.max_force = self.number_or(instance, "MaxForce", velocity.max_force);
+            velocity.max_axes_force =
+                self.vector_or(instance, "MaxAxesForce", velocity.max_axes_force);
+            velocity.max_planar_axes_force = self
+                .vector2_property(instance, "MaxPlanarAxesForce")
+                .unwrap_or(velocity.max_planar_axes_force);
+            velocity.reaction_force_enabled = self.bool_or(
+                instance,
+                "ReactionForceEnabled",
+                velocity.reaction_force_enabled,
+            );
+            return Some(ConstraintKind::LinearVelocity(velocity));
+        }
+        if self.is_a(class, "AngularVelocity") {
+            let mut velocity = AngularVelocity::default();
+            velocity.angular_velocity =
+                self.vector_or(instance, "AngularVelocity", velocity.angular_velocity);
+            velocity.max_torque = self.number_or(instance, "MaxTorque", velocity.max_torque);
+            velocity.relative_to = self.relative_to(instance, "RelativeTo", velocity.relative_to);
+            velocity.reaction_torque_enabled = self.bool_or(
+                instance,
+                "ReactionTorqueEnabled",
+                velocity.reaction_torque_enabled,
+            );
+            return Some(ConstraintKind::AngularVelocity(velocity));
+        }
+        if self.is_a(class, "VectorForce") {
+            let mut force = VectorForce::default();
+            force.force = self.vector_or(instance, "Force", force.force);
+            force.relative_to = self.relative_to(instance, "RelativeTo", force.relative_to);
+            force.apply_at_center_of_mass = self.bool_or(
+                instance,
+                "ApplyAtCenterOfMass",
+                force.apply_at_center_of_mass,
+            );
+            return Some(ConstraintKind::VectorForce(force));
+        }
+        if self.is_a(class, "Torque") {
+            let mut torque = PhysicsTorque::default();
+            torque.torque = self.vector_or(instance, "Torque", torque.torque);
+            torque.relative_to = self.relative_to(instance, "RelativeTo", torque.relative_to);
+            return Some(ConstraintKind::Torque(torque));
+        }
+        None
+    }
+
+    /// The mirrored attachment id of an `Attachment` instance.
+    fn attachment_id(&self, referent: Ref) -> Option<AttachmentId> {
+        self.attachments
+            .get(&referent)
+            .map(|attachment| attachment.id)
+    }
+
+    fn actuator_type(&self, instance: &Instance, fallback: ActuatorType) -> ActuatorType {
+        match self.enum_property(instance, "ActuatorType") {
+            Some(0) => ActuatorType::None,
+            Some(1) => ActuatorType::Motor,
+            Some(2) => ActuatorType::Servo,
+            _ => fallback,
+        }
+    }
+
+    fn align_mode(&self, instance: &Instance, fallback: AlignMode) -> AlignMode {
+        match self.enum_property(instance, "Mode") {
+            Some(0) => AlignMode::OneAttachment,
+            Some(1) => AlignMode::TwoAttachment,
+            _ => fallback,
+        }
+    }
+
+    fn align_type(&self, instance: &Instance, fallback: AlignType) -> AlignType {
+        match self.enum_property(instance, "AlignType") {
+            Some(0) => AlignType::Parallel,
+            Some(1) => AlignType::Perpendicular,
+            Some(2) => AlignType::PrimaryAxisParallel,
+            Some(3) => AlignType::PrimaryAxisPerpendicular,
+            Some(4) => AlignType::PrimaryAxisLookAt,
+            Some(5) => AlignType::AllAxes,
+            _ => fallback,
+        }
+    }
+
+    fn force_limit_mode(&self, instance: &Instance, fallback: ForceLimitMode) -> ForceLimitMode {
+        match self.enum_property(instance, "ForceLimitMode") {
+            Some(0) => ForceLimitMode::Magnitude,
+            Some(1) => ForceLimitMode::PerAxis,
+            _ => fallback,
+        }
+    }
+
+    fn velocity_constraint_mode(
+        &self,
+        instance: &Instance,
+        fallback: VelocityConstraintMode,
+    ) -> VelocityConstraintMode {
+        match self.enum_property(instance, "VelocityConstraintMode") {
+            Some(0) => VelocityConstraintMode::Line,
+            Some(1) => VelocityConstraintMode::Plane,
+            Some(2) => VelocityConstraintMode::Vector,
+            _ => fallback,
+        }
+    }
+
+    fn relative_to(&self, instance: &Instance, property: &str, fallback: RelativeTo) -> RelativeTo {
+        match self.enum_property(instance, property) {
+            Some(0) => RelativeTo::Attachment0,
+            Some(1) => RelativeTo::Attachment1,
+            Some(2) => RelativeTo::World,
+            _ => fallback,
         }
     }
 
@@ -412,6 +1148,8 @@ impl PhysicsWorldProvider {
             collision_group: self
                 .string_property(instance, "CollisionGroup")
                 .unwrap_or_default(),
+            linear_velocity: self.vector_property(instance, "AssemblyLinearVelocity"),
+            angular_velocity: self.vector_property(instance, "AssemblyAngularVelocity"),
         }
     }
 
@@ -507,8 +1245,51 @@ impl PhysicsWorldProvider {
         }
     }
 
+    fn vector_or(&self, instance: &Instance, property: &str, fallback: Vector3) -> Vector3 {
+        match self.variant(instance, property) {
+            Some(Variant::Vector3(vector)) => vector,
+            _ => fallback,
+        }
+    }
+
+    /// Reads a two-component vector as `(x, y, 0)`.
+    fn vector2_property(&self, instance: &Instance, property: &str) -> Option<Vector3> {
+        match self.variant(instance, property) {
+            Some(Variant::Vector2(vector)) => Some(Vector3::new(vector.x, vector.y, 0.0)),
+            _ => None,
+        }
+    }
+
     fn bool_property(&self, instance: &Instance, property: &str) -> bool {
         matches!(self.variant(instance, property), Some(Variant::Bool(true)))
+    }
+
+    /// Reads a boolean only when the tree or a reflected default supplies one.
+    fn bool_property_optional(&self, instance: &Instance, property: &str) -> Option<bool> {
+        match self.variant(instance, property) {
+            Some(Variant::Bool(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn bool_or(&self, instance: &Instance, property: &str, fallback: bool) -> bool {
+        self.bool_property_optional(instance, property)
+            .unwrap_or(fallback)
+    }
+
+    /// Reads a numeric property, when one is stored or defaulted.
+    fn number_property(&self, instance: &Instance, property: &str) -> Option<f32> {
+        match self.variant(instance, property) {
+            Some(Variant::Float32(value)) => Some(value),
+            Some(Variant::Float64(value)) => Some(value as f32),
+            Some(Variant::Int32(value)) => Some(value as f32),
+            Some(Variant::Int64(value)) => Some(value as f32),
+            _ => None,
+        }
+    }
+
+    fn number_or(&self, instance: &Instance, property: &str, fallback: f32) -> f32 {
+        self.number_property(instance, property).unwrap_or(fallback)
     }
 
     fn integer_property(&self, instance: &Instance, property: &str) -> i32 {
@@ -803,5 +1584,57 @@ impl WorldQueries for PhysicsWorldProvider {
         self.sync();
         let part = self.part_id(part)?;
         self.world.part(part).map(rbx_physics::Part::mass)
+    }
+
+    fn apply_impulse(
+        &mut self,
+        part: Ref,
+        impulse: Vector3,
+    ) -> Result<AssemblyVelocity, WorldQueryError> {
+        self.sync();
+        let id = self.part_or_error(part, "ApplyImpulse")?;
+        self.world.apply_impulse(id, impulse);
+        self.assembly_velocity(id).ok_or_else(|| {
+            WorldQueryError::InvalidArgument(
+                "ApplyImpulse requires a BasePart that is in the workspace".to_owned(),
+            )
+        })
+    }
+
+    fn apply_impulse_at_position(
+        &mut self,
+        part: Ref,
+        impulse: Vector3,
+        position: Vector3,
+    ) -> Result<AssemblyVelocity, WorldQueryError> {
+        self.sync();
+        let id = self.part_or_error(part, "ApplyImpulseAtPosition")?;
+        self.world.apply_impulse_at_position(id, impulse, position);
+        self.assembly_velocity(id).ok_or_else(|| {
+            WorldQueryError::InvalidArgument(
+                "ApplyImpulseAtPosition requires a BasePart that is in the workspace".to_owned(),
+            )
+        })
+    }
+
+    fn apply_angular_impulse(
+        &mut self,
+        part: Ref,
+        impulse: Vector3,
+    ) -> Result<AssemblyVelocity, WorldQueryError> {
+        self.sync();
+        let id = self.part_or_error(part, "ApplyAngularImpulse")?;
+        self.world.apply_angular_impulse(id, impulse);
+        self.assembly_velocity(id).ok_or_else(|| {
+            WorldQueryError::InvalidArgument(
+                "ApplyAngularImpulse requires a BasePart that is in the workspace".to_owned(),
+            )
+        })
+    }
+}
+
+impl PhysicsStep for PhysicsWorldProvider {
+    fn step(&mut self, sim_delta: f64, output: &mut PhysicsStepOutput) {
+        self.step_frame(sim_delta, output);
     }
 }

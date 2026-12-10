@@ -24,6 +24,7 @@ pub use net::{Session, SessionError, SessionErrorRecord, SessionOutput};
 pub use physics::PhysicsWorldProvider;
 pub use scene::{SceneSettings, build_frame_input, build_snapshot};
 
+use std::cell::RefCell;
 use std::fmt;
 use std::io::{self, Write};
 use std::path::Path;
@@ -36,8 +37,8 @@ use rbx_formats::xml::{Diagnostic, XmlReader};
 use rbx_reflection::PropertyDescriptor;
 use rbx_reflection::ReflectionDatabase;
 use rbx_script::{
-    ErrorRecord, OutputKind, OutputRecord, ScriptContext, ScriptContextKind, ScriptError,
-    ScriptMetadata,
+    ErrorRecord, OutputKind, OutputRecord, PhysicsStep, ScriptContext, ScriptContextKind,
+    ScriptError, ScriptMetadata, WorldQueries,
 };
 use rbx_variant::Variant;
 
@@ -438,11 +439,19 @@ impl Engine {
         metadata: Rc<dyn ScriptMetadata>,
     ) -> Result<Self, EngineError> {
         let mut context = ScriptContext::new(kind, dom, Rc::clone(&metadata))?;
-        let world = Rc::new(std::cell::RefCell::new(PhysicsWorldProvider::new(
+        let provider = Rc::new(RefCell::new(PhysicsWorldProvider::new(
             context.dom(),
             metadata,
         )));
+        let world: Rc<RefCell<dyn WorldQueries>> = provider.clone();
         context.set_world_provider(world);
+        // Only the authoritative side simulates. In a `Session` the server
+        // steps the world and clients receive the replicated poses, so a
+        // client host must not run a second simulation of its own.
+        if kind != ScriptContextKind::Client {
+            let step: Rc<RefCell<dyn PhysicsStep>> = provider;
+            context.set_physics_step(step);
+        }
         Ok(Self {
             context,
             output_seen: 0,

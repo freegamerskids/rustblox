@@ -300,7 +300,10 @@ impl Session {
     ///
     /// The server frame runs first, then each client frame in connection
     /// order. Replication receive and send happen inside each context's
-    /// [`Engine::advance`] at the spec's frame-pipeline points.
+    /// [`Engine::advance`] at the spec's frame-pipeline points. Only the
+    /// server's engine runs the physics step; a client engine is constructed
+    /// without the step hook and observes the server's poses as replicated
+    /// `CFrame` changes.
     pub fn advance(&mut self) {
         self.server.advance(self.dt);
         for client in &mut self.clients {

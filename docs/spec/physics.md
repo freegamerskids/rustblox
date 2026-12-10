@@ -1800,3 +1800,104 @@ than a generic rigid-body library's policy.
   the assembly-forming `JointKind::RigidConstraint`, `NoCollisionConstraint`
   is the pair filter of 3.7, and `Motor` remains a rigid joint whose
   `CurrentAngle` is solver-owned but not actuated.
+
+## 8. Frame-loop integration (this revision)
+
+This section is implementation notes, like section 7. It fixes how
+`crates/player/src/engine` drives section 7.1's simulation from the scheduler
+frame described in `frame-pipeline.md`.
+
+- **Entry point.** `PhysicsWorldProvider` is both the `WorldQueries`
+  implementation and the frame's physics step. `Engine` installs it as the
+  query provider for every context kind and as the step hook for server and
+  plugin contexts. The hook runs at row 5, after `Stepped`/`PreSimulation` and
+  their drain, and before `PostSimulation`.
+- **Reconciliation before the step.** The hook walks the tree and mirrors what
+  changed since the previous walk: parts (including `CFrame` and the two
+  assembly velocity properties), rigid joints, `Attachment` frames, mechanical
+  constraints and movers, `NoCollisionConstraint` pairs, and
+  `Workspace.Gravity`, `FallenPartsDestroyHeight` and `FallHeightEnabled`.
+  `TouchesUseCollisionGroups` and `PhysicsSteppingMethod` are not
+  script-readable through the DOM, so the world keeps its documented defaults
+  (touch filtering off, adaptive stepping).
+- **Write-back.** After the world's worldsteps, every part whose pose or
+  assembly velocity differs from the provider's DOM-derived snapshot produces
+  a property write for `CFrame`, `AssemblyLinearVelocity` and
+  `AssemblyAngularVelocity`. The snapshot is updated as each write is
+  produced, so the next frame compares against the simulated value, never the
+  pre-step one; a simulated move is therefore not mistaken for a teleport and
+  does not reset touch state.
+- **Script writes win.** Each write carries the value the step started from.
+  The host skips a write whose property no longer holds that value, which is
+  what happens when a `Changed` handler or a later script write changed the
+  tree during the same row. The skipped property is then reconciled on the next
+  walk as an ordinary script write (a `CFrame` write takes the teleport path).
+- **Velocities.** `AssemblyLinearVelocity` and `AssemblyAngularVelocity` reads
+  and writes are ordinary reflected properties. A write is mirrored onto the
+  whole assembly before the next step; the step's results are written back to
+  every part, so all parts of an assembly read the same value. Velocity
+  properties are `NotReplicated`; a client replica does not receive them.
+- **Touches.** The simulation's contact transitions collected over the frame's
+  worldsteps are dispatched once, after write-back and before the row-5 drain.
+  Each transition fires the named part's `Touched` or `TouchEnded` with the
+  other part as its only argument, in the crate's deterministic order (lower
+  id first, pairs by `(lower, higher)`). A transition naming a part removed by
+  the fall plane is dropped.
+- **Constraint mirroring.** The constraints the reflection database exposes are
+  mirrored through their `Attachment0`/`Attachment1` instances:
+  `BallSocketConstraint`, `HingeConstraint`, `PrismaticConstraint`,
+  `RopeConstraint`, `RodConstraint`, `SpringConstraint`, `AlignPosition`,
+  `AlignOrientation`, `LinearVelocity`, `AngularVelocity`, `VectorForce` and
+  `Torque`. Each class's reflected property names feed the corresponding
+  `rbx-physics` parameter struct; an absent property keeps that struct's
+  canonical default, and an enum value outside the reflected range also keeps
+  it. `Vector2` properties (`PlaneVelocity`, `MaxPlanarAxesForce`) map to
+  `(x, y, 0)`. Motor and angular-velocity parameters stay in radians per
+  second, limits and servo targets in degrees, matching section 3.9.1.
+  Constraints are rebuilt when their parameters or attachments change, and
+  removed when the instance or every attachment disappears. `Active`,
+  `CurrentAngle`, `CurrentPosition` and `CurrentDistance` are not written back.
+- **No-collision exceptions.** `NoCollisionConstraint` mirrors `Part0`, `Part1`
+  and `Enabled` directly; a disabled or incomplete instance removes the
+  exception.
+- **Workspace defaults.** The reflection database materialises a type-zero
+  default for every property without a curated override, including
+  `Workspace.Gravity = 0`, `FallenPartsDestroyHeight = 0` and
+  `FallHeightEnabled = false`. At engine construction, and only while the
+  reflected default still is that placeholder, the provider replaces those
+  values in the tree with section 3.6's documented defaults (`196.2`, `-500`,
+  enabled) before any script boots. Once curated overrides exist, the patch is
+  a no-op. `FallHeightEnabled` is patched only when
+  `FallenPartsDestroyHeight` is also untouched, so a place that disabled the
+  plane and carries a real height keeps its setting. Consequence: a serialised
+  type-zero value is indistinguishable from an omitted one (Decision, recorded
+  here); a script write after construction, including `Gravity = 0`, is always
+  honoured because the patch never runs again.
+- **Fall plane removal.** The crate reports the removed part ids in ascending
+  order. The provider drops their mirrors and returns the part references
+  followed by every `Model` ancestor that has no `BasePart` descendant outside
+  the fallen set. The host applies each as a `Parent = nil` write, nearest part
+  first, so no `Destroying` fires; ordinary ancestry signals do.
+- **Impulses.** `ApplyImpulse`, `ApplyImpulseAtPosition` and
+  `ApplyAngularImpulse` mirror section 3.2's operations onto the world and
+  immediately write the resulting `AssemblyLinearVelocity` and
+  `AssemblyAngularVelocity` back to the part, so a read in the same script call
+  observes them. A part outside the mirrored workspace raises the typed
+  invalid-argument error, like the other provider methods.
+- **Authority.** Only server and plugin hosts run the hook. A client context
+  installs the query provider and no step hook; in a `Session` the server
+  simulates and clients observe replicated `CFrame` values. There is no client
+  prediction or local ownership in this revision.
+- **Determinism.** The walk is tree preorder, parts are written in ascending
+  creation id, touch events keep the crate's order, and every provider-side
+  set is visited in a deterministic order. The integration tests assert fixed
+  numbers, not elapsed time.
+- **Tests.** `crates/player/tests/physics_simulation.rs` runs through
+  `player::engine`: a block dropped onto an anchored baseplate rests at
+  `Y = 1.0` within `0.02` and stays there; one `Touched` and one `TouchEnded`
+  dispatch on a lift-off; a hinge motor reaches about `5 rad/s`; a `Gravity`
+  write takes effect mid-run; impulses and velocity writes are visible
+  immediately; a part below the plane and the model it emptied are detached;
+  and a `Session` server reports falling velocity while its client reports zero
+  velocity and the same replicated pose. The same place runs through
+  `player run` on an `rbxlx` fixture and prints the landed `Y`.

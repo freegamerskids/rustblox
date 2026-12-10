@@ -249,6 +249,10 @@ pub(crate) struct HostState {
     pub(crate) signal_wait_method: Option<Function>,
     /// The physics provider installed by the integration layer.
     pub(crate) world: Option<Rc<RefCell<dyn WorldQueries>>>,
+    /// The physics step hook installed by the integration layer.
+    pub(crate) physics: Option<Rc<RefCell<dyn crate::PhysicsStep>>>,
+    /// Reused output buffer for the physics step.
+    pub(crate) physics_output: crate::PhysicsStepOutput,
     /// The network service installed by the integration layer.
     pub(crate) network: Option<Rc<RefCell<dyn crate::NetworkService>>>,
     /// Remote-function callbacks assigned on the server.
@@ -313,6 +317,8 @@ impl HostState {
             task_table: None,
             signal_wait_method: None,
             world: None,
+            physics: None,
+            physics_output: crate::PhysicsStepOutput::default(),
             network: None,
             on_server_invoke: HashMap::new(),
             on_client_invoke: HashMap::new(),
@@ -529,6 +535,21 @@ impl ScriptContext {
     /// provider error again.
     pub fn clear_world_provider(&mut self) {
         self.state.borrow_mut().world = None;
+    }
+
+    /// Installs or replaces the physics step hook run at the frame's physics
+    /// row.
+    ///
+    /// The hook advances the physics world and returns the tree writes, fall
+    /// plane removals and touch transitions the host applies before
+    /// `PostSimulation`. Without one the frame runs no physics.
+    pub fn set_physics_step(&mut self, step: Rc<RefCell<dyn crate::PhysicsStep>>) {
+        self.state.borrow_mut().physics = Some(step);
+    }
+
+    /// Removes the physics step hook.
+    pub fn clear_physics_step(&mut self) {
+        self.state.borrow_mut().physics = None;
     }
 
     /// Installs or replaces the network service used by remote members and the

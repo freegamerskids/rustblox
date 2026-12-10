@@ -123,6 +123,110 @@ impl fmt::Display for WorldQueryError {
 
 impl Error for WorldQueryError {}
 
+/// The assembly velocity of one part after an impulse.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AssemblyVelocity {
+    /// The assembly's linear velocity, in studs per second.
+    pub linear: Vector3,
+    /// The assembly's angular velocity, in radians per second.
+    pub angular: Vector3,
+}
+
+/// One property value the physics step wrote back to the tree.
+///
+/// The old value is carried so the host can honour a script write that landed
+/// between the step and the write-back: when the current property differs from
+/// `previous`, the script's value wins and the write is skipped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PhysicsWrite {
+    /// A pose update to `part`'s `CFrame`.
+    CFrame {
+        /// The mirrored part.
+        part: Ref,
+        /// The DOM value the physics step started from.
+        previous: CFrame,
+        /// The simulated value.
+        value: CFrame,
+    },
+    /// An assembly linear-velocity update to `part`'s
+    /// `AssemblyLinearVelocity`.
+    LinearVelocity {
+        /// The mirrored part.
+        part: Ref,
+        /// The DOM value the physics step started from.
+        previous: Vector3,
+        /// The simulated value.
+        value: Vector3,
+    },
+    /// An assembly angular-velocity update to `part`'s
+    /// `AssemblyAngularVelocity`.
+    AngularVelocity {
+        /// The mirrored part.
+        part: Ref,
+        /// The DOM value the physics step started from.
+        previous: Vector3,
+        /// The simulated value.
+        value: Vector3,
+    },
+}
+
+/// The two contact signals a physics step can raise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TouchKind {
+    /// The parts entered contact.
+    Touched,
+    /// The parts' bounds separated.
+    TouchEnded,
+}
+
+/// One `Touched` or `TouchEnded` invocation the host dispatches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TouchTransition {
+    /// The part whose signal fires.
+    pub part: Ref,
+    /// The other part, passed as the signal's argument.
+    pub other: Ref,
+    /// The transition kind.
+    pub kind: TouchKind,
+}
+
+/// Everything one physics step contributes to a frame.
+///
+/// The host clears the output before each step and applies it after dropping
+/// its provider borrow, so a property-change or touch handler can query the
+/// world without re-entering a borrowed provider.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PhysicsStepOutput {
+    /// Pose and velocity writes, in deterministic part order.
+    pub writes: Vec<PhysicsWrite>,
+    /// Parts and emptied `Model` ancestors to parent to `nil`, in order.
+    pub removed: Vec<Ref>,
+    /// Touch transitions, in dispatch order.
+    pub touches: Vec<TouchTransition>,
+}
+
+impl PhysicsStepOutput {
+    /// Empties every collection, keeping their capacity.
+    pub fn clear(&mut self) {
+        self.writes.clear();
+        self.removed.clear();
+        self.touches.clear();
+    }
+}
+
+/// The physics half of a scheduler frame.
+///
+/// The integration layer installs one of these alongside its
+/// [`WorldQueries`] provider. The host calls [`PhysicsStep::step`] at the
+/// physics row of `docs/spec/frame-pipeline.md` — after `PreSimulation` and
+/// before `PostSimulation` — then writes the poses and velocities back to the
+/// tree, detaches fallen parts and dispatches the touch transitions.
+pub trait PhysicsStep {
+    /// Reconciles the mirror with the tree, advances the world by `sim_delta`
+    /// seconds and fills `output`.
+    fn step(&mut self, sim_delta: f64, output: &mut PhysicsStepOutput);
+}
+
 /// The physics operations `Workspace` and `BasePart` expose to scripts.
 ///
 /// Implementations are installed on a [`crate::ScriptContext`] by the engine
@@ -205,4 +309,29 @@ pub trait WorldQueries {
 
     /// `BasePart:GetMass()`: the part's own mass, not its assembly's.
     fn part_mass(&mut self, part: Ref) -> Option<f32>;
+
+    /// `BasePart:ApplyImpulse(impulse)`: adds an impulse at the assembly's
+    /// centre of mass.
+    fn apply_impulse(
+        &mut self,
+        part: Ref,
+        impulse: Vector3,
+    ) -> Result<AssemblyVelocity, WorldQueryError>;
+
+    /// `BasePart:ApplyImpulseAtPosition(impulse, position)`: adds an impulse
+    /// at a world position.
+    fn apply_impulse_at_position(
+        &mut self,
+        part: Ref,
+        impulse: Vector3,
+        position: Vector3,
+    ) -> Result<AssemblyVelocity, WorldQueryError>;
+
+    /// `BasePart:ApplyAngularImpulse(impulse)`: adds an angular impulse about
+    /// the assembly's centre of mass.
+    fn apply_angular_impulse(
+        &mut self,
+        part: Ref,
+        impulse: Vector3,
+    ) -> Result<AssemblyVelocity, WorldQueryError>;
 }

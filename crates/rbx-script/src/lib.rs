@@ -35,5 +35,6 @@ pub use net::{
     RemoteGraph, RemoteTable, RemoteTableId, RemoteValue,
 };
 pub use world::{
-    OverlapQuery, QueryFilter, RaycastQuery, WorldQueries, WorldQueryError, WorldRaycastResult,
+    AssemblyVelocity, OverlapQuery, PhysicsStep, PhysicsStepOutput, PhysicsWrite, QueryFilter,
+    RaycastQuery, TouchKind, TouchTransition, WorldQueries, WorldQueryError, WorldRaycastResult,
 };

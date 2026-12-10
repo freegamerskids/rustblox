@@ -1112,3 +1112,42 @@ Assertions:
 - Implementations that cannot render can still run the scheduler: the client
   table without rows 10-13 remains valid, and the server table is the reference
   for such a host.
+
+## 7. Engine physics wiring (this revision)
+
+This section records how `crates/player` fills the physics row of section 3.5
+and 3.6. It complements section 3.7 and changes no delta semantics.
+
+- **Hook and placement.** The engine installs a physics step on the script
+  host; the host calls it at row 5 exactly between the `PreSimulation` drain
+  and the `PostSimulation` dispatch. Without an installed hook the row does no
+  work, which is how a host without a physics world runs the same scheduler.
+- **Delta.** The hook receives the frame's `simDelta` unchanged. The world
+  accumulates it at 1/240 s resolution, floors it to whole worldsteps, applies
+  the 16-step cap and discards the excess, so the number of worldsteps matches
+  the `simDelta` the simulation signals report.
+- **Row-5 order.** Within row 5 the engine runs, in order: the worldsteps;
+  the write-back of simulated poses and assembly velocities to the tree (which
+  dispatches the resulting property-change signals at the `Immediate` point or
+  queues them under `Deferred`); the fall-plane parent removals; the
+  `Touched`/`TouchEnded` dispatch; then the row-5 deferred drain. Touch
+  handlers therefore observe the end-of-frame transforms, and deferred touch
+  handlers run before `PostSimulation`, per the canonical decision in
+  physics.md open question 17.
+- **Zero-worldstep frames.** The hook still runs the tree reconciliation when
+  `simDelta` is zero, so a property write from `PreSimulation` or an earlier
+  deferral is applied to the world before `PostSimulation` reads it, without
+  advancing the world.
+- **Authority in a session.** Only a server (or plugin) host installs the step
+  hook. A client host keeps the query provider so scripts can query the
+  replicated world, but never advances it; in `Session`, `Session::advance`
+  runs the server first and the clients' replication receive then observes the
+  server's write-back as ordinary replicated property changes. This makes the
+  server authoritative in this revision; client prediction and rollback are
+  not implemented.
+- **Fall-plane removal at row 5.** A removed part and any `Model` it emptied
+  are detached at this row, before touch dispatch. They produce ordinary
+  ancestry-change signals, not `Destroying`.
+- **Determinism.** The frame performs the same tree walk in the same order on
+  every run; frame timing never enters the simulation because the hook only
+  sees `simDelta`.
