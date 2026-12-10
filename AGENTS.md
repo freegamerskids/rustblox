@@ -12,6 +12,12 @@ This project is an independent reimplementation. Roblox's code is proprietary.
 - Prefer public sources: Roblox's API documentation, the open-source Luau project (MIT), and community format documentation. Cite the source in the spec.
 - Do not use Roblox trademarks or logos in user-facing output, and do not ship Roblox assets.
 
+### Roblox-Client-Tracker (github.com/MaximumADHD/Roblox-Client-Tracker)
+
+- **Allowed as reference:** `API-Dump.json`, `Mini-API-Dump.json`, `Full-API-Dump.json`, `ReflectionMetadata.xml`, `CppTree.txt`, `DeepStrings.txt` and `FVariables.txt`. Use them to learn names, types, flags, enum values and which features exist, and cite the file and tracker version in the spec.
+- **Never vendor them:** do not commit these files or bulk copies of them, and never copy description text from `ReflectionMetadata.xml`. Our own module design comes from our specs; do not mirror `CppTree.txt` structure class-for-class.
+- **Off-limits:** `shaders/`, `scripts/`, `LuaPackages/`, `BuiltInPlugins/`, `BuiltInStandalonePlugins/`, `CompiledPackages/`, `textures/`, `avatar/`, `studio-svg-textures/`, `QtResources/` and `translations/`. These hold Roblox's code and assets.
+
 If a task would require breaking these rules, stop and report it. Do not work around them.
 
 ## Layout and layering
