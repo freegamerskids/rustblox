@@ -3182,38 +3182,33 @@ queue rather than running script handlers itself, the order is observable for
 instance references (an unstaged replica resolves to `nil`) and for the state
 the host reads after the receive, not for a handler-time property read.
 
-### The replica tree and the `rbx-dom` gap
+### The replica tree
 
-The server's data model is a normal reflection-backed `Dom`. Client replicas
-use `rbx_net::ReplicaClasses`, a `ClassRegistry` built from the reflection
-database:
+The server's data model and every client replica are normal reflection-backed
+`Dom` values. A replica is created with `Dom::create_for_load`, which accepts
+known concrete classes that `Instance.new` refuses, including services,
+`Terrain`, `PlayerGui` and `Player`, while still rejecting unknown and abstract
+classes (see `docs/spec/dom-instance.md` section 16 for the class rule and its
+approximation). The replica's reflected defaults are materialised at creation.
 
-- it reports real inheritance, service status and default names;
-- it reports every class except `DataModel` as creatable, so a replica of
-  `PlayerGui` and other `NotCreatable` classes can be constructed;
-- it reports server-only services (`ServerStorage`,
-  `ServerScriptService`) and the starter template services as non-services,
-  so `DataModel:GetService` does not materialise them on a client;
-- it supplies no `PropertyRegistry`, so a replicated write to a `ReadOnly` or
-  `NotScriptable` property is stored instead of being rejected.
+Replicated state is applied with `Instance::load_property`. That method
+validates the declared property's existence, type, coercions, enum item and
+reference class, but does not apply the `ReadOnly` and `NotScriptable`
+script-access tags, so values that reached the client through the authoritative
+creation record or a replicated property record are restored. Client scripts
+still go through the script-facing write path.
 
-This is a deliberate workaround. The public `rbx-dom` API has no
-replication-entry constructor and no way to write a property while bypassing
-script-access restrictions. Consequently a replica tree has no reflected
-defaults of its own; the creation record must carry every replicated
-property's current value, which 3.5.1 already requires. The replica's class
-hierarchy and `IsA` answers are correct because `ReplicaClasses` delegates
-them to reflection.
+On the server, accepting a connection for a `Player` creates that player's
+`PlayerGui` with `create_for_load` when the host has not supplied one. The
+container is parented before the join snapshot is computed, so it follows the
+per-player scoping rule (3.3): the owner's client receives it, other clients do
+not. A host may supply its own `PlayerGui`; the server then keeps it.
 
-**Contract need.** A future `rbx-dom` revision should provide a constructor
-for a replicated instance of any known class (including services and
-`NotCreatable` classes) and a property write that bypasses `ReadOnly` and
-`NotScriptable` while still validating the declared type. `rbx-net` would then
-drop `ReplicaClasses` and use the normal reflection registry. A related gap is
-that a host cannot create a `PlayerGui` on the server through `Dom` either,
-because the class is `NotCreatable`; the tests use `Backpack` for player-scoped
-containers. A place loader that owns the server tree will need the same
-constructor for runtime-created services and player containers.
+Server-only services remain absent from a client replica because they are
+tagged `NotReplicated` and never enter the replicated scope, not because the
+replica registry hides them. Refusing a script-facing `GetService` for them is
+part of the script host's service policy; the replication layer itself never
+creates a server-only service on a client.
 
 ### Net ids, scope and replication
 

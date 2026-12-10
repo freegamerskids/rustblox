@@ -2081,3 +2081,58 @@ host tests named `immediate_destroying_sees_parent_deferred_does_not`,
 `reparent_during_descendant_removing_is_rejected` and
 `child_added_during_destroying_is_not_destroyed`.
 
+## 16. Loader creation (`rbx-dom`)
+
+`Dom::create_for_load(class)` is the deserialization and replication
+counterpart of `Dom::new_instance`. It creates a detached, unlocked instance
+with the class's reflected defaults, exactly like normal creation, but it
+accepts known classes that scripts may not construct. The script-facing
+`Instance.new` path keeps the strict reflection rule from section 13 and is
+unchanged.
+
+The method rejects:
+
+- an unknown class with `UnknownClass`;
+- `DataModel` with `NotCreatable`, because the tree already owns its root;
+- a class whose registry reports `is_loadable(class) == false` with
+  `NotCreatable`.
+
+`ClassRegistry::is_loadable` is the extension point. Its default is
+`is_creatable`, so a permissive or custom registry keeps the script-facing
+rule. `ReflectionClasses` uses the following rule:
+
+1. a creatable class is loadable;
+2. a class tagged `Service` is loadable, even though `Instance.new` refuses
+   services;
+3. a class tagged `NotBrowsable` is treated as abstract and is not loadable;
+4. a class with a creatable or service subclass is treated as a structural
+   base and is not loadable;
+5. every other known class is loadable.
+
+**Why the rule is approximate.** The reflection database's class tags do not
+distinguish abstract classes from concrete engine-created classes:
+`ClassTag` has `NotCreatable`, `Service`, `NotReplicated`, `NotBrowsable`,
+`Deprecated`, `PlayerReplicated`, `Settings` and `UserSettings`, but no
+`Abstract` tag. `NotCreatable` covers both abstract interfaces and concrete
+classes such as `Terrain` and `PlayerGui`. The database therefore cannot
+answer the question exactly.
+
+Against the pinned database the rule accepts the concrete engine-created
+classes `Terrain`, `PlayerGui` and `Player` (the dump does not tag `Player`
+`NotCreatable`, so it is also creatable) and all services. It rejects
+`BasePart`, `Instance` and `PVInstance` through `NotBrowsable`, `WorldRoot`
+and `ServiceProvider` through their service subclasses, `BaseScript` through
+its creatable `Script` descendants, and `DataModel` explicitly. Its residual
+risk is documented as an open question: a browsable abstract base with no
+creatable or service subclass can be accepted, and a concrete
+`NotBrowsable` engine class can be refused.
+
+A load-created service is not parent-locked. The loader owns the instance
+until it parents it, and the service becomes an ordinary child of the tree at
+that point rather than a `GetService` singleton. Replication uses this to
+materialise player containers such as `PlayerGui` and, on the client, replica
+services and `NotCreatable` classes.
+
+Verification: `crates/rbx-dom/tests/load_creation.rs`.
+
+
