@@ -1,0 +1,524 @@
+//! Reusable engine wiring: place loading and the deterministic script runner.
+//!
+//! [`load_place`] turns serialized bytes into a reflection-backed
+//! [`Dom`] whose properties are validated against the compiled-in
+//! reflection database. [`Engine`] wraps a [`ScriptContext`] over that tree and
+//! exposes captured output incrementally, so a front end can stream `print`,
+//! `warn` and uncaught-error records as it boots and advances frames.
+//!
+//! The module is deliberately independent of the command line: the `player`
+//! binary, tests and later GUI work all drive the same [`Engine`].
+
+mod metadata;
+
+pub use metadata::ReflectionMetadata;
+
+use std::fmt;
+use std::io::{self, Write};
+use std::path::Path;
+use std::rc::Rc;
+
+use rbx_dom::{ClassRegistry, Dom, PropertyRegistry, ReflectionClasses};
+use rbx_formats::Tree;
+use rbx_formats::dom::{ImportNote, ImportReport, ImportSkip, tree_to_dom};
+use rbx_formats::xml::{Diagnostic, XmlReader};
+use rbx_reflection::ReflectionDatabase;
+use rbx_script::{
+    ErrorRecord, OutputKind, OutputRecord, ScriptContext, ScriptContextKind, ScriptError,
+    ScriptMetadata,
+};
+
+/// The leading bytes of every binary place or model file.
+const BINARY_MAGIC: &[u8] = b"<roblox!";
+/// The UTF-8 byte-order mark an XML document may start with.
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// The container format of a place or model file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlaceFormat {
+    /// Binary rbxl/rbxm.
+    Binary,
+    /// XML rbxlx/rbxmx.
+    Xml,
+}
+
+impl PlaceFormat {
+    /// Recognises the container format from the file's leading bytes.
+    ///
+    /// Binary files start with the `<roblox!` magic and XML documents with a
+    /// `<roblox` root element, optionally preceded by a byte-order mark, an
+    /// XML declaration or whitespace. Returns `None` for anything else.
+    pub fn sniff(bytes: &[u8]) -> Option<Self> {
+        if bytes.starts_with(BINARY_MAGIC) {
+            return Some(Self::Binary);
+        }
+        let bytes = bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes);
+        let bytes = trim_leading_whitespace(bytes);
+        if bytes.starts_with(b"<roblox") || bytes.starts_with(b"<?xml") {
+            Some(Self::Xml)
+        } else {
+            None
+        }
+    }
+}
+
+/// Skips leading ASCII whitespace.
+fn trim_leading_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let [first, rest @ ..] = bytes {
+        if !first.is_ascii_whitespace() {
+            break;
+        }
+        bytes = rest;
+    }
+    bytes
+}
+
+/// Class metadata used while materializing a serialized place or model.
+///
+/// It answers everything from reflection except creatability: a file reader
+/// may construct classes the engine marks `NotCreatable` (for example
+/// `Terrain`, which is saved as a child of `Workspace`), because place files
+/// legitimately contain them. The script-facing constructor still follows the
+/// strict reflection answer through [`ReflectionMetadata`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlaceClasses {
+    classes: ReflectionClasses,
+}
+
+impl PlaceClasses {
+    /// Wraps a reflection database.
+    pub fn new(database: &'static ReflectionDatabase) -> Self {
+        Self {
+            classes: ReflectionClasses::new(database),
+        }
+    }
+
+    /// The reflection registry this loader delegates to.
+    pub fn reflection(&self) -> ReflectionClasses {
+        self.classes
+    }
+}
+
+impl ClassRegistry for PlaceClasses {
+    fn is_known(&self, class: &str) -> bool {
+        self.classes.is_known(class)
+    }
+
+    fn inherits(&self, class: &str, base: &str) -> bool {
+        self.classes.inherits(class, base)
+    }
+
+    fn is_creatable(&self, class: &str) -> bool {
+        self.classes.is_known(class) && class != "DataModel" && !self.classes.is_service(class)
+    }
+
+    fn is_service(&self, class: &str) -> bool {
+        self.classes.is_service(class)
+    }
+
+    fn default_name(&self, class: &str) -> String {
+        self.classes.default_name(class)
+    }
+
+    fn property_registry(&self) -> Option<&dyn PropertyRegistry> {
+        self.classes.property_registry()
+    }
+}
+
+/// A serialized place or model materialized into the live instance tree.
+#[derive(Debug)]
+pub struct LoadedPlace {
+    /// The reflection-backed live tree.
+    pub dom: Dom,
+    /// Which items and properties the import skipped or rewrote.
+    pub report: ImportReport,
+    /// The container format the source bytes used.
+    pub format: PlaceFormat,
+    /// Non-fatal XML reader diagnostics; empty for binary sources.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// A failure to load a place or create the script host.
+#[derive(Debug)]
+pub enum EngineError {
+    /// The file could not be read.
+    Io(io::Error),
+    /// The bytes are neither a binary place nor an XML document.
+    UnrecognizedFormat,
+    /// The binary container is malformed.
+    Binary(rbx_formats::binary::BinaryError),
+    /// The XML document is malformed.
+    Xml(rbx_formats::xml::XmlError),
+    /// The script host rejected the instance tree or a host operation.
+    Script(ScriptError),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "could not read place: {error}"),
+            Self::UnrecognizedFormat => formatter.write_str(
+                "unrecognized place format: expected the binary `<roblox!` magic or an XML document",
+            ),
+            Self::Binary(error) => write!(formatter, "binary place error: {error}"),
+            Self::Xml(error) => write!(formatter, "XML place error: {error}"),
+            Self::Script(error) => write!(formatter, "script host error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Binary(error) => Some(error),
+            Self::Xml(error) => Some(error),
+            Self::Script(error) => Some(error),
+            Self::UnrecognizedFormat => None,
+        }
+    }
+}
+
+impl From<io::Error> for EngineError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<rbx_formats::binary::BinaryError> for EngineError {
+    fn from(error: rbx_formats::binary::BinaryError) -> Self {
+        Self::Binary(error)
+    }
+}
+
+impl From<rbx_formats::xml::XmlError> for EngineError {
+    fn from(error: rbx_formats::xml::XmlError) -> Self {
+        Self::Xml(error)
+    }
+}
+
+impl From<ScriptError> for EngineError {
+    fn from(error: ScriptError) -> Self {
+        Self::Script(error)
+    }
+}
+
+/// Reads and materializes a place or model from a file.
+///
+/// The format is decided by the file's leading bytes, not by its extension.
+pub fn load_place_file(path: &Path) -> Result<LoadedPlace, EngineError> {
+    load_place(&std::fs::read(path)?)
+}
+
+/// Materializes a place or model from bytes.
+///
+/// The bytes are decoded into a plain [`Tree`] with the
+/// binary or XML reader, then imported under the live `DataModel` with
+/// [`tree_to_dom`]. Unknown classes and properties are skipped and recorded in
+/// [`LoadedPlace::report`] instead of failing the load.
+pub fn load_place(bytes: &[u8]) -> Result<LoadedPlace, EngineError> {
+    let format = PlaceFormat::sniff(bytes).ok_or(EngineError::UnrecognizedFormat)?;
+    let metadata = ReflectionMetadata::default();
+    let (tree, diagnostics) = match format {
+        PlaceFormat::Binary => (rbx_formats::binary::read(bytes)?, Vec::new()),
+        PlaceFormat::Xml => {
+            let (tree, diagnostics) = XmlReader::new()
+                .with_property_types(&metadata)
+                .read_with_diagnostics(bytes)?;
+            (tree, diagnostics)
+        }
+    };
+    Ok(import_tree(&tree, format).with_diagnostics(diagnostics))
+}
+
+/// Imports an already decoded serialized tree into a reflection-backed
+/// `DataModel`.
+pub fn import_tree(tree: &Tree, format: PlaceFormat) -> LoadedPlace {
+    let dom = Dom::new(PlaceClasses::default());
+    let report = tree_to_dom(tree, &dom, Some(&dom.root()));
+    LoadedPlace {
+        dom,
+        report,
+        format,
+        diagnostics: Vec::new(),
+    }
+}
+
+impl LoadedPlace {
+    /// Attaches non-fatal XML reader diagnostics.
+    fn with_diagnostics(mut self, diagnostics: Vec<Diagnostic>) -> Self {
+        self.diagnostics = diagnostics;
+        self
+    }
+}
+
+/// Formats every import skip and note as one human-readable diagnostic line.
+///
+/// The lines are ordered as the import recorded them: skipped instances first,
+/// then property-level notes.
+pub fn import_report_lines(report: &ImportReport) -> Vec<String> {
+    let mut lines = Vec::with_capacity(report.skipped.len() + report.notes.len());
+    for skip in &report.skipped {
+        lines.push(match skip {
+            ImportSkip::MissingItem { referent } => {
+                format!("skipped missing item referent {}", referent.get())
+            }
+            ImportSkip::Duplicate { referent } => {
+                format!("skipped duplicate referent {}", referent.get())
+            }
+            ImportSkip::Class {
+                referent,
+                class,
+                error,
+            } => format!(
+                "skipped class {class} (referent {}): {error}",
+                referent.get()
+            ),
+            ImportSkip::Parent {
+                referent,
+                class,
+                error,
+            } => format!(
+                "skipped {class} (referent {}): parent rejected: {error}",
+                referent.get()
+            ),
+        });
+    }
+    for note in &report.notes {
+        lines.push(match note {
+            ImportNote::UnknownProperty {
+                referent,
+                class,
+                property,
+            } => format!(
+                "note: unknown property {property} on {class} (referent {})",
+                referent.get()
+            ),
+            ImportNote::PropertyRejected {
+                referent,
+                class,
+                property,
+                error,
+            } => format!(
+                "note: rejected property {property} on {class} (referent {}): {error}",
+                referent.get()
+            ),
+            ImportNote::ConversionFailed { referent, property } => format!(
+                "note: could not convert property {property} (referent {})",
+                referent.get()
+            ),
+            ImportNote::ForeignParent { parent } => format!(
+                "note: parent referent {} belongs to another tree; roots were imported detached",
+                parent.get()
+            ),
+            ImportNote::MalformedBlob { referent, property } => format!(
+                "note: malformed {property} blob (referent {})",
+                referent.get()
+            ),
+        });
+    }
+    lines
+}
+
+/// Formats XML reader diagnostics as one line each.
+pub fn diagnostic_lines(diagnostics: &[Diagnostic]) -> Vec<String> {
+    diagnostics
+        .iter()
+        .map(|diagnostic| format!("xml {}: {}", diagnostic.position, diagnostic.message))
+        .collect()
+}
+
+/// Writes one captured `print` or `warn` record to its host stream.
+///
+/// `print` text goes to `stdout` unchanged; `warn` text goes to `stderr` with a
+/// `warning: ` prefix.
+pub fn write_output(
+    record: &OutputRecord,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> io::Result<()> {
+    match record.kind {
+        OutputKind::Print => writeln!(stdout, "{}", record.text),
+        OutputKind::Warn => writeln!(stderr, "warning: {}", record.text),
+    }
+}
+
+/// Writes one uncaught-error record to `stderr`.
+///
+/// The message is prefixed with `error: `; the stack trace, when present,
+/// follows on its own lines.
+pub fn write_error(record: &ErrorRecord, stderr: &mut impl Write) -> io::Result<()> {
+    writeln!(stderr, "error: {}", record.message)?;
+    let trace = record.trace.trim_end();
+    if !trace.is_empty() {
+        writeln!(stderr, "{trace}")?;
+    }
+    Ok(())
+}
+
+/// A booted script host over a loaded place.
+///
+/// The engine never reads a wall clock. [`Engine::boot`] runs the initial
+/// resumption point and [`Engine::advance`] runs one scheduler frame of
+/// simulated time, following `docs/spec/script-host.md` and
+/// `docs/spec/frame-pipeline.md`.
+pub struct Engine {
+    context: ScriptContext,
+    output_seen: usize,
+    error_seen: usize,
+}
+
+impl fmt::Debug for Engine {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Engine")
+            .field("kind", &self.context.kind())
+            .field("time", &self.context.time())
+            .field("output_seen", &self.output_seen)
+            .field("error_seen", &self.error_seen)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Engine {
+    /// Creates a server, client or plugin script host over `dom`.
+    ///
+    /// The tree must have been built with a reflection-compatible class
+    /// registry; [`load_place`] produces one. The host uses the compiled-in
+    /// reflection database for its class and enum facts.
+    pub fn new(dom: Dom, kind: ScriptContextKind) -> Result<Self, EngineError> {
+        Self::with_metadata(dom, kind, Rc::new(ReflectionMetadata::default()))
+    }
+
+    /// Creates a script host over `dom` with caller-supplied metadata.
+    pub fn with_metadata(
+        dom: Dom,
+        kind: ScriptContextKind,
+        metadata: Rc<dyn ScriptMetadata>,
+    ) -> Result<Self, EngineError> {
+        let context = ScriptContext::new(kind, dom, metadata)?;
+        Ok(Self {
+            context,
+            output_seen: 0,
+            error_seen: 0,
+        })
+    }
+
+    /// The context kind this engine runs.
+    pub fn kind(&self) -> ScriptContextKind {
+        self.context.kind()
+    }
+
+    /// The `DataModel` root.
+    pub fn data_model(&self) -> rbx_dom::Instance {
+        self.context.data_model()
+    }
+
+    /// The simulated clock in seconds.
+    pub fn time(&self) -> f64 {
+        self.context.time()
+    }
+
+    /// Immutable access to the underlying script context.
+    pub fn context(&self) -> &ScriptContext {
+        &self.context
+    }
+
+    /// Mutable access to the underlying script context.
+    ///
+    /// Later host-side systems (input, replication, rendering) use this to
+    /// drive the same VM.
+    pub fn context_mut(&mut self) -> &mut ScriptContext {
+        &mut self.context
+    }
+
+    /// Runs the initial resumption point: one start job per eligible script in
+    /// preorder, then the deferred and runnable work that follows.
+    pub fn boot(&mut self) {
+        self.context.boot();
+    }
+
+    /// Advances simulated time by `seconds` and runs one scheduler frame.
+    ///
+    /// Negative and non-finite deltas are treated as zero by the host.
+    pub fn advance(&mut self, seconds: f64) {
+        self.context.advance(seconds);
+    }
+
+    /// Boots the host and then advances `frames` frames of `seconds` each.
+    pub fn run(&mut self, frames: u64, seconds: f64) {
+        self.boot();
+        for _ in 0..frames {
+            self.advance(seconds);
+        }
+    }
+
+    /// Returns the output records captured since the previous call.
+    ///
+    /// Records keep the host's capture order across `print` and `warn`.
+    pub fn take_output(&mut self) -> Vec<OutputRecord> {
+        let records = self.context.output();
+        let start = self.output_seen.min(records.len());
+        self.output_seen = records.len();
+        records[start..].to_vec()
+    }
+
+    /// Returns the uncaught-error records captured since the previous call.
+    pub fn take_errors(&mut self) -> Vec<ErrorRecord> {
+        let records = self.context.errors();
+        let start = self.error_seen.min(records.len());
+        self.error_seen = records.len();
+        records[start..].to_vec()
+    }
+
+    /// Every output record captured so far.
+    pub fn output(&self) -> Vec<OutputRecord> {
+        self.context.output()
+    }
+
+    /// Every uncaught-error record captured so far.
+    pub fn errors(&self) -> Vec<ErrorRecord> {
+        self.context.errors()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PlaceFormat;
+    use rbx_dom::ClassRegistry;
+
+    #[test]
+    fn loader_constructs_classes_scripts_cannot_create() {
+        let metadata = super::ReflectionMetadata::default();
+        let loader = super::PlaceClasses::default();
+        assert!(metadata.is_known("Terrain"));
+        assert!(!metadata.is_creatable("Terrain"));
+        assert!(loader.is_creatable("Terrain"));
+        // Services and the DataModel stay special: the importer resolves a
+        // root service through `GetService` instead of constructing it.
+        assert!(!loader.is_creatable("Workspace"));
+        assert!(!loader.is_creatable("DataModel"));
+    }
+
+    #[test]
+    fn sniffing_recognizes_both_containers() {
+        assert_eq!(
+            PlaceFormat::sniff(b"<roblox!\x89\xff\r\n\x1a\n"),
+            Some(PlaceFormat::Binary)
+        );
+        assert_eq!(
+            PlaceFormat::sniff(b"<roblox version=\"4\"></roblox>"),
+            Some(PlaceFormat::Xml)
+        );
+        assert_eq!(
+            PlaceFormat::sniff(b"\xef\xbb\xbf \n\t<roblox version=\"4\">"),
+            Some(PlaceFormat::Xml)
+        );
+        assert_eq!(
+            PlaceFormat::sniff(b"<?xml version=\"1.0\"?><roblox/>"),
+            Some(PlaceFormat::Xml)
+        );
+        assert_eq!(PlaceFormat::sniff(b"not a place"), None);
+        assert_eq!(PlaceFormat::sniff(b""), None);
+    }
+}
