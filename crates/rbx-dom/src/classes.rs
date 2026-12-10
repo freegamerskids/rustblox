@@ -10,7 +10,7 @@
 //! behaviour: any property may be written with any value. A registry that does
 //! provide it gets creation defaults, write validation and read filtering.
 
-use rbx_reflection::{PropertyDescriptor, ReflectionDatabase};
+use rbx_reflection::{ClassTag, PropertyDescriptor, ReflectionDatabase};
 use rbx_variant::Variant;
 
 /// The class facts the instance tree needs.
@@ -33,6 +33,21 @@ pub trait ClassRegistry {
     /// Whether `Instance.new` may create an instance of `class`.
     fn is_creatable(&self, _class: &str) -> bool {
         true
+    }
+
+    /// Whether [`Dom::create_for_load`](crate::Dom::create_for_load) may
+    /// materialise `class`.
+    ///
+    /// This is the deserialization counterpart of [`Self::is_creatable`]. It
+    /// accepts concrete classes that scripts may not construct, such as
+    /// engine-created `NotCreatable` classes and services, while still
+    /// refusing abstract classes. It never accepts `DataModel`, which is the
+    /// tree's root and is created by the tree itself.
+    ///
+    /// The default follows [`Self::is_creatable`], so a registry without
+    /// reflection metadata keeps the script-facing rule.
+    fn is_loadable(&self, class: &str) -> bool {
+        self.is_creatable(class)
     }
 
     /// Whether `class` is a singleton service.
@@ -116,6 +131,19 @@ impl ReflectionClasses {
     pub fn database(&self) -> &'static ReflectionDatabase {
         self.database
     }
+
+    /// Whether `class` has a subclass that is creatable or is a service.
+    ///
+    /// Such a class is a structural base of an instantiable class, so it is
+    /// treated as abstract by the loadability rule.
+    fn has_instantiable_subclass(&self, class: &str) -> bool {
+        self.database.classes().iter().any(|candidate| {
+            candidate.name != class
+                && self.database.is_a(&candidate.name, class)
+                && (self.database.is_creatable(&candidate.name)
+                    || self.database.is_service(&candidate.name))
+        })
+    }
 }
 
 impl Default for ReflectionClasses {
@@ -135,6 +163,23 @@ impl ClassRegistry for ReflectionClasses {
 
     fn is_creatable(&self, class: &str) -> bool {
         self.database.is_creatable(class)
+    }
+
+    fn is_loadable(&self, class: &str) -> bool {
+        if class == "DataModel" {
+            return false;
+        }
+        let Some(descriptor) = self.database.class(class) else {
+            return false;
+        };
+        if self.database.is_creatable(class) || self.database.is_service(class) {
+            return true;
+        }
+        // The database has no explicit "abstract" tag. `NotBrowsable` marks
+        // most interfaces, and a class with a creatable or service subclass is
+        // a base of an instantiable class. Both are approximations; see
+        // docs/spec/dom-instance.md section 16.
+        !descriptor.has_tag(ClassTag::NotBrowsable) && !self.has_instantiable_subclass(class)
     }
 
     fn is_service(&self, class: &str) -> bool {

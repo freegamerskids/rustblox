@@ -443,6 +443,17 @@ impl Inner {
         Ok(self.insert_slot(class, name))
     }
 
+    fn create_for_load(&mut self, class: &str) -> Result<Ref, DomError> {
+        if !self.classes.is_known(class) {
+            return Err(DomError::UnknownClass(class.to_owned()));
+        }
+        if class == "DataModel" || !self.classes.is_loadable(class) {
+            return Err(DomError::NotCreatable(class.to_owned()));
+        }
+        let name = clip_name(&self.classes.default_name(class));
+        Ok(self.insert_slot(class, name))
+    }
+
     fn get_property(&self, id: Ref, name: &str) -> Option<Variant> {
         match name {
             "ClassName" => Some(Variant::String(self.slot(id).class.clone())),
@@ -1320,6 +1331,24 @@ impl Dom {
     /// Creates a detached instance of a creatable class.
     pub fn new_instance(&self, class: &str) -> Result<Instance, DomError> {
         let id = self.inner.borrow_mut().create(class)?;
+        Ok(self.make_instance(id))
+    }
+
+    /// Creates a detached instance for deserialization or replication.
+    ///
+    /// Unlike [`Dom::new_instance`], this also accepts known concrete classes
+    /// that the script-facing constructor refuses: services and engine-created
+    /// `NotCreatable` classes such as `Terrain`, `PlayerGui` and `Player`. The
+    /// instance is detached and unlocked, like any other newly created
+    /// instance; the loader parents it afterwards.
+    ///
+    /// Unknown classes still return `UnknownClass` and abstract classes still
+    /// return `NotCreatable`. `DataModel` is never created because the tree
+    /// already owns its root. Reflection-backed registries distinguish
+    /// concrete from abstract `NotCreatable` classes heuristically; see
+    /// `docs/spec/dom-instance.md` section 16.
+    pub fn create_for_load(&self, class: &str) -> Result<Instance, DomError> {
+        let id = self.inner.borrow_mut().create_for_load(class)?;
         Ok(self.make_instance(id))
     }
 
