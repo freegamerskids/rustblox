@@ -1,19 +1,42 @@
 //! Turns the parsed dump into the committed reflection database.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rbx_reflection::{
-    CallbackDescriptor, ClassDescriptor, ClassTag, DefaultValue, EnumDescriptor, EnumItem,
-    EnumItemTag, EnumTag, EventDescriptor, FunctionDescriptor, MemberTag, Parameter,
-    PropertyDescriptor, PropertyTag, PropertyValueType, Provenance, ReflectionDatabase, Security,
-    SerializedConversion, SerializedForm, TypeRef, UnsupportedType,
+    CallbackDescriptor, ClassDescriptor, ClassTag, DefaultOverride, DefaultSource, DefaultValue,
+    EnumDescriptor, EnumItem, EnumItemTag, EnumTag, EventDescriptor, FunctionDescriptor, MemberTag,
+    Parameter, PropertyDescriptor, PropertyTag, PropertyValueType, Provenance, ReflectionDatabase,
+    Security, SerializedConversion, SerializedForm, TypeRef, UnsupportedType,
 };
 use rbx_variant::VariantType;
+use serde::Deserialize;
 
 use crate::GenError;
 use crate::dump::{
     Dump, DumpClass, DumpEnum, DumpMember, DumpMemberType, DumpReturnType, DumpSecurity, DumpType,
 };
+
+/// The committed curated default-override file.
+#[derive(Debug, Deserialize)]
+pub struct CuratedDefaults {
+    /// Format version of the curated file; must be `1`.
+    pub version: u16,
+    /// Entries; order does not matter.
+    pub entries: Vec<CuratedEntry>,
+}
+
+/// One curated default override with its public source.
+#[derive(Debug, Deserialize)]
+pub struct CuratedEntry {
+    /// Class that owns the override.
+    pub class: String,
+    /// Canonical property name.
+    pub property: String,
+    /// Typed value.
+    pub value: DefaultValue,
+    /// Public source of the value.
+    pub source: DefaultSource,
+}
 
 /// Counts describing what the generator wrote.
 #[derive(Debug, Default)]
@@ -34,6 +57,8 @@ pub struct Stats {
     pub serialized_forms: usize,
     /// Number of explicit default overrides.
     pub defaults: usize,
+    /// Number of curated default overrides applied or replaced.
+    pub curated_defaults: usize,
     /// Number of alias-shaped properties left unpaired because no canonical
     /// property matched.
     pub unpaired_aliases: usize,
@@ -50,12 +75,22 @@ pub struct Built {
     pub stats: Stats,
 }
 
-/// Builds the database from a complete dump.
-pub fn build(dump: &Dump, provenance: Provenance) -> Result<Built, GenError> {
+/// Builds the database from a complete dump and the curated overrides.
+pub fn build(
+    dump: &Dump,
+    curated: &CuratedDefaults,
+    provenance: Provenance,
+) -> Result<Built, GenError> {
     if dump.version != 1 {
         return Err(GenError::Invalid(format!(
             "unsupported API dump schema version {}",
             dump.version
+        )));
+    }
+    if curated.version != 1 {
+        return Err(GenError::Invalid(format!(
+            "unsupported curated defaults format version {}",
+            curated.version
         )));
     }
 
@@ -78,9 +113,117 @@ pub fn build(dump: &Dump, provenance: Provenance) -> Result<Built, GenError> {
         classes.push(class_from(class, &enum_values, &mut stats)?);
     }
     stats.classes = classes.len();
+    apply_curated(&mut classes, curated, &mut stats)?;
+    stats.defaults = classes.iter().map(|class| class.defaults.len()).sum();
 
     let database = ReflectionDatabase::from_parts(provenance, classes, enums)?;
     Ok(Built { database, stats })
+}
+
+/// Applies the curated overrides over the dump-derived defaults.
+///
+/// Entries may target inherited properties. A later curated entry replaces an
+/// earlier one for the same class/property only after a duplicate is rejected,
+/// so the file cannot silently shadow itself.
+fn apply_curated(
+    classes: &mut [ClassDescriptor],
+    curated: &CuratedDefaults,
+    stats: &mut Stats,
+) -> Result<(), GenError> {
+    let class_indices: HashMap<String, usize> = classes
+        .iter()
+        .enumerate()
+        .map(|(index, class)| (class.name.clone(), index))
+        .collect();
+    let mut seen = HashSet::new();
+    for entry in &curated.entries {
+        match &entry.source {
+            DefaultSource::Dump => {
+                return Err(GenError::Invalid(format!(
+                    "curated default {}.{} must cite a public source, not the dump",
+                    entry.class, entry.property
+                )));
+            }
+            DefaultSource::CreatorDocs { page, revision }
+                if page.is_empty() || revision.is_empty() =>
+            {
+                return Err(GenError::Invalid(format!(
+                    "curated default {}.{} has an empty Creator Docs reference",
+                    entry.class, entry.property
+                )));
+            }
+            DefaultSource::Fixture { path, revision } if path.is_empty() || revision.is_empty() => {
+                return Err(GenError::Invalid(format!(
+                    "curated default {}.{} has an empty fixture reference",
+                    entry.class, entry.property
+                )));
+            }
+            DefaultSource::CreatorDocs { .. } | DefaultSource::Fixture { .. } => {}
+        }
+        if !seen.insert((entry.class.as_str(), entry.property.as_str())) {
+            return Err(GenError::Invalid(format!(
+                "curated defaults declare {}.{} twice",
+                entry.class, entry.property
+            )));
+        }
+        let Some(&class_index) = class_indices.get(entry.class.as_str()) else {
+            return Err(GenError::Invalid(format!(
+                "curated default names missing class {:?}",
+                entry.class
+            )));
+        };
+        if !has_property(classes, &class_indices, class_index, &entry.property) {
+            return Err(GenError::Invalid(format!(
+                "curated default names missing property {}.{}",
+                entry.class, entry.property
+            )));
+        }
+        let class = &mut classes[class_index];
+        if let Some(existing) = class
+            .defaults
+            .iter_mut()
+            .find(|default| default.property == entry.property)
+        {
+            existing.value = entry.value.clone();
+            existing.source = entry.source.clone();
+        } else {
+            class.defaults.push(DefaultOverride {
+                property: entry.property.clone(),
+                value: entry.value.clone(),
+                source: entry.source.clone(),
+            });
+        }
+        stats.curated_defaults += 1;
+    }
+    Ok(())
+}
+
+/// Whether a property resolves through the superclass chain of `class_index`.
+fn has_property(
+    classes: &[ClassDescriptor],
+    class_indices: &HashMap<String, usize>,
+    class_index: usize,
+    name: &str,
+) -> bool {
+    let mut current = Some(class_index);
+    for _ in 0..=classes.len() {
+        let Some(index) = current else {
+            return false;
+        };
+        let class = &classes[index];
+        if class
+            .properties
+            .iter()
+            .any(|property| property.name == name)
+        {
+            return true;
+        }
+        current = class
+            .superclass
+            .as_deref()
+            .and_then(|superclass| class_indices.get(superclass).copied());
+    }
+    false
 }
 
 fn class_from(
@@ -128,7 +271,11 @@ fn class_from(
             continue;
         };
         match parse_default(property, text, enum_values)? {
-            Some(value) => defaults.push((property.name.clone(), value)),
+            Some(value) => defaults.push(DefaultOverride {
+                property: property.name.clone(),
+                value,
+                source: DefaultSource::Dump,
+            }),
             None => {
                 if !text.starts_with("__api_dump_") {
                     stats.skipped_defaults += 1;
@@ -141,7 +288,6 @@ fn class_from(
     stats.events += events.len();
     stats.functions += functions.len();
     stats.callbacks += callbacks.len();
-    stats.defaults += defaults.len();
 
     Ok(ClassDescriptor {
         name: class.name.clone(),

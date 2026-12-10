@@ -1,6 +1,8 @@
 //! Spot checks against the committed reflection database.
 
-use rbx_reflection::{ClassTag, PropertyValueType, ReflectionDatabase, database, embedded_bytes};
+use rbx_reflection::{
+    ClassTag, DefaultSource, PropertyValueType, ReflectionDatabase, database, embedded_bytes,
+};
 use rbx_variant::{EnumValue, Variant, VariantType};
 
 #[test]
@@ -176,14 +178,100 @@ fn signatures_carry_parameter_optionality() {
 fn every_stored_default_converts_to_a_variant() {
     let database = database();
     for class in database.classes() {
-        for (property, value) in &class.defaults {
+        for default in &class.defaults {
             assert!(
-                value.to_variant().is_some(),
-                "default of {}.{property} must convert",
-                class.name
+                default.value.to_variant().is_some(),
+                "default of {}.{} must convert",
+                class.name,
+                default.property
             );
         }
     }
+}
+
+#[test]
+fn curated_physics_defaults_are_present() {
+    let database = database();
+    assert_eq!(
+        database.default_value("Part", "CanCollide"),
+        Some(Variant::Bool(true))
+    );
+    assert_eq!(
+        database.default_value("Part", "CanQuery"),
+        Some(Variant::Bool(true))
+    );
+    assert_eq!(
+        database.default_value("Part", "CanTouch"),
+        Some(Variant::Bool(true))
+    );
+    assert_eq!(
+        database.default_value("Part", "CollisionGroup"),
+        Some(Variant::String("Default".to_owned()))
+    );
+    assert_eq!(
+        database.default_value("Part", "Material"),
+        Some(Variant::Enum(EnumValue(256)))
+    );
+    assert_eq!(
+        database.default_value("Part", "Size"),
+        Some(Variant::Vector3(rbx_variant::Vector3::new(4.0, 1.0, 2.0)))
+    );
+    assert_eq!(
+        database.default_value("Weld", "Enabled"),
+        Some(Variant::Bool(true))
+    );
+    assert_eq!(
+        database
+            .default_source("Part", "Size")
+            .map(|source| matches!(source, DefaultSource::Fixture { .. })),
+        Some(true)
+    );
+    assert_eq!(
+        database.default_source("BasePart", "CanCollide"),
+        Some(&DefaultSource::CreatorDocs {
+            page: "BasePart#CanCollide".to_owned(),
+            revision: "8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn curated_gui_and_object_defaults_are_present() {
+    let database = database();
+    assert_eq!(
+        database.default_value("Frame", "Visible"),
+        Some(Variant::Bool(true))
+    );
+    assert_eq!(
+        database.default_value("Frame", "ZIndex"),
+        Some(Variant::Int32(1))
+    );
+    assert_eq!(
+        database.default_value("Frame", "BorderSizePixel"),
+        Some(Variant::Int32(1))
+    );
+    assert_eq!(
+        database.default_value("Script", "Enabled"),
+        Some(Variant::Bool(true))
+    );
+    assert_eq!(
+        database.default_value("Sound", "Volume"),
+        Some(Variant::Float32(0.5))
+    );
+    assert_eq!(
+        database.default_value("Lighting", "ClockTime"),
+        Some(Variant::Float32(14.0))
+    );
+    assert_eq!(
+        database.default_value("Camera", "FieldOfView"),
+        Some(Variant::Float32(70.0))
+    );
+    assert_eq!(
+        database
+            .default_source("Frame", "Visible")
+            .map(|source| matches!(source, DefaultSource::Fixture { .. })),
+        Some(true)
+    );
 }
 
 #[test]

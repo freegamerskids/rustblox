@@ -32,6 +32,8 @@ pub enum GenError {
     },
     /// The dump is not valid JSON or does not match the expected schema.
     Json(serde_json::Error),
+    /// The curated defaults file is not valid JSON or does not match its schema.
+    CuratedJson(serde_json::Error),
     /// The converted database failed validation.
     Database(rbx_reflection::DatabaseError),
     /// The dump is structurally inconsistent for this generator.
@@ -50,6 +52,7 @@ impl fmt::Display for GenError {
         match self {
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::Json(error) => write!(f, "could not parse API dump: {error}"),
+            Self::CuratedJson(error) => write!(f, "could not parse curated defaults: {error}"),
             Self::Database(error) => write!(f, "invalid database: {error}"),
             Self::Invalid(message) => f.write_str(message),
             Self::ChecksumMismatch { expected, actual } => write!(
@@ -94,8 +97,12 @@ fn run() -> Result<(), GenError> {
         });
     }
     let dump: dump::Dump = serde_json::from_slice(&bytes)?;
+    let curated_bytes = read_file(&args.defaults)?;
+    let curated: build::CuratedDefaults =
+        serde_json::from_slice(&curated_bytes).map_err(GenError::CuratedJson)?;
     let built = build::build(
         &dump,
+        &curated,
         rbx_reflection::Provenance::new(PINNED_COMMIT, PINNED_VERSION),
     )?;
     let encoded = built.database.encode()?;
@@ -103,7 +110,7 @@ fn run() -> Result<(), GenError> {
 
     let stats = &built.stats;
     eprintln!(
-        "wrote {} ({} bytes): {} classes, {} enums, {} properties, {} functions, {} events, {} callbacks, {} serialized forms, {} defaults ({} skipped), {} unpaired aliases",
+        "wrote {} ({} bytes): {} classes, {} enums, {} properties, {} functions, {} events, {} callbacks, {} serialized forms, {} defaults ({} curated, {} skipped), {} unpaired aliases",
         args.output.display(),
         encoded.len(),
         stats.classes,
@@ -114,6 +121,7 @@ fn run() -> Result<(), GenError> {
         stats.callbacks,
         stats.serialized_forms,
         stats.defaults,
+        stats.curated_defaults,
         stats.skipped_defaults,
         stats.unpaired_aliases,
     );
@@ -123,6 +131,7 @@ fn run() -> Result<(), GenError> {
 struct Args {
     input: PathBuf,
     output: PathBuf,
+    defaults: PathBuf,
 }
 
 fn parse_args() -> Result<Option<Args>, GenError> {
@@ -131,6 +140,8 @@ fn parse_args() -> Result<Option<Args>, GenError> {
         .join("target/reflection-dump/Full-API-Dump.json");
     let mut output =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbx-reflection/data/reflection.bin");
+    let mut defaults =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbx-reflection/data/default_overrides.json");
     let mut arguments = std::env::args_os().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
@@ -150,12 +161,21 @@ fn parse_args() -> Result<Option<Args>, GenError> {
                 };
                 output = PathBuf::from(value);
             }
+            Some("--defaults") => {
+                let Some(value) = arguments.next() else {
+                    return Err(GenError::Invalid(
+                        "--defaults needs a path argument".to_owned(),
+                    ));
+                };
+                defaults = PathBuf::from(value);
+            }
             Some("--help" | "-h") => {
                 println!(
-                    "usage: rbx-reflection-gen [--input PATH] [--output PATH]\n\
+                    "usage: rbx-reflection-gen [--input PATH] [--output PATH] [--defaults PATH]\n\
                      \n\
-                     Reads the pinned Full-API-Dump.json (SHA-256 {PINNED_SHA256}) and writes\n\
-                     the committed reflection database. The raw dump is never committed."
+                     Reads the pinned Full-API-Dump.json (SHA-256 {PINNED_SHA256}) and the\n\
+                     committed curated defaults, then writes the committed reflection\n\
+                     database. The raw dump is never committed."
                 );
                 return Ok(None);
             }
@@ -171,7 +191,11 @@ fn parse_args() -> Result<Option<Args>, GenError> {
             }
         }
     }
-    Ok(Some(Args { input, output }))
+    Ok(Some(Args {
+        input,
+        output,
+        defaults,
+    }))
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, GenError> {
@@ -315,9 +339,47 @@ mod tests {
         serde_json::from_str(SAMPLE).expect("sample dump must parse")
     }
 
+    fn empty_curated() -> build::CuratedDefaults {
+        build::CuratedDefaults {
+            version: 1,
+            entries: Vec::new(),
+        }
+    }
+
+    fn curated_sample() -> build::CuratedDefaults {
+        build::CuratedDefaults {
+            version: 1,
+            entries: vec![
+                build::CuratedEntry {
+                    class: "Part".to_owned(),
+                    property: "Shape".to_owned(),
+                    value: rbx_reflection::DefaultValue::Enum {
+                        enumeration: "PartType".to_owned(),
+                        item: "Ball".to_owned(),
+                        value: 0,
+                    },
+                    source: rbx_reflection::DefaultSource::Fixture {
+                        path: "models/default-inserted-part/xml.rbxmx".to_owned(),
+                        revision: "91182f4016e67a8d162fc41176a9ae3275463fd1".to_owned(),
+                    },
+                },
+                build::CuratedEntry {
+                    class: "Part".to_owned(),
+                    property: "Anchored".to_owned(),
+                    value: rbx_reflection::DefaultValue::Bool(true),
+                    source: rbx_reflection::DefaultSource::CreatorDocs {
+                        page: "BasePart#Anchored".to_owned(),
+                        revision: "8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa".to_owned(),
+                    },
+                },
+            ],
+        }
+    }
+
     fn build_sample() -> build::Built {
         build::build(
             &sample_dump(),
+            &empty_curated(),
             rbx_reflection::Provenance::new(PINNED_COMMIT, PINNED_VERSION),
         )
         .expect("sample database must build")
@@ -374,6 +436,107 @@ mod tests {
         }
         let second = build::build(
             &dump,
+            &empty_curated(),
+            rbx_reflection::Provenance::new(PINNED_COMMIT, PINNED_VERSION),
+        )
+        .expect("sample database must build")
+        .database
+        .encode()
+        .expect("database must encode");
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn curated_defaults_override_and_cite_sources() {
+        let built = build::build(
+            &sample_dump(),
+            &curated_sample(),
+            rbx_reflection::Provenance::new(PINNED_COMMIT, PINNED_VERSION),
+        )
+        .expect("sample database with curated defaults must build");
+        let database = &built.database;
+        assert_eq!(
+            database.default_value("Part", "Shape"),
+            Some(rbx_variant::Variant::Enum(rbx_variant::EnumValue(0)))
+        );
+        assert_eq!(
+            database.default_source("Part", "Shape"),
+            Some(&rbx_reflection::DefaultSource::Fixture {
+                path: "models/default-inserted-part/xml.rbxmx".to_owned(),
+                revision: "91182f4016e67a8d162fc41176a9ae3275463fd1".to_owned(),
+            })
+        );
+        assert_eq!(
+            database.default_value("Part", "Anchored"),
+            Some(rbx_variant::Variant::Bool(true))
+        );
+        assert!(matches!(
+            database.default_source("Part", "Anchored"),
+            Some(rbx_reflection::DefaultSource::CreatorDocs { page, .. })
+                if page == "BasePart#Anchored"
+        ));
+        assert_eq!(built.stats.curated_defaults, 2);
+    }
+
+    #[test]
+    fn curated_defaults_must_resolve_and_be_unique() {
+        let mut duplicate = curated_sample();
+        duplicate.entries.push(build::CuratedEntry {
+            class: "Part".to_owned(),
+            property: "Shape".to_owned(),
+            value: rbx_reflection::DefaultValue::Bool(false),
+            source: rbx_reflection::DefaultSource::Fixture {
+                path: "models/x".to_owned(),
+                revision: "abc".to_owned(),
+            },
+        });
+        assert!(
+            build::build(
+                &sample_dump(),
+                &duplicate,
+                rbx_reflection::Provenance::new(PINNED_COMMIT, PINNED_VERSION),
+            )
+            .is_err()
+        );
+
+        let missing = build::CuratedDefaults {
+            version: 1,
+            entries: vec![build::CuratedEntry {
+                class: "NoSuchClass".to_owned(),
+                property: "X".to_owned(),
+                value: rbx_reflection::DefaultValue::Bool(true),
+                source: rbx_reflection::DefaultSource::Fixture {
+                    path: "models/x".to_owned(),
+                    revision: "abc".to_owned(),
+                },
+            }],
+        };
+        assert!(
+            build::build(
+                &sample_dump(),
+                &missing,
+                rbx_reflection::Provenance::new(PINNED_COMMIT, PINNED_VERSION),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn curated_output_is_independent_of_entry_order() {
+        let first = build::build(
+            &sample_dump(),
+            &curated_sample(),
+            rbx_reflection::Provenance::new(PINNED_COMMIT, PINNED_VERSION),
+        )
+        .expect("sample database must build")
+        .database
+        .encode()
+        .expect("database must encode");
+        let mut curated = curated_sample();
+        curated.entries.reverse();
+        let second = build::build(
+            &sample_dump(),
+            &curated,
             rbx_reflection::Provenance::new(PINNED_COMMIT, PINNED_VERSION),
         )
         .expect("sample database must build")

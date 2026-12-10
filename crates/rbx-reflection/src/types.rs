@@ -13,7 +13,7 @@ use rbx_variant::{
 use serde::{Deserialize, Serialize};
 
 /// The database format version understood by this crate.
-pub const FORMAT_VERSION: u16 = 1;
+pub const FORMAT_VERSION: u16 = 2;
 
 /// Where the committed database came from.
 ///
@@ -509,6 +509,70 @@ impl DefaultValue {
             Self::Enum { value, .. } => Variant::Enum(EnumValue(*value)),
         })
     }
+
+    /// The `rbx_variant` tag of the value this default produces.
+    pub fn ty(&self) -> VariantType {
+        match self {
+            Self::Bool(_) => VariantType::Bool,
+            Self::Int32(_) => VariantType::Int32,
+            Self::Int64(_) => VariantType::Int64,
+            Self::Float32(_) => VariantType::Float32,
+            Self::Float64(_) => VariantType::Float64,
+            Self::String(_) => VariantType::String,
+            Self::BinaryString(_) => VariantType::BinaryString,
+            Self::ProtectedString(_) => VariantType::ProtectedString,
+            Self::ContentId(_) => VariantType::ContentId,
+            Self::Vector2(..) => VariantType::Vector2,
+            Self::Vector3(..) => VariantType::Vector3,
+            Self::Vector3int16(..) => VariantType::Vector3int16,
+            Self::Color3(..) => VariantType::Color3,
+            Self::CFrame(_) => VariantType::CFrame,
+            Self::UDim { .. } => VariantType::UDim,
+            Self::UDim2 { .. } => VariantType::UDim2,
+            Self::NumberRange { .. } => VariantType::NumberRange,
+            Self::NumberSequence(_) => VariantType::NumberSequence,
+            Self::Rect { .. } => VariantType::Rect,
+            Self::Ray { .. } => VariantType::Ray,
+            Self::Axes { .. } => VariantType::Axes,
+            Self::Faces { .. } => VariantType::Faces,
+            Self::PhysicalPropertiesDefault => VariantType::PhysicalProperties,
+            Self::Enum { .. } => VariantType::Enum,
+        }
+    }
+}
+
+/// Where one explicit default override came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DefaultSource {
+    /// A `Default` field published by the pinned `Full-API-Dump.json`.
+    Dump,
+    /// A documented property value in the Roblox Creator Documentation
+    /// (CC BY 4.0), pinned by repository revision.
+    CreatorDocs {
+        /// Page reference, for example `BasePart#CanCollide`.
+        page: String,
+        /// `Roblox/creator-docs` commit the page was read from.
+        revision: String,
+    },
+    /// A value observed in an official `Roblox/rbx-test-files` fixture
+    /// (MIT), pinned by repository revision.
+    Fixture {
+        /// Fixture path inside the repository.
+        path: String,
+        /// `Roblox/rbx-test-files` commit the fixture was read from.
+        revision: String,
+    },
+}
+
+/// One explicit default override declared on a class.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DefaultOverride {
+    /// Canonical property name the override applies to.
+    pub property: String,
+    /// Typed value the property receives.
+    pub value: DefaultValue,
+    /// Public source of the value.
+    pub source: DefaultSource,
 }
 
 /// One class descriptor.
@@ -531,7 +595,7 @@ pub struct ClassDescriptor {
     /// Serialized-name aliases declared on this class only.
     pub serialized_forms: Vec<SerializedForm>,
     /// Default overrides declared on this class, sorted by property name.
-    pub defaults: Vec<(String, DefaultValue)>,
+    pub defaults: Vec<DefaultOverride>,
 }
 
 impl ClassDescriptor {
@@ -563,11 +627,16 @@ impl ClassDescriptor {
     }
 
     /// Looks up a default override declared on this class only.
-    pub fn declared_default(&self, property: &str) -> Option<&DefaultValue> {
+    pub fn declared_override(&self, property: &str) -> Option<&DefaultOverride> {
         self.defaults
             .iter()
-            .find(|(name, _)| name == property)
-            .map(|(_, value)| value)
+            .find(|default| default.property == property)
+    }
+
+    /// Looks up the value of a default override declared on this class only.
+    pub fn declared_default(&self, property: &str) -> Option<&DefaultValue> {
+        self.declared_override(property)
+            .map(|default| &default.value)
     }
 }
 

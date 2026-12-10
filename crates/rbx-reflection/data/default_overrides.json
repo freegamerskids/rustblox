@@ -1,0 +1,269 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "class": "BasePart",
+      "property": "Anchored",
+      "value": {"Bool": false},
+      "source": {"Fixture": {"path": "models/default-inserted-part/xml.rbxmx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "BasePart",
+      "property": "CanCollide",
+      "value": {"Bool": true},
+      "source": {"CreatorDocs": {"page": "BasePart#CanCollide", "revision": "8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa"}}
+    },
+    {
+      "class": "BasePart",
+      "property": "CanQuery",
+      "value": {"Bool": true},
+      "source": {"CreatorDocs": {"page": "BasePart#CanQuery", "revision": "8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa"}}
+    },
+    {
+      "class": "BasePart",
+      "property": "CanTouch",
+      "value": {"Bool": true},
+      "source": {"CreatorDocs": {"page": "BasePart#CanTouch", "revision": "8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa"}}
+    },
+    {
+      "class": "BasePart",
+      "property": "CastShadow",
+      "value": {"Bool": true},
+      "source": {"Fixture": {"path": "models/default-inserted-part/xml.rbxmx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "BasePart",
+      "property": "CollisionGroup",
+      "value": {"String": "Default"},
+      "source": {"CreatorDocs": {"page": "BasePart#CollisionGroup", "revision": "8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa"}}
+    },
+    {
+      "class": "BasePart",
+      "property": "Color",
+      "value": {"Color3": [0.6392157, 0.6352941, 0.6470588]},
+      "source": {"Fixture": {"path": "models/default-inserted-part/xml.rbxmx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "BasePart",
+      "property": "Locked",
+      "value": {"Bool": false},
+      "source": {"Fixture": {"path": "models/default-inserted-part/xml.rbxmx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "BasePart",
+      "property": "Massless",
+      "value": {"Bool": false},
+      "source": {"Fixture": {"path": "models/default-inserted-part/xml.rbxmx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "BasePart",
+      "property": "Material",
+      "value": {"Enum": {"enumeration": "Material", "item": "Plastic", "value": 256}},
+      "source": {"CreatorDocs": {"page": "BasePart#Material", "revision": "8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa"}}
+    },
+    {
+      "class": "BasePart",
+      "property": "Reflectance",
+      "value": {"Float32": 0.0},
+      "source": {"Fixture": {"path": "models/default-inserted-part/xml.rbxmx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "BasePart",
+      "property": "RootPriority",
+      "value": {"Int32": 0},
+      "source": {"Fixture": {"path": "models/default-inserted-part/xml.rbxmx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "BasePart",
+      "property": "Size",
+      "value": {"Vector3": [4.0, 1.0, 2.0]},
+      "source": {"Fixture": {"path": "models/default-inserted-part/xml.rbxmx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "BasePart",
+      "property": "Transparency",
+      "value": {"Float32": 0.0},
+      "source": {"Fixture": {"path": "models/default-inserted-part/xml.rbxmx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "FormFactorPart",
+      "property": "FormFactor",
+      "value": {"Enum": {"enumeration": "FormFactor", "item": "Brick", "value": 1}},
+      "source": {"Fixture": {"path": "models/default-inserted-part/xml.rbxmx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "JointInstance",
+      "property": "Enabled",
+      "value": {"Bool": true},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "Constraint",
+      "property": "Enabled",
+      "value": {"Bool": true},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "WeldConstraint",
+      "property": "Enabled",
+      "value": {"Bool": true},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "Active",
+      "value": {"Bool": false},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "AnchorPoint",
+      "value": {"Vector2": [0.0, 0.0]},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "AutoLocalize",
+      "value": {"Bool": true},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "BackgroundColor3",
+      "value": {"Color3": [0.6392157, 0.6352941, 0.6470588]},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "BackgroundTransparency",
+      "value": {"Float32": 0.0},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "BorderColor3",
+      "value": {"Color3": [0.10588236, 0.16470589, 0.20784315]},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "BorderMode",
+      "value": {"Enum": {"enumeration": "BorderMode", "item": "Outline", "value": 0}},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "BorderSizePixel",
+      "value": {"Int32": 1},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "ClipsDescendants",
+      "value": {"Bool": false},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "Draggable",
+      "value": {"Bool": false},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "LayoutOrder",
+      "value": {"Int32": 0},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "Position",
+      "value": {"UDim2": {"x_scale": 0.0, "x_offset": 0.0, "y_scale": 0.0, "y_offset": 0.0}},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "Rotation",
+      "value": {"Float32": 0.0},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "Selectable",
+      "value": {"Bool": false},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "Size",
+      "value": {"UDim2": {"x_scale": 0.0, "x_offset": 0.0, "y_scale": 0.0, "y_offset": 0.0}},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "SizeConstraint",
+      "value": {"Enum": {"enumeration": "SizeConstraint", "item": "RelativeXY", "value": 0}},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "Visible",
+      "value": {"Bool": true},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "GuiObject",
+      "property": "ZIndex",
+      "value": {"Int32": 1},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "Script",
+      "property": "Enabled",
+      "value": {"Bool": true},
+      "source": {"CreatorDocs": {"page": "BaseScript#Enabled", "revision": "8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa"}}
+    },
+    {
+      "class": "Sound",
+      "property": "PlaybackSpeed",
+      "value": {"Float32": 1.0},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "Sound",
+      "property": "Volume",
+      "value": {"Float32": 0.5},
+      "source": {"CreatorDocs": {"page": "Sound#Volume", "revision": "8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa"}}
+    },
+    {
+      "class": "Lighting",
+      "property": "Brightness",
+      "value": {"Float32": 1.0},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "Lighting",
+      "property": "ClockTime",
+      "value": {"Float32": 14.0},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "Lighting",
+      "property": "GlobalShadows",
+      "value": {"Bool": false},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "Camera",
+      "property": "CameraType",
+      "value": {"Enum": {"enumeration": "CameraType", "item": "Fixed", "value": 0}},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "Camera",
+      "property": "FieldOfView",
+      "value": {"Float32": 70.0},
+      "source": {"CreatorDocs": {"page": "Camera#FieldOfView", "revision": "8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa"}}
+    }
+  ]
+}

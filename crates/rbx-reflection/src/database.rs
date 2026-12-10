@@ -7,9 +7,9 @@ use rbx_variant::Variant;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
-    CallbackDescriptor, ClassDescriptor, DefaultValue, EnumDescriptor, EnumItem, EventDescriptor,
-    FORMAT_VERSION, FunctionDescriptor, PropertyDescriptor, Provenance, SerializedForm,
-    zero_variant,
+    CallbackDescriptor, ClassDescriptor, DefaultOverride, DefaultSource, DefaultValue,
+    EnumDescriptor, EnumItem, EventDescriptor, FORMAT_VERSION, FunctionDescriptor,
+    PropertyDescriptor, Provenance, SerializedForm, zero_variant,
 };
 
 /// A failure while building, decoding or encoding the database.
@@ -111,6 +111,17 @@ pub enum DatabaseError {
         /// Enumeration named by the default.
         actual: String,
     },
+    /// A default's value type does not match the property's declared type.
+    DefaultTypeMismatch {
+        /// Class declaring the default.
+        class: String,
+        /// Property name.
+        property: String,
+        /// Property value type.
+        expected: String,
+        /// Default value kind.
+        actual: String,
+    },
     /// Two items of one enumeration share a name.
     DuplicateEnumItemName {
         /// Enumeration name.
@@ -203,6 +214,15 @@ impl fmt::Display for DatabaseError {
                 f,
                 "default of {class}.{property} names enum {actual:?}, but the property type is {expected:?}"
             ),
+            Self::DefaultTypeMismatch {
+                class,
+                property,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "default of {class}.{property} has type {actual}, but the property type is {expected}"
+            ),
             Self::DuplicateEnumItemName { enumeration, item } => {
                 write!(f, "enum {enumeration:?} declares item {item:?} twice")
             }
@@ -268,7 +288,7 @@ impl ReflectionDatabase {
             class.functions.sort_by(|a, b| a.name.cmp(&b.name));
             class.callbacks.sort_by(|a, b| a.name.cmp(&b.name));
             class.serialized_forms.sort_by(|a, b| a.name.cmp(&b.name));
-            class.defaults.sort_by(|a, b| a.0.cmp(&b.0));
+            class.defaults.sort_by(|a, b| a.property.cmp(&b.property));
             class.tags.sort();
             class.tags.dedup();
             for property in &mut class.properties {
@@ -432,6 +452,26 @@ impl ReflectionDatabase {
         })
     }
 
+    /// Looks up the effective default override of a property.
+    ///
+    /// The nearest class in the inheritance chain that declares an override
+    /// wins. `None` means no class publishes an explicit value, so
+    /// [`ReflectionDatabase::default_value`] falls back to its built-in rules.
+    pub fn default_override(&self, class: &str, property: &str) -> Option<&DefaultOverride> {
+        self.inheritance_chain(class)
+            .find_map(|descriptor| descriptor.declared_override(property))
+    }
+
+    /// Looks up where the effective default of a property came from.
+    ///
+    /// This is the source of the explicit override returned by
+    /// [`ReflectionDatabase::default_override`], not of the `Name` or
+    /// type-zero fallbacks, which have no per-property source.
+    pub fn default_source(&self, class: &str, property: &str) -> Option<&DefaultSource> {
+        self.default_override(class, property)
+            .map(|default| &default.source)
+    }
+
     /// Resolves the effective default of a property.
     ///
     /// The search walks from `class` to the root and returns the first class
@@ -441,10 +481,8 @@ impl ReflectionDatabase {
     /// implicit zero, so an enum property without an override returns `None`.
     pub fn default_value(&self, class: &str, property: &str) -> Option<Variant> {
         let descriptor = self.property(class, property)?;
-        for class_descriptor in self.inheritance_chain(class) {
-            if let Some(value) = class_descriptor.declared_default(property) {
-                return value.to_variant();
-            }
+        if let Some(default) = self.default_override(class, property) {
+            return default.value.to_variant();
         }
         if property == "Name" {
             return Some(Variant::String(class.to_owned()));
@@ -586,13 +624,36 @@ impl ReflectionDatabase {
 
     fn validate_defaults(&self) -> Result<(), DatabaseError> {
         for class in &self.classes {
-            for (property_name, value) in &class.defaults {
+            for default in &class.defaults {
+                let property_name = &default.property;
+                let value = &default.value;
                 let Some(property) = self.property(&class.name, property_name) else {
                     return Err(DatabaseError::UnknownDefaultProperty {
                         class: class.name.clone(),
                         property: property_name.clone(),
                     });
                 };
+                match &property.value_type {
+                    crate::PropertyValueType::Variant(ty) => {
+                        let actual = value.ty();
+                        if *ty != actual {
+                            return Err(DatabaseError::DefaultTypeMismatch {
+                                class: class.name.clone(),
+                                property: property_name.clone(),
+                                expected: format!("{ty:?}"),
+                                actual: format!("{actual:?}"),
+                            });
+                        }
+                    }
+                    crate::PropertyValueType::Unsupported(_) => {
+                        return Err(DatabaseError::DefaultTypeMismatch {
+                            class: class.name.clone(),
+                            property: property_name.clone(),
+                            expected: String::from("Unsupported"),
+                            actual: format!("{:?}", value.ty()),
+                        });
+                    }
+                }
                 if let DefaultValue::Enum {
                     enumeration,
                     item,
