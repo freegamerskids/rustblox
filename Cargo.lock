@@ -427,6 +427,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rbx-gui"
+version = "0.1.0"
+dependencies = [
+ "rbx-math",
+]
+
+[[package]]
 name = "rbx-input"
 version = "0.1.0"
 dependencies = [

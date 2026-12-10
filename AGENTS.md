@@ -37,6 +37,7 @@ If a task would require breaking these rules, stop and report it. Do not work ar
 | `rbx-net` | replication over our own protocol | dom, variant, reflection, math |
 | `rbx-audio` | sound engine (plain ids, dom-independent) | math |
 | `rbx-input` | input pipeline (plain structs, dom-independent) | math |
+| `rbx-gui` | 2D GUI layout, paint order, hit testing (plain nodes, dom-independent) | math |
 | `player` | engine wiring: maps the dom onto subsystems, implements rbx-script's service traits, CLI | all |
 
 - Never add an edge that goes up a row or between peer subsystems. If two subsystems need to talk, put the shared type in a lower crate or connect them in `player`.
