@@ -10,9 +10,11 @@
 //! binary, tests and later GUI work all drive the same [`Engine`].
 
 mod metadata;
+mod net;
 mod physics;
 
 pub use metadata::ReflectionMetadata;
+pub use net::{Session, SessionError, SessionErrorRecord, SessionOutput};
 pub use physics::PhysicsWorldProvider;
 
 use std::fmt;
@@ -173,6 +175,8 @@ pub enum EngineError {
     Xml(rbx_formats::xml::XmlError),
     /// The script host rejected the instance tree or a host operation.
     Script(ScriptError),
+    /// Building or driving an in-process network session failed.
+    Session(Box<SessionError>),
 }
 
 impl fmt::Display for EngineError {
@@ -185,6 +189,7 @@ impl fmt::Display for EngineError {
             Self::Binary(error) => write!(formatter, "binary place error: {error}"),
             Self::Xml(error) => write!(formatter, "XML place error: {error}"),
             Self::Script(error) => write!(formatter, "script host error: {error}"),
+            Self::Session(error) => write!(formatter, "session error: {error}"),
         }
     }
 }
@@ -196,6 +201,7 @@ impl std::error::Error for EngineError {
             Self::Binary(error) => Some(error),
             Self::Xml(error) => Some(error),
             Self::Script(error) => Some(error),
+            Self::Session(error) => Some(error.as_ref()),
             Self::UnrecognizedFormat => None,
         }
     }
@@ -222,6 +228,12 @@ impl From<rbx_formats::xml::XmlError> for EngineError {
 impl From<ScriptError> for EngineError {
     fn from(error: ScriptError) -> Self {
         Self::Script(error)
+    }
+}
+
+impl From<SessionError> for EngineError {
+    fn from(error: SessionError) -> Self {
+        Self::Session(Box::new(error))
     }
 }
 

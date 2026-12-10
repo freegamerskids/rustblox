@@ -5,8 +5,8 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use player::engine::{self, Engine, EngineError};
-use rbx_script::ScriptContextKind;
+use player::engine::{self, Engine, EngineError, Session};
+use rbx_script::{OutputKind, ScriptContextKind};
 
 /// Frames advanced after boot when `--frames` is absent.
 const DEFAULT_FRAMES: u64 = 60;
@@ -18,11 +18,20 @@ rustblox player: headless place runner
 
 Usage:
   player run <place.rbxl|place.rbxlx|model.rbxm|model.rbxmx> [options]
+  player session <place> [options]
 
-Options:
+Run options:
   --frames <N>       Frames to advance after boot (default 60)
   --dt <SECONDS>     Simulated seconds per frame (default 1/60)
   --context <KIND>   Script context: server or client (default server)
+  --strict           Exit with status 3 when a script error was uncaught
+  --verbose          Report import skips and notes on stderr
+  -h, --help         Print this help
+
+Session options:
+  --clients <N>      Client contexts to join (default 1)
+  --frames <N>       Frames to advance (default 60)
+  --dt <SECONDS>     Simulated seconds per frame (default 1/60)
   --strict           Exit with status 3 when a script error was uncaught
   --verbose          Report import skips and notes on stderr
   -h, --help         Print this help
@@ -67,6 +76,8 @@ enum Invocation {
     Help,
     /// Run a place with these options.
     Run(RunOptions),
+    /// Run one server and its clients in-process.
+    Session(SessionOptions),
 }
 
 /// Options for one headless run.
@@ -76,6 +87,17 @@ struct RunOptions {
     frames: u64,
     dt: f64,
     kind: ScriptContextKind,
+    strict: bool,
+    verbose: bool,
+}
+
+/// Options for one in-process client/server session.
+#[derive(Debug)]
+struct SessionOptions {
+    place: PathBuf,
+    clients: usize,
+    frames: u64,
+    dt: f64,
     strict: bool,
     verbose: bool,
 }
@@ -93,6 +115,7 @@ fn dispatch(
             Ok(ExitCode::SUCCESS)
         }
         Invocation::Run(options) => execute(options, stdout, stderr),
+        Invocation::Session(options) => execute_session(options, stdout, stderr),
     }
 }
 
@@ -147,7 +170,80 @@ fn emit(
     Ok(uncaught)
 }
 
-/// Parses `run <place> [options]`.
+/// Loads the place and drives one server plus its clients in-process.
+fn execute_session(
+    options: SessionOptions,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<ExitCode, CliError> {
+    let loaded = engine::load_place_file(&options.place).map_err(CliError::Engine)?;
+    if options.verbose {
+        for line in engine::import_report_lines(&loaded.report) {
+            writeln!(stderr, "import: {line}").map_err(CliError::Output)?;
+        }
+        for line in engine::diagnostic_lines(&loaded.diagnostics) {
+            writeln!(stderr, "{line}").map_err(CliError::Output)?;
+        }
+    }
+
+    let mut session = Session::new(loaded.dom, options.clients, options.dt)
+        .map_err(EngineError::from)
+        .map_err(CliError::Engine)?;
+    let mut uncaught = emit_session(&mut session, stdout, stderr)?;
+    for _ in 0..options.frames {
+        session.advance();
+        uncaught += emit_session(&mut session, stdout, stderr)?;
+    }
+
+    if options.strict && uncaught > 0 {
+        return Ok(ExitCode::from(3));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Writes the session's fresh output, tagged with its context.
+///
+/// Returns the number of uncaught-error records written.
+fn emit_session(
+    session: &mut Session,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<usize, CliError> {
+    let output = session.take_outputs();
+    let errors = session.take_errors();
+    let network = session.take_network_errors();
+    let uncaught = errors.len();
+    for record in &output {
+        match record.kind {
+            OutputKind::Print => {
+                writeln!(stdout, "[{}] {}", record.context, record.text)
+                    .map_err(CliError::Output)?;
+            }
+            OutputKind::Warn => {
+                writeln!(stderr, "warning: [{}] {}", record.context, record.text)
+                    .map_err(CliError::Output)?;
+            }
+        }
+    }
+    for record in &errors {
+        writeln!(
+            stderr,
+            "error: [{}] {}",
+            record.context, record.record.message
+        )
+        .map_err(CliError::Output)?;
+        let trace = record.record.trace.trim_end();
+        if !trace.is_empty() {
+            writeln!(stderr, "{trace}").map_err(CliError::Output)?;
+        }
+    }
+    for (context, error) in &network {
+        writeln!(stderr, "warning: [{context}] network: {error}").map_err(CliError::Output)?;
+    }
+    Ok(uncaught)
+}
+
+/// Parses `run <place> [options]` or `session <place> [options]`.
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String> {
     let mut args = args.into_iter();
     let Some(command) = args.next() else {
@@ -156,17 +252,23 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let command = command
         .to_str()
         .ok_or_else(|| "the command must be valid UTF-8".to_owned())?;
-    match command {
+    let session = match command {
         "-h" | "--help" | "help" => return Ok(Invocation::Help),
-        "run" => {}
-        other => return Err(format!("unknown command `{other}`; expected `run`")),
-    }
+        "run" => false,
+        "session" => true,
+        other => {
+            return Err(format!(
+                "unknown command `{other}`; expected `run` or `session`"
+            ));
+        }
+    };
 
     let mut args = args.peekable();
     let mut place = None;
     let mut frames = DEFAULT_FRAMES;
     let mut dt = DEFAULT_DT;
     let mut kind = ScriptContextKind::Server;
+    let mut clients = 1usize;
     let mut strict = false;
     let mut verbose = false;
     let mut positional_only = false;
@@ -204,6 +306,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         }
                     }
                     "context" => {
+                        if session {
+                            return Err("--context is not valid for `session`".to_owned());
+                        }
                         let value = option_value(&mut args, inline, "--context")?;
                         kind = match value.to_ascii_lowercase().as_str() {
                             "server" => ScriptContextKind::Server,
@@ -214,6 +319,15 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                                 ));
                             }
                         };
+                    }
+                    "clients" => {
+                        if !session {
+                            return Err("--clients is only valid for `session`".to_owned());
+                        }
+                        let value = option_value(&mut args, inline, "--clients")?;
+                        clients = value.parse::<usize>().map_err(|_| {
+                            format!("--clients expects a non-negative integer, got `{value}`")
+                        })?;
                     }
                     "strict" => {
                         if inline.is_some() {
@@ -238,6 +352,16 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     }
 
     let place = place.ok_or_else(|| "missing place file".to_owned())?;
+    if session {
+        return Ok(Invocation::Session(SessionOptions {
+            place,
+            clients,
+            frames,
+            dt,
+            strict,
+            verbose,
+        }));
+    }
     Ok(Invocation::Run(RunOptions {
         place,
         frames,
@@ -308,6 +432,34 @@ mod tests {
         assert_eq!(options.kind, ScriptContextKind::Client);
         assert!(options.strict);
         assert!(options.verbose);
+    }
+
+    #[test]
+    fn session_options_parse() {
+        let Invocation::Session(options) =
+            parse_args(&["session", "place.rbxl", "--clients", "2", "--frames=4"]).expect("parse")
+        else {
+            panic!("expected a session");
+        };
+        assert_eq!(options.place, PathBuf::from("place.rbxl"));
+        assert_eq!(options.clients, 2);
+        assert_eq!(options.frames, 4);
+        assert_eq!(options.dt, DEFAULT_DT);
+        assert!(!options.strict);
+        assert!(!options.verbose);
+    }
+
+    #[test]
+    fn session_defaults_and_rejections() {
+        let Invocation::Session(options) = parse_args(&["session", "place.rbxl"]).expect("parse")
+        else {
+            panic!("expected a session");
+        };
+        assert_eq!(options.clients, 1);
+        assert_eq!(options.frames, DEFAULT_FRAMES);
+        assert!(parse_args(&["session", "a.rbxl", "--context", "server"]).is_err());
+        assert!(parse_args(&["session", "a.rbxl", "--clients", "-1"]).is_err());
+        assert!(parse_args(&["run", "a.rbxl", "--clients", "2"]).is_err());
     }
 
     #[test]
