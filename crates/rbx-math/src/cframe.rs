@@ -995,6 +995,18 @@ mod tests {
     }
 
     #[test]
+    fn yxz_quarter_turns_match_the_documented_format_rotations() {
+        let straight_up = CFrame::from_orientation(FRAC_PI_2, FRAC_PI_2, 0.0);
+        assert_rotation_approx(straight_up, CFrame::look_at(Vector3::ZERO, Vector3::Y_AXIS));
+
+        let straight_down = CFrame::from_orientation(-FRAC_PI_2, -FRAC_PI_2, 0.0);
+        assert_rotation_approx(
+            straight_down,
+            CFrame::look_at(Vector3::ZERO, -Vector3::Y_AXIS),
+        );
+    }
+
+    #[test]
     fn from_matrix_sets_columns_and_defaults_the_back_vector() {
         let position = Vector3::new(0.0, 5.0, 0.0);
         let frame = CFrame::from_matrix(position, Vector3::X_AXIS, Vector3::Y_AXIS);
