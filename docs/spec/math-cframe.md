@@ -401,7 +401,11 @@ questions.
    This spec stores the nine numbers verbatim in the constructor.
 9. **Finite-precision agreement.** The original engine computes in `f32` but
    may use different operation orders; exact bit equality is not expected.
-   Tests compare with a tolerance.
+   Tests compare with a tolerance. The legacy two-argument constructor's
+   documentation also warns of numerical instability around `82` degrees
+   pitch; this spec uses the mathematically stable cross-product form and
+   does not attempt to reproduce any specific error pattern, so exact
+   agreement in that range is unverified.
 10. **Deferred API.** `lookAlong`, `fromRotationBetweenVectors`, the
     seven-argument quaternion constructor, `AngleBetween` and `FuzzyEq` are
     documented but outside this wave's scope. They need a follow-up spec
