@@ -15,7 +15,9 @@ use rbx_variant::{
     Vector2, Vector2int16, Vector3, Vector3int16,
 };
 
-use super::{Diagnostic, Position, PropertyType, PropertyTypes, XmlError, XmlReadOptions};
+use super::{
+    Diagnostic, Position, PropertyType, PropertyTypes, XmlError, XmlReadOptions, is_xml_character,
+};
 use crate::{Item, Tree};
 use rbx_variant::Ref;
 
@@ -76,18 +78,6 @@ fn decode_input(bytes: &[u8]) -> Result<&str, XmlError> {
         }
     }
     Ok(text)
-}
-
-fn is_xml_character(character: char) -> bool {
-    matches!(
-        character,
-        '\u{9}'
-            | '\u{A}'
-            | '\u{D}'
-            | '\u{20}'..='\u{D7FF}'
-            | '\u{E000}'..='\u{FFFD}'
-            | '\u{10000}'..='\u{10FFFF}'
-    )
 }
 
 fn is_xml_whitespace(character: char) -> bool {
@@ -530,6 +520,12 @@ impl<'input, 'types> Parser<'input, 'types> {
                 }
                 Event::Empty(_) => {}
                 Event::DocType(_) => return Err(self.dtd_error(offset)),
+                Event::GeneralRef(reference) => {
+                    let _ = self.resolve_general_ref(&reference, offset)?;
+                }
+                Event::Decl(_) => {
+                    return Err(self.malformed(offset, "XML declaration inside an element"));
+                }
                 Event::Eof => return Err(self.malformed(offset, "missing end tag")),
                 _ => {}
             }

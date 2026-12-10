@@ -7,7 +7,9 @@ use rbx_variant::{
     SharedString, Variant, Vector2, Vector2int16, Vector3, Vector3int16,
 };
 
-use super::{PropertyType, PropertyTypes, XmlReader, read, read_with_diagnostics, write};
+use super::{
+    PropertyType, PropertyTypes, XmlReadOptions, XmlReader, read, read_with_diagnostics, write,
+};
 use crate::{Item, Tree};
 
 struct KnownTypes;
@@ -582,6 +584,8 @@ fn empty_document_and_bom_and_declaration_are_accepted() {
         .unwrap();
     assert!(tree.roots.is_empty());
     assert!(tree.items.is_empty());
+    let tree = read("<roblox version=\"4\"/>").unwrap();
+    assert!(tree.roots.is_empty());
 }
 
 #[test]
@@ -598,6 +602,37 @@ fn namespace_prefixes_are_ignored() {
     assert_eq!(
         property(probe, "Name"),
         &Variant::String("Prefixed".to_owned())
+    );
+}
+
+#[test]
+fn read_limits_are_enforced() {
+    let nested = document(
+        "<Item class=\"FormatProbe\" referent=\"RBX1\">\
+         <Item class=\"FormatProbe\" referent=\"RBX2\">\
+         <Item class=\"FormatProbe\" referent=\"RBX3\"></Item>\
+         </Item></Item>",
+    );
+    let options = XmlReadOptions {
+        max_depth: 2,
+        ..XmlReadOptions::default()
+    };
+    assert!(
+        XmlReader::new()
+            .with_options(options)
+            .read(&nested)
+            .is_err()
+    );
+
+    let options = XmlReadOptions {
+        max_elements: 1,
+        ..XmlReadOptions::default()
+    };
+    assert!(
+        XmlReader::new()
+            .with_options(options)
+            .read(&nested)
+            .is_err()
     );
 }
 
@@ -650,6 +685,31 @@ fn malformed_input_table() {
     assert_fatal(&document(
         "<SharedStrings></SharedStrings><SharedStrings></SharedStrings>",
     ));
+    assert_fatal(&document(
+        "<Meta name=\"same\">1</Meta><Meta name=\"same\">2</Meta>",
+    ));
+    assert_fatal(&document("<Item referent=\"RBX1\"></Item>"));
+    assert_fatal(&document(
+        "<SharedStrings><SharedString md5=\"\">AA==</SharedString></SharedStrings>",
+    ));
+    assert_fatal(&document(
+        "<SharedStrings><SharedString md5=\"k\">AA==</SharedString>\
+         <SharedString md5=\"k\">AA==</SharedString></SharedStrings>",
+    ));
+    assert_fatal(&document(
+        "<SharedStrings><SharedString md5=\"k\">%%%</SharedString></SharedStrings>",
+    ));
+    assert_fatal("<!DOCTYPE roblox><roblox version=\"4\"></roblox>");
+    assert_fatal("<roblox version=\"4\"></roblox><roblox version=\"4\"></roblox>");
+    assert_fatal("<roblox version=\"4\" version=\"4\"></roblox>");
+    assert_fatal("<roblox version=\"4\">\u{1}</roblox>");
+    assert_fatal_properties("<Content name=\"X\"><uri>a</uri><uri>b</uri></Content>");
+    assert_fatal_properties(
+        "<OptionalCoordinateFrame name=\"X\"><Bogus></Bogus></OptionalCoordinateFrame>",
+    );
+    assert_fatal_properties("<Content name=\"X\"></Content>");
+    assert_fatal(&document("<Future>&bogus;</Future>"));
+    assert_fatal(&document("<Future>&#x0;</Future>"));
 }
 
 #[test]
