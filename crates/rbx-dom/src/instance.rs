@@ -100,6 +100,17 @@ fn reflected_defaults(classes: &dyn ClassRegistry, class: &str) -> Vec<(String, 
         .collect()
 }
 
+/// Which rule set a property write follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PropertyAccess {
+    /// A script-facing write: `ReadOnly` and `NotScriptable` declarations
+    /// refuse it.
+    Script,
+    /// A deserialization write: the declaration still validates existence,
+    /// type and enum items, but access tags do not refuse it.
+    Load,
+}
+
 /// Validates a write against the reflected property declaration and coerces
 /// documented cross-type assignments.
 ///
@@ -110,6 +121,7 @@ fn check_property_value(
     class: &str,
     name: &str,
     value: Variant,
+    access: PropertyAccess,
 ) -> Result<(Variant, Option<String>), DomError> {
     let property = registry
         .property(class, name)
@@ -117,11 +129,13 @@ fn check_property_value(
             class: class.to_owned(),
             property: name.to_owned(),
         })?;
-    if property.has_tag(PropertyTag::ReadOnly) {
-        return Err(DomError::ReadOnlyProperty(name.to_owned()));
-    }
-    if property.has_tag(PropertyTag::NotScriptable) {
-        return Err(DomError::NotScriptableProperty(name.to_owned()));
+    if access == PropertyAccess::Script {
+        if property.has_tag(PropertyTag::ReadOnly) {
+            return Err(DomError::ReadOnlyProperty(name.to_owned()));
+        }
+        if property.has_tag(PropertyTag::NotScriptable) {
+            return Err(DomError::NotScriptableProperty(name.to_owned()));
+        }
     }
     let expected = match &property.value_type {
         PropertyValueType::Variant(ty) => *ty,
@@ -511,7 +525,38 @@ impl Inner {
         );
     }
 
-    fn set_property(&mut self, id: Ref, name: &str, value: Variant) -> Result<(), DomError> {
+    fn store_property(&mut self, id: Ref, name: &str, value: Variant) {
+        if self.slot(id).properties.get(name) == Some(&value) {
+            return;
+        }
+        self.slot_mut(id).properties.insert(name.to_owned(), value);
+        self.emit_on(id, SignalKind::Changed, EventArgs::Changed(name.to_owned()));
+        self.emit_on(
+            id,
+            SignalKind::PropertyChanged(name.to_owned()),
+            EventArgs::None,
+        );
+    }
+
+    fn remove_property(&mut self, id: Ref, name: &str) {
+        if self.slot_mut(id).properties.remove(name).is_none() {
+            return;
+        }
+        self.emit_on(id, SignalKind::Changed, EventArgs::Changed(name.to_owned()));
+        self.emit_on(
+            id,
+            SignalKind::PropertyChanged(name.to_owned()),
+            EventArgs::None,
+        );
+    }
+
+    fn set_property(
+        &mut self,
+        id: Ref,
+        name: &str,
+        value: Variant,
+        access: PropertyAccess,
+    ) -> Result<(), DomError> {
         match name {
             "ClassName" => return Err(DomError::ReadOnlyProperty(name.to_owned())),
             "Parent" => {
@@ -577,7 +622,7 @@ impl Inner {
         let class = self.slot(id).class.clone();
         let (value, expected_reference_class) =
             if let Some(registry) = self.classes.property_registry() {
-                check_property_value(registry, &class, name, value)?
+                check_property_value(registry, &class, name, value, access)?
             } else {
                 (value, None)
             };
@@ -596,19 +641,66 @@ impl Inner {
             }
         }
 
-        let name_owned = name.to_owned();
-        if self.slot(id).properties.get(name) == Some(&value) {
-            return Ok(());
+        self.store_property(id, name, value);
+        Ok(())
+    }
+
+    fn clear_property(
+        &mut self,
+        id: Ref,
+        name: &str,
+        access: PropertyAccess,
+    ) -> Result<(), DomError> {
+        match name {
+            "ClassName" => return Err(DomError::ReadOnlyProperty(name.to_owned())),
+            "Parent" => return self.set_parent(id, None),
+            "Name" => {
+                let class = self.slot(id).class.clone();
+                let default = clip_name(&self.classes.default_name(&class));
+                self.set_name(id, &default);
+                return Ok(());
+            }
+            "Archivable" => {
+                let previous = self.slot(id).archivable();
+                self.slot_mut(id).properties.remove("Archivable");
+                if !previous {
+                    self.emit_on(id, SignalKind::Changed, EventArgs::Changed(name.to_owned()));
+                    self.emit_on(
+                        id,
+                        SignalKind::PropertyChanged(name.to_owned()),
+                        EventArgs::None,
+                    );
+                }
+                return Ok(());
+            }
+            _ => {}
         }
-        self.slot_mut(id)
-            .properties
-            .insert(name_owned.clone(), value);
-        self.emit_on(
-            id,
-            SignalKind::Changed,
-            EventArgs::Changed(name_owned.clone()),
-        );
-        self.emit_on(id, SignalKind::PropertyChanged(name_owned), EventArgs::None);
+
+        let class = self.slot(id).class.clone();
+        let default = if let Some(registry) = self.classes.property_registry() {
+            let property =
+                registry
+                    .property(&class, name)
+                    .ok_or_else(|| DomError::UnknownProperty {
+                        class: class.clone(),
+                        property: name.to_owned(),
+                    })?;
+            if access == PropertyAccess::Script {
+                if property.has_tag(PropertyTag::ReadOnly) {
+                    return Err(DomError::ReadOnlyProperty(name.to_owned()));
+                }
+                if property.has_tag(PropertyTag::NotScriptable) {
+                    return Err(DomError::NotScriptableProperty(name.to_owned()));
+                }
+            }
+            registry.default_value(&class, name)
+        } else {
+            None
+        };
+        match default {
+            Some(value) => self.store_property(id, name, value),
+            None => self.remove_property(id, name),
+        }
         Ok(())
     }
 
@@ -936,6 +1028,17 @@ impl Dom {
         Self::new(ReflectionClasses::default())
     }
 
+    /// An opaque identity for this tree.
+    ///
+    /// Values are unique within a process: two `Dom` values report equal
+    /// identities exactly when they are the same tree, and every instance
+    /// created by this tree reports the same value from
+    /// [`Instance::dom_identity`]. The number has no other meaning and must be
+    /// compared for equality only.
+    pub fn identity(&self) -> u64 {
+        self.arena
+    }
+
     /// The `DataModel` root of this tree.
     pub fn root(&self) -> Instance {
         self.make_instance(self.root)
@@ -1064,6 +1167,23 @@ impl Instance {
         self.id
     }
 
+    /// The opaque identity of the [`Dom`] this instance belongs to.
+    ///
+    /// Compare it with [`Dom::identity`] or with another instance's value to
+    /// tell which tree an instance came from. The number has no other meaning
+    /// and must be compared for equality only.
+    pub fn dom_identity(&self) -> u64 {
+        self.arena
+    }
+
+    /// Whether `other` belongs to the same [`Dom`] as this instance.
+    ///
+    /// This is true for a clone and its source, and false for two instances
+    /// that merely share a [`Ref`] across different trees.
+    pub fn is_same_tree(&self, other: &Instance) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// The fixed class name.
     pub fn class_name(&self) -> String {
         self.inner.borrow().slot(self.id).class.clone()
@@ -1140,9 +1260,68 @@ impl Instance {
     /// read-only. With a registry that supplies property metadata, other
     /// writes must name a declared property and carry a value its reflected
     /// type accepts; the documented coercions are listed on
-    /// [`PropertyRegistry`].
+    /// [`PropertyRegistry`]. Properties tagged `ReadOnly` or `NotScriptable`
+    /// are refused.
+    ///
+    /// Use [`Instance::load_property`] to restore serialized values of those
+    /// properties.
     pub fn set_property(&self, name: &str, value: Variant) -> Result<(), DomError> {
-        self.inner.borrow_mut().set_property(self.id, name, value)
+        self.inner
+            .borrow_mut()
+            .set_property(self.id, name, value, PropertyAccess::Script)
+    }
+
+    /// Writes a property as a deserializer rather than as a script.
+    ///
+    /// This is the load-mode counterpart of [`Instance::set_property`]: the
+    /// property must still exist when the registry supplies metadata, and its
+    /// value is still checked, coerced and enum-validated like a script
+    /// write, but the `ReadOnly` and `NotScriptable` tags do not refuse it.
+    /// This is how serialized values such as `SerializedOverrides`,
+    /// `HistoryId`, `Tags` and `AttributesSerialize` can be restored.
+    ///
+    /// `ClassName` remains immutable in both modes because the class is fixed
+    /// when the instance is created. Change signals are recorded exactly as a
+    /// script write records them; a host that loads before exposing the tree
+    /// therefore has no connections to notify.
+    pub fn load_property(&self, name: &str, value: Variant) -> Result<(), DomError> {
+        self.inner
+            .borrow_mut()
+            .set_property(self.id, name, value, PropertyAccess::Load)
+    }
+
+    /// Removes a stored property value, reverting it to its reflected default.
+    ///
+    /// When the registry supplies property metadata, a property with a
+    /// representable default (reflection §4.5) has that default stored again;
+    /// a property with no default becomes absent and reads as `None`. Without
+    /// metadata the stored value is simply removed.
+    ///
+    /// The tree-owned properties behave as their creation defaults: clearing
+    /// `Name` restores the registry's default name, clearing `Parent` detaches
+    /// the instance, and clearing `Archivable` restores `true`. `ClassName`
+    /// cannot be cleared. Script-mode clearing refuses `ReadOnly` and
+    /// `NotScriptable` properties; use [`Instance::clear_property_for_load`]
+    /// while deserializing.
+    ///
+    /// A clear that changes the script-visible value records `Changed` and
+    /// `GetPropertyChangedSignal` exactly like a write.
+    pub fn clear_property(&self, name: &str) -> Result<(), DomError> {
+        self.inner
+            .borrow_mut()
+            .clear_property(self.id, name, PropertyAccess::Script)
+    }
+
+    /// Load-mode counterpart of [`Instance::clear_property`].
+    ///
+    /// Property existence is still checked when the registry supplies
+    /// metadata, but `ReadOnly` and `NotScriptable` do not refuse the removal.
+    /// This lets a deserializer discard a restored hidden value so it falls
+    /// back to the reflected default or becomes absent.
+    pub fn clear_property_for_load(&self, name: &str) -> Result<(), DomError> {
+        self.inner
+            .borrow_mut()
+            .clear_property(self.id, name, PropertyAccess::Load)
     }
 
     /// The stored property map, without the synthesized `ClassName` and

@@ -13,6 +13,12 @@
 //! unsupported names or values return typed [`DomError`]s. A registry that
 //! does not expose property metadata keeps the permissive behaviour used by
 //! [`PermissiveClasses`].
+//!
+//! Deserializers restore hidden serialized values with
+//! [`Instance::load_property`] and discard them with
+//! [`Instance::clear_property_for_load`]; script-facing writes keep their
+//! access checks. [`Dom::identity`] and [`Instance::dom_identity`] tell whether
+//! handles belong to the same tree.
 
 mod classes;
 mod error;
