@@ -1996,3 +1996,88 @@ absence after clearing, the tree-owned properties, script-mode refusal versus
 load-mode clearing, permissive clearing, and tree identity across two `Dom`
 values, a clone, and a foreign instance.
 
+## 15. Synchronous emission hook and re-entrancy (`rbx-dom`)
+
+This section records the additive hook that lets a host run immediate handlers
+inside the tree operation that produced their occurrence. It does not change
+the occurrence order of section 8; it makes the state at each emission point
+observable.
+
+### 15.1 The hook
+
+`Dom::set_event_observer(Option<EventObserver>)` registers a callback. The tree
+calls it synchronously for every occurrence, at that occurrence's emission
+point, in the canonical order of section 8. The callbacks run before the
+operation performs its next state change, so a handler can observe the state
+the specification describes for that signal. The occurrence is appended to the
+`drain_events` queue before the callback runs. `Dom::set_event_observer`
+returns the previously registered observer, and `Dom::event_observer` reads
+the current one.
+
+`Dom::without_event_observer(f)` runs `f` with callbacks suppressed while still
+recording occurrences. A host uses it when it replaces a tree-level occurrence
+sequence with its own canonical sequence (for example the `Enabled`/`Disabled`
+alias order in `script-host.md`), so the replacement is delivered once.
+
+The queue remains usable without a hook and records the same sequence as
+before. With a hook installed, occurrences produced by a handler are appended
+at the point the handler runs, between the outer operation's own occurrences;
+that is the live canonical order. A hook-driven host therefore does not drain
+the queue for delivery.
+
+### 15.2 Mid-operation state
+
+The observable intermediate states are:
+
+- `Destroying(x)` is emitted before the detach, so `x.Parent` is still the old
+  parent and the subtree is still attached.
+- For `x.Parent = p_new`, every `DescendantRemoving` occurrence sees the moved
+  subtree still in the old tree. `ChildRemoved(x)` runs after `x` has left the
+  old parent's child list but before the `Parent` link flips, so it still reads
+  the old parent. `ChildAdded(x)` runs after the new parent's child list
+  contains `x`, and `x.Parent` already reads `p_new`. `AncestryChanged`,
+  `Changed("Parent")` and `GetPropertyChangedSignal("Parent")` see `p_new`.
+- Property, attribute and tag occurrences see the new value or membership
+  already in place.
+
+### 15.3 Re-entrant mutation rules
+
+A handler may re-enter the tree. The operation captures its affected nodes
+before the first emission and re-reads the arena between steps; a handler can
+never leave a stale write behind. The rules are:
+
+1. **Reparent lock.** From the first removal occurrence through `ChildAdded`
+   (or through `ChildRemoved` when detaching), a nested `Parent` write on the
+   root being moved returns `ParentLocked`. Assigning the current parent is
+   still the same-value no-op. Nested writes on other nodes, including
+   descendants of the moved subtree, are allowed; later planned occurrences
+   still fire for the captured references even if those nodes are detached.
+   `Destroy`'s internal detach holds the same lock through its final property
+   occurrences so a late handler cannot reattach the node between detach and
+   lock.
+2. **Destroy is per-node idempotent.** While a node's own destroy step is
+   emitting `Destroying`, detaching or locking, a nested `Destroy` on that node
+   is a silent no-op and does not emit a second `Destroying`; this takes
+   precedence over the reparent lock for that node. A nested `Destroy` on a
+   different node that is currently being reparented returns `ParentLocked`
+   and emits nothing.
+3. **Destroying may move the doomed node.** A `Destroying` handler may reparent
+   or detach the node before its detach step; the operation re-reads `Parent`
+   and detaches from wherever the node is then attached. It may also destroy
+   other nodes; their own complete occurrence sequences run nested.
+4. **Snapshot membership.** `Destroy` captures the subtree in preorder before
+   the first `Destroying`. A child attached by a handler is not part of that
+   destroy and survives under the destroyed parent (section 10.1 item 4). A
+   descendant explicitly destroyed by a handler is skipped when the outer
+   traversal reaches it. `ClearAllChildren` likewise snapshots its child list.
+5. **Tag phase re-check.** Reparent recomputes tag membership from the arena
+   when it reaches the tag phase, so a handler that moved or destroyed tagged
+   nodes cannot leave `CollectionService` membership stale.
+
+These rules are covered by
+`crates/rbx-dom/tests/spec_vectors.rs` (`observer_*` tests) and by the script
+host tests named `immediate_destroying_sees_parent_deferred_does_not`,
+`destroying_handler_may_reparent_and_nested_destroy_is_a_noop`,
+`reparent_during_descendant_removing_is_rejected` and
+`child_added_during_destroying_is_not_destroyed`.
+

@@ -1,7 +1,7 @@
 //! The instance tree, its arena and the public [`Instance`] handle.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +11,45 @@ use rbx_variant::{Attributes, Ref, Variant, VariantType};
 
 use crate::classes::{ClassRegistry, PropertyRegistry, ReflectionClasses};
 use crate::error::DomError;
-use crate::event::{Event, EventArgs, Signal, SignalKind};
+use crate::event::{Event, EventArgs, EventObserver, Signal, SignalKind};
+
+/// The registered emission observer and its suspension state.
+///
+/// This lives beside the arena rather than inside it so that an observer can
+/// be called while no arena borrow is held and may therefore re-enter the
+/// tree.
+#[derive(Default)]
+struct EventHub {
+    observer: RefCell<Option<EventObserver>>,
+    suspended: Cell<u32>,
+}
+
+impl EventHub {
+    fn observer(&self) -> Option<EventObserver> {
+        if self.suspended.get() > 0 {
+            None
+        } else {
+            self.observer.borrow().clone()
+        }
+    }
+
+    fn replace(&self, observer: Option<EventObserver>) -> Option<EventObserver> {
+        std::mem::replace(&mut *self.observer.borrow_mut(), observer)
+    }
+}
+
+/// Restores the suspension counter when a suppressed scope ends.
+struct Suspension<'a> {
+    hub: &'a EventHub,
+}
+
+impl Drop for Suspension<'_> {
+    fn drop(&mut self) {
+        self.hub
+            .suspended
+            .set(self.hub.suspended.get().saturating_sub(1));
+    }
+}
 
 /// Distinguishes equal [`Ref`]s that belong to different trees.
 static NEXT_ARENA: AtomicU64 = AtomicU64::new(1);
@@ -267,6 +305,10 @@ struct Inner {
     events: Vec<Event>,
     /// Instances inside the `DataModel`, in entry order, per tag.
     tag_members: BTreeMap<String, Vec<Ref>>,
+    /// Roots of reparent operations whose structural changes are in progress.
+    transit: HashSet<Ref>,
+    /// Nodes whose own `Destroy` step is currently emitting or detaching.
+    destroying_now: HashSet<Ref>,
     root: Ref,
     arena: u64,
 }
@@ -289,6 +331,8 @@ impl Inner {
             next_ref: 2,
             events: Vec::new(),
             tag_members: BTreeMap::new(),
+            transit: HashSet::new(),
+            destroying_now: HashSet::new(),
             root,
             arena,
         }
@@ -321,16 +365,6 @@ impl Inner {
         }
         self.slots.insert(id, slot);
         id
-    }
-
-    fn emit_on(&mut self, id: Ref, kind: SignalKind, args: EventArgs) {
-        let signal = Signal::on_instance(self.arena, id, kind);
-        self.events.push(Event::new(signal, args));
-    }
-
-    fn emit_tag(&mut self, kind: SignalKind, args: EventArgs) {
-        let signal = Signal::on_collection_service(self.arena, kind);
-        self.events.push(Event::new(signal, args));
     }
 
     fn ancestor_chain(&self, start: Ref) -> Vec<Ref> {
@@ -409,301 +443,6 @@ impl Inner {
         Ok(self.insert_slot(class, name))
     }
 
-    fn set_parent(&mut self, id: Ref, new_parent: Option<Ref>) -> Result<(), DomError> {
-        let lock = self.slot(id).lock;
-        if lock != ParentLock::None {
-            return Err(DomError::ParentLocked);
-        }
-        if let Some(parent) = new_parent
-            && (parent == id || self.has_ancestor(parent, id))
-        {
-            return Err(DomError::CircularReference);
-        }
-        if self.slot(id).parent == new_parent {
-            return Ok(());
-        }
-        self.reparent(id, new_parent);
-        Ok(())
-    }
-
-    /// The canonical reparent algorithm from the specification.
-    fn reparent(&mut self, id: Ref, new_parent: Option<Ref>) {
-        let old_parent = self.slot(id).parent;
-        if old_parent == new_parent {
-            return;
-        }
-
-        let subtree = self.level_order(id);
-        let old_inside = old_parent.is_some_and(|parent| self.in_tree(parent));
-        let new_inside = new_parent.is_some_and(|parent| self.in_tree(parent));
-
-        if let Some(old) = old_parent {
-            let ancestors = self.ancestor_chain(old);
-            for node in &subtree {
-                for ancestor in &ancestors {
-                    self.emit_on(
-                        *ancestor,
-                        SignalKind::DescendantRemoving,
-                        EventArgs::Instance(*node),
-                    );
-                }
-            }
-            self.slot_mut(old).children.retain(|child| *child != id);
-            self.emit_on(old, SignalKind::ChildRemoved, EventArgs::Instance(id));
-        }
-
-        self.slot_mut(id).parent = new_parent;
-
-        if let Some(new) = new_parent {
-            self.slot_mut(new).children.push(id);
-            self.emit_on(new, SignalKind::ChildAdded, EventArgs::Instance(id));
-            let ancestors = self.ancestor_chain(new);
-            for node in &subtree {
-                for ancestor in &ancestors {
-                    self.emit_on(
-                        *ancestor,
-                        SignalKind::DescendantAdded,
-                        EventArgs::Instance(*node),
-                    );
-                }
-            }
-        }
-
-        for node in &subtree {
-            self.emit_on(
-                *node,
-                SignalKind::AncestryChanged,
-                EventArgs::Ancestry {
-                    child: id,
-                    parent: new_parent,
-                },
-            );
-        }
-
-        if old_inside != new_inside {
-            for node in &subtree {
-                let tags = self.slot(*node).tags.clone();
-                for tag in tags {
-                    if new_inside {
-                        self.tag_entered(*node, &tag);
-                    } else {
-                        self.tag_left(*node, &tag);
-                    }
-                }
-            }
-        }
-
-        self.emit_on(
-            id,
-            SignalKind::Changed,
-            EventArgs::Changed("Parent".to_owned()),
-        );
-        self.emit_on(
-            id,
-            SignalKind::PropertyChanged("Parent".to_owned()),
-            EventArgs::None,
-        );
-    }
-
-    fn set_name(&mut self, id: Ref, name: &str) {
-        let clipped = clip_name(name);
-        if self.slot(id).name() == clipped.as_str() {
-            return;
-        }
-        self.slot_mut(id)
-            .properties
-            .insert("Name".to_owned(), Variant::String(clipped));
-        self.emit_on(
-            id,
-            SignalKind::Changed,
-            EventArgs::Changed("Name".to_owned()),
-        );
-        self.emit_on(
-            id,
-            SignalKind::PropertyChanged("Name".to_owned()),
-            EventArgs::None,
-        );
-    }
-
-    fn store_property(&mut self, id: Ref, name: &str, value: Variant) {
-        if self.slot(id).properties.get(name) == Some(&value) {
-            return;
-        }
-        self.slot_mut(id).properties.insert(name.to_owned(), value);
-        self.emit_on(id, SignalKind::Changed, EventArgs::Changed(name.to_owned()));
-        self.emit_on(
-            id,
-            SignalKind::PropertyChanged(name.to_owned()),
-            EventArgs::None,
-        );
-    }
-
-    fn remove_property(&mut self, id: Ref, name: &str) {
-        if self.slot_mut(id).properties.remove(name).is_none() {
-            return;
-        }
-        self.emit_on(id, SignalKind::Changed, EventArgs::Changed(name.to_owned()));
-        self.emit_on(
-            id,
-            SignalKind::PropertyChanged(name.to_owned()),
-            EventArgs::None,
-        );
-    }
-
-    fn set_property(
-        &mut self,
-        id: Ref,
-        name: &str,
-        value: Variant,
-        access: PropertyAccess,
-    ) -> Result<(), DomError> {
-        match name {
-            "ClassName" => return Err(DomError::ReadOnlyProperty(name.to_owned())),
-            "Parent" => {
-                let referent = match value {
-                    Variant::Ref(referent) => referent,
-                    other => {
-                        return Err(DomError::InvalidPropertyType {
-                            property: name.to_owned(),
-                            expected: "a Ref",
-                            actual: other.ty(),
-                        });
-                    }
-                };
-                if let Some(referent) = referent
-                    && !self.slots.contains_key(&referent)
-                {
-                    return Err(DomError::UnknownReferent(referent));
-                }
-                return self.set_parent(id, referent);
-            }
-            "Name" => {
-                let text = match value {
-                    Variant::String(text) => text,
-                    other => {
-                        return Err(DomError::InvalidPropertyType {
-                            property: name.to_owned(),
-                            expected: "String",
-                            actual: other.ty(),
-                        });
-                    }
-                };
-                self.set_name(id, &text);
-                return Ok(());
-            }
-            "Archivable" => {
-                let archivable = match value {
-                    Variant::Bool(archivable) => archivable,
-                    other => {
-                        return Err(DomError::InvalidPropertyType {
-                            property: name.to_owned(),
-                            expected: "Bool",
-                            actual: other.ty(),
-                        });
-                    }
-                };
-                if self.slot(id).archivable() == archivable {
-                    return Ok(());
-                }
-                self.slot_mut(id)
-                    .properties
-                    .insert("Archivable".to_owned(), Variant::Bool(archivable));
-                self.emit_on(id, SignalKind::Changed, EventArgs::Changed(name.to_owned()));
-                self.emit_on(
-                    id,
-                    SignalKind::PropertyChanged(name.to_owned()),
-                    EventArgs::None,
-                );
-                return Ok(());
-            }
-            _ => {}
-        }
-
-        let class = self.slot(id).class.clone();
-        let (value, expected_reference_class) =
-            if let Some(registry) = self.classes.property_registry() {
-                check_property_value(registry, &class, name, value, access)?
-            } else {
-                (value, None)
-            };
-        if let Some(expected) = expected_reference_class
-            && let Variant::Ref(Some(referent)) = &value
-        {
-            let Some(target) = self.slots.get(referent) else {
-                return Err(DomError::UnknownReferent(*referent));
-            };
-            if !self.classes.inherits(&target.class, &expected) {
-                return Err(DomError::PropertyReferenceClass {
-                    property: name.to_owned(),
-                    expected,
-                    actual: target.class.clone(),
-                });
-            }
-        }
-
-        self.store_property(id, name, value);
-        Ok(())
-    }
-
-    fn clear_property(
-        &mut self,
-        id: Ref,
-        name: &str,
-        access: PropertyAccess,
-    ) -> Result<(), DomError> {
-        match name {
-            "ClassName" => return Err(DomError::ReadOnlyProperty(name.to_owned())),
-            "Parent" => return self.set_parent(id, None),
-            "Name" => {
-                let class = self.slot(id).class.clone();
-                let default = clip_name(&self.classes.default_name(&class));
-                self.set_name(id, &default);
-                return Ok(());
-            }
-            "Archivable" => {
-                let previous = self.slot(id).archivable();
-                self.slot_mut(id).properties.remove("Archivable");
-                if !previous {
-                    self.emit_on(id, SignalKind::Changed, EventArgs::Changed(name.to_owned()));
-                    self.emit_on(
-                        id,
-                        SignalKind::PropertyChanged(name.to_owned()),
-                        EventArgs::None,
-                    );
-                }
-                return Ok(());
-            }
-            _ => {}
-        }
-
-        let class = self.slot(id).class.clone();
-        let default = if let Some(registry) = self.classes.property_registry() {
-            let property =
-                registry
-                    .property(&class, name)
-                    .ok_or_else(|| DomError::UnknownProperty {
-                        class: class.clone(),
-                        property: name.to_owned(),
-                    })?;
-            if access == PropertyAccess::Script {
-                if property.has_tag(PropertyTag::ReadOnly) {
-                    return Err(DomError::ReadOnlyProperty(name.to_owned()));
-                }
-                if property.has_tag(PropertyTag::NotScriptable) {
-                    return Err(DomError::NotScriptableProperty(name.to_owned()));
-                }
-            }
-            registry.default_value(&class, name)
-        } else {
-            None
-        };
-        match default {
-            Some(value) => self.store_property(id, name, value),
-            None => self.remove_property(id, name),
-        }
-        Ok(())
-    }
-
     fn get_property(&self, id: Ref, name: &str) -> Option<Variant> {
         match name {
             "ClassName" => Some(Variant::String(self.slot(id).class.clone())),
@@ -722,156 +461,6 @@ impl Inner {
                 self.slot(id).properties.get(name).cloned()
             }
         }
-    }
-
-    fn set_attribute(
-        &mut self,
-        id: Ref,
-        name: &str,
-        value: Option<Variant>,
-    ) -> Result<(), DomError> {
-        validate_attribute_name(name)?;
-        if let Some(value_ref) = &value
-            && !is_attribute_value(value_ref)
-        {
-            return Err(DomError::UnsupportedAttributeType(value_ref.ty()));
-        }
-        if self.slot(id).attributes.get(name) == value.as_ref() {
-            return Ok(());
-        }
-        match value {
-            Some(value) => {
-                self.slot_mut(id).attributes.insert(name.to_owned(), value);
-            }
-            None => {
-                self.slot_mut(id).attributes.remove(name);
-            }
-        }
-        self.emit_on(
-            id,
-            SignalKind::AttributeChanged,
-            EventArgs::AttributeChanged(name.to_owned()),
-        );
-        self.emit_on(
-            id,
-            SignalKind::AttributeChangedSignal(name.to_owned()),
-            EventArgs::None,
-        );
-        Ok(())
-    }
-
-    fn tag_entered(&mut self, id: Ref, tag: &str) {
-        let first = {
-            let members = self.tag_members.entry(tag.to_owned()).or_default();
-            if members.contains(&id) {
-                return;
-            }
-            members.push(id);
-            members.len() == 1
-        };
-        self.emit_tag(
-            SignalKind::TagInstanceAdded(tag.to_owned()),
-            EventArgs::Instance(id),
-        );
-        if first {
-            self.emit_tag(
-                SignalKind::TagAdded(tag.to_owned()),
-                EventArgs::Tag(tag.to_owned()),
-            );
-        }
-    }
-
-    fn tag_left(&mut self, id: Ref, tag: &str) {
-        let last = {
-            let Some(members) = self.tag_members.get_mut(tag) else {
-                return;
-            };
-            let Some(position) = members.iter().position(|member| *member == id) else {
-                return;
-            };
-            members.remove(position);
-            members.is_empty()
-        };
-        if last {
-            self.tag_members.remove(tag);
-        }
-        self.emit_tag(
-            SignalKind::TagInstanceRemoved(tag.to_owned()),
-            EventArgs::Instance(id),
-        );
-        if last {
-            self.emit_tag(
-                SignalKind::TagRemoved(tag.to_owned()),
-                EventArgs::Tag(tag.to_owned()),
-            );
-        }
-    }
-
-    fn add_tag(&mut self, id: Ref, tag: &str) -> Result<(), DomError> {
-        validate_tag(tag)?;
-        {
-            let slot = self.slot_mut(id);
-            if slot.tags.iter().any(|existing| existing == tag) {
-                return Ok(());
-            }
-            slot.tags.push(tag.to_owned());
-        }
-        if self.has_ancestor(id, self.root) {
-            self.tag_entered(id, tag);
-        }
-        Ok(())
-    }
-
-    fn remove_tag(&mut self, id: Ref, tag: &str) -> Result<(), DomError> {
-        validate_tag(tag)?;
-        let removed = {
-            let slot = self.slot_mut(id);
-            match slot.tags.iter().position(|existing| existing == tag) {
-                Some(position) => {
-                    slot.tags.remove(position);
-                    true
-                }
-                None => false,
-            }
-        };
-        if !removed {
-            return Ok(());
-        }
-        if self.has_ancestor(id, self.root) {
-            self.tag_left(id, tag);
-        }
-        Ok(())
-    }
-
-    fn destroy(&mut self, id: Ref) -> Result<(), DomError> {
-        let mut stack = vec![id];
-        while let Some(current) = stack.pop() {
-            let lock = self.slot(current).lock;
-            match lock {
-                ParentLock::Destroyed => continue,
-                ParentLock::DataModel | ParentLock::Service => {
-                    return Err(DomError::NotDestroyable(self.slot(current).class.clone()));
-                }
-                ParentLock::None => {}
-            }
-
-            self.emit_on(current, SignalKind::Destroying, EventArgs::None);
-            if self.slot(current).parent.is_some() {
-                self.reparent(current, None);
-            }
-            self.slot_mut(current).lock = ParentLock::Destroyed;
-            let children = self.slot(current).children.clone();
-            stack.extend(children.into_iter().rev());
-        }
-        Ok(())
-    }
-
-    fn clear_all_children(&mut self, id: Ref) -> Result<(), DomError> {
-        let children = self.slot(id).children.clone();
-        for child in children {
-            self.destroy(child)?;
-        }
-        Ok(())
     }
 
     fn duplicate_slot(&mut self, source: Ref) -> Ref {
@@ -946,35 +535,6 @@ impl Inner {
         Ok(self.duplicate_slot(id))
     }
 
-    fn get_service(&mut self, provider: Ref, class: &str) -> Result<Option<Ref>, DomError> {
-        if self.slot(provider).class != "DataModel" {
-            return Err(DomError::NotAServiceProvider);
-        }
-        if !self.classes.is_known(class) {
-            return Err(DomError::UnknownClass(class.to_owned()));
-        }
-        if !self.classes.is_service(class) {
-            return Ok(None);
-        }
-        let children = self.slot(provider).children.clone();
-        if let Some(existing) = children
-            .into_iter()
-            .find(|child| self.slot(*child).class.as_str() == class)
-        {
-            return Ok(Some(existing));
-        }
-        let name = clip_name(&self.classes.default_name(class));
-        let service = self.insert_slot(class, name);
-        self.slot_mut(service).lock = ParentLock::Service;
-        self.reparent(service, Some(provider));
-        self.emit_on(
-            provider,
-            SignalKind::ServiceAdded,
-            EventArgs::Instance(service),
-        );
-        Ok(Some(service))
-    }
-
     fn find_service(&self, provider: Ref, class: &str) -> Result<Option<Ref>, DomError> {
         if self.slot(provider).class != "DataModel" {
             return Err(DomError::NotAServiceProvider);
@@ -992,6 +552,704 @@ impl Inner {
     }
 }
 
+/// Removes a root from the reparent-in-progress set when dropped.
+struct TransitGuard {
+    inner: Rc<RefCell<Inner>>,
+    id: Ref,
+}
+
+impl Drop for TransitGuard {
+    fn drop(&mut self) {
+        self.inner.borrow_mut().transit.remove(&self.id);
+    }
+}
+
+/// Removes a node from the per-node destroy set when dropped.
+struct DestroyingGuard {
+    inner: Rc<RefCell<Inner>>,
+    id: Ref,
+}
+
+impl Drop for DestroyingGuard {
+    fn drop(&mut self) {
+        self.inner.borrow_mut().destroying_now.remove(&self.id);
+    }
+}
+
+/// Emission-aware driver for tree mutations.
+///
+/// Each step takes the shortest possible arena borrow, records its occurrence
+/// and then calls the registered observer after releasing the borrow. An
+/// observer is therefore free to re-enter the tree; the operation re-reads the
+/// state it needs between steps and never writes stale structure back into the
+/// arena.
+struct Ops {
+    inner: Rc<RefCell<Inner>>,
+    hub: Rc<EventHub>,
+    arena: u64,
+}
+
+impl Ops {
+    fn new(inner: &Rc<RefCell<Inner>>, hub: &Rc<EventHub>) -> Self {
+        let arena = inner.borrow().arena;
+        Self {
+            inner: Rc::clone(inner),
+            hub: Rc::clone(hub),
+            arena,
+        }
+    }
+
+    /// Records an occurrence and calls the observer at its emission point.
+    ///
+    /// The queue receives the occurrence before the observer runs, so an
+    /// observer that inspects or drains the queue sees the canonical order
+    /// even when a handler produces nested occurrences.
+    fn emit(&self, event: Event) {
+        let observer = {
+            let mut inner = self.inner.borrow_mut();
+            inner.events.push(event.clone());
+            self.hub.observer()
+        };
+        if let Some(observer) = observer {
+            observer(&event);
+        }
+    }
+
+    fn emit_on(&self, id: Ref, kind: SignalKind, args: EventArgs) {
+        self.emit(Event::new(Signal::on_instance(self.arena, id, kind), args));
+    }
+
+    fn emit_tag(&self, kind: SignalKind, args: EventArgs) {
+        self.emit(Event::new(
+            Signal::on_collection_service(self.arena, kind),
+            args,
+        ));
+    }
+
+    fn set_parent(&self, id: Ref, new_parent: Option<Ref>) -> Result<(), DomError> {
+        let (lock, current) = {
+            let inner = self.inner.borrow();
+            let slot = inner.slot(id);
+            (slot.lock, slot.parent)
+        };
+        if lock != ParentLock::None {
+            return Err(DomError::ParentLocked);
+        }
+        if let Some(parent) = new_parent {
+            let circular = {
+                let inner = self.inner.borrow();
+                parent == id || inner.has_ancestor(parent, id)
+            };
+            if circular {
+                return Err(DomError::CircularReference);
+            }
+        }
+        if current == new_parent {
+            return Ok(());
+        }
+        if self.inner.borrow().transit.contains(&id) {
+            return Err(DomError::ParentLocked);
+        }
+        self.reparent(id, new_parent, false);
+        Ok(())
+    }
+
+    /// The canonical reparent algorithm from the specification.
+    ///
+    /// `hold_transit` keeps the node's structural lock in place through the
+    /// final property occurrences. `Destroy` uses it so that a late handler
+    /// cannot reattach the node between the detach and the lock step.
+    fn reparent(&self, id: Ref, new_parent: Option<Ref>, hold_transit: bool) {
+        let (old_parent, subtree, old_ancestors, new_ancestors) = {
+            let inner = self.inner.borrow();
+            let old_parent = inner.slot(id).parent;
+            if old_parent == new_parent {
+                return;
+            }
+            let subtree = inner.level_order(id);
+            let old_ancestors =
+                old_parent.map_or_else(Vec::new, |parent| inner.ancestor_chain(parent));
+            let new_ancestors =
+                new_parent.map_or_else(Vec::new, |parent| inner.ancestor_chain(parent));
+            (old_parent, subtree, old_ancestors, new_ancestors)
+        };
+        self.inner.borrow_mut().transit.insert(id);
+        let transit = TransitGuard {
+            inner: Rc::clone(&self.inner),
+            id,
+        };
+
+        if let Some(old) = old_parent {
+            for node in &subtree {
+                for ancestor in &old_ancestors {
+                    self.emit_on(
+                        *ancestor,
+                        SignalKind::DescendantRemoving,
+                        EventArgs::Instance(*node),
+                    );
+                }
+            }
+            {
+                let mut inner = self.inner.borrow_mut();
+                if let Some(slot) = inner.slots.get_mut(&old) {
+                    slot.children.retain(|child| *child != id);
+                }
+            }
+            self.emit_on(old, SignalKind::ChildRemoved, EventArgs::Instance(id));
+        }
+
+        {
+            let mut inner = self.inner.borrow_mut();
+            if let Some(slot) = inner.slots.get_mut(&id) {
+                slot.parent = new_parent;
+            }
+            if let Some(new) = new_parent {
+                let slot = inner.slot_mut(new);
+                if !slot.children.contains(&id) {
+                    slot.children.push(id);
+                }
+            }
+        }
+
+        if let Some(new) = new_parent {
+            self.emit_on(new, SignalKind::ChildAdded, EventArgs::Instance(id));
+        }
+
+        if !hold_transit {
+            drop(transit);
+        }
+
+        for node in &subtree {
+            for ancestor in &new_ancestors {
+                self.emit_on(
+                    *ancestor,
+                    SignalKind::DescendantAdded,
+                    EventArgs::Instance(*node),
+                );
+            }
+        }
+
+        for node in &subtree {
+            self.emit_on(
+                *node,
+                SignalKind::AncestryChanged,
+                EventArgs::Ancestry {
+                    child: id,
+                    parent: new_parent,
+                },
+            );
+        }
+
+        for node in &subtree {
+            let tags = self.inner.borrow().slot(*node).tags.clone();
+            for tag in tags {
+                self.sync_tag_membership(*node, &tag);
+            }
+        }
+
+        self.emit_on(
+            id,
+            SignalKind::Changed,
+            EventArgs::Changed("Parent".to_owned()),
+        );
+        self.emit_on(
+            id,
+            SignalKind::PropertyChanged("Parent".to_owned()),
+            EventArgs::None,
+        );
+    }
+
+    fn set_name(&self, id: Ref, name: &str) {
+        let clipped = clip_name(name);
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner.slot(id).name() == clipped.as_str() {
+                return;
+            }
+            inner
+                .slot_mut(id)
+                .properties
+                .insert("Name".to_owned(), Variant::String(clipped));
+        }
+        self.emit_on(
+            id,
+            SignalKind::Changed,
+            EventArgs::Changed("Name".to_owned()),
+        );
+        self.emit_on(
+            id,
+            SignalKind::PropertyChanged("Name".to_owned()),
+            EventArgs::None,
+        );
+    }
+
+    fn store_property(&self, id: Ref, name: &str, value: Variant) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner.slot(id).properties.get(name) == Some(&value) {
+                return;
+            }
+            inner.slot_mut(id).properties.insert(name.to_owned(), value);
+        }
+        self.emit_on(id, SignalKind::Changed, EventArgs::Changed(name.to_owned()));
+        self.emit_on(
+            id,
+            SignalKind::PropertyChanged(name.to_owned()),
+            EventArgs::None,
+        );
+    }
+
+    fn remove_property(&self, id: Ref, name: &str) {
+        if self
+            .inner
+            .borrow_mut()
+            .slot_mut(id)
+            .properties
+            .remove(name)
+            .is_none()
+        {
+            return;
+        }
+        self.emit_on(id, SignalKind::Changed, EventArgs::Changed(name.to_owned()));
+        self.emit_on(
+            id,
+            SignalKind::PropertyChanged(name.to_owned()),
+            EventArgs::None,
+        );
+    }
+
+    fn set_property(
+        &self,
+        id: Ref,
+        name: &str,
+        value: Variant,
+        access: PropertyAccess,
+    ) -> Result<(), DomError> {
+        match name {
+            "ClassName" => return Err(DomError::ReadOnlyProperty(name.to_owned())),
+            "Parent" => {
+                let referent = match value {
+                    Variant::Ref(referent) => referent,
+                    other => {
+                        return Err(DomError::InvalidPropertyType {
+                            property: name.to_owned(),
+                            expected: "a Ref",
+                            actual: other.ty(),
+                        });
+                    }
+                };
+                if let Some(referent) = referent
+                    && !self.inner.borrow().slots.contains_key(&referent)
+                {
+                    return Err(DomError::UnknownReferent(referent));
+                }
+                return self.set_parent(id, referent);
+            }
+            "Name" => {
+                let text = match value {
+                    Variant::String(text) => text,
+                    other => {
+                        return Err(DomError::InvalidPropertyType {
+                            property: name.to_owned(),
+                            expected: "String",
+                            actual: other.ty(),
+                        });
+                    }
+                };
+                self.set_name(id, &text);
+                return Ok(());
+            }
+            "Archivable" => {
+                let archivable = match value {
+                    Variant::Bool(archivable) => archivable,
+                    other => {
+                        return Err(DomError::InvalidPropertyType {
+                            property: name.to_owned(),
+                            expected: "Bool",
+                            actual: other.ty(),
+                        });
+                    }
+                };
+                {
+                    let mut inner = self.inner.borrow_mut();
+                    if inner.slot(id).archivable() == archivable {
+                        return Ok(());
+                    }
+                    inner
+                        .slot_mut(id)
+                        .properties
+                        .insert("Archivable".to_owned(), Variant::Bool(archivable));
+                }
+                self.emit_on(id, SignalKind::Changed, EventArgs::Changed(name.to_owned()));
+                self.emit_on(
+                    id,
+                    SignalKind::PropertyChanged(name.to_owned()),
+                    EventArgs::None,
+                );
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        let class = self.inner.borrow().slot(id).class.clone();
+        let (value, expected_reference_class) = {
+            let inner = self.inner.borrow();
+            if let Some(registry) = inner.classes.property_registry() {
+                check_property_value(registry, &class, name, value, access)?
+            } else {
+                (value, None)
+            }
+        };
+        if let Some(expected) = expected_reference_class
+            && let Variant::Ref(Some(referent)) = &value
+        {
+            let target_class = {
+                let inner = self.inner.borrow();
+                match inner.slots.get(referent) {
+                    Some(target) => target.class.clone(),
+                    None => return Err(DomError::UnknownReferent(*referent)),
+                }
+            };
+            let inherits = self
+                .inner
+                .borrow()
+                .classes
+                .inherits(&target_class, &expected);
+            if !inherits {
+                return Err(DomError::PropertyReferenceClass {
+                    property: name.to_owned(),
+                    expected,
+                    actual: target_class,
+                });
+            }
+        }
+
+        self.store_property(id, name, value);
+        Ok(())
+    }
+
+    fn clear_property(&self, id: Ref, name: &str, access: PropertyAccess) -> Result<(), DomError> {
+        match name {
+            "ClassName" => return Err(DomError::ReadOnlyProperty(name.to_owned())),
+            "Parent" => return self.set_parent(id, None),
+            "Name" => {
+                let default = {
+                    let inner = self.inner.borrow();
+                    let class = inner.slot(id).class.clone();
+                    clip_name(&inner.classes.default_name(&class))
+                };
+                self.set_name(id, &default);
+                return Ok(());
+            }
+            "Archivable" => {
+                let previous = {
+                    let mut inner = self.inner.borrow_mut();
+                    let previous = inner.slot(id).archivable();
+                    inner.slot_mut(id).properties.remove("Archivable");
+                    previous
+                };
+                if !previous {
+                    self.emit_on(id, SignalKind::Changed, EventArgs::Changed(name.to_owned()));
+                    self.emit_on(
+                        id,
+                        SignalKind::PropertyChanged(name.to_owned()),
+                        EventArgs::None,
+                    );
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        let default = {
+            let inner = self.inner.borrow();
+            let class = inner.slot(id).class.clone();
+            if let Some(registry) = inner.classes.property_registry() {
+                let property =
+                    registry
+                        .property(&class, name)
+                        .ok_or_else(|| DomError::UnknownProperty {
+                            class: class.clone(),
+                            property: name.to_owned(),
+                        })?;
+                if access == PropertyAccess::Script {
+                    if property.has_tag(PropertyTag::ReadOnly) {
+                        return Err(DomError::ReadOnlyProperty(name.to_owned()));
+                    }
+                    if property.has_tag(PropertyTag::NotScriptable) {
+                        return Err(DomError::NotScriptableProperty(name.to_owned()));
+                    }
+                }
+                registry.default_value(&class, name)
+            } else {
+                None
+            }
+        };
+        match default {
+            Some(value) => self.store_property(id, name, value),
+            None => self.remove_property(id, name),
+        }
+        Ok(())
+    }
+
+    fn set_attribute(&self, id: Ref, name: &str, value: Option<Variant>) -> Result<(), DomError> {
+        validate_attribute_name(name)?;
+        if let Some(value_ref) = &value
+            && !is_attribute_value(value_ref)
+        {
+            return Err(DomError::UnsupportedAttributeType(value_ref.ty()));
+        }
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner.slot(id).attributes.get(name) == value.as_ref() {
+                return Ok(());
+            }
+            match value {
+                Some(value) => {
+                    inner.slot_mut(id).attributes.insert(name.to_owned(), value);
+                }
+                None => {
+                    inner.slot_mut(id).attributes.remove(name);
+                }
+            }
+        }
+        self.emit_on(
+            id,
+            SignalKind::AttributeChanged,
+            EventArgs::AttributeChanged(name.to_owned()),
+        );
+        self.emit_on(
+            id,
+            SignalKind::AttributeChangedSignal(name.to_owned()),
+            EventArgs::None,
+        );
+        Ok(())
+    }
+
+    fn sync_tag_membership(&self, id: Ref, tag: &str) {
+        let (inside, member) = {
+            let inner = self.inner.borrow();
+            (
+                inner.in_tree(id),
+                inner
+                    .tag_members
+                    .get(tag)
+                    .is_some_and(|members| members.contains(&id)),
+            )
+        };
+        if inside && !member {
+            self.tag_entered(id, tag);
+        } else if !inside && member {
+            self.tag_left(id, tag);
+        }
+    }
+
+    fn tag_entered(&self, id: Ref, tag: &str) {
+        let first = {
+            let mut inner = self.inner.borrow_mut();
+            let members = inner.tag_members.entry(tag.to_owned()).or_default();
+            if members.contains(&id) {
+                return;
+            }
+            members.push(id);
+            members.len() == 1
+        };
+        self.emit_tag(
+            SignalKind::TagInstanceAdded(tag.to_owned()),
+            EventArgs::Instance(id),
+        );
+        if first {
+            self.emit_tag(
+                SignalKind::TagAdded(tag.to_owned()),
+                EventArgs::Tag(tag.to_owned()),
+            );
+        }
+    }
+
+    fn tag_left(&self, id: Ref, tag: &str) {
+        let last = {
+            let mut inner = self.inner.borrow_mut();
+            let Some(members) = inner.tag_members.get_mut(tag) else {
+                return;
+            };
+            let Some(position) = members.iter().position(|member| *member == id) else {
+                return;
+            };
+            members.remove(position);
+            members.is_empty()
+        };
+        if last {
+            self.inner.borrow_mut().tag_members.remove(tag);
+        }
+        self.emit_tag(
+            SignalKind::TagInstanceRemoved(tag.to_owned()),
+            EventArgs::Instance(id),
+        );
+        if last {
+            self.emit_tag(
+                SignalKind::TagRemoved(tag.to_owned()),
+                EventArgs::Tag(tag.to_owned()),
+            );
+        }
+    }
+
+    fn add_tag(&self, id: Ref, tag: &str) -> Result<(), DomError> {
+        validate_tag(tag)?;
+        {
+            let mut inner = self.inner.borrow_mut();
+            let slot = inner.slot_mut(id);
+            if slot.tags.iter().any(|existing| existing == tag) {
+                return Ok(());
+            }
+            slot.tags.push(tag.to_owned());
+        }
+        let inside = {
+            let inner = self.inner.borrow();
+            inner.has_ancestor(id, inner.root)
+        };
+        if inside {
+            self.tag_entered(id, tag);
+        }
+        Ok(())
+    }
+
+    fn remove_tag(&self, id: Ref, tag: &str) -> Result<(), DomError> {
+        validate_tag(tag)?;
+        let removed = {
+            let mut inner = self.inner.borrow_mut();
+            let slot = inner.slot_mut(id);
+            match slot.tags.iter().position(|existing| existing == tag) {
+                Some(position) => {
+                    slot.tags.remove(position);
+                    true
+                }
+                None => false,
+            }
+        };
+        if !removed {
+            return Ok(());
+        }
+        let inside = {
+            let inner = self.inner.borrow();
+            inner.has_ancestor(id, inner.root)
+        };
+        if inside {
+            self.tag_left(id, tag);
+        }
+        Ok(())
+    }
+
+    fn destroy(&self, id: Ref) -> Result<(), DomError> {
+        let (lock, transit, destroying_now) = {
+            let inner = self.inner.borrow();
+            let lock = inner.slot(id).lock;
+            (
+                lock,
+                inner.transit.contains(&id),
+                inner.destroying_now.contains(&id),
+            )
+        };
+        match lock {
+            ParentLock::Destroyed => return Ok(()),
+            ParentLock::DataModel | ParentLock::Service => {
+                let class = self.inner.borrow().slot(id).class.clone();
+                return Err(DomError::NotDestroyable(class));
+            }
+            ParentLock::None => {}
+        }
+        if destroying_now {
+            return Ok(());
+        }
+        if transit {
+            return Err(DomError::ParentLocked);
+        }
+
+        let subtree = self.inner.borrow().preorder(id);
+        for current in subtree {
+            let (lock, transit, destroying_now) = {
+                let inner = self.inner.borrow();
+                let slot = inner.slot(current);
+                (
+                    slot.lock,
+                    inner.transit.contains(&current),
+                    inner.destroying_now.contains(&current),
+                )
+            };
+            match lock {
+                ParentLock::Destroyed => continue,
+                ParentLock::DataModel | ParentLock::Service => {
+                    let class = self.inner.borrow().slot(current).class.clone();
+                    return Err(DomError::NotDestroyable(class));
+                }
+                ParentLock::None => {}
+            }
+            if transit || destroying_now {
+                continue;
+            }
+            self.inner.borrow_mut().destroying_now.insert(current);
+            let _guard = DestroyingGuard {
+                inner: Rc::clone(&self.inner),
+                id: current,
+            };
+
+            self.emit_on(current, SignalKind::Destroying, EventArgs::None);
+            let parented = self.inner.borrow().slot(current).parent.is_some();
+            if parented {
+                self.reparent(current, None, true);
+            }
+            self.inner.borrow_mut().slot_mut(current).lock = ParentLock::Destroyed;
+        }
+        Ok(())
+    }
+
+    fn clear_all_children(&self, id: Ref) -> Result<(), DomError> {
+        let children = self.inner.borrow().slot(id).children.clone();
+        for child in children {
+            self.destroy(child)?;
+        }
+        Ok(())
+    }
+
+    fn get_service(&self, provider: Ref, class: &str) -> Result<Option<Ref>, DomError> {
+        {
+            let inner = self.inner.borrow();
+            if inner.slot(provider).class != "DataModel" {
+                return Err(DomError::NotAServiceProvider);
+            }
+            if !inner.classes.is_known(class) {
+                return Err(DomError::UnknownClass(class.to_owned()));
+            }
+            if !inner.classes.is_service(class) {
+                return Ok(None);
+            }
+            let children = inner.slot(provider).children.clone();
+            if let Some(existing) = children
+                .into_iter()
+                .find(|child| inner.slot(*child).class.as_str() == class)
+            {
+                return Ok(Some(existing));
+            }
+        }
+        let name = {
+            let inner = self.inner.borrow();
+            clip_name(&inner.classes.default_name(class))
+        };
+        let service = {
+            let mut inner = self.inner.borrow_mut();
+            let service = inner.insert_slot(class, name);
+            inner.slot_mut(service).lock = ParentLock::Service;
+            service
+        };
+        self.reparent(service, Some(provider), false);
+        self.emit_on(
+            provider,
+            SignalKind::ServiceAdded,
+            EventArgs::Instance(service),
+        );
+        Ok(Some(service))
+    }
+}
+
 /// An instance tree: one `DataModel` root and every instance reachable from it
 /// or from a detached root.
 ///
@@ -1000,6 +1258,7 @@ impl Inner {
 /// queue.
 pub struct Dom {
     inner: Rc<RefCell<Inner>>,
+    hub: Rc<EventHub>,
     root: Ref,
     arena: u64,
 }
@@ -1015,7 +1274,12 @@ impl Dom {
         let classes: Rc<dyn ClassRegistry> = Rc::new(classes);
         let inner = Rc::new(RefCell::new(Inner::new(classes, arena)));
         let root = inner.borrow().root;
-        Self { inner, root, arena }
+        Self {
+            inner,
+            hub: Rc::new(EventHub::default()),
+            root,
+            arena,
+        }
     }
 
     /// Creates a tree backed by the compiled-in reflection database.
@@ -1078,18 +1342,52 @@ impl Dom {
             }
             None => None,
         };
-        let mut inner = self.inner.borrow_mut();
-        let id = inner.create(class)?;
+        let id = self.inner.borrow_mut().create(class)?;
         if let Some(parent) = parent {
-            inner.set_parent(id, Some(parent))?;
+            Ops::new(&self.inner, &self.hub).set_parent(id, Some(parent))?;
         }
-        drop(inner);
         Ok(self.make_instance(id))
     }
 
     /// Removes and returns every occurrence recorded since the last drain.
+    ///
+    /// The queue is independent of the emission observer: every occurrence is
+    /// recorded whether or not an observer is registered, in the canonical
+    /// order. With an observer installed, the queue also contains the nested
+    /// occurrences that handlers produced; an observer-driven host normally
+    /// discards the drained records because it already dispatched them.
     pub fn drain_events(&self) -> Vec<Event> {
         std::mem::take(&mut self.inner.borrow_mut().events)
+    }
+
+    /// Registers or clears the synchronous emission observer.
+    ///
+    /// The observer is called with each occurrence at its emission point,
+    /// while the triggering operation is still in progress and before its next
+    /// state change. It may re-enter the tree. The occurrence is recorded in
+    /// the drain queue before the observer runs.
+    ///
+    /// Returns the previously registered observer.
+    pub fn set_event_observer(&self, observer: Option<EventObserver>) -> Option<EventObserver> {
+        self.hub.replace(observer)
+    }
+
+    /// The currently registered emission observer, if any.
+    pub fn event_observer(&self) -> Option<EventObserver> {
+        self.hub.observer()
+    }
+
+    /// Runs `f` with the emission observer suppressed.
+    ///
+    /// Occurrences are still recorded in the drain queue; the observer is not
+    /// called for them. This lets a host replace a tree-level occurrence with
+    /// its own canonical sequence without dispatching both.
+    pub fn without_event_observer<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.hub
+            .suspended
+            .set(self.hub.suspended.get().saturating_add(1));
+        let _suspension = Suspension { hub: &self.hub };
+        f()
     }
 
     /// Instances that currently carry `tag` and are descendants of the
@@ -1134,6 +1432,7 @@ impl Dom {
     fn make_instance(&self, id: Ref) -> Instance {
         Instance {
             inner: Rc::clone(&self.inner),
+            hub: Rc::clone(&self.hub),
             id,
             arena: self.arena,
         }
@@ -1156,6 +1455,7 @@ impl fmt::Debug for Dom {
 #[derive(Clone)]
 pub struct Instance {
     inner: Rc<RefCell<Inner>>,
+    hub: Rc<EventHub>,
     id: Ref,
     arena: u64,
 }
@@ -1196,7 +1496,7 @@ impl Instance {
 
     /// Writes `Name`, clipping it to 100 scalar values.
     pub fn set_name(&self, name: &str) -> Result<(), DomError> {
-        self.inner.borrow_mut().set_name(self.id, name);
+        self.ops().set_name(self.id, name);
         Ok(())
     }
 
@@ -1216,8 +1516,7 @@ impl Instance {
         {
             return Err(DomError::ForeignInstance);
         }
-        self.inner
-            .borrow_mut()
+        self.ops()
             .set_parent(self.id, parent.map(|parent| parent.id))
     }
 
@@ -1266,8 +1565,7 @@ impl Instance {
     /// Use [`Instance::load_property`] to restore serialized values of those
     /// properties.
     pub fn set_property(&self, name: &str, value: Variant) -> Result<(), DomError> {
-        self.inner
-            .borrow_mut()
+        self.ops()
             .set_property(self.id, name, value, PropertyAccess::Script)
     }
 
@@ -1285,8 +1583,7 @@ impl Instance {
     /// script write records them; a host that loads before exposing the tree
     /// therefore has no connections to notify.
     pub fn load_property(&self, name: &str, value: Variant) -> Result<(), DomError> {
-        self.inner
-            .borrow_mut()
+        self.ops()
             .set_property(self.id, name, value, PropertyAccess::Load)
     }
 
@@ -1307,8 +1604,7 @@ impl Instance {
     /// A clear that changes the script-visible value records `Changed` and
     /// `GetPropertyChangedSignal` exactly like a write.
     pub fn clear_property(&self, name: &str) -> Result<(), DomError> {
-        self.inner
-            .borrow_mut()
+        self.ops()
             .clear_property(self.id, name, PropertyAccess::Script)
     }
 
@@ -1319,8 +1615,7 @@ impl Instance {
     /// This lets a deserializer discard a restored hidden value so it falls
     /// back to the reflected default or becomes absent.
     pub fn clear_property_for_load(&self, name: &str) -> Result<(), DomError> {
-        self.inner
-            .borrow_mut()
+        self.ops()
             .clear_property(self.id, name, PropertyAccess::Load)
     }
 
@@ -1364,14 +1659,12 @@ impl Instance {
     /// The name must match the documented grammar and the value must be one
     /// of the documented attribute types.
     pub fn set_attribute(&self, name: &str, value: Variant) -> Result<(), DomError> {
-        self.inner
-            .borrow_mut()
-            .set_attribute(self.id, name, Some(value))
+        self.ops().set_attribute(self.id, name, Some(value))
     }
 
     /// Removes an attribute; removing an absent attribute is a no-op.
     pub fn remove_attribute(&self, name: &str) -> Result<(), DomError> {
-        self.inner.borrow_mut().set_attribute(self.id, name, None)
+        self.ops().set_attribute(self.id, name, None)
     }
 
     /// The stored tags in insertion order.
@@ -1381,12 +1674,12 @@ impl Instance {
 
     /// Adds a tag; adding an existing tag is a no-op.
     pub fn add_tag(&self, tag: &str) -> Result<(), DomError> {
-        self.inner.borrow_mut().add_tag(self.id, tag)
+        self.ops().add_tag(self.id, tag)
     }
 
     /// Removes a tag; removing an absent tag is a no-op.
     pub fn remove_tag(&self, tag: &str) -> Result<(), DomError> {
-        self.inner.borrow_mut().remove_tag(self.id, tag)
+        self.ops().remove_tag(self.id, tag)
     }
 
     /// Whether the instance carries `tag`.
@@ -1539,12 +1832,12 @@ impl Instance {
     /// Destroying an already destroyed instance is a no-op. The `DataModel`
     /// and services cannot be destroyed.
     pub fn destroy(&self) -> Result<(), DomError> {
-        self.inner.borrow_mut().destroy(self.id)
+        self.ops().destroy(self.id)
     }
 
     /// Destroys every child, leaving this instance itself untouched.
     pub fn clear_all_children(&self) -> Result<(), DomError> {
-        self.inner.borrow_mut().clear_all_children(self.id)
+        self.ops().clear_all_children(self.id)
     }
 
     /// Deep-copies this instance and its archivable descendants, returning
@@ -1571,7 +1864,7 @@ impl Instance {
     /// Returns `None` when `class` names a known class that is not a service,
     /// and an error when it is unknown.
     pub fn get_service(&self, class: &str) -> Result<Option<Instance>, DomError> {
-        let service = self.inner.borrow_mut().get_service(self.id, class)?;
+        let service = self.ops().get_service(self.id, class)?;
         Ok(service.map(|service| self.make_instance(service)))
     }
 
@@ -1651,9 +1944,14 @@ impl Instance {
     fn make_instance(&self, id: Ref) -> Instance {
         Instance {
             inner: Rc::clone(&self.inner),
+            hub: Rc::clone(&self.hub),
             id,
             arena: self.arena,
         }
+    }
+
+    fn ops(&self) -> Ops {
+        Ops::new(&self.inner, &self.hub)
     }
 }
 

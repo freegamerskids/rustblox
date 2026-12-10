@@ -5,7 +5,12 @@
 //! signals it connected to. The tests below filter the stream to the signals
 //! each vector lists as connected, exactly as a script's connections would.
 
-use rbx_dom::{ClassRegistry, Dom, DomError, Event, EventArgs, Instance, Signal, Timing};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use rbx_dom::{
+    ClassRegistry, Dom, DomError, Event, EventArgs, Instance, Signal, SignalKind, Timing,
+};
 use rbx_variant::{
     BrickColor, CFrame, Color3, ColorSequence, EnumValue, Font, FontStyle, NumberRange,
     NumberSequence, Rect, UDim, UDim2, Variant, Vector2, Vector3,
@@ -1454,4 +1459,324 @@ fn tag_lifetime_spans_all_tagged_instances() {
     let events = dom.drain_events();
     assert_deferred_once(&events, &dom.tag_removed_signal("Shared"));
     assert!(dom.get_all_tags().is_empty());
+}
+
+/// The emission observer runs mid-operation, in canonical order, and the
+/// drained queue still records every occurrence.
+#[test]
+fn observer_runs_at_emission_point_with_mid_operation_state() {
+    let dom = dom();
+    let w = named(&dom, "Folder", "W");
+    let a = named(&dom, "Folder", "A");
+    a.set_parent(Some(&w)).unwrap();
+    dom.drain_events();
+
+    let hook_a = a.clone();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&seen);
+    dom.set_event_observer(Some(Rc::new(move |event: &Event| {
+        let parent = hook_a.parent().map(|parent| parent.name());
+        let entry = match event.signal().kind() {
+            SignalKind::Destroying => "destroying",
+            SignalKind::DescendantRemoving => "descendant-removing",
+            SignalKind::ChildRemoved => "child-removed",
+            SignalKind::AncestryChanged => "ancestry-changed",
+            SignalKind::Changed => "changed",
+            SignalKind::PropertyChanged(name) if name == "Parent" => "parent-changed",
+            _ => return,
+        };
+        record.borrow_mut().push((entry.to_owned(), parent));
+    })));
+
+    a.destroy().unwrap();
+    dom.set_event_observer(None);
+
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            ("destroying".to_owned(), Some("W".to_owned())),
+            // The node is already out of W's child list, but the `Parent`
+            // link itself flips after `ChildRemoved` is emitted.
+            ("descendant-removing".to_owned(), Some("W".to_owned())),
+            ("child-removed".to_owned(), Some("W".to_owned())),
+            ("ancestry-changed".to_owned(), None),
+            ("changed".to_owned(), None),
+            ("parent-changed".to_owned(), None),
+        ]
+    );
+
+    let events = dom.drain_events();
+    let kinds: Vec<&SignalKind> = events.iter().map(|event| event.signal().kind()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            &SignalKind::Destroying,
+            &SignalKind::DescendantRemoving,
+            &SignalKind::ChildRemoved,
+            &SignalKind::AncestryChanged,
+            &SignalKind::Changed,
+            &SignalKind::PropertyChanged("Parent".to_owned()),
+        ]
+    );
+    assert_eq!(a.parent(), None);
+}
+
+/// A handler that changes the parent of the root being reparented during the
+/// removal phase gets `ParentLocked`; the outer operation still completes.
+#[test]
+fn observer_parent_write_during_removal_is_rejected() {
+    let dom = dom();
+    let w = named(&dom, "Folder", "W");
+    let a = named(&dom, "Folder", "A");
+    a.set_parent(Some(&w)).unwrap();
+    dom.drain_events();
+
+    let hook_a = a.clone();
+    let attempt = Rc::new(RefCell::new(None));
+    let record = Rc::clone(&attempt);
+    dom.set_event_observer(Some(Rc::new(move |event: &Event| {
+        if event.signal().kind() == &SignalKind::DescendantRemoving
+            && event.args() == &EventArgs::Instance(hook_a.referent())
+        {
+            *record.borrow_mut() = Some(hook_a.set_parent(None));
+        }
+    })));
+
+    a.set_parent(None).unwrap();
+    dom.set_event_observer(None);
+
+    assert_eq!(*attempt.borrow(), Some(Err(DomError::ParentLocked)));
+    assert_eq!(a.parent(), None);
+    assert!(w.children().is_empty());
+}
+
+/// A handler that destroys the instance being destroyed is a silent no-op,
+/// because that node's destroy step is already in progress.
+#[test]
+fn observer_destroy_during_destroying_is_idempotent() {
+    let dom = dom();
+    let w = named(&dom, "Folder", "W");
+    let a = named(&dom, "Folder", "A");
+    a.set_parent(Some(&w)).unwrap();
+    dom.drain_events();
+
+    let hook_a = a.clone();
+    let calls = Rc::new(RefCell::new(0u32));
+    let count = Rc::clone(&calls);
+    dom.set_event_observer(Some(Rc::new(move |event: &Event| {
+        if event.signal().kind() == &SignalKind::Destroying {
+            *count.borrow_mut() += 1;
+            hook_a.destroy().expect("nested destroy is a no-op");
+        }
+    })));
+
+    a.destroy().unwrap();
+    dom.set_event_observer(None);
+
+    assert_eq!(*calls.borrow(), 1);
+    assert_eq!(a.parent(), None);
+    assert!(hook_children_empty(&w));
+    let destroying = dom
+        .drain_events()
+        .into_iter()
+        .filter(|event| event.signal().kind() == &SignalKind::Destroying)
+        .count();
+    assert_eq!(destroying, 1);
+}
+
+/// A child attached during a `Destroying` handler is not part of the destroy
+/// snapshot, so it survives and stays parented to the destroyed instance.
+#[test]
+fn observer_child_added_during_destroying_survives() {
+    let dom = dom();
+    let w = named(&dom, "Folder", "W");
+    let a = named(&dom, "Folder", "A");
+    a.set_parent(Some(&w)).unwrap();
+    let b = named(&dom, "Folder", "B");
+    dom.drain_events();
+
+    let hook_a = a.clone();
+    let hook_b = b.clone();
+    dom.set_event_observer(Some(Rc::new(move |event: &Event| {
+        if event.signal().kind() == &SignalKind::Destroying {
+            hook_b
+                .set_parent(Some(&hook_a))
+                .expect("a handler may add a child");
+        }
+    })));
+
+    a.destroy().unwrap();
+    dom.set_event_observer(None);
+
+    assert_eq!(b.parent(), Some(a.clone()));
+    assert_eq!(a.children(), vec![b.clone()]);
+    // The added child was never destroyed: it can still be reparented.
+    b.set_parent(None).unwrap();
+    assert_eq!(b.parent(), None);
+}
+
+/// A handler that destroys a descendant during the removal phase does not
+/// corrupt the outer move.
+#[test]
+fn observer_destroy_descendant_during_removal() {
+    let dom = dom();
+    let w = named(&dom, "Folder", "W");
+    let a = named(&dom, "Folder", "A");
+    let b = named(&dom, "Folder", "B");
+    a.set_parent(Some(&w)).unwrap();
+    b.set_parent(Some(&a)).unwrap();
+    dom.drain_events();
+
+    let hook_a = a.clone();
+    let hook_b = b.clone();
+    dom.set_event_observer(Some(Rc::new(move |event: &Event| {
+        if event.signal().kind() == &SignalKind::DescendantRemoving
+            && event.args() == &EventArgs::Instance(hook_a.referent())
+        {
+            hook_b.destroy().expect("a descendant may be destroyed");
+        }
+    })));
+
+    a.set_parent(None).unwrap();
+    dom.set_event_observer(None);
+
+    assert_eq!(a.parent(), None);
+    assert!(a.children().is_empty());
+    assert_eq!(b.parent(), None);
+    // The descendant is destroyed, so it cannot be reparented again.
+    assert_eq!(b.set_parent(Some(&a)), Err(DomError::ParentLocked));
+}
+
+fn hook_children_empty(instance: &Instance) -> bool {
+    instance.children().is_empty()
+}
+
+/// An observer that mutates the tree during every occurrence cannot corrupt
+/// parent links, child lists or introduce a cycle.
+#[test]
+fn observer_adversarial_reentrancy_keeps_the_arena_consistent() {
+    use std::collections::{HashMap, HashSet};
+
+    let dom = dom();
+    let w = named(&dom, "Folder", "W");
+    let a = named(&dom, "Folder", "A");
+    let b = named(&dom, "Folder", "B");
+    let c = named(&dom, "Folder", "C");
+    a.set_parent(Some(&w)).unwrap();
+    b.set_parent(Some(&a)).unwrap();
+    c.set_parent(Some(&a)).unwrap();
+    let pool: Vec<Instance> = (0..4)
+        .map(|index| named(&dom, "Folder", &format!("P{index}")))
+        .collect();
+    let mut by_ref: HashMap<rbx_variant::Ref, Instance> = HashMap::new();
+    for instance in [&w, &a, &b, &c] {
+        by_ref.insert(instance.referent(), instance.clone());
+    }
+    for instance in &pool {
+        by_ref.insert(instance.referent(), instance.clone());
+    }
+    dom.drain_events();
+
+    let step = Rc::new(RefCell::new(0usize));
+    let counter = Rc::clone(&step);
+    let handles = by_ref.clone();
+    let targets: Vec<Instance> = pool.clone();
+    let hook_a = a.clone();
+    let hook_b = b.clone();
+    dom.set_event_observer(Some(Rc::new(move |event: &Event| {
+        let index = *counter.borrow();
+        *counter.borrow_mut() += 1;
+        if index > 120 {
+            return;
+        }
+        let Some(args_instance) = (match event.args() {
+            EventArgs::Instance(referent)
+            | EventArgs::Ancestry {
+                child: referent, ..
+            } => handles.get(referent).cloned(),
+            _ => None,
+        }) else {
+            return;
+        };
+        match index % 6 {
+            0 => {
+                let _ = args_instance.destroy();
+            }
+            1 => {
+                let _ = hook_a.set_parent(Some(&targets[index % targets.len()]));
+            }
+            2 => {
+                let _ = hook_b.set_parent(None);
+            }
+            3 => {
+                let _ = args_instance.set_parent(Some(&hook_a));
+            }
+            4 => {
+                let _ = hook_a.add_tag("Reentrant");
+            }
+            _ => {
+                let _ = args_instance.add_tag("Reentrant");
+            }
+        }
+    })));
+
+    for index in 0..8 {
+        let target = &pool[index % pool.len()];
+        match index % 4 {
+            0 => {
+                let _ = a.set_parent(Some(target));
+            }
+            1 => {
+                let _ = target.set_parent(Some(&w));
+            }
+            2 => {
+                let _ = b.set_parent(Some(target));
+            }
+            _ => {
+                let _ = a.set_parent(None);
+            }
+        }
+    }
+    let _ = a.destroy();
+    let _ = w.destroy();
+    dom.set_event_observer(None);
+
+    let mut seen = HashSet::new();
+    let mut all: Vec<Instance> = vec![w, a, b, c];
+    all.extend(pool);
+    for instance in &all {
+        check_links(instance, &mut seen);
+        if let Some(parent) = instance.parent() {
+            assert!(
+                parent
+                    .children()
+                    .iter()
+                    .any(|child| child.referent() == instance.referent()),
+                "parent does not list its child"
+            );
+        }
+    }
+    let root = dom.root();
+    for tagged in dom.get_tagged("Reentrant") {
+        assert!(
+            tagged.is_descendant_of(&root),
+            "tag membership contains a detached instance"
+        );
+    }
+}
+
+fn check_links(instance: &Instance, seen: &mut std::collections::HashSet<rbx_variant::Ref>) {
+    assert!(
+        seen.insert(instance.referent()),
+        "cycle through {}",
+        instance.name()
+    );
+    for child in instance.children() {
+        assert_eq!(
+            child.parent().as_ref().map(Instance::referent),
+            Some(instance.referent())
+        );
+        check_links(&child, seen);
+    }
+    seen.remove(&instance.referent());
 }

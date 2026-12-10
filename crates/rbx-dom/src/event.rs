@@ -2,10 +2,28 @@
 //!
 //! The tree never calls handlers itself. Each successful operation appends
 //! [`Event`]s to a queue the caller drains with
-//! [`Dom::drain_events`](crate::Dom::drain_events). A scripting host decides
-//! whether to dispatch them immediately or defer them to a resumption point.
+//! [`Dom::drain_events`](crate::Dom::drain_events), and optionally calls a
+//! registered [`EventObserver`] synchronously at each emission point. A
+//! scripting host decides whether to dispatch them immediately or defer them
+//! to a resumption point.
+
+use std::rc::Rc;
 
 use rbx_variant::Ref;
+
+/// A callback invoked synchronously at an occurrence's emission point.
+///
+/// The tree calls the observer while the triggering operation is still in
+/// progress, in the canonical occurrence order, before the operation's next
+/// state change. The observer may re-enter the tree through any
+/// [`Dom`](crate::Dom) or [`Instance`](crate::Instance) handle; structural
+/// writes that would corrupt the operation in progress return [`DomError::ParentLocked`](crate::DomError::ParentLocked).
+/// The occurrence is also appended to the drained queue exactly as it would be
+/// without an observer.
+///
+/// Register one with
+/// [`Dom::set_event_observer`](crate::Dom::set_event_observer).
+pub type EventObserver = Rc<dyn Fn(&Event)>;
 
 /// When an occurrence should be delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

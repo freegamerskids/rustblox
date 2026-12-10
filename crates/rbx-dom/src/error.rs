@@ -20,8 +20,9 @@ pub enum DomError {
     NotAServiceProvider,
     /// The requested parent is the instance itself or one of its descendants.
     CircularReference,
-    /// The instance's `Parent` is fixed: it was destroyed, is a service or is
-    /// the `DataModel` root.
+    /// The instance's `Parent` is fixed: it was destroyed, is a service, is
+    /// the `DataModel` root, or is currently the root of an in-progress
+    /// reparent operation.
     ParentLocked,
     /// The property cannot be written from the instance tree.
     ReadOnlyProperty(String),
