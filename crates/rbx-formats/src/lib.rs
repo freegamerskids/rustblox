@@ -1,7 +1,7 @@
 //! Place and model files: binary and XML rbxl/rbxm readers and writers.
 //!
 //! Readers produce, and writers consume, a [`Tree`]: plain serialized data, independent of the live
-//! instance tree in `rbx-dom`. Converting between the two happens outside this crate.
+//! instance tree in `rbx-dom`. The [`dom`] module converts between the two.
 
 pub mod binary;
 pub mod xml;
@@ -9,6 +9,8 @@ pub mod xml;
 use std::collections::{BTreeMap, HashMap};
 
 use rbx_variant::{Ref, Variant};
+
+pub mod dom;
 
 /// One serialized instance.
 #[derive(Debug, Clone, PartialEq)]
