@@ -7,7 +7,9 @@ use rbx_math::{
     BrickColor, CFrame, Color3, ColorSequence, ColorSequenceKeypoint, NumberRange, NumberSequence,
     NumberSequenceKeypoint, Rect, UDim, UDim2, Vector2, Vector3,
 };
-use rbx_variant::{Color3uint8, Font, FontStyle, Tags as TagList, UniqueId, Variant};
+use rbx_variant::{
+    Color3uint8, ContentId, Font, FontStyle, ProtectedString, Tags as TagList, UniqueId, Variant,
+};
 
 use super::*;
 
@@ -889,6 +891,56 @@ fn exporting_roots_from_different_trees_is_a_typed_error() {
     assert_eq!(tree.roots.len(), 1);
 }
 
+#[test]
+fn binary_string_family_values_are_rewrapped_in_their_declared_carriers() {
+    let script = reference(1);
+    let decal = reference(2);
+    let folder = reference(3);
+    let mut tree = Tree {
+        roots: vec![script, decal, folder],
+        ..Tree::default()
+    };
+    let mut script_item = named_item(script, "Script", "Hello");
+    script_item.properties.insert(
+        "Source".to_owned(),
+        Variant::String("print(\"hi\")".to_owned()),
+    );
+    tree.items.insert(script, script_item);
+    let mut decal_item = named_item(decal, "Decal", "Face");
+    decal_item.properties.insert(
+        "Texture".to_owned(),
+        Variant::String("rbxassetid://1".to_owned()),
+    );
+    tree.items.insert(decal, decal_item);
+    let mut folder_item = named_item(folder, "Folder", "Overrides");
+    folder_item.properties.insert(
+        "SerializedOverrides".to_owned(),
+        Variant::String("overrides".to_owned()),
+    );
+    tree.items.insert(folder, folder_item);
+
+    let dom = Dom::new(ReflectionClasses::default());
+    let report = tree_to_dom(&tree, &dom, None);
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert_eq!(
+        find(&report, "Hello").get_property("Source"),
+        Some(Variant::ProtectedString(ProtectedString(
+            "print(\"hi\")".to_owned()
+        )))
+    );
+    assert_eq!(
+        find(&report, "Face").get_property("Texture"),
+        Some(Variant::ContentId(ContentId("rbxassetid://1".to_owned())))
+    );
+    assert_eq!(
+        find(&report, "Overrides")
+            .properties()
+            .get("SerializedOverrides"),
+        Some(&Variant::BinaryString(b"overrides".to_vec()))
+    );
+}
+
 /// A reflection-backed demo forest: a Folder with a Part child and an
 /// `ObjectValue` that references the Folder.
 fn demo_dom() -> (Dom, Instance, Instance) {
@@ -933,6 +985,17 @@ fn demo_dom() -> (Dom, Instance, Instance) {
         )
         .expect("HistoryId");
 
+    let script = dom
+        .new_instance_with_parent("Script", Some(&root))
+        .expect("Script");
+    script.set_name("Hello").expect("name");
+    script
+        .set_property(
+            "Source",
+            Variant::ProtectedString(ProtectedString("print(\"hi\")".to_owned())),
+        )
+        .expect("Source");
+
     let link = dom.new_instance("ObjectValue").expect("ObjectValue");
     link.set_name("Link").expect("name");
     link.set_property("Value", Variant::Ref(Some(root.referent())))
@@ -955,6 +1018,12 @@ fn dom_tree_xml_tree_dom_round_trip() {
     let second = Dom::new(ReflectionClasses::default());
     let report = tree_to_dom(&parsed, &second, None);
     assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    assert_eq!(
+        find(&report, "Hello").get_property("Source"),
+        Some(Variant::ProtectedString(ProtectedString(
+            "print(\"hi\")".to_owned()
+        )))
+    );
     let round_trip = dom_to_tree(&report.roots).expect("export");
     assert_eq!(round_trip, tree);
 }
@@ -971,6 +1040,14 @@ fn dom_tree_binary_tree_dom_round_trip() {
     let second = Dom::new(ReflectionClasses::default());
     let report = tree_to_dom(&parsed, &second, None);
     assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    // The binary reader yields a `String` for wire type 0x01; the bridge
+    // rewraps it in the declared `ProtectedString` carrier.
+    assert_eq!(
+        find(&report, "Hello").get_property("Source"),
+        Some(Variant::ProtectedString(ProtectedString(
+            "print(\"hi\")".to_owned()
+        )))
+    );
     let round_trip = dom_to_tree(&report.roots).expect("export");
     assert_eq!(round_trip, tree);
 }

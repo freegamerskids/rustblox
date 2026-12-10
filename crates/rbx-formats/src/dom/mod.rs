@@ -57,6 +57,17 @@
 //! reflection-backed tree materialises at creation cannot shadow the live
 //! set.
 //!
+//! # String-family carriers
+//!
+//! The binary container stores `String`, `ProtectedString`, `ContentId` and
+//! `BinaryString` values under one wire type (or, for binary data, a UTF-8
+//! validity decision), so `binary::read` cannot tell them apart. Before a
+//! loader write, the bridge rewraps a value whose declared property type
+//! belongs to the same text family: `String` becomes the declared
+//! `ProtectedString`, `ContentId` or `BinaryString`, and text carriers may
+//! become `String`. A non-UTF-8 `BinaryString` cannot become a text carrier
+//! and is left for the instance tree to reject.
+//!
 //! # References
 //!
 //! Instance references are arena-local [`Ref`] values, so both directions
@@ -113,8 +124,12 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use rbx_dom::{Dom, DomError, Instance};
-use rbx_reflection::{ReflectionDatabase, SerializedConversion, SerializedForm};
-use rbx_variant::{Attributes, Content, Ref, SharedString, Variant};
+use rbx_reflection::{
+    PropertyDescriptor, PropertyValueType, ReflectionDatabase, SerializedConversion, SerializedForm,
+};
+use rbx_variant::{
+    Attributes, Content, ContentId, ProtectedString, Ref, SharedString, Variant, VariantType,
+};
 
 use crate::{Item, Tree};
 
@@ -560,6 +575,7 @@ impl<'a> Importer<'a> {
             match database.property(&item.class, name) {
                 Some(descriptor) if descriptor.can_load => {
                     let value = resolve_import_value(value, referents);
+                    let value = normalize_property_value(descriptor, value);
                     if let Err(error) = instance.load_property(name, value) {
                         self.reject(referent, item, name, error);
                     }
@@ -577,6 +593,10 @@ impl<'a> Importer<'a> {
                 continue;
             };
             let value = resolve_import_value(&converted, referents);
+            let value = match database.property(&item.class, &form.target) {
+                Some(descriptor) => normalize_property_value(descriptor, value),
+                None => value,
+            };
             if let Err(error) = instance.load_property(&form.target, value) {
                 self.reject(referent, item, &form.target, error);
             }
@@ -778,6 +798,52 @@ fn is_structural_or_blob(name: &str) -> bool {
         name,
         "Name" | "Archivable" | "Tags" | "AttributesSerialize" | "Parent" | "ClassName"
     )
+}
+
+/// Rewraps a string-family value in the property's declared carrier.
+///
+/// The binary container gives `String`, `ProtectedString`, `ContentId` and
+/// `BinaryString` one wire encoding and the reader picks `String` for valid
+/// UTF-8, so the declared property type decides which carrier the live tree
+/// must receive. A carrier that cannot represent the bytes is left unchanged
+/// and is rejected by the instance tree's own type check.
+fn normalize_property_value(descriptor: &PropertyDescriptor, value: Variant) -> Variant {
+    let expected = match &descriptor.value_type {
+        PropertyValueType::Variant(ty) => *ty,
+        PropertyValueType::Unsupported(_) => return value,
+    };
+    match (expected, value) {
+        (VariantType::ProtectedString, Variant::String(text)) => {
+            Variant::ProtectedString(ProtectedString(text))
+        }
+        (VariantType::ContentId, Variant::String(text)) => Variant::ContentId(ContentId(text)),
+        (VariantType::BinaryString, Variant::String(text)) => {
+            Variant::BinaryString(text.into_bytes())
+        }
+        (VariantType::String, Variant::ProtectedString(text)) => Variant::String(text.0),
+        (VariantType::String, Variant::ContentId(text)) => Variant::String(text.0),
+        (VariantType::BinaryString, Variant::ProtectedString(text)) => {
+            Variant::BinaryString(text.0.into_bytes())
+        }
+        (VariantType::BinaryString, Variant::ContentId(text)) => {
+            Variant::BinaryString(text.0.into_bytes())
+        }
+        (VariantType::ProtectedString, Variant::BinaryString(bytes)) => {
+            match String::from_utf8(bytes) {
+                Ok(text) => Variant::ProtectedString(ProtectedString(text)),
+                Err(error) => Variant::BinaryString(error.into_bytes()),
+            }
+        }
+        (VariantType::ContentId, Variant::BinaryString(bytes)) => match String::from_utf8(bytes) {
+            Ok(text) => Variant::ContentId(ContentId(text)),
+            Err(error) => Variant::BinaryString(error.into_bytes()),
+        },
+        (VariantType::String, Variant::BinaryString(bytes)) => match String::from_utf8(bytes) {
+            Ok(text) => Variant::String(text),
+            Err(error) => Variant::BinaryString(error.into_bytes()),
+        },
+        (_, other) => other,
+    }
 }
 
 /// Rewrites a raw blob into the reflection-declared stored type.
