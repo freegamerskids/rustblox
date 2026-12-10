@@ -298,6 +298,7 @@ pub(crate) fn fire_signal(
     if deferred {
         let mut state = host.borrow_mut();
         let script_context = state.script_context;
+        let mut net_signals = Vec::new();
         for connection in snapshot {
             let Some(record) = state.connection_records.get_mut(&connection) else {
                 continue;
@@ -309,13 +310,17 @@ pub(crate) fn fire_signal(
                 ConnectionHandler::Function(function) => function.clone(),
                 ConnectionHandler::Waiter(thread) => {
                     let thread = *thread;
-                    if record.once {
+                    let once = record.once;
+                    if once {
                         record.live = false;
                     }
                     let signal = record.signal.clone();
                     let args = args.clone();
                     if let Some(order) = state.connections.get_mut(&signal) {
                         order.retain(|candidate| *candidate != connection);
+                    }
+                    if once && !net_signals.contains(&signal) {
+                        net_signals.push(signal.clone());
                     }
                     state.deferred.push_back(DeferredJob::ResumeWaiter {
                         connection,
@@ -337,6 +342,9 @@ pub(crate) fn fire_signal(
                 if let Some(order) = state.connections.get_mut(&signal) {
                     order.retain(|candidate| *candidate != connection);
                 }
+                if !net_signals.contains(&signal) {
+                    net_signals.push(signal.clone());
+                }
             }
             state.deferred.push_back(DeferredJob::Call {
                 connection,
@@ -347,9 +355,14 @@ pub(crate) fn fire_signal(
                 suppress_error_signal: suppress,
             });
         }
+        drop(state);
+        for signal in net_signals {
+            let _ = crate::net::refresh_event_handler(host, &signal);
+        }
         return Ok(());
     }
     let occurrence_depth = depth;
+    let mut net_signals = Vec::new();
     for connection in snapshot {
         let action = {
             let mut state = host.borrow_mut();
@@ -370,6 +383,9 @@ pub(crate) fn fire_signal(
                 let signal = record.signal.clone();
                 if let Some(order) = state.connections.get_mut(&signal) {
                     order.retain(|candidate| *candidate != connection);
+                }
+                if !net_signals.contains(&signal) {
+                    net_signals.push(signal);
                 }
             }
             handler
@@ -408,6 +424,9 @@ pub(crate) fn fire_signal(
                 )?;
             }
         }
+    }
+    for signal in net_signals {
+        let _ = crate::net::refresh_event_handler(host, &signal);
     }
     Ok(())
 }
@@ -466,7 +485,8 @@ pub(crate) fn dispatch_dom_event(
     {
         let referent = *referent;
         host.borrow_mut().destroyed.insert(referent);
-        disconnect_instance(host, referent);
+        disconnect_instance(host, referent)?;
+        crate::net::instance_destroyed(host, referent);
         cancel_script(lua, host, referent)?;
         crate::require::destroy_module(lua, host, referent)?;
     }
@@ -510,22 +530,32 @@ fn instance_argument(
 
 /// Disconnects every connection attached to an instance without cancelling
 /// already queued invocations.
-fn disconnect_instance(host: &Rc<RefCell<HostState>>, referent: Ref) {
-    let mut state = host.borrow_mut();
-    let disconnected: Vec<(u64, HostSignal)> = state
-        .connection_records
-        .iter()
-        .filter(|(_, record)| signal_owner(&record.signal) == Some(referent))
-        .map(|(connection, record)| (*connection, record.signal.clone()))
-        .collect();
-    for (connection, signal) in disconnected {
-        if let Some(record) = state.connection_records.get_mut(&connection) {
-            record.live = false;
-        }
-        if let Some(order) = state.connections.get_mut(&signal) {
-            order.retain(|candidate| *candidate != connection);
+fn disconnect_instance(host: &Rc<RefCell<HostState>>, referent: Ref) -> Result<(), ScriptError> {
+    let mut signals = Vec::new();
+    {
+        let mut state = host.borrow_mut();
+        let disconnected: Vec<(u64, HostSignal)> = state
+            .connection_records
+            .iter()
+            .filter(|(_, record)| signal_owner(&record.signal) == Some(referent))
+            .map(|(connection, record)| (*connection, record.signal.clone()))
+            .collect();
+        for (connection, signal) in disconnected {
+            if let Some(record) = state.connection_records.get_mut(&connection) {
+                record.live = false;
+            }
+            if let Some(order) = state.connections.get_mut(&signal) {
+                order.retain(|candidate| *candidate != connection);
+            }
+            if !signals.contains(&signal) {
+                signals.push(signal);
+            }
         }
     }
+    for signal in signals {
+        let _ = crate::net::refresh_event_handler(host, &signal);
+    }
+    Ok(())
 }
 
 fn signal_owner(signal: &HostSignal) -> Option<Ref> {
@@ -546,6 +576,7 @@ fn register_connection(
     once: bool,
 ) -> Result<AnyUserData, ScriptError> {
     let script = host.borrow().current_script();
+    let net_signal = signal.clone();
     let mut state = host.borrow_mut();
     let id = state.next_connection;
     state.next_connection += 1;
@@ -565,6 +596,7 @@ fn register_connection(
         },
     );
     drop(state);
+    crate::net::refresh_event_handler(host, &net_signal)?;
     Ok(lua.create_userdata(ConnectionData {
         id,
         host: Rc::clone(host),
@@ -591,6 +623,8 @@ fn disconnect(host: &Rc<RefCell<HostState>>, id: u64) {
         }
         _ => true,
     });
+    drop(state);
+    let _ = crate::net::refresh_event_handler(host, &signal);
 }
 
 /// Registers a hidden wait connection for the current thread.

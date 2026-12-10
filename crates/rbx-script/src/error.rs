@@ -67,6 +67,8 @@ pub enum ScriptError {
     UnsupportedValue(String),
     /// A world query or derived physics property failed.
     WorldQuery(crate::WorldQueryError),
+    /// The network service rejected a remote operation.
+    Network(crate::NetworkError),
 }
 
 impl fmt::Display for ScriptError {
@@ -114,6 +116,7 @@ impl fmt::Display for ScriptError {
                 write!(formatter, "unsupported value: {message}")
             }
             Self::WorldQuery(error) => write!(formatter, "{error}"),
+            Self::Network(error) => write!(formatter, "{error}"),
         }
     }
 }

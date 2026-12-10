@@ -35,6 +35,7 @@ pub(crate) fn run_frame(
             state.kind,
         )
     };
+    crate::net::receive_phase(lua, host)?;
     if let Some(run_service) = run_service {
         fire(
             lua,
@@ -92,6 +93,7 @@ pub(crate) fn run_frame(
         )?;
     }
     drain_workpoint(lua, host)?;
+    crate::net::send_phase(host);
 
     if kind == ScriptContextKind::Client {
         run_render_bindings(lua, host, frame_delta)?;

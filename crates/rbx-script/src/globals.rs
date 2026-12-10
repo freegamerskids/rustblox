@@ -27,7 +27,7 @@ end
 
 /// Lua-side wrappers for every yielding host API.
 const PRELUDE_SOURCE: &str = r#"
-local marker, require_begin, signal_wait_begin, sync_begin, desync_begin = ...
+local marker, require_begin, signal_wait_begin, sync_begin, desync_begin, invoke_server_begin, invoke_client_begin = ...
 
 local function request(kind, ...)
     return coroutine.yield(marker, kind, ...)
@@ -84,9 +84,19 @@ local function make_require(script)
     end
 end
 
+local function invoke_server(self, ...)
+    return request("remote_call", invoke_server_begin(self, ...))
+end
+
+local function invoke_client(self, ...)
+    return request("remote_call", invoke_client_begin(self, ...))
+end
+
 return {
     signal_wait = signal_wait,
     make_require = make_require,
+    invoke_server = invoke_server,
+    invoke_client = invoke_client,
 }
 "#;
 
@@ -106,6 +116,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     instance_api::install(lua, host)?;
     crate::world_api::install(lua, host)?;
     signal_api::install(lua, host)?;
+    let (invoke_server_begin, invoke_client_begin) = crate::net::install(lua, host)?;
 
     let task_table = lua.create_table()?;
     task::install(lua, host, &task_table)?;
@@ -186,14 +197,26 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         wait_begin,
         sync_begin,
         desync_begin,
+        invoke_server_begin,
+        invoke_client_begin,
     ))?;
     let signal_wait: Function = prelude.get("signal_wait")?;
     let require_factory: Function = prelude.get("make_require")?;
+    let invoke_server: Function = prelude.get("invoke_server")?;
+    let invoke_client: Function = prelude.get("invoke_client")?;
     {
         let mut state = host.borrow_mut();
         state.signal_wait_method = Some(signal_wait.clone());
         state.functions.signal_methods.insert("Wait", signal_wait);
         state.functions.require_factory = Some(require_factory);
+        state
+            .functions
+            .net_methods
+            .insert("InvokeServer", invoke_server);
+        state
+            .functions
+            .net_methods
+            .insert("InvokeClient", invoke_client);
     }
 
     legacy_globals(lua, host)?;

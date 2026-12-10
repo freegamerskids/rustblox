@@ -90,6 +90,9 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     if let Some(value) = special_property(lua, this, key)? {
         return Ok(value);
     }
+    if let Some(function) = crate::net::member_function(&this.host, &this.instance, key) {
+        return Ok(Value::Function(function));
+    }
     if let Some(function) =
         crate::world_api::member_function(&this.host, &this.instance.class_name(), key)
     {
@@ -126,6 +129,11 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
     let instance = &this.instance;
     let host = &this.host;
     let class = instance.class_name();
+    if let Some(value) =
+        crate::net::special_property(lua, host, instance, key).map_err(mlua::Error::from)?
+    {
+        return Ok(Some(value));
+    }
     if let Some(value) = crate::world_api::derived_property(lua, host, instance, &class, key)
         .map_err(mlua::Error::from)?
     {
@@ -276,6 +284,9 @@ pub(crate) fn write_property(
     from_script: bool,
 ) -> Result<(), ScriptError> {
     let class = instance.class_name();
+    if crate::net::write_member(lua, host, instance, name, &value)? {
+        return Ok(());
+    }
     if crate::world_api::is_derived_property(host, &class, name) {
         return Err(ScriptError::ReadOnlyProperty(name.to_owned()));
     }

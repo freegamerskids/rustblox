@@ -70,6 +70,8 @@ pub(crate) struct HostThread {
     /// thread, when the error crossed a `require` boundary. It is validated
     /// against the failing module's stored error before being trusted.
     pub(crate) pending_error_origin: Option<Ref>,
+    /// The remote invocation this thread answers, when it is a callback.
+    pub(crate) remote_response: Option<crate::net::RemoteResponse>,
 }
 
 /// Why a timer resumes a thread.
@@ -194,6 +196,7 @@ pub(crate) struct HostFunctions {
     pub(crate) connection_methods: HashMap<&'static str, Function>,
     pub(crate) enum_methods: HashMap<&'static str, Function>,
     pub(crate) world_methods: HashMap<&'static str, Function>,
+    pub(crate) net_methods: HashMap<&'static str, Function>,
     pub(crate) instance_new: Option<Function>,
     pub(crate) instance_from_existing: Option<Function>,
     pub(crate) helper: Option<Function>,
@@ -246,6 +249,16 @@ pub(crate) struct HostState {
     pub(crate) signal_wait_method: Option<Function>,
     /// The physics provider installed by the integration layer.
     pub(crate) world: Option<Rc<RefCell<dyn WorldQueries>>>,
+    /// The network service installed by the integration layer.
+    pub(crate) network: Option<Rc<RefCell<dyn crate::NetworkService>>>,
+    /// Remote-function callbacks assigned on the server.
+    pub(crate) on_server_invoke: HashMap<Ref, Function>,
+    /// Remote-function callbacks assigned on the client.
+    pub(crate) on_client_invoke: HashMap<Ref, Function>,
+    /// Remote invocation tokens parked with their calling threads.
+    pub(crate) remote_calls: HashMap<u64, u64>,
+    /// Network receive or send failures, in occurrence order.
+    pub(crate) network_errors: Vec<crate::NetworkError>,
 }
 
 impl HostState {
@@ -300,6 +313,11 @@ impl HostState {
             task_table: None,
             signal_wait_method: None,
             world: None,
+            network: None,
+            on_server_invoke: HashMap::new(),
+            on_client_invoke: HashMap::new(),
+            remote_calls: HashMap::new(),
+            network_errors: Vec::new(),
         })
     }
 
@@ -511,6 +529,30 @@ impl ScriptContext {
     /// provider error again.
     pub fn clear_world_provider(&mut self) {
         self.state.borrow_mut().world = None;
+    }
+
+    /// Installs or replaces the network service used by remote members and the
+    /// `Players` service.
+    ///
+    /// Without a service, calling a remote method or reading the local player
+    /// reports [`crate::NetworkError::NoService`]; the network signals simply
+    /// never fire.
+    pub fn set_network_service(&mut self, service: Rc<RefCell<dyn crate::NetworkService>>) {
+        self.state.borrow_mut().network = Some(service);
+    }
+
+    /// Removes the network service.
+    pub fn clear_network_service(&mut self) {
+        self.state.borrow_mut().network = None;
+    }
+
+    /// Every network receive or send failure recorded so far.
+    ///
+    /// Script errors from a remote call are raised on the calling thread and
+    /// are not recorded here; this list holds failures of the underlying
+    /// transport that the frame loop could not attribute to one call.
+    pub fn network_errors(&self) -> Vec<crate::NetworkError> {
+        self.state.borrow().network_errors.clone()
     }
 
     /// Every captured `print` and `warn` record, in order.
@@ -836,6 +878,7 @@ pub(crate) fn create_function_thread(
             pending_start: Some(std::mem::take(&mut start)),
             suppress_error_signal: false,
             pending_error_origin: None,
+            remote_response: None,
         },
     );
     Ok(id)
@@ -873,6 +916,7 @@ pub(crate) fn register_raw_thread(
             pending_start: None,
             suppress_error_signal: false,
             pending_error_origin: None,
+            remote_response: None,
         },
     );
     id
@@ -990,7 +1034,18 @@ fn interpret_wrapped_result(
 ) -> Result<(), ScriptError> {
     let values: Vec<Value> = values.into_iter().collect();
     let ok = matches!(values.first(), Some(Value::Boolean(true)));
+    let response = host
+        .borrow()
+        .threads
+        .get(&id)
+        .and_then(|thread| thread.remote_response);
     if ok {
+        if let Some(response) = response {
+            let returns = values.iter().skip(1).cloned().collect::<Vec<_>>();
+            let result =
+                crate::net::values_to_remote(lua, host, returns).map_err(|error| error.to_string());
+            crate::net::respond_to_remote(host, response.call, result);
+        }
         if let Some(module) = module {
             let result = values.into_iter().skip(1).collect::<Vec<_>>();
             require::finish_module(lua, host, module, Ok(result), None)?;
@@ -1043,17 +1098,24 @@ fn fail_thread(
     error: Value,
     trace: String,
 ) {
-    let (module, suppress, pending) =
+    let (module, suppress, pending, response) =
         host.borrow()
             .threads
             .get(&id)
-            .map_or((None, false, None), |thread| {
+            .map_or((None, false, None, None), |thread| {
                 (
                     thread.module,
                     thread.suppress_error_signal,
                     thread.pending_error_origin,
+                    thread.remote_response,
                 )
             });
+    if let Some(response) = response {
+        let text = error
+            .to_string()
+            .unwrap_or_else(|_| "the remote callback failed".to_owned());
+        crate::net::respond_to_remote(host, response.call, Err(text));
+    }
     let origin = pending.filter(|origin| module_failure_matches(host, *origin, &error));
     let _ = finish_thread(host, id);
     if let Some(module) = module {
@@ -1187,6 +1249,10 @@ fn handle_yield(
             Ok(())
         }
         "signal_wait" | "require" => Ok(()),
+        "remote_call" => {
+            crate::net::handle_remote_yield(host, id, &payload);
+            Ok(())
+        }
         _ => {
             let script = host
                 .borrow()
@@ -1543,12 +1609,21 @@ fn install_emission_observer(state: &Rc<RefCell<HostState>>) {
 /// delivery. The queue remains available to consumers that do not install an
 /// observer.
 pub(crate) fn flush(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
-    loop {
-        let dom = Rc::clone(&host.borrow().dom);
-        let events = dom.drain_events();
-        if dom.event_observer().is_some() {
+    let (dom, service) = {
+        let state = host.borrow();
+        (Rc::clone(&state.dom), state.network.clone())
+    };
+    if dom.event_observer().is_some() {
+        // A replication server drains the queue at its send point so it can
+        // observe the same occurrences. Leave them queued for it.
+        if service.is_some_and(|service| service.borrow().consumes_dom_events()) {
             return Ok(());
         }
+        dom.drain_events();
+        return Ok(());
+    }
+    loop {
+        let events = dom.drain_events();
         if events.is_empty() {
             return Ok(());
         }
@@ -1622,6 +1697,8 @@ pub(crate) fn remove_thread_work(host: &Rc<RefCell<HostState>>, id: u64) {
             order.retain(|candidate| *candidate != connection);
         }
     }
+    drop(state);
+    crate::net::cancel_thread(host, id);
 }
 
 /// Cancels every script thread and queued start for a script.

@@ -20,6 +20,7 @@ mod globals;
 mod host;
 mod instance_api;
 mod metadata;
+mod net;
 mod require;
 mod signal_api;
 mod task;
@@ -29,6 +30,10 @@ mod world_api;
 pub use error::{ErrorRecord, OutputKind, OutputRecord, ScriptError};
 pub use host::{ScriptContext, ScriptContextKind};
 pub use metadata::ScriptMetadata;
+pub use net::{
+    MAX_REMOTE_TABLE_DEPTH, NetworkError, NetworkEvent, NetworkService, RemoteArgs, RemoteCall,
+    RemoteGraph, RemoteTable, RemoteTableId, RemoteValue,
+};
 pub use world::{
     OverlapQuery, QueryFilter, RaycastQuery, WorldQueries, WorldQueryError, WorldRaycastResult,
 };
