@@ -2921,3 +2921,59 @@ Each item records the canonical decision made above and the source gap.
 - The exact error messages for server-only access, invalid enum items and
   binding failures are not part of the contract. Tests assert the typed
   failure and the resulting state, never the message text.
+
+## 7. Implementation notes (rustblox)
+
+These notes record how `crates/rbx-input` realizes the contract above. They
+are descriptive, not additional behaviour.
+
+- **Dependencies.** The crate depends only on `rbx-math`. It does not depend on
+  `rbx-dom` or any GUI crate. Geometry and the `GuiObject` tree enter through
+  the `GuiHitTest` trait; the 3D interaction layer through the optional
+  `WorldInput` trait.
+- **Batch timestamp.** `HostEvent` values carry no per-event timestamp.
+  `UserInputService::dispatch_batch(time_ms, events)` takes the batch time,
+  which is what the gesture thresholds use. Cursor motion is accumulated over
+  the whole batch and produces at most one `MouseMovement` `InputChanged`;
+  each touch contact's motion is coalesced the same way.
+- **World host keys.** `HostKey::World(u8)` represents the W3C `World0` ..
+  `World95` names without a 96-variant enum. Values above 95 are dropped.
+- **Input object identity.** `InputObject` is a shared handle to one mutable
+  record. Clones compare equal exactly when they are the same logical input.
+  Engine updates append `InputObjectChanged` entries to the event list before
+  the phase's `InputBegan`/`InputChanged`/`InputEnded`; the list also carries
+  the live handle, so a deferred consumer observes the later property values.
+- **Script writes.** `InputObject` exposes setters for the five properties.
+  They are the script-write path; the engine overwrites them on the next
+  update and they never affect matching or hit testing.
+- **Mouse delta.** The per-frame accumulator stores raw motion. `get_mouse_delta`
+  scales it by the current sensitivity when queried and returns zero unless
+  the mouse is effectively locked. This is what makes the V7
+  `sensitivity = 0` expectation hold for motion accumulated earlier in the
+  same frame. `begin_frame` resets the raw accumulator.
+- **Touch delta.** A contact's `Delta` is reset to zero with a property-change
+  entry on every batch in which the contact did not move, not only on release.
+- **GUI deliveries.** `GuiHitTest::deliver` receives the GUI-layer sequence
+  synchronously: `InputBegan` fan-out, button down/up, `InputEnded`, click and
+  activation, `TextBox` focus changes. GUI events are not duplicated in the
+  drainable list, which holds the engine signals that a script integration
+  delivers according to the workspace signal behaviour.
+- **`ContextActionService` handlers.** The typed handler returns
+  `ContextActionResult` and runs synchronously. The Luau adapter maps a `nil`
+  or yielded return to `Sink`; the Rust type has no nil. A handler cannot
+  re-enter the binding table through the callback signature; the script layer
+  queues `BindAction`/`UnbindAction` calls made inside a handler and applies
+  them before the next batch, which preserves the rule that mutations do not
+  affect the traversal in progress.
+- **Gamepad support.** Every recognized pad reports the full normalized
+  control set; per-device capability differences are represented by
+  `GamepadSupports` returning false only for a control missing from the
+  normalized set. Labels returned by `get_string_for_key_code` are the
+  non-empty display strings described in 3.8.4.
+- **Vectors.** `crates/rbx-input/tests/vectors.rs` translates V1–V14 to Rust
+  and asserts the listed lines. Two clarifications: V2's expected list omits
+  the second movement's `UIS.InputChanged:false`, which section 3.6.3 requires
+  and the test asserts; V11's script prints `input.KeyCode.Name` for a
+  cancelled mouse button, while section 3.2.2 gives mouse and wheel inputs
+  `KeyCode.None`, so the test uses the input type as the label for a `None`
+  key code.
