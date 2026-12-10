@@ -2472,3 +2472,63 @@ and nested module failures, matching decision 68. The host tests are
 `async_module_error_reports_the_module_instance` and
 `caught_module_error_does_not_rebind_a_later_failure` in
 `crates/rbx-script/tests/script_host.rs`.
+
+### 14.6 World services and the physics provider (`rbx-script`)
+
+`rbx-script` owns the script-facing side of the world APIs but no physics
+world. The two sides meet at the `WorldQueries` trait exported by `rbx-script`
+(`crate::world`); `player::engine` installs an implementation over
+`rbx-physics`.
+
+**Provider surface.** The trait covers `Raycast`, `Blockcast`, `Spherecast`,
+`Shapecast`, `GetPartsInPart`, `GetPartBoundsInBox`, `GetPartBoundsInRadius`
+and the derived `BasePart` members `AssemblyMass`, `AssemblyCenterOfMass`,
+`AssemblyRootPart`, `Mass` and `GetMass`. Filter roots travel as `Ref`s; the
+provider resolves them to its own part ids. The host unions the new and legacy
+lists before the call:
+
+- an include restriction exists when `IncludeInstances` is not `nil` or when
+  the legacy `FilterType` is `Include`; an empty include list permits nothing;
+- `IncludeInstances` and a legacy include list are unioned, and
+  `ExcludeInstances` and a legacy exclude list are unioned;
+- exclusion wins over inclusion;
+- a `nil` include list with a non-`Include` legacy filter imposes no include
+  restriction.
+
+**Missing provider.** A context created with `ScriptContext::new` has no
+provider. Every world member then raises the typed
+`WorldQueryError::NoProvider`; `ScriptError::WorldQuery` carries it through
+the host. The message names the missing physics provider. Installing a
+provider with `ScriptContext::set_world_provider`, or clearing it with
+`clear_world_provider`, changes the behaviour of all later calls.
+
+**Datatypes.** `RaycastParams` and `OverlapParams` are mutable, reusable
+userdata snapshots whose fields and defaults are those of
+`docs/spec/physics.md` section 3.11.5. Both expose `ExcludeInstances`,
+`IncludeInstances`, `FilterDescendantsInstances`, `FilterType`,
+`CollisionGroup`, `RespectCanCollide`, `BruteForceAllSlow` and
+`AddToFilter`; `RaycastParams` adds `IgnoreWater`, `Margin` and
+`SizeGradient`, while `OverlapParams` adds `MaxParts` and `Tolerance`.
+`FilterType` accepts `RaycastFilterType.Exclude`/`Include` (or their numeric
+values) and reads back as the enum item when the metadata declares
+`RaycastFilterType`, otherwise as an integer. Instance lists store the
+script's instance objects, so reading a list back returns the same objects;
+`AddToFilter` appends without duplicates. Non-instance elements, unknown
+fields and non-boolean/non-string/non-number writes raise at the assignment.
+
+`RaycastResult` is read-only with `Instance`, `Position`, `Normal`,
+`Distance` and `Material`. `Material` is the `Enum.Material` item of the hit
+part. A nil hit is Lua `nil`, and an overlap query returns a one-based array
+of instances in the provider's order (ascending creation order for the
+`rbx-physics` provider). `typeof` reports `RaycastParams`, `OverlapParams`
+and `RaycastResult` respectively.
+
+**Derived properties.** `Mass`, `AssemblyMass`, `AssemblyCenterOfMass` and
+`AssemblyRootPart` are provider-backed and read-only; writing one raises a
+read-only-property error. `GetMass` is available on every `BasePart`.
+Reading a derived property or calling `GetMass` for a part the provider does
+not know raises a typed world-query error rather than returning `nil`.
+
+**Wiring.** `player::engine::Engine` installs a `PhysicsWorldProvider` over
+the same tree at construction, so a loaded place can issue world queries
+without further setup. Tests clear the provider to exercise the typed error.

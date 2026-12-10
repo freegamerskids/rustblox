@@ -9,6 +9,7 @@ mod color;
 mod convert;
 mod font;
 mod geometry;
+pub(crate) mod query;
 mod sequences;
 mod ui;
 mod vectors;
@@ -28,7 +29,7 @@ pub(crate) use convert::{lua_to_variant, variant_to_lua};
 /// types owned by `rbx-math` and `rbx-variant` without breaking the orphan
 /// rule.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct LuaType<T>(pub T);
+pub(crate) struct LuaType<T>(pub T);
 
 impl<T> std::ops::Deref for LuaType<T> {
     type Target = T;
@@ -39,7 +40,7 @@ impl<T> std::ops::Deref for LuaType<T> {
 }
 
 /// Creates a datatype userdata from an owned value.
-pub(super) fn create_userdata<T: 'static>(lua: &Lua, value: T) -> mlua::Result<AnyUserData>
+pub(crate) fn create_userdata<T: 'static>(lua: &Lua, value: T) -> mlua::Result<AnyUserData>
 where
     LuaType<T>: UserData,
 {
@@ -154,13 +155,14 @@ pub(crate) fn register(lua: &Lua) -> mlua::Result<()> {
     color::register(lua)?;
     ui::register(lua)?;
     geometry::register(lua)?;
+    query::register(lua)?;
     sequences::register(lua)?;
     font::register(lua)?;
     Ok(())
 }
 
 /// Reads a number from a non-optional argument position.
-pub(super) fn number(value: &Value) -> DataTypeResult<f32> {
+pub(crate) fn number(value: &Value) -> DataTypeResult<f32> {
     match value {
         Value::Number(number) => Ok(*number as f32),
         Value::Integer(integer) => Ok(*integer as f32),
@@ -218,7 +220,7 @@ pub(super) fn required_string(
 }
 
 /// Reads a value that must be a userdata of datatype `T`.
-pub(super) fn userdata<T: Clone + 'static>(
+pub(crate) fn userdata<T: Clone + 'static>(
     value: &Value,
     expected: &'static str,
 ) -> DataTypeResult<T> {
@@ -271,7 +273,7 @@ pub(super) fn truthy(value: Option<&Value>) -> bool {
 }
 
 /// A human-readable name for a value, preferring its `__type` for userdata.
-pub(super) fn describe(value: &Value) -> String {
+pub(crate) fn describe(value: &Value) -> String {
     match value {
         Value::UserData(userdata) => userdata
             .type_name()

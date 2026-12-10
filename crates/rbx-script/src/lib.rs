@@ -23,7 +23,12 @@ mod metadata;
 mod require;
 mod signal_api;
 mod task;
+mod world;
+mod world_api;
 
 pub use error::{ErrorRecord, OutputKind, OutputRecord, ScriptError};
 pub use host::{ScriptContext, ScriptContextKind};
 pub use metadata::ScriptMetadata;
+pub use world::{
+    OverlapQuery, QueryFilter, RaycastQuery, WorldQueries, WorldQueryError, WorldRaycastResult,
+};

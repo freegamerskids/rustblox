@@ -65,6 +65,8 @@ pub enum ScriptError {
     Lua(String),
     /// A Luau value cannot be converted to a property value.
     UnsupportedValue(String),
+    /// A world query or derived physics property failed.
+    WorldQuery(crate::WorldQueryError),
 }
 
 impl fmt::Display for ScriptError {
@@ -111,6 +113,7 @@ impl fmt::Display for ScriptError {
             Self::UnsupportedValue(message) => {
                 write!(formatter, "unsupported value: {message}")
             }
+            Self::WorldQuery(error) => write!(formatter, "{error}"),
         }
     }
 }

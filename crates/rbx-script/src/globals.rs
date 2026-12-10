@@ -104,6 +104,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
 
     enum_api::install(lua, host)?;
     instance_api::install(lua, host)?;
+    crate::world_api::install(lua, host)?;
     signal_api::install(lua, host)?;
 
     let task_table = lua.create_table()?;

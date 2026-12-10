@@ -13,6 +13,7 @@ use crate::error::{ErrorRecord, OutputRecord, ScriptError};
 use crate::globals;
 use crate::metadata::ScriptMetadata;
 use crate::signal_api::{self, HostSignal};
+use crate::world::WorldQueries;
 use crate::{frame, instance_api, require};
 
 /// Which kind of script context a [`ScriptContext`] is.
@@ -192,6 +193,7 @@ pub(crate) struct HostFunctions {
     pub(crate) signal_methods: HashMap<&'static str, Function>,
     pub(crate) connection_methods: HashMap<&'static str, Function>,
     pub(crate) enum_methods: HashMap<&'static str, Function>,
+    pub(crate) world_methods: HashMap<&'static str, Function>,
     pub(crate) instance_new: Option<Function>,
     pub(crate) instance_from_existing: Option<Function>,
     pub(crate) helper: Option<Function>,
@@ -242,6 +244,8 @@ pub(crate) struct HostState {
     pub(crate) script_context: Option<Ref>,
     pub(crate) task_table: Option<Table>,
     pub(crate) signal_wait_method: Option<Function>,
+    /// The physics provider installed by the integration layer.
+    pub(crate) world: Option<Rc<RefCell<dyn WorldQueries>>>,
 }
 
 impl HostState {
@@ -295,6 +299,7 @@ impl HostState {
             script_context: script_context.map(|service| service.referent()),
             task_table: None,
             signal_wait_method: None,
+            world: None,
         })
     }
 
@@ -483,6 +488,29 @@ impl ScriptContext {
     /// The `DataModel` root.
     pub fn data_model(&self) -> Instance {
         self.state.borrow().data_model.clone()
+    }
+
+    /// The instance tree the context is bound to.
+    ///
+    /// Integration code uses this to build service providers over the same
+    /// tree, for example a physics world mirror.
+    pub fn dom(&self) -> Rc<Dom> {
+        Rc::clone(&self.state.borrow().dom)
+    }
+
+    /// Installs or replaces the physics provider used by `Workspace` queries
+    /// and derived `BasePart` properties.
+    ///
+    /// Without a provider those members raise the typed
+    /// [`crate::WorldQueryError::NoProvider`] error.
+    pub fn set_world_provider(&mut self, provider: Rc<RefCell<dyn WorldQueries>>) {
+        self.state.borrow_mut().world = Some(provider);
+    }
+
+    /// Removes the physics provider, so world members raise the missing
+    /// provider error again.
+    pub fn clear_world_provider(&mut self) {
+        self.state.borrow_mut().world = None;
     }
 
     /// Every captured `print` and `warn` record, in order.

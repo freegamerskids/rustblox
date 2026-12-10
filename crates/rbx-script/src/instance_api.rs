@@ -90,6 +90,11 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     if let Some(value) = special_property(lua, this, key)? {
         return Ok(value);
     }
+    if let Some(function) =
+        crate::world_api::member_function(&this.host, &this.instance.class_name(), key)
+    {
+        return Ok(Value::Function(function));
+    }
     if let Some(signal) = instance_signal(this, key) {
         let signal = signal_api::signal_value(lua, &this.host, signal)?;
         return Ok(Value::UserData(signal));
@@ -121,6 +126,11 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
     let instance = &this.instance;
     let host = &this.host;
     let class = instance.class_name();
+    if let Some(value) = crate::world_api::derived_property(lua, host, instance, &class, key)
+        .map_err(mlua::Error::from)?
+    {
+        return Ok(Some(value));
+    }
     match key {
         "Name" => return Ok(Some(Value::String(lua.create_string(instance.name())?))),
         "Parent" => {
@@ -266,6 +276,9 @@ pub(crate) fn write_property(
     from_script: bool,
 ) -> Result<(), ScriptError> {
     let class = instance.class_name();
+    if crate::world_api::is_derived_property(host, &class, name) {
+        return Err(ScriptError::ReadOnlyProperty(name.to_owned()));
+    }
     match name {
         "Parent" => {
             let parent = match &value {
@@ -844,7 +857,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     Ok(())
 }
 
-fn host_from_lua(lua: &Lua) -> mlua::Result<Rc<RefCell<HostState>>> {
+pub(crate) fn host_from_lua(lua: &Lua) -> mlua::Result<Rc<RefCell<HostState>>> {
     lua.app_data_ref::<HostHandle>()
         .map(|handle| Rc::clone(&handle.0))
         .ok_or_else(|| mlua::Error::RuntimeError("script host is not installed".to_owned()))
