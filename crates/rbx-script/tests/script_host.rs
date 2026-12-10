@@ -1265,3 +1265,324 @@ fn compile_error_is_reported_without_a_thread() {
     assert!(errors[0].message.contains("Broken"));
     assert!(errors[0].script.is_some());
 }
+
+const DESTROYING_PARENT_SOURCE: &str = r#"
+local w = Instance.new("Folder")
+w.Name = "W"
+w.Parent = workspace
+local a = Instance.new("Folder")
+a.Name = "A"
+a.Parent = w
+a.Destroying:Connect(function()
+    print("destroying", a.Parent == w)
+end)
+a:Destroy()
+print("after", a.Parent == nil)
+"#;
+
+#[test]
+fn immediate_destroying_sees_parent_deferred_does_not() {
+    let mut immediate = new_context(ScriptContextKind::Server);
+    let sss = service(&mut immediate, "ServerScriptService");
+    make_script(
+        &mut immediate,
+        &sss,
+        "S",
+        "Script",
+        DESTROYING_PARENT_SOURCE,
+    );
+    immediate.boot();
+    assert_eq!(
+        immediate.printed_lines(),
+        vec!["destroying true", "after true"]
+    );
+
+    let mut deferred = new_context(ScriptContextKind::Server);
+    let sss = service(&mut deferred, "ServerScriptService");
+    let source = format!(
+        "workspace.SignalBehavior = Enum.SignalBehavior.Deferred\n{DESTROYING_PARENT_SOURCE}\ntask.wait()\nprint(\"resumed\")"
+    );
+    make_script(&mut deferred, &sss, "S", "Script", &source);
+    deferred.boot();
+    deferred.advance(0.0);
+    assert_eq!(
+        deferred.printed_lines(),
+        vec!["after true", "destroying false", "resumed"]
+    );
+}
+
+#[test]
+fn destroying_handler_may_reparent_and_nested_destroy_is_a_noop() {
+    let mut context = new_context(ScriptContextKind::Server);
+    let sss = service(&mut context, "ServerScriptService");
+    make_script(
+        &mut context,
+        &sss,
+        "S",
+        "Script",
+        r#"
+local w = Instance.new("Folder")
+w.Name = "W"
+w.Parent = workspace
+local a = Instance.new("Folder")
+a.Name = "A"
+a.Parent = w
+a.Destroying:Connect(function()
+    print("during", a.Parent == w)
+    a.Parent = nil
+    print("moved", a.Parent == nil)
+    local ok = pcall(function() a:Destroy() end)
+    print("nested", ok)
+end)
+a:Destroy()
+print("after", a.Parent == nil, #w:GetChildren() == 0)
+"#,
+    );
+    context.boot();
+    assert_eq!(
+        context.printed_lines(),
+        vec![
+            "during true",
+            "moved true",
+            "nested true",
+            "after true true"
+        ]
+    );
+}
+
+#[test]
+fn reparent_during_descendant_removing_is_rejected() {
+    let mut context = new_context(ScriptContextKind::Server);
+    let sss = service(&mut context, "ServerScriptService");
+    make_script(
+        &mut context,
+        &sss,
+        "S",
+        "Script",
+        r#"
+local w = Instance.new("Folder")
+w.Name = "W"
+w.Parent = workspace
+local a = Instance.new("Folder")
+a.Name = "A"
+a.Parent = w
+w.DescendantRemoving:Connect(function(c)
+    if c == a then
+        local ok, err = pcall(function() c.Parent = nil end)
+        print("reparent during removal", ok, typeof(err))
+    end
+end)
+a.Parent = nil
+print("after", a.Parent == nil, #w:GetChildren() == 0)
+"#,
+    );
+    context.boot();
+    assert_eq!(
+        context.printed_lines(),
+        vec!["reparent during removal false error", "after true true"]
+    );
+}
+
+#[test]
+fn child_added_during_destroying_is_not_destroyed() {
+    let mut context = new_context(ScriptContextKind::Server);
+    let sss = service(&mut context, "ServerScriptService");
+    make_script(
+        &mut context,
+        &sss,
+        "S",
+        "Script",
+        r#"
+local w = Instance.new("Folder")
+w.Name = "W"
+w.Parent = workspace
+local a = Instance.new("Folder")
+a.Name = "A"
+a.Parent = w
+a.Destroying:Connect(function()
+    local b = Instance.new("Folder")
+    b.Name = "B"
+    b.Parent = a
+    print("added", #a:GetChildren())
+end)
+a:Destroy()
+local kids = a:GetChildren()
+print("after", #kids, kids[1].Name, kids[1].Parent == a)
+print("movable", pcall(function() kids[1].Parent = nil end))
+"#,
+    );
+    context.boot();
+    assert_eq!(
+        context.printed_lines(),
+        vec!["added 1", "after 1 B true", "movable true"]
+    );
+}
+
+#[test]
+fn uncaught_module_error_reports_the_module_instance() {
+    let mut context = new_context(ScriptContextKind::Server);
+    let sss = service(&mut context, "ServerScriptService");
+    let replicated_storage = service(&mut context, "ReplicatedStorage");
+    make_script(
+        &mut context,
+        &replicated_storage,
+        "Inner",
+        "ModuleScript",
+        r#"error("inner boom")"#,
+    );
+    make_script(
+        &mut context,
+        &replicated_storage,
+        "Outer",
+        "ModuleScript",
+        r#"return require(game.ReplicatedStorage.Inner)"#,
+    );
+    make_script(
+        &mut context,
+        &sss,
+        "S",
+        "Script",
+        r#"
+local ScriptContext = game:GetService("ScriptContext")
+ScriptContext.Error:Connect(function(message, trace, script)
+    print("error script", script.Name, tostring(message):find("inner boom") ~= nil)
+end)
+require(game.ReplicatedStorage.Outer)
+print("unreachable")
+"#,
+    );
+    context.boot();
+    assert_eq!(context.printed_lines(), vec!["error script Inner true"]);
+    let errors = context.errors();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].message.contains("inner boom"));
+    assert_eq!(
+        errors[0].script.as_ref().map(rbx_dom::Instance::name),
+        Some("Inner".to_owned())
+    );
+}
+
+#[test]
+fn handler_error_during_emission_does_not_stop_the_operation() {
+    let mut context = new_context(ScriptContextKind::Server);
+    let sss = service(&mut context, "ServerScriptService");
+    make_script(
+        &mut context,
+        &sss,
+        "S",
+        "Script",
+        r#"
+local ScriptContext = game:GetService("ScriptContext")
+ScriptContext.Error:Connect(function(message, trace, script)
+    print("error", script.Name, tostring(message):find("child boom") ~= nil)
+end)
+local folder = Instance.new("Folder")
+folder.Name = "F"
+folder.Parent = workspace
+folder.ChildAdded:Connect(function(child)
+    print("added", child.Name)
+    error("child boom")
+end)
+local p = Instance.new("Folder")
+p.Name = "P"
+p.Parent = folder
+print("after", #folder:GetChildren())
+"#,
+    );
+    context.boot();
+    assert_eq!(
+        context.printed_lines(),
+        vec!["added P", "error S true", "after 1"]
+    );
+    let errors = context.errors();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].message.contains("child boom"));
+}
+
+#[test]
+fn async_module_error_reports_the_module_instance() {
+    let mut context = new_context(ScriptContextKind::Server);
+    let sss = service(&mut context, "ServerScriptService");
+    let replicated_storage = service(&mut context, "ReplicatedStorage");
+    make_script(
+        &mut context,
+        &replicated_storage,
+        "Inner",
+        "ModuleScript",
+        r#"
+task.wait(1)
+error("async boom")
+"#,
+    );
+    make_script(
+        &mut context,
+        &replicated_storage,
+        "Outer",
+        "ModuleScript",
+        r#"return require(game.ReplicatedStorage.Inner)"#,
+    );
+    make_script(
+        &mut context,
+        &sss,
+        "S",
+        "Script",
+        r#"
+local ScriptContext = game:GetService("ScriptContext")
+ScriptContext.Error:Connect(function(message, trace, script)
+    print("error script", script.Name)
+end)
+require(game.ReplicatedStorage.Outer)
+"#,
+    );
+    context.boot();
+    context.advance(1.0);
+    assert_eq!(context.printed_lines(), vec!["error script Inner"]);
+    let errors = context.errors();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].message.contains("async boom"));
+    assert_eq!(
+        errors[0].script.as_ref().map(rbx_dom::Instance::name),
+        Some("Inner".to_owned())
+    );
+}
+
+#[test]
+fn caught_module_error_does_not_rebind_a_later_failure() {
+    let mut context = new_context(ScriptContextKind::Server);
+    let sss = service(&mut context, "ServerScriptService");
+    let replicated_storage = service(&mut context, "ReplicatedStorage");
+    make_script(
+        &mut context,
+        &replicated_storage,
+        "Inner",
+        "ModuleScript",
+        r#"error("inner boom")"#,
+    );
+    make_script(
+        &mut context,
+        &sss,
+        "S",
+        "Script",
+        r#"
+local ScriptContext = game:GetService("ScriptContext")
+ScriptContext.Error:Connect(function(message, trace, script)
+    print("error script", script.Name)
+end)
+local ok = pcall(require, game.ReplicatedStorage.Inner)
+print("caught", ok)
+error("script boom")
+"#,
+    );
+    context.boot();
+    assert_eq!(
+        context.printed_lines(),
+        vec!["caught false", "error script S"]
+    );
+    let errors = context.errors();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].message.contains("script boom"));
+    assert_eq!(
+        errors[0].script.as_ref().map(rbx_dom::Instance::name),
+        Some("S".to_owned())
+    );
+}

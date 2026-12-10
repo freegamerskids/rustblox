@@ -9,7 +9,9 @@ use rbx_variant::Ref;
 
 use crate::error::ScriptError;
 use crate::globals;
-use crate::host::{self, HostState, ModulePhase, create_function_thread, resume_thread};
+use crate::host::{
+    self, HostState, ModulePhase, create_function_thread, resume_thread, resume_thread_with_origin,
+};
 use crate::instance_api::InstanceData;
 
 /// Installs `require`'s Rust half and returns the function the Lua wrapper
@@ -175,7 +177,7 @@ fn require_module(
                     Action::Wait
                 }
             }
-            Some(ModulePhase::Failed(_)) | None => Action::Start,
+            Some(ModulePhase::Failed { .. }) | None => Action::Start,
         }
     };
     match action {
@@ -237,9 +239,13 @@ fn start_module(
         Err(error) => {
             host::report_compile_error(lua, host, referent, error.to_string());
             let message = Value::String(lua.create_string(error.to_string())?);
-            host.borrow_mut()
-                .modules
-                .insert(referent, ModulePhase::Failed(message.clone()));
+            host.borrow_mut().modules.insert(
+                referent,
+                ModulePhase::Failed {
+                    error: message.clone(),
+                    origin: referent,
+                },
+            );
             return Ok(MultiValue::from_vec(vec![
                 Value::String(lua.create_string("error")?),
                 message,
@@ -282,16 +288,24 @@ fn start_module(
         let state = host.borrow();
         match state.modules.get(&referent) {
             Some(ModulePhase::Loaded(value)) => Some(Ok(value.clone())),
-            Some(ModulePhase::Failed(error)) => Some(Err(error.clone())),
+            Some(ModulePhase::Failed { error, origin }) => Some(Err((error.clone(), *origin))),
             _ => None,
         }
     };
     match phase {
         Some(Ok(value)) => Ok(value_result(lua, &value)),
-        Some(Err(error)) => Ok(MultiValue::from_vec(vec![
-            Value::String(lua.create_string("error")?),
-            error,
-        ])),
+        Some(Err((error, origin))) => {
+            let current = host.borrow().current_thread();
+            if let Some(current) = current
+                && let Some(record) = host.borrow_mut().threads.get_mut(&current)
+            {
+                record.pending_error_origin = Some(origin);
+            }
+            Ok(MultiValue::from_vec(vec![
+                Value::String(lua.create_string("error")?),
+                error,
+            ]))
+        }
         None => {
             let current = host.borrow().current_thread();
             if let Some(current) = current
@@ -306,11 +320,16 @@ fn start_module(
 }
 
 /// Completes a running module and resumes its waiters in require order.
+///
+/// `origin` identifies the module instance whose execution produced the
+/// failure when it crossed a nested `require`; when it is `None` the failure
+/// belongs to `referent` itself.
 pub(crate) fn finish_module(
     lua: &Lua,
     host: &Rc<RefCell<HostState>>,
     referent: Ref,
     outcome: Result<Vec<Value>, (Value, String)>,
+    origin: Option<Ref>,
 ) -> Result<(), ScriptError> {
     let phase = host.borrow_mut().modules.remove(&referent);
     let Some(ModulePhase::Running { waiters, .. }) = phase else {
@@ -339,11 +358,23 @@ pub(crate) fn finish_module(
             }
         }
         Err(error) => {
-            host.borrow_mut()
-                .modules
-                .insert(referent, ModulePhase::Failed(error.clone()));
+            let origin = origin.unwrap_or(referent);
+            host.borrow_mut().modules.insert(
+                referent,
+                ModulePhase::Failed {
+                    error: error.clone(),
+                    origin,
+                },
+            );
             for waiter in waiters {
-                resume_thread(lua, host, waiter, MultiValue::new(), Some(error.clone()))?;
+                resume_thread_with_origin(
+                    lua,
+                    host,
+                    waiter,
+                    MultiValue::new(),
+                    Some(error.clone()),
+                    Some(origin),
+                )?;
             }
         }
     }
@@ -372,11 +403,22 @@ pub(crate) fn destroy_module(
     };
     host::kill_thread(lua, host, thread)?;
     let message = Value::String(lua.create_string("ModuleScript was destroyed")?);
-    host.borrow_mut()
-        .modules
-        .insert(referent, ModulePhase::Failed(message.clone()));
+    host.borrow_mut().modules.insert(
+        referent,
+        ModulePhase::Failed {
+            error: message.clone(),
+            origin: referent,
+        },
+    );
     for waiter in waiters {
-        resume_thread(lua, host, waiter, MultiValue::new(), Some(message.clone()))?;
+        resume_thread_with_origin(
+            lua,
+            host,
+            waiter,
+            MultiValue::new(),
+            Some(message.clone()),
+            Some(referent),
+        )?;
     }
     Ok(())
 }

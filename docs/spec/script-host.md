@@ -2408,21 +2408,67 @@ following canonical behaviour and the deviations are recorded here.
    (`print("self", (pcall(...)))`) so the vector's expected `self false` line
    is meaningful.
 
-### 14.3 Remaining open questions
+### 14.3 Resolved limitations and remaining open questions
 
-1. **Immediate `Destroying` state.** The DOM records occurrences after the
-   mutating operation returns; the host drains that queue and cannot interleave
-   a handler between `Destroying` and the detach. Immediate handlers therefore
-   observe the post-detach state, unlike `dom-instance.md` V5's description.
-   Fixing this needs an emission callback in the shared DOM contract. Event
-   order is unaffected.
-2. **Module error attribution.** If a module raises and the requester does not
-   catch it, the uncaught report is attributed to the requester's thread;
-   the message already carries the module chunk name. Section 10.2 decision 68
-   asks for the module instance, which needs error provenance tracking across
-   `require`.
+1. **Immediate `Destroying` state (resolved).** The DOM now exposes a
+   synchronous emission observer, and the host dispatches every occurrence at
+   its emission point (14.4). Immediate handlers therefore observe the
+   mid-operation state of `dom-instance.md` V5: a `Destroying` handler still
+   reads the old `Parent`. Deferred handlers keep the post-operation state.
+2. **Module error attribution (resolved).** The uncaught report carries the
+   module instance whose chunk raised the error, including across nested
+   `require` calls (14.5).
 3. **Deferred `Error` recursion.** The suppression flag lives on the handler
    thread, so an immediate `Error` handler cannot recurse. A deferred `Error`
    handler that yields and later raises is still suppressed, but a *new*
    occurrence enqueued from it would not be distinguishable. No vector covers
    this.
+
+### 14.4 Immediate emission dispatch (`rbx-script`)
+
+`ScriptContext::new` registers a DOM emission observer after constructing the
+VM. For every occurrence the observer converts the arguments and calls the
+normal `dispatch_dom_event` path at that moment:
+
+- under `Immediate`/`Default`, handlers run inside the tree operation, before
+  its next state change; a `Destroying` handler sees the instance still
+  parented, and a property handler sees the new value already stored;
+- under `Deferred`/`AncestryDeferred`, `fire_signal` still classifies the
+  occurrence at emission time and appends the same FIFO entries; handlers run
+  at the next resumption point and see the completed operation;
+- `Disconnect`, `Once`, `Wait` and the depth counter behave exactly as before,
+  because the observer uses the existing signal dispatcher.
+
+`flush` drains the DOM queue without re-delivering when the observer is
+installed, because the observer already saw every occurrence. The queue is
+still populated for consumers that do not install an observer. The only
+suppression point is the `Enabled`/`Disabled` alias write, which records its
+tree occurrences without observation and then fires the canonical alias
+sequence itself.
+
+Re-entrant mutations follow the DOM rules in `dom-instance.md` section 15.3.
+The host tests cover the observable cases: `Destroying` reparenting the doomed
+instance, a nested `Destroy` being a no-op, a rejected `Parent` write during
+`DescendantRemoving`, and a child added during `Destroying` surviving the
+call.
+
+### 14.5 Module error attribution
+
+A failure that crosses `require` carries its provenance:
+
+- every module failure records both the error value and the innermost module
+  that raised it; a synchronous requirer is given the same origin, and a
+  waiting requirer is resumed with it;
+- a failing module thread forwards a nested origin through
+  `finish_module`, so `Outer requires Inner` attributes Inner's error to
+  Inner even when Outer does not catch it;
+- the origin is accepted only when the raised error value still equals the
+  failing module's stored error. A requester that catches the module error and
+  then raises an unrelated error is reported with its own instance.
+
+`ScriptContext.Error` therefore receives the module instance for both direct
+and nested module failures, matching decision 68. The host tests are
+`uncaught_module_error_reports_the_module_instance`,
+`async_module_error_reports_the_module_instance` and
+`caught_module_error_does_not_rebind_a_later_failure` in
+`crates/rbx-script/tests/script_host.rs`.

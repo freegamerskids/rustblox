@@ -372,12 +372,13 @@ fn write_enabled(
         return Ok(());
     }
     // The tree keeps the serialized `Disabled` view. Its occurrence records
-    // are replaced by the canonical alias order below.
-    instance.set_property("Disabled", Variant::Bool(!enabled))?;
-    {
-        let state = host.borrow();
-        state.dom.drain_events();
-    }
+    // are replaced by the canonical alias order below, so the emission
+    // observer is suspended for the write and the queued records discarded.
+    let dom = Rc::clone(&host.borrow().dom);
+    let written_result =
+        dom.without_event_observer(|| instance.set_property("Disabled", Variant::Bool(!enabled)));
+    dom.drain_events();
+    written_result?;
     let thread = {
         let mut state = host.borrow_mut();
         let runtime = state.script_runtime(referent);
@@ -556,10 +557,8 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         let class = class_string(&class)?;
         let parent = parent.as_ref().map(expect_instance).transpose()?;
         let instance = {
-            let state = host.borrow();
-            state
-                .dom
-                .new_instance_with_parent(&class, parent.as_ref())
+            let dom = Rc::clone(&host.borrow().dom);
+            dom.new_instance_with_parent(&class, parent.as_ref())
                 .lua()?
         };
         flush(lua, &host)?;

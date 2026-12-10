@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use mlua::{AnyUserData, Function, Lua, MultiValue, Table, Thread, Value};
-use rbx_dom::{ClassRegistry, Dom, Instance};
+use rbx_dom::{ClassRegistry, Dom, EventObserver, Instance};
 use rbx_variant::{EnumValue, Ref, Variant};
 
 use crate::convert::variant_to_lua;
@@ -65,6 +65,10 @@ pub(crate) struct HostThread {
     pub(crate) pending_start: Option<Vec<Value>>,
     /// Set when errors raised by this thread must not fire `ScriptContext.Error`.
     pub(crate) suppress_error_signal: bool,
+    /// The module that raised the error currently propagating through this
+    /// thread, when the error crossed a `require` boundary. It is validated
+    /// against the failing module's stored error before being trusted.
+    pub(crate) pending_error_origin: Option<Ref>,
 }
 
 /// Why a timer resumes a thread.
@@ -162,8 +166,14 @@ pub(crate) enum ModulePhase {
     Running { thread: u64, waiters: Vec<u64> },
     /// The module returned exactly one value.
     Loaded(Value),
-    /// The last run failed; the error is kept for the synchronous requester.
-    Failed(Value),
+    /// The last run failed; the error and the module that raised it are kept
+    /// for the synchronous requester.
+    Failed {
+        /// The error value that crossed `require`.
+        error: Value,
+        /// The innermost module whose execution produced the error.
+        origin: Ref,
+    },
 }
 
 /// One render-step binding registered through `RunService`.
@@ -194,7 +204,10 @@ pub(crate) struct HostFunctions {
 /// Everything one script context owns besides the Luau state itself.
 pub(crate) struct HostState {
     pub(crate) kind: ScriptContextKind,
-    pub(crate) dom: Dom,
+    pub(crate) dom: Rc<Dom>,
+    /// The Lua state, installed after construction so the emission observer
+    /// can dispatch occurrences from inside tree operations.
+    pub(crate) lua: Option<Lua>,
     pub(crate) data_model: Instance,
     pub(crate) workspace: Option<Instance>,
     pub(crate) metadata: Rc<dyn ScriptMetadata>,
@@ -246,7 +259,8 @@ impl HostState {
         dom.drain_events();
         Ok(Self {
             kind,
-            dom,
+            dom: Rc::new(dom),
+            lua: None,
             data_model,
             workspace,
             metadata,
@@ -446,6 +460,8 @@ impl ScriptContext {
         let state = Rc::new(RefCell::new(HostState::new(kind, dom, metadata)?));
         let lua = Lua::new();
         globals::install(&lua, &state)?;
+        state.borrow_mut().lua = Some(lua.clone());
+        install_emission_observer(&state);
         Ok(Self { lua, state })
     }
 
@@ -542,20 +558,16 @@ impl ScriptContext {
         class: &str,
         parent: Option<&Instance>,
     ) -> Result<Instance, ScriptError> {
-        let instance = {
-            let host = self.state.borrow();
-            host.dom.new_instance_with_parent(class, parent)?
-        };
+        let dom = Rc::clone(&self.state.borrow().dom);
+        let instance = dom.new_instance_with_parent(class, parent)?;
         flush(&self.lua, &self.state)?;
         Ok(instance)
     }
 
     /// Fetches a service from the `DataModel`, creating it when needed.
     pub fn get_service(&mut self, class: &str) -> Result<Option<Instance>, ScriptError> {
-        let service = {
-            let host = self.state.borrow();
-            host.data_model.get_service(class)?
-        };
+        let data_model = self.state.borrow().data_model.clone();
+        let service = data_model.get_service(class)?;
         flush(&self.lua, &self.state)?;
         Ok(service)
     }
@@ -578,11 +590,7 @@ impl ScriptContext {
         instance: &Instance,
         parent: Option<&Instance>,
     ) -> Result<(), ScriptError> {
-        {
-            let host = self.state.borrow();
-            instance.set_parent(parent)?;
-            let _ = &host;
-        }
+        instance.set_parent(parent)?;
         flush(&self.lua, &self.state)
     }
 
@@ -799,6 +807,7 @@ pub(crate) fn create_function_thread(
             wrapped: true,
             pending_start: Some(std::mem::take(&mut start)),
             suppress_error_signal: false,
+            pending_error_origin: None,
         },
     );
     Ok(id)
@@ -835,6 +844,7 @@ pub(crate) fn register_raw_thread(
             wrapped: false,
             pending_start: None,
             suppress_error_signal: false,
+            pending_error_origin: None,
         },
     );
     id
@@ -855,6 +865,22 @@ pub(crate) fn resume_thread(
     args: MultiValue,
     error: Option<Value>,
 ) -> Result<(), ScriptError> {
+    resume_thread_with_origin(lua, host, id, args, error, None)
+}
+
+/// Resumes a thread with an error that crossed a `require` boundary.
+///
+/// `origin` is the module whose execution produced the error. It is recorded
+/// on the resumed thread so that an uncaught failure can be attributed to that
+/// module rather than to the requirer.
+pub(crate) fn resume_thread_with_origin(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    id: u64,
+    args: MultiValue,
+    error: Option<Value>,
+    origin: Option<Ref>,
+) -> Result<(), ScriptError> {
     let (thread, pending, wrapped, module, skip) = {
         let mut state = host.borrow_mut();
         let Some(record) = state.threads.get_mut(&id) else {
@@ -862,6 +888,11 @@ pub(crate) fn resume_thread(
         };
         if record.finished || record.cancelled {
             return Ok(());
+        }
+        if error.is_some()
+            && let Some(origin) = origin
+        {
+            record.pending_error_origin = Some(origin);
         }
         let pending = if error.is_none() {
             record.pending_start.take()
@@ -934,7 +965,7 @@ fn interpret_wrapped_result(
     if ok {
         if let Some(module) = module {
             let result = values.into_iter().skip(1).collect::<Vec<_>>();
-            require::finish_module(lua, host, module, Ok(result))?;
+            require::finish_module(lua, host, module, Ok(result), None)?;
         }
         finish_thread(host, id)
     } else {
@@ -959,6 +990,7 @@ fn finish_thread(host: &Rc<RefCell<HostState>>, id: u64) -> Result<(), ScriptErr
     let (main, script) = match state.threads.get_mut(&id) {
         Some(record) => {
             record.finished = true;
+            record.pending_error_origin = None;
             (record.main, record.script)
         }
         None => return Ok(()),
@@ -983,19 +1015,62 @@ fn fail_thread(
     error: Value,
     trace: String,
 ) {
-    let (module, suppress) = host
-        .borrow()
-        .threads
-        .get(&id)
-        .map_or((None, false), |thread| {
-            (thread.module, thread.suppress_error_signal)
-        });
+    let (module, suppress, pending) =
+        host.borrow()
+            .threads
+            .get(&id)
+            .map_or((None, false, None), |thread| {
+                (
+                    thread.module,
+                    thread.suppress_error_signal,
+                    thread.pending_error_origin,
+                )
+            });
+    let origin = pending.filter(|origin| module_failure_matches(host, *origin, &error));
     let _ = finish_thread(host, id);
     if let Some(module) = module {
-        let _ = require::finish_module(lua, host, module, Err((error, trace)));
+        let _ = require::finish_module(
+            lua,
+            host,
+            module,
+            Err((error, trace)),
+            origin.or(Some(module)),
+        );
         return;
     }
-    report_uncaught(lua, host, script, error, trace, !suppress);
+    report_uncaught(lua, host, origin.or(script), error, trace, !suppress);
+}
+
+/// Whether an error crossing `require` still refers to the recorded origin.
+///
+/// The stored error of the failing module must equal the value that reached
+/// the requirer. This keeps a caught module error from blaming that module for
+/// a later, unrelated failure in the same uninterrupted execution.
+fn module_failure_matches(host: &Rc<RefCell<HostState>>, origin: Ref, raised: &Value) -> bool {
+    let state = host.borrow();
+    match state.modules.get(&origin) {
+        Some(ModulePhase::Failed {
+            error: expected, ..
+        }) => error_values_match(expected, raised),
+        _ => false,
+    }
+}
+
+/// Structural equality for the error values the host can compare safely.
+fn error_values_match(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Nil, Value::Nil) => true,
+        (Value::Boolean(left), Value::Boolean(right)) => left == right,
+        (Value::Integer(left), Value::Integer(right)) => left == right,
+        (Value::Number(left), Value::Number(right)) => left == right,
+        (Value::String(left), Value::String(right)) => left.as_bytes() == right.as_bytes(),
+        (Value::Table(left), Value::Table(right)) => left.to_pointer() == right.to_pointer(),
+        (Value::Function(left), Value::Function(right)) => left.to_pointer() == right.to_pointer(),
+        (Value::Thread(left), Value::Thread(right)) => left.to_pointer() == right.to_pointer(),
+        (Value::UserData(left), Value::UserData(right)) => left.to_pointer() == right.to_pointer(),
+        (Value::LightUserData(left), Value::LightUserData(right)) => left.0 == right.0,
+        _ => false,
+    }
 }
 
 /// Parses a scheduler yield request.
@@ -1027,6 +1102,12 @@ fn handle_yield(
         .is_none_or(|thread| thread.cancelled || thread.finished)
     {
         return Ok(());
+    }
+    if let Some(record) = host.borrow_mut().threads.get_mut(&id) {
+        // Reaching a scheduling point means any error that arrived through
+        // `require` was caught or unwound; it no longer identifies a later
+        // failure of this thread.
+        record.pending_error_origin = None;
     }
     match kind {
         "wait" | "legacy_wait" => {
@@ -1406,13 +1487,40 @@ pub(crate) fn report_compile_error(
     host.borrow_mut().reporting_error = false;
 }
 
+/// Installs the DOM emission observer.
+///
+/// The observer runs occurrences inside the tree operation that produced
+/// them, so immediate handlers observe mid-operation state. Deferred
+/// occurrences are enqueued exactly as before. The queue is still filled; the
+/// host discards it in [`flush`] because every event has already been seen.
+fn install_emission_observer(state: &Rc<RefCell<HostState>>) {
+    let weak = Rc::downgrade(state);
+    let observer: EventObserver = Rc::new(move |event| {
+        let Some(host) = weak.upgrade() else {
+            return;
+        };
+        let lua = host.borrow().lua.clone();
+        if let Some(lua) = lua {
+            let _ = signal_api::dispatch_dom_event(&lua, &host, event);
+        }
+    });
+    let dom = Rc::clone(&state.borrow().dom);
+    dom.set_event_observer(Some(observer));
+}
+
 /// Flushes every pending DOM occurrence.
+///
+/// With the emission observer installed every occurrence was already
+/// dispatched at its emission point, so the queue is drained without a second
+/// delivery. The queue remains available to consumers that do not install an
+/// observer.
 pub(crate) fn flush(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
     loop {
-        let events = {
-            let state = host.borrow();
-            state.dom.drain_events()
-        };
+        let dom = Rc::clone(&host.borrow().dom);
+        let events = dom.drain_events();
+        if dom.event_observer().is_some() {
+            return Ok(());
+        }
         if events.is_empty() {
             return Ok(());
         }
