@@ -1174,3 +1174,105 @@ has a policy, the policy is stated above; these questions record the risk.
   does not verify the hash. Whether keys are trimmed, whether a key may
   contain non-Base64 characters, and whether an empty key is meaningful are
   not publicly specified. We trim, compare literally, and reject empty keys.
+
+## Implementation notes (this repository)
+
+These notes record the choices made by the first implementation in
+`crates/rbx-formats/src/xml`. They clarify the sections above where the
+shared value types cannot represent a wire value, and they are normative for
+our implementation until the shared contract grows.
+
+### Reader API, descriptors and limits
+
+- `rbx_formats::xml::read` decodes every property by element tag. A caller
+  that has descriptors constructs `XmlReader::new()` and calls
+  `with_property_types`, which takes a `PropertyTypes` provider with
+  `knows_class` and `property_type` methods. Descriptor-first behaviour then
+  follows the rules above; the provider is the integration point for
+  `rbx-reflection` and the XML layer does not depend on it.
+- `read` and `XmlReader::read` return a `Tree`. `read_with_diagnostics` and
+  `XmlReader::read_with_diagnostics` also return `Diagnostic { position,
+  message }` entries, which is how the skip and tolerance reports above are
+  exposed.
+- `XmlReadOptions` configures the limits. Defaults are a nesting depth of
+  1024, four million elements, and 64 MiB of decoded data for a single Base64
+  value.
+- In tag-fallback mode a `Content` element with `url`, `null`, `binary` or
+  `hash` is read as `ContentId`; `uri` and `Ref` select `Content`; a bare
+  `<null>` child is read as `ContentId` with a diagnostic, as Q2 says.
+- `Ref`, `Content` object references and shared-string keys are collected in
+  pending lists and resolved after the document has been read. Forward
+  references and a `SharedStrings` section in any position work.
+- The reader performs its own XML 1.0 character-range check over the whole
+  input, so raw control characters are fatal even in skipped elements.
+  Character references are checked when resolved.
+
+### Shared value mapping limitations
+
+`rbx-variant` has no `NetAssetRef` and no `AssetContentMap` variant.
+
+- `NetAssetRef` decodes to `Variant::SharedString`; the writer emits a
+  `SharedString` element for every `Variant::SharedString`. The definition
+  table and bytes are identical, so only the wire tag is lost.
+- `AssetContentMap` decodes to `Variant::Attributes`, with each entry stored
+  as `Variant::BinaryString`. The writer emits a `Variant::Attributes`
+  property as an `AssetContentMap` and requires every value to be a binary
+  string. An engine `Attributes` property (the binary blob encoding used by
+  the binary format) therefore has no XML encoding through this layer, and
+  the tag-fallback reader cannot distinguish the two.
+
+The shared value types validate on construction, so the reader rejects wire
+values the contract cannot hold instead of silently changing them:
+
+- `NumberRange` requires `min <= max` and non-NaN endpoints.
+- `Rect` normalizes its corners on construction: a wire rectangle whose `min`
+  and `max` are reversed is stored with the component-wise minimum and
+  maximum, and the writer emits that normalized form.
+- `NumberSequence` and `ColorSequence` require 2 to 20 keypoints, a first
+  time of exactly 0, a last time of exactly 1, non-descending times,
+  non-negative envelopes and colour channels in `0..=1`. Out-of-order or
+  endpoint-violating sequences are fatal even though Q14 calls them
+  wire-valid; the writer always emits the valid shape.
+- `BrickColor` numbers must fit `u16`; `Enum` tokens must be non-negative and
+  fit the signed 32-bit range (the variant stores `u32`); `Font.Weight` must
+  fit `u16`; `Font.Style` must be exactly `Normal` or `Italic`. Values
+  outside those sets are fatal.
+
+`PhysicalProperties.AcousticAbsorption` is parsed and validated when present
+and then dropped, because `CustomPhysicalProperties` has no field for it.
+The writer omits the child, so a file that contains a non-default value does
+not round-trip it.
+
+### `UniqueId` field mapping
+
+The XML byte order is random (8 bytes), time (4 bytes), index (4 bytes). We
+map the bytes to `UniqueId` as a big-endian `i64` random component, `u32`
+time and `u32` index, and write them back in the same order. The rotation
+described for the binary format is not applied in the XML layer.
+
+### Unsupported value types
+
+`Region3`, `Region3int16` and `Tags` have no documented XML property
+encoding. The tag-fallback reader skips them as unknown tags; the writer
+returns `XmlError::UnsupportedValue` rather than inventing an encoding.
+
+### Writer specifics
+
+- Output starts with `<roblox version="4">`, contains no XML declaration,
+  then `Meta` elements for the metadata that is present, the two cosmetic
+  `External` elements, the items, an optional `SharedStrings` section, and a
+  trailing newline.
+- Referents are `RBX` followed by the 32 uppercase hexadecimal digits of the
+  tree's `Ref`.
+- Properties are emitted sorted by name. `Parent` is skipped because nesting
+  is authoritative.
+- Empty leaf values are written as `<tag name="..."></tag>`; the writer never
+  emits a self-closing tag.
+- Base64 is written on one line, canonical and padded. Shared-string keys are
+  `ssN` and a definition is emitted only for a value a property uses.
+- A property reference, including a `Content` object reference, whose target
+  is not reachable from the tree roots is written as `null`.
+- Strings containing characters outside the XML 1.0 range are rejected with
+  `XmlError::UnrepresentableCharacter`.
+- The writer assigns each reachable item its own referent, so a shared child
+  or a cycle in a caller-built tree is rejected as `XmlError::InvalidTree`.

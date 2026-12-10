@@ -3,6 +3,8 @@
 //! Readers produce, and writers consume, a [`Tree`]: plain serialized data, independent of the live
 //! instance tree in `rbx-dom`. Converting between the two happens outside this crate.
 
+pub mod xml;
+
 use std::collections::{BTreeMap, HashMap};
 
 use rbx_variant::{Ref, Variant};

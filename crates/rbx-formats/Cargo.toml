@@ -15,3 +15,6 @@ rbx-dom.workspace = true
 rbx-reflection.workspace = true
 rbx-math.workspace = true
 rbx-variant.workspace = true
+base64.workspace = true
+quick-xml.workspace = true
+serde_json.workspace = true
