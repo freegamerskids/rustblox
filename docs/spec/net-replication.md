@@ -3156,3 +3156,228 @@ the decision deliberately rather than accidentally.
 - **Tests are deterministic.** The provided vectors use frame counts and
   explicit transport ordering; they do not depend on wall-clock time, random
   drops or the host's scheduler beyond the frame loop above.
+
+## Implementation notes (this repository)
+
+These notes record how `crates/rbx-net` implements this specification and
+where the implementation has to work around a missing `rbx-dom` API. They are
+normative for the current code and should be revised with the code.
+
+### Layout and protocol
+
+`rbx-net` is split into `transport` (the delivery contract and the in-memory
+loopback), `wire` (frame layout and checked primitives), `value` (the
+`NetValue` model, the table graph and the codec), `message` (handshake,
+replication, remotes and ownership messages), `server`, `client`, `classes`,
+`rate` and `remote` (bounded queues).
+
+The wire format is specified in `docs/spec/net-protocol.md`. The server and
+client obey the reliability split there: replication, reliable events and
+remote functions are separate reliable-ordered lanes, unreliable events are a
+best-effort lane, and the receiver may apply the lanes in either order. The
+default is replication first; `ReceiveOrder::RemotesFirst` reproduces the
+receive where a remote message is handled before the instance or property
+record that arrived with it. Because rbx-net exposes events to its host as a
+queue rather than running script handlers itself, the order is observable for
+instance references (an unstaged replica resolves to `nil`) and for the state
+the host reads after the receive, not for a handler-time property read.
+
+### The replica tree and the `rbx-dom` gap
+
+The server's data model is a normal reflection-backed `Dom`. Client replicas
+use `rbx_net::ReplicaClasses`, a `ClassRegistry` built from the reflection
+database:
+
+- it reports real inheritance, service status and default names;
+- it reports every class except `DataModel` as creatable, so a replica of
+  `PlayerGui` and other `NotCreatable` classes can be constructed;
+- it reports server-only services (`ServerStorage`,
+  `ServerScriptService`) and the starter template services as non-services,
+  so `DataModel:GetService` does not materialise them on a client;
+- it supplies no `PropertyRegistry`, so a replicated write to a `ReadOnly` or
+  `NotScriptable` property is stored instead of being rejected.
+
+This is a deliberate workaround. The public `rbx-dom` API has no
+replication-entry constructor and no way to write a property while bypassing
+script-access restrictions. Consequently a replica tree has no reflected
+defaults of its own; the creation record must carry every replicated
+property's current value, which 3.5.1 already requires. The replica's class
+hierarchy and `IsA` answers are correct because `ReplicaClasses` delegates
+them to reflection.
+
+**Contract need.** A future `rbx-dom` revision should provide a constructor
+for a replicated instance of any known class (including services and
+`NotCreatable` classes) and a property write that bypasses `ReadOnly` and
+`NotScriptable` while still validating the declared type. `rbx-net` would then
+drop `ReplicaClasses` and use the normal reflection registry. A related gap is
+that a host cannot create a `PlayerGui` on the server through `Dom` either,
+because the class is `NotCreatable`; the tests use `Backpack` for player-scoped
+containers. A place loader that owns the server tree will need the same
+constructor for runtime-created services and player containers.
+
+### Net ids, scope and replication
+
+- Net ids are assigned lazily, before the first message that names an
+  instance, and are never reused. An instance that has never been replicated
+  and is not referenced has no id.
+- Scope is recomputed by a preorder walk of the server tree when a structural
+  event, a `CFrame`/`Position` change, a focus change, a streaming setting or a
+  memory-pressure change invalidates it. Property-only sends use the
+  differential set captured from the DOM event queue; they do not walk the
+  tree.
+- The server drains the DOM event queue at the start of every send phase and
+  keeps the occurrences for the host through `take_dom_events`. A host that
+  also dispatches DOM signals must use that list rather than calling
+  `Dom::drain_events` itself; replication has already observed the changes.
+- A receive applies all `Create` records in a replication batch by first
+  materialising their replicas detached, then applying state and parenting in
+  record order. A property that references another instance created in the
+  same batch therefore resolves instead of becoming `nil`.
+- Property, attribute and tag coalescing is per send phase. The surviving
+  value is read from the server tree at serialisation time, so a burst ending
+  in a value sends that value once. Same-value writes produce no event and no
+  record, exactly as 3.6.1 says.
+- `Name` is synthesized into every create and resync because the DOM does not
+  store it in the property map. `NotReplicated` properties, `Parent` and
+  `ClassName` never appear in the ordinary path.
+- Service roots are created through `DataModel:GetService`, which parents the
+  service immediately. The client applies the creation state right after, and
+  rbx-net never dispatches DOM signals itself, so a host that drains and
+  dispatches the queue after the receive still observes the service with its
+  replicated state. A future replica constructor would let services follow the
+  same state-before-parent order as other instances.
+- Attribute records are individual `(name, value)` entries; tags are always
+  the complete sorted set. A re-entry sends `Resync` before the re-attaching
+  `Reparent`, so the client applies state first and then parents the replica.
+- The initial scope walk places `ReplicatedFirst` before the other
+  data-model roots and skips starter template services (`StarterGui`,
+  `StarterPack`, `StarterPlayer` and the starter script containers), which the
+  host copies into player containers rather than replicating as a tree.
+- A destroy set is emitted once per client that ever received the instance,
+  in the server's preorder. Before destroying, the client detaches every
+  direct child of each destroyed replica that is not itself in the set, so
+  client-only descendants survive with a `nil` parent. The identities are then
+  retired and later records for them are ignored.
+- `SnapshotComplete` is sent after the initial replication frames. The client
+  queues `Loaded` at the end of that receive phase, so the host observes it
+  after the initial instances have been applied.
+- A client may destroy a server replica locally with
+  `ReplicationClient::destroy_local`; the identity is retired on that client
+  and later records are ignored, per 5.1.
+
+### Streaming
+
+`StreamingConfig` mirrors the place settings. It defaults to disabled in
+`ServerConfig` because `rbx-net` is not a place loader and a bare server has
+no meaningful focus; the host copies the stored settings in when it loads a
+place. Radii default to the documented 64 and 1024 studs, stream-out defaults
+to `LowMemory`, and non-atomic models default to the legacy behavior.
+`StreamingConfig` is authoritative for the filter; a host that needs scripts
+to read consistent `Workspace` streaming properties should mirror the config
+onto the server's `Workspace` instance.
+
+A replication focus is a position set through
+`set_replication_focus`/`set_replication_focus_instance`; without one the
+origin is used. A part streams in at the target radius. With
+`StreamOutBehavior::Opportunistic` it streams out beyond the target;
+with `LowMemory` it is retained there until `set_memory_pressure(true)`, and
+content inside the minimum radius is never streamed out. `Persistent` models
+are included as one unit after the initial snapshot (the client's `Loaded`
+event precedes them), a part-less `Atomic` model replicates, an `Atomic` model
+with parts follows any visible part as one unit, `Nonatomic` models keep their
+non-part descendants while parts follow themselves, and `Improved` hides a
+model container whose parts are all outside scope. Persistent-per-player registration is explicit through
+`add_persistent_player`/`remove_persistent_player`. Stream-in and re-entry use
+`Create`, `Resync` and `Reparent`, so the replica object and any Luau
+reference survive the cycle.
+
+### Remotes
+
+- Server-to-client remote events are queued at the call and flushed in the
+  send phase. A message for a remote the client does not yet have is
+  discarded with a diagnostic; there is no queue for an unseen remote.
+- A reliable event with no handler is queued per `(remote, direction, sender)`
+  on the receiver. A client-to-server queue is keyed by remote and sender; a
+  server-to-client queue is keyed by remote. Each queue holds 256 messages or
+  1 MiB, whichever comes first, and drops the newest with
+  `Remote event invocation discarded`. Connecting a handler drains the queue
+  in FIFO order; server queues for one remote drain in sender order.
+- An unreliable event with no handler is dropped. Oversized unreliable
+  payloads are dropped by the sender without an error; reliable payloads over
+  65,536 bytes raise a typed error before anything is sent.
+- `RemoteFunction` invocation and response are explicit:
+  `invoke_server`/`invoke_client` return a `CallId`, a host answers with
+  `respond_to_invocation`, and the answer reaches the peer as a client event
+  or server event. If the session ends while a call is outstanding, the call
+  is cancelled; the host observes `ClientEvent::Disconnected` or
+  `ServerEvent::ClientDisconnected` and drops it. There is no script thread
+  to raise the original engine's invocation error on. A missing callback
+  queues the invocation with the same bound as events and drains when
+  `set_function_ready` turns it on. An empty
+  return tuple is a normal completed call. An error result carries the
+  responder's text and reaches the caller as `Err`.
+- The client's three outbound buckets are independent and hold 500 messages
+  each, refilled by the client's tick rate. Reliable events and function
+  invocations wait in FIFO order when the bucket is empty; unreliable events
+  are dropped. Server-to-client traffic has no fixed message-rate cap.
+- The rate buckets and payload accounting follow section 3.11 exactly; the
+  codec measures the encoded argument tuple, excluding frame overhead.
+
+### Ownership
+
+The implementation models ownership per instance, not per assembly: a part's
+`OwnershipState` is automatic, server-owned, or owned by one client. A part
+with no recorded state is automatic, so `SetNetworkOwner(nil)` on an untouched
+part changes it to explicit server ownership and sends a record.
+`set_network_owner`, `set_network_ownership_auto`, `network_owner` and
+`network_ownership_auto` are server-side APIs. Anchored parts and parts that
+are not under `Workspace` are rejected before any message exists. Changes
+broadcast an `Ownership` operation to every client that knows the part; a
+disconnecting owner's parts become automatic and are broadcast to the
+remaining clients. There is no transform upload and no physics simulation in
+this revision; those belong to the physics subsystem.
+
+### Player association and lifecycle
+
+`connect` may associate a server `Player` instance with a connection. The
+welcome message carries its net id and the scope walk restricts that player's
+`PlayerGui`/`Backpack` subtrees to that client. `PlayerAdded`,
+`CharacterAdded`, `PlayerRemoving` and the rest of 3.14 are signal-level
+behaviour of the script host; `rbx-net` provides the replicated `Player`
+object and the per-client scope but does not run or sequence those signals
+itself.
+
+### Limits and errors
+
+`MAX_RELIABLE_PAYLOAD` (65,536), `MAX_UNRELIABLE_PAYLOAD` (1,000),
+`QUEUE_MAX_MESSAGES` (256), `QUEUE_MAX_BYTES` (1 MiB),
+`CLIENT_MESSAGES_PER_SECOND` (500) and the frame limit (4 MiB) are exported as
+constants. Errors are a typed `NetError` over `CodecError`, `ProtocolError`,
+`TransportError` and `DomError`; a malformed frame or a state operation the
+DOM rejects closes the client session rather than panicking. Diagnostics such
+as a dropped invocation are available from `take_diagnostics`.
+
+### Test coverage
+
+`crates/rbx-net/tests/loopback.rs` drives a server and up to two clients over
+loopback and covers the vectors that do not need a script host: P1-P4 (codec,
+sharing, cycles, keys), P5/P6 (handshake and version rejection), P7 (creation
+state and ordering), P8 (coalescing and same-value writes), P9 (destroy order
+and client-local children), P10 (detach/re-entry identity and resync order),
+P11/P12 (reliable vs unreliable ordering and transport drops), P13/P14
+(payload limits), P15 (both missing-handler queues and their overflow) and
+P16 (ownership and release on disconnect). Streaming coverage includes
+stream-out/re-stream identity, `LowMemory` pressure, persistent, atomic and
+non-atomic models, and player-scoped containers. Remote-function coverage
+includes both directions, missing callbacks, empty tuples and error
+propagation.
+
+Not covered because the behaviour belongs to later integrations: Luau
+`RemoteEvent`/`RemoteFunction` bindings, script signal dispatch, physics
+transform uploads, player lifecycle signals, sockets and authentication.
+Specialised property channels (`BasePart` transform/visual/physics state and
+script start state) are not part of the ordinary property path implemented
+here; a later subsystem owns them. Streaming follows a part subtree and does
+not group unanchored assembly siblings. The join snapshot is ordered by the
+server tree, not by the script-visible phases of 3.7.3; `PersistentLoaded`
+and the `Loaded` ordering are exposed as client events for the script host.
