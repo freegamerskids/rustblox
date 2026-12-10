@@ -1,0 +1,53 @@
+# Agent rules
+
+Many agents work in this repository at the same time. Read this whole file before you change anything.
+
+## Clean-room policy (non-negotiable)
+
+This project is an independent reimplementation. Roblox's code is proprietary.
+
+- **Never** translate, paraphrase or copy decompiled or disassembled Roblox code into this repository. That includes pseudocode, control flow, data tables, constants copied in bulk, shader sources, embedded scripts, strings and assets.
+- `RobloxPlayer` (git-ignored) and binary-analysis tools may only be used to write **behavioural specs** in `docs/spec/`. A spec says *what* is observable, such as file layouts, wire formats, API semantics and edge cases. It never says *how* Roblox's code does it.
+- An agent that has read decompiled output for a subsystem in a session must not write implementation code for that subsystem in the same session. Spec writers and implementers are separate agents.
+- Prefer public sources: Roblox's API documentation, the open-source Luau project (MIT), and community format documentation. Cite the source in the spec.
+- Do not use Roblox trademarks or logos in user-facing output, and do not ship Roblox assets.
+
+If a task would require breaking these rules, stop and report it. Do not work around them.
+
+## Layout and layering
+
+| Crate | Owns | May depend on |
+|---|---|---|
+| `rbx-math` | value types | nothing internal |
+| `rbx-reflection` | class/property metadata | math |
+| `rbx-dom` | instance tree | math, reflection |
+| `rbx-formats` | rbxl/rbxm I/O | dom, reflection, math |
+| `rbx-script` | Luau host + engine API | dom, math |
+| `rbx-physics` | simulation | dom, math |
+| `rbx-render` | rendering | dom, math |
+| `rbx-net` | replication | dom, reflection, math |
+| `rbx-audio` | sound | dom |
+| `rbx-input` | input devices | math |
+| `player` | binary that wires everything | all |
+
+- Never add an edge that goes up a row or between peer subsystems. If two subsystems need to talk, put the shared type in a lower crate or connect them in `player`.
+- Adding a new crate or changing the layering is an integration change. Only the integration owner does it, never a swarm worker.
+
+## Concurrency rules
+
+- Work in your own isolated checkout (an ovnfs checkout or a branch). Never work directly in the shared folder.
+- Stay inside the crate(s) your task names. Touching another crate's public API needs its owner's agreement.
+- Shared files have conflict hot spots: the root `Cargo.toml`, `Cargo.lock`, `AGENTS.md` and `.github/`. Keep edits there minimal. Declare external dependencies once under `[workspace.dependencies]` and use them with `dep.workspace = true`. Rebase before landing and regenerate `Cargo.lock` rather than hand-merging it.
+- Keep commits small and focused on one crate. Use the subject format `<crate>: <imperative summary>`.
+
+## Code rules
+
+- Edition 2024, toolchain pinned in `rust-toolchain.toml`.
+- `unsafe` is denied workspace-wide. A crate that genuinely needs it (FFI, GPU, audio) adds `#![allow(unsafe_code)]` at the narrowest scope with a `// SAFETY:` comment on every block. Such changes need review.
+- No `todo!()`, `unimplemented!()`, `dbg!` or placeholder stubs in landed code.
+- Public items get doc comments. Docs build with `-D warnings`.
+- Tests sit next to the code (`#[cfg(test)]`) or in the crate's `tests/`. Use deterministic tests only: no network, no wall-clock timing.
+
+## The gate
+
+`scripts/check.sh` must pass before anything lands. It runs fmt, clippy with `-D warnings`, the tests and the docs, and it refuses a tracked `RobloxPlayer`. CI runs the same script.

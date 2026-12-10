@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+version = "0.1.0"
+publish = false
+
+[workspace.dependencies]
+# Internal crates. Layering is documented in AGENTS.md; do not add upward edges.
+rbx-math = { path = "crates/rbx-math" }
+rbx-reflection = { path = "crates/rbx-reflection" }
+rbx-dom = { path = "crates/rbx-dom" }
+rbx-formats = { path = "crates/rbx-formats" }
+rbx-script = { path = "crates/rbx-script" }
+rbx-physics = { path = "crates/rbx-physics" }
+rbx-render = { path = "crates/rbx-render" }
+rbx-net = { path = "crates/rbx-net" }
+rbx-audio = { path = "crates/rbx-audio" }
+rbx-input = { path = "crates/rbx-input" }
+
+# External crates: declare versions here only, reference with `.workspace = true`.
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

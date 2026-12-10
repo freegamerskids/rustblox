@@ -1,0 +1,21 @@
+[package]
+name = "player"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rbx-math.workspace = true
+rbx-reflection.workspace = true
+rbx-dom.workspace = true
+rbx-formats.workspace = true
+rbx-script.workspace = true
+rbx-physics.workspace = true
+rbx-render.workspace = true
+rbx-net.workspace = true
+rbx-audio.workspace = true
+rbx-input.workspace = true
