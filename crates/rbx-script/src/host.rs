@@ -1,0 +1,1646 @@
+//! The script context: one Luau VM, its state and its deterministic scheduler.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+
+use mlua::{AnyUserData, Function, Lua, MultiValue, Table, Thread, Value};
+use rbx_dom::{ClassRegistry, Dom, Instance};
+use rbx_variant::{EnumValue, Ref, Variant};
+
+use crate::convert::variant_to_lua;
+use crate::error::{ErrorRecord, OutputRecord, ScriptError};
+use crate::globals;
+use crate::metadata::ScriptMetadata;
+use crate::signal_api::{self, HostSignal};
+use crate::{frame, instance_api, require};
+
+/// Which kind of script context a [`ScriptContext`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScriptContextKind {
+    /// A server context: `Script` instances with `Legacy` or `Server` run
+    /// contexts start here.
+    Server,
+    /// A client context: `LocalScript` and `RunContext.Client` scripts start
+    /// here.
+    Client,
+    /// A plugin context. Its permission surface is out of scope; only
+    /// `RunContext.Plugin` eligibility is modelled.
+    Plugin,
+}
+
+/// The maximum chained event and deferral generation depth.
+pub(crate) const MAX_REENTRANCY: u32 = 10;
+
+/// The light userdata sentinel that marks a scheduler yield request.
+const YIELD_MARKER: usize = 0x7275_6e74;
+
+/// The scheduler's yield-request marker as a Luau value.
+pub(crate) fn yield_marker() -> Value {
+    Value::LightUserData(mlua::LightUserData(YIELD_MARKER as *mut std::ffi::c_void))
+}
+
+/// One host thread record.
+pub(crate) struct HostThread {
+    pub(crate) thread: Thread,
+    /// The `LuaSourceContainer` that owns the chunk.
+    pub(crate) script: Option<Ref>,
+    /// Generation depth assigned to the thread.
+    pub(crate) depth: u32,
+    /// Whether the thread runs in a desynchronized phase.
+    pub(crate) parallel: bool,
+    /// Set when the thread has been cancelled; queued work is skipped.
+    pub(crate) cancelled: bool,
+    /// Set once the thread returns or errors.
+    pub(crate) finished: bool,
+    /// The module this thread is executing, if any.
+    pub(crate) module: Option<Ref>,
+    /// Modules currently on this thread's require stack.
+    pub(crate) require_stack: Vec<Ref>,
+    /// Whether this is a script's main thread.
+    pub(crate) main: bool,
+    /// Whether the thread body is the host's error-capturing wrapper.
+    pub(crate) wrapped: bool,
+    /// Arguments for the first resume of a not-yet-started thread.
+    pub(crate) pending_start: Option<Vec<Value>>,
+    /// Set when errors raised by this thread must not fire `ScriptContext.Error`.
+    pub(crate) suppress_error_signal: bool,
+}
+
+/// Why a timer resumes a thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimerKind {
+    /// `task.wait`: resumes with the elapsed time.
+    TaskWait,
+    /// `task.delay`: resumes with the deferred arguments.
+    TaskDelay,
+    /// Legacy `wait`: resumes with elapsed time and uptime.
+    LegacyWait,
+    /// Legacy `spawn`: callback receives elapsed time and uptime.
+    LegacySpawn,
+    /// Legacy `delay`: callback receives no extra arguments.
+    LegacyDelay,
+}
+
+/// A timer waiting for the simulated clock.
+pub(crate) struct Timer {
+    pub(crate) due: f64,
+    pub(crate) seq: u64,
+    pub(crate) thread: u64,
+    pub(crate) start: f64,
+    pub(crate) kind: TimerKind,
+    pub(crate) args: Vec<Value>,
+}
+
+/// A queued handler invocation or deferred thread start.
+pub(crate) enum DeferredJob {
+    /// Start an eligible enabled script.
+    StartScript { script: Ref, epoch: u64 },
+    /// Resume a thread through the deferred queue.
+    RunThread { thread: u64, args: Vec<Value> },
+    /// Invoke one connection handler.
+    Call {
+        connection: u64,
+        handler: Function,
+        args: Vec<Value>,
+        depth: u32,
+        script: Option<Ref>,
+        suppress_error_signal: bool,
+    },
+    /// Resume a `Signal:Wait` waiter.
+    ResumeWaiter { connection: u64, thread: u64, args: Vec<Value> },
+}
+
+/// A thread queued for a plain resumption.
+pub(crate) struct Runnable {
+    pub(crate) thread: u64,
+    pub(crate) parallel: Option<bool>,
+}
+
+/// How a connection invokes its handler.
+pub(crate) enum ConnectionHandler {
+    /// A normal handler function.
+    Function(Function),
+    /// A hidden `Signal:Wait` connection owned by this thread.
+    Waiter(u64),
+}
+
+/// One connection record.
+pub(crate) struct ConnectionRecord {
+    pub(crate) signal: HostSignal,
+    pub(crate) handler: ConnectionHandler,
+    pub(crate) once: bool,
+    pub(crate) live: bool,
+    pub(crate) script: Option<Ref>,
+}
+
+/// Per-script lifecycle state.
+#[derive(Debug, Clone)]
+pub(crate) struct ScriptRuntime {
+    pub(crate) enabled: bool,
+    pub(crate) epoch: u64,
+    pub(crate) thread: Option<u64>,
+}
+
+impl Default for ScriptRuntime {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            epoch: 0,
+            thread: None,
+        }
+    }
+}
+
+/// The state of a module in the per-context cache.
+pub(crate) enum ModulePhase {
+    /// The module thread is running, with waiters in require order.
+    Running { thread: u64, waiters: Vec<u64> },
+    /// The module returned exactly one value.
+    Loaded(Value),
+    /// The last run failed; the error is kept for the synchronous requester.
+    Failed(Value),
+}
+
+/// One render-step binding registered through `RunService`.
+pub(crate) struct RenderBinding {
+    pub(crate) name: String,
+    pub(crate) priority: i64,
+    pub(crate) seq: u64,
+    pub(crate) callback: Function,
+    pub(crate) script: Option<Ref>,
+}
+
+/// Prebuilt host functions returned by userdata member lookup.
+#[derive(Default)]
+pub(crate) struct HostFunctions {
+    pub(crate) instance_methods: HashMap<&'static str, Function>,
+    pub(crate) signal_methods: HashMap<&'static str, Function>,
+    pub(crate) connection_methods: HashMap<&'static str, Function>,
+    pub(crate) enum_methods: HashMap<&'static str, Function>,
+    pub(crate) instance_new: Option<Function>,
+    pub(crate) instance_from_existing: Option<Function>,
+    pub(crate) helper: Option<Function>,
+    pub(crate) empty: Option<Function>,
+    pub(crate) require_factory: Option<Function>,
+    pub(crate) signal_wait_begin: Option<Function>,
+    pub(crate) enum_root: Option<AnyUserData>,
+}
+
+/// Everything one script context owns besides the Luau state itself.
+pub(crate) struct HostState {
+    pub(crate) kind: ScriptContextKind,
+    pub(crate) dom: Dom,
+    pub(crate) data_model: Instance,
+    pub(crate) workspace: Option<Instance>,
+    pub(crate) metadata: Rc<dyn ScriptMetadata>,
+    pub(crate) time: f64,
+    pub(crate) sim_time: f64,
+    pub(crate) booted: bool,
+    pub(crate) next_seq: u64,
+    pub(crate) next_thread: u64,
+    pub(crate) next_connection: u64,
+    pub(crate) threads: HashMap<u64, HostThread>,
+    pub(crate) thread_keys: HashMap<usize, u64>,
+    pub(crate) active: Vec<u64>,
+    pub(crate) deferred: VecDeque<DeferredJob>,
+    pub(crate) runnable: VecDeque<Runnable>,
+    pub(crate) timers: Vec<Timer>,
+    pub(crate) legacy_timers: Vec<Timer>,
+    pub(crate) connections: HashMap<HostSignal, Vec<u64>>,
+    pub(crate) connection_records: HashMap<u64, ConnectionRecord>,
+    pub(crate) output: Vec<OutputRecord>,
+    pub(crate) errors: Vec<ErrorRecord>,
+    pub(crate) instance_objects: HashMap<Ref, AnyUserData>,
+    pub(crate) signal_objects: HashMap<HostSignal, AnyUserData>,
+    pub(crate) enum_objects: HashMap<String, AnyUserData>,
+    pub(crate) enum_item_objects: HashMap<(String, String), AnyUserData>,
+    pub(crate) script_states: HashMap<Ref, ScriptRuntime>,
+    pub(crate) modules: HashMap<Ref, ModulePhase>,
+    pub(crate) destroyed: HashSet<Ref>,
+    pub(crate) functions: HostFunctions,
+    pub(crate) reporting_error: bool,
+    pub(crate) render_bindings: Vec<RenderBinding>,
+    pub(crate) run_service: Option<Ref>,
+    pub(crate) script_context: Option<Ref>,
+    pub(crate) task_table: Option<Table>,
+    pub(crate) signal_wait_method: Option<Function>,
+}
+
+impl HostState {
+    fn new(
+        kind: ScriptContextKind,
+        dom: Dom,
+        metadata: Rc<dyn ScriptMetadata>,
+    ) -> Result<Self, ScriptError> {
+        let data_model = dom.root();
+        let workspace = data_model.get_service("Workspace")?;
+        let run_service = data_model.get_service("RunService")?;
+        let script_context = data_model.get_service("ScriptContext")?;
+        // Service creation events are structural only; no script can have
+        // connected yet.
+        dom.drain_events();
+        Ok(Self {
+            kind,
+            dom,
+            data_model,
+            workspace,
+            metadata,
+            time: 0.0,
+            sim_time: 0.0,
+            booted: false,
+            next_seq: 0,
+            next_thread: 0,
+            next_connection: 0,
+            threads: HashMap::new(),
+            thread_keys: HashMap::new(),
+            active: Vec::new(),
+            deferred: VecDeque::new(),
+            runnable: VecDeque::new(),
+            timers: Vec::new(),
+            legacy_timers: Vec::new(),
+            connections: HashMap::new(),
+            connection_records: HashMap::new(),
+            output: Vec::new(),
+            errors: Vec::new(),
+            instance_objects: HashMap::new(),
+            signal_objects: HashMap::new(),
+            enum_objects: HashMap::new(),
+            enum_item_objects: HashMap::new(),
+            script_states: HashMap::new(),
+            modules: HashMap::new(),
+            destroyed: HashSet::new(),
+            functions: HostFunctions::default(),
+            reporting_error: false,
+            render_bindings: Vec::new(),
+            run_service: run_service.map(|service| service.referent()),
+            script_context: script_context.map(|service| service.referent()),
+            task_table: None,
+            signal_wait_method: None,
+        })
+    }
+
+    pub(crate) fn next_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
+    /// The generation depth of the currently running thread, or zero outside
+    /// Luau.
+    pub(crate) fn current_depth(&self) -> u32 {
+        self.active
+            .last()
+            .and_then(|thread| self.threads.get(thread))
+            .map_or(0, |thread| thread.depth)
+    }
+
+    pub(crate) fn current_thread(&self) -> Option<u64> {
+        self.active.last().copied()
+    }
+
+    /// The script that owns the currently running chunk.
+    pub(crate) fn current_script(&self) -> Option<Ref> {
+        self.active
+            .last()
+            .and_then(|thread| self.threads.get(thread))
+            .and_then(|thread| thread.script)
+    }
+
+    /// Reads the effective `SignalBehavior` value of the workspace.
+    pub(crate) fn signal_behavior(&self) -> u32 {
+        let Some(workspace) = &self.workspace else {
+            return 0;
+        };
+        let stored = self
+            .dom
+            .instance(workspace.referent())
+            .and_then(|workspace| workspace.get_property("SignalBehavior"));
+        match stored {
+            Some(Variant::Enum(EnumValue(value))) => value,
+            Some(Variant::Int32(value)) => value.max(0) as u32,
+            _ => self
+                .metadata
+                .default_property("Workspace", "SignalBehavior")
+                .and_then(|value| match value {
+                    Variant::Enum(EnumValue(value)) => Some(value),
+                    _ => None,
+                })
+                .unwrap_or(0),
+        }
+    }
+
+    /// The stored `Source` of a `LuaSourceContainer`, or an empty string.
+    pub(crate) fn source_of(&self, instance: &Instance) -> String {
+        match instance.get_property("Source") {
+            Some(Variant::ProtectedString(source)) => source.0,
+            Some(Variant::String(source)) => source,
+            _ => String::new(),
+        }
+    }
+
+    /// The effective `RunContext` value of a `BaseScript`.
+    pub(crate) fn run_context(&self, instance: &Instance) -> u32 {
+        match instance.get_property("RunContext") {
+            Some(Variant::Enum(EnumValue(value))) => value,
+            Some(Variant::Int32(value)) => value.max(0) as u32,
+            _ => 0,
+        }
+    }
+
+    /// Whether a script's logical enabled state is true.
+    pub(crate) fn script_enabled(&self, referent: Ref) -> bool {
+        if let Some(state) = self.script_states.get(&referent) {
+            return state.enabled;
+        }
+        if let Some(instance) = self.dom.instance(referent) {
+            if let Some(Variant::Bool(disabled)) = instance.get_property("Disabled") {
+                return !disabled;
+            }
+        }
+        true
+    }
+
+    /// The runtime record for a script, creating the default one.
+    pub(crate) fn script_runtime(&mut self, referent: Ref) -> &mut ScriptRuntime {
+        if !self.script_states.contains_key(&referent) {
+            let enabled = self.script_enabled(referent);
+            self.script_states.insert(
+                referent,
+                ScriptRuntime {
+                    enabled,
+                    ..ScriptRuntime::default()
+                },
+            );
+        }
+        self.script_states
+            .get_mut(&referent)
+            .expect("runtime was just inserted")
+    }
+
+    /// Resolves an instance by reference.
+    pub(crate) fn instance(&self, referent: Ref) -> Option<Instance> {
+        self.dom.instance(referent)
+    }
+}
+
+/// One script context: a Luau VM plus its engine state.
+pub struct ScriptContext {
+    lua: Lua,
+    state: Rc<RefCell<HostState>>,
+}
+
+impl std::fmt::Debug for ScriptContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ScriptContext")
+            .field("kind", &self.state.borrow().kind)
+            .field("time", &self.state.borrow().time)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A [`ClassRegistry`] adapter for a shared [`ScriptMetadata`].
+struct MetadataRegistry(Rc<dyn ScriptMetadata>);
+
+impl ClassRegistry for MetadataRegistry {
+    fn is_known(&self, class: &str) -> bool {
+        self.0.is_known(class)
+    }
+
+    fn inherits(&self, class: &str, base: &str) -> bool {
+        self.0.inherits(class, base)
+    }
+
+    fn is_creatable(&self, class: &str) -> bool {
+        self.0.is_creatable(class)
+    }
+
+    fn is_service(&self, class: &str) -> bool {
+        self.0.is_service(class)
+    }
+
+    fn default_name(&self, class: &str) -> String {
+        self.0.default_name(class)
+    }
+}
+
+impl ScriptContext {
+    /// Creates a context over an existing instance tree.
+    ///
+    /// `metadata` must answer the same class facts used to build `dom`; the
+    /// host consults it for defaults and enums.
+    pub fn new(
+        kind: ScriptContextKind,
+        dom: Dom,
+        metadata: Rc<dyn ScriptMetadata>,
+    ) -> Result<Self, ScriptError> {
+        let state = Rc::new(RefCell::new(HostState::new(kind, dom, metadata)?));
+        let lua = Lua::new();
+        globals::install(&lua, &state)?;
+        Ok(Self { lua, state })
+    }
+
+    /// Creates a context with an empty instance tree.
+    pub fn with_metadata(
+        kind: ScriptContextKind,
+        metadata: Rc<dyn ScriptMetadata>,
+    ) -> Result<Self, ScriptError> {
+        let registry = MetadataRegistry(Rc::clone(&metadata));
+        let dom = Dom::new(registry);
+        Self::new(kind, dom, metadata)
+    }
+
+    /// The context kind.
+    pub fn kind(&self) -> ScriptContextKind {
+        self.state.borrow().kind
+    }
+
+    /// The `DataModel` root.
+    pub fn data_model(&self) -> Instance {
+        self.state.borrow().data_model.clone()
+    }
+
+    /// Every captured `print` and `warn` record, in order.
+    pub fn output(&self) -> Vec<OutputRecord> {
+        self.state.borrow().output.clone()
+    }
+
+    /// Every captured uncaught-error record, in order.
+    pub fn errors(&self) -> Vec<ErrorRecord> {
+        self.state.borrow().errors.clone()
+    }
+
+    /// The captured `print` text, one line per `print` call.
+    pub fn printed_lines(&self) -> Vec<String> {
+        self.state
+            .borrow()
+            .output
+            .iter()
+            .filter(|record| record.kind == crate::error::OutputKind::Print)
+            .map(|record| record.text.clone())
+            .collect()
+    }
+
+    /// The simulated clock in seconds.
+    pub fn time(&self) -> f64 {
+        self.state.borrow().time
+    }
+
+    /// The stored `Source` of a container, for host tooling and tests.
+    pub fn source_of(&self, instance: &Instance) -> String {
+        self.state.borrow().source_of(instance)
+    }
+
+    /// Runs the initial resumption point: queues a start job for every
+    /// eligible enabled script in preorder and drains the work queues.
+    pub fn boot(&mut self) {
+        {
+            let mut host = self.state.borrow_mut();
+            if host.booted {
+                return;
+            }
+            host.booted = true;
+            let scripts = initial_scripts(&host);
+            for (script, epoch) in scripts {
+                host.deferred
+                    .push_back(DeferredJob::StartScript { script, epoch });
+            }
+        }
+        let _ = drain_workpoint(&self.lua, &self.state);
+    }
+
+    /// Advances simulated time by `seconds` and runs one scheduler frame.
+    ///
+    /// Negative or non-finite deltas are treated as zero. The frame fires the
+    /// `RunService` signals for the context kind and drains every resumption
+    /// point in the canonical order.
+    pub fn advance(&mut self, seconds: f64) {
+        let delta = if seconds.is_finite() && seconds > 0.0 {
+            seconds
+        } else {
+            0.0
+        };
+        {
+            let mut host = self.state.borrow_mut();
+            host.time += delta;
+        }
+        let _ = frame::run_frame(&self.lua, &self.state, delta);
+    }
+
+    /// Creates an instance in the context's tree and flushes its events.
+    pub fn new_instance(
+        &mut self,
+        class: &str,
+        parent: Option<&Instance>,
+    ) -> Result<Instance, ScriptError> {
+        let instance = {
+            let host = self.state.borrow();
+            host.dom.new_instance_with_parent(class, parent)?
+        };
+        flush(&self.lua, &self.state)?;
+        Ok(instance)
+    }
+
+    /// Fetches a service from the `DataModel`, creating it when needed.
+    pub fn get_service(&mut self, class: &str) -> Result<Option<Instance>, ScriptError> {
+        let service = {
+            let host = self.state.borrow();
+            host.data_model.get_service(class)?
+        };
+        flush(&self.lua, &self.state)?;
+        Ok(service)
+    }
+
+    /// Writes a property from host code, applying the script lifecycle rules
+    /// and flushing the resulting occurrences.
+    pub fn set_property(
+        &mut self,
+        instance: &Instance,
+        name: &str,
+        value: Variant,
+    ) -> Result<(), ScriptError> {
+        let value = variant_to_lua(&self.lua, &self.state, &value)?;
+        instance_api::write_property(&self.lua, &self.state, instance, name, value, false)
+    }
+
+    /// Sets `Parent` from host code and flushes the resulting occurrences.
+    pub fn set_parent(
+        &mut self,
+        instance: &Instance,
+        parent: Option<&Instance>,
+    ) -> Result<(), ScriptError> {
+        {
+            let host = self.state.borrow();
+            instance.set_parent(parent)?;
+            let _ = &host;
+        }
+        flush(&self.lua, &self.state)
+    }
+
+    /// Destroys an instance from host code and flushes the resulting
+    /// occurrences.
+    pub fn destroy(&mut self, instance: &Instance) -> Result<(), ScriptError> {
+        instance.destroy()?;
+        flush(&self.lua, &self.state)
+    }
+
+}
+
+/// The scripts that should receive an initial start job, in preorder, with the
+/// epoch current when the job is queued.
+fn initial_scripts(host: &HostState) -> Vec<(Ref, u64)> {
+    host.data_model
+        .descendants()
+        .into_iter()
+        .filter(|instance| is_script_class(host, instance))
+        .filter(|instance| host.script_enabled(instance.referent()))
+        .map(|instance| {
+            let referent = instance.referent();
+            let epoch = host
+                .script_states
+                .get(&referent)
+                .map_or(0, |state| state.epoch);
+            (referent, epoch)
+        })
+        .collect()
+}
+
+/// Whether the instance is a `BaseScript` or `ModuleScript`.
+pub(crate) fn is_a(metadata: &dyn ScriptMetadata, class: &str, base: &str) -> bool {
+    class == base || metadata.inherits(class, base)
+}
+
+pub(crate) fn is_script_class(host: &HostState, instance: &Instance) -> bool {
+    let class = instance.class_name();
+    is_a(host.metadata.as_ref(), &class, "BaseScript")
+        || is_a(host.metadata.as_ref(), &class, "ModuleScript")
+}
+
+/// Whether `instance` may start in `host`'s context right now.
+pub(crate) fn is_eligible(host: &HostState, instance: &Instance) -> bool {
+    let class = instance.class_name();
+    if is_a(host.metadata.as_ref(), &class, "ModuleScript")
+        || !is_a(host.metadata.as_ref(), &class, "BaseScript")
+    {
+        return false;
+    }
+    if host
+        .metadata
+        .inherits(&class, "LocalScript")
+        || class == "LocalScript"
+    {
+        if host.kind != ScriptContextKind::Client {
+            return false;
+        }
+        let mut current = instance.parent();
+        while let Some(node) = current {
+            let node_class = node.class_name();
+            if is_a(host.metadata.as_ref(), &node_class, "ReplicatedFirst") {
+                return true;
+            }
+            let node_name = node.name();
+            if matches!(
+                node_name.as_str(),
+                "PlayerScripts" | "PlayerGui" | "Backpack" | "Character"
+            ) {
+                return true;
+            }
+            current = node.parent();
+        }
+        return false;
+    }
+    let mut current = instance.parent();
+    let mut in_tree = false;
+    let mut in_server_storage = false;
+    let mut in_workspace = false;
+    let mut in_server_script_service = false;
+    let mut in_actor = false;
+    while let Some(node) = current {
+        let node_class = node.class_name();
+        if node.referent() == host.data_model.referent() {
+            in_tree = true;
+        }
+        if is_a(host.metadata.as_ref(), &node_class, "ServerStorage") {
+            in_server_storage = true;
+        }
+        if is_a(host.metadata.as_ref(), &node_class, "Workspace") {
+            in_workspace = true;
+        }
+        if is_a(host.metadata.as_ref(), &node_class, "ServerScriptService") {
+            in_server_script_service = true;
+        }
+        if is_a(host.metadata.as_ref(), &node_class, "Actor") {
+            in_actor = true;
+        }
+        current = node.parent();
+    }
+    if in_server_storage || !in_tree {
+        return false;
+    }
+    match host.run_context(instance) {
+        0 => {
+            host.kind == ScriptContextKind::Server
+                && (in_workspace || in_server_script_service)
+        }
+        1 => host.kind == ScriptContextKind::Server,
+        2 => host.kind == ScriptContextKind::Client,
+        3 => host.kind == ScriptContextKind::Plugin && in_actor,
+        _ => false,
+    }
+}
+
+/// Pops deferred jobs and runnable threads until both queues are empty.
+pub(crate) fn drain_workpoint(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+) -> Result<(), ScriptError> {
+    loop {
+        let job = {
+            let mut state = host.borrow_mut();
+            state.deferred.pop_front()
+        };
+        if let Some(job) = job {
+            run_deferred_job(lua, host, job)?;
+            continue;
+        }
+        let runnable = {
+            let mut state = host.borrow_mut();
+            state.runnable.pop_front()
+        };
+        if let Some(runnable) = runnable {
+            if let Some(parallel) = runnable.parallel {
+                if let Some(thread) = host.borrow_mut().threads.get_mut(&runnable.thread) {
+                    thread.parallel = parallel;
+                }
+            }
+            resume_thread(lua, host, runnable.thread, MultiValue::new(), None)?;
+            continue;
+        }
+        break;
+    }
+    Ok(())
+}
+
+fn run_deferred_job(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    job: DeferredJob,
+) -> Result<(), ScriptError> {
+    match job {
+        DeferredJob::StartScript { script, epoch } => run_start_job(lua, host, script, epoch),
+        DeferredJob::RunThread { thread, args } => {
+            resume_thread(lua, host, thread, MultiValue::from_vec(args), None)
+        }
+        DeferredJob::Call {
+            connection: _,
+            handler,
+            args,
+            depth,
+            script,
+            suppress_error_signal,
+        } => {
+            let mut start = Vec::with_capacity(args.len() + 1);
+            start.push(Value::Function(handler));
+            start.extend(args);
+            let thread = create_function_thread(
+                lua,
+                host,
+                start,
+                depth,
+                script,
+                false,
+                None,
+                Vec::new(),
+            )?;
+            if suppress_error_signal {
+                if let Some(record) = host.borrow_mut().threads.get_mut(&thread) {
+                    record.suppress_error_signal = true;
+                }
+            }
+            resume_thread(lua, host, thread, MultiValue::new(), None)
+        }
+        DeferredJob::ResumeWaiter {
+            connection: _,
+            thread,
+            args,
+        } => resume_thread(lua, host, thread, MultiValue::from_vec(args), None),
+    }
+}
+
+/// Creates a not-yet-started thread whose first resume runs `start` through
+/// the error-capturing wrapper.
+pub(crate) fn create_function_thread(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    mut start: Vec<Value>,
+    depth: u32,
+    script: Option<Ref>,
+    main: bool,
+    module: Option<Ref>,
+    require_stack: Vec<Ref>,
+) -> Result<u64, ScriptError> {
+    let helper = {
+        let state = host.borrow();
+        state
+            .functions
+            .helper
+            .clone()
+            .ok_or_else(|| ScriptError::Lua("host functions are not installed".to_owned()))?
+    };
+    let thread = lua.create_thread(helper)?;
+    let key = thread.to_pointer() as usize;
+    let mut state = host.borrow_mut();
+    let id = state.next_thread;
+    state.next_thread += 1;
+    state.thread_keys.insert(key, id);
+    state.threads.insert(
+        id,
+        HostThread {
+            thread,
+            script,
+            depth,
+            parallel: false,
+            cancelled: false,
+            finished: false,
+            module,
+            require_stack,
+            main,
+            wrapped: true,
+            pending_start: Some(std::mem::take(&mut start)),
+            suppress_error_signal: false,
+        },
+    );
+    Ok(id)
+}
+
+/// Registers a script-created thread so the scheduler can track it.
+pub(crate) fn register_raw_thread(
+    _lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    thread: Thread,
+    depth: u32,
+    script: Option<Ref>,
+) -> u64 {
+    let key = thread.to_pointer() as usize;
+    let mut state = host.borrow_mut();
+    if let Some(existing) = state.thread_keys.get(&key) {
+        return *existing;
+    }
+    let id = state.next_thread;
+    state.next_thread += 1;
+    state.thread_keys.insert(key, id);
+    state.threads.insert(
+        id,
+        HostThread {
+            thread,
+            script,
+            depth,
+            parallel: false,
+            cancelled: false,
+            finished: false,
+            module: None,
+            require_stack: Vec::new(),
+            main: false,
+            wrapped: false,
+            pending_start: None,
+            suppress_error_signal: false,
+        },
+    );
+    id
+}
+
+/// The thread id for a Luau thread, if the scheduler knows it.
+pub(crate) fn thread_id(host: &HostState, thread: &Thread) -> Option<u64> {
+    host.thread_keys
+        .get(&(thread.to_pointer() as usize))
+        .copied()
+}
+
+/// Resumes a thread and interprets its outcome.
+pub(crate) fn resume_thread(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    id: u64,
+    args: MultiValue,
+    error: Option<Value>,
+) -> Result<(), ScriptError> {
+    let (thread, pending, wrapped, module, skip) = {
+        let mut state = host.borrow_mut();
+        let Some(record) = state.threads.get_mut(&id) else {
+            return Ok(());
+        };
+        if record.finished || record.cancelled {
+            return Ok(());
+        }
+        let pending = if error.is_none() {
+            record.pending_start.take()
+        } else {
+            None
+        };
+        (
+            record.thread.clone(),
+            pending,
+            record.wrapped,
+            record.module,
+            false,
+        )
+    };
+    if skip {
+        return Ok(());
+    }
+    let args = match pending {
+        Some(mut values) => {
+            values.extend(args.into_iter());
+            MultiValue::from_vec(values)
+        }
+        None => args,
+    };
+    host.borrow_mut().active.push(id);
+    let result: mlua::Result<MultiValue> = match error {
+        Some(error) => thread.resume_error(error),
+        None => thread.resume(args),
+    };
+    host.borrow_mut().active.pop();
+    match result {
+        Ok(values) => {
+            if let Some((kind, payload)) = parse_yield(&values) {
+                handle_yield(lua, host, id, &kind, payload)
+            } else if !wrapped {
+                finish_thread(host, id)
+            } else {
+                interpret_wrapped_result(lua, host, id, values, module)
+            }
+        }
+        Err(error) => {
+            let script = host.borrow().threads.get(&id).and_then(|thread| thread.script);
+            let trace = format!("stack traceback:\n\t[C]: in ?\n{error}");
+            fail_thread(
+                lua,
+                host,
+                id,
+                script,
+                Value::String(lua.create_string(error.to_string())?),
+                trace,
+            );
+            Ok(())
+        }
+    }
+}
+
+fn interpret_wrapped_result(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    id: u64,
+    values: MultiValue,
+    module: Option<Ref>,
+) -> Result<(), ScriptError> {
+    let values: Vec<Value> = values.into_iter().collect();
+    let ok = matches!(values.first(), Some(Value::Boolean(true)));
+    if ok {
+        if let Some(module) = module {
+            let result = values.into_iter().skip(1).collect::<Vec<_>>();
+            require::finish_module(lua, host, module, Ok(result))?;
+        }
+        finish_thread(host, id)
+    } else {
+        let error = values.get(1).cloned().unwrap_or(Value::Nil);
+        let trace = match values.get(2) {
+            Some(Value::String(trace)) => trace.to_str()?.to_string(),
+            _ => String::from("stack traceback:\n\t[C]: in ?"),
+        };
+        let script = host.borrow().threads.get(&id).and_then(|thread| thread.script);
+        fail_thread(lua, host, id, script, error, trace);
+        Ok(())
+    }
+}
+
+/// Threads with no wrapper: any return is a normal completion.
+fn finish_thread(host: &Rc<RefCell<HostState>>, id: u64) -> Result<(), ScriptError> {
+    let mut state = host.borrow_mut();
+    let (main, script) = match state.threads.get_mut(&id) {
+        Some(record) => {
+            record.finished = true;
+            (record.main, record.script)
+        }
+        None => return Ok(()),
+    };
+    if main
+        && let Some(script) = script
+        && let Some(runtime) = state.script_states.get_mut(&script)
+        && runtime.thread == Some(id)
+    {
+        runtime.thread = None;
+    }
+    Ok(())
+}
+
+/// Reports a thread failure and marks it finished. Module threads fail their
+/// waiters through [`require::finish_module`].
+fn fail_thread(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    id: u64,
+    script: Option<Ref>,
+    error: Value,
+    trace: String,
+) {
+    let (module, suppress) = host
+        .borrow()
+        .threads
+        .get(&id)
+        .map_or((None, false), |thread| {
+            (thread.module, thread.suppress_error_signal)
+        });
+    let _ = finish_thread(host, id);
+    if let Some(module) = module {
+        let _ = require::finish_module(lua, host, module, Err((error, trace)));
+        return;
+    }
+    report_uncaught(lua, host, script, error, trace, !suppress);
+}
+
+/// Parses a scheduler yield request.
+fn parse_yield(values: &MultiValue) -> Option<(String, Vec<Value>)> {
+    let mut values = values.clone().into_iter();
+    let marker = values.next()?;
+    if marker != yield_marker() {
+        return None;
+    }
+    let kind = match values.next()? {
+        Value::String(kind) => kind.to_str().ok()?.to_string(),
+        _ => return None,
+    };
+    Some((kind, values.collect()))
+}
+
+/// Parks a thread according to its yield request.
+fn handle_yield(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    id: u64,
+    kind: &str,
+    payload: Vec<Value>,
+) -> Result<(), ScriptError> {
+    if host
+        .borrow()
+        .threads
+        .get(&id)
+        .is_none_or(|thread| thread.cancelled || thread.finished)
+    {
+        return Ok(());
+    }
+    match kind {
+        "wait" | "legacy_wait" => {
+            let duration = payload
+                .first()
+                .and_then(number_value)
+                .unwrap_or(0.0)
+                .max(0.0);
+            let (now, seq) = {
+                let mut state = host.borrow_mut();
+                let now = state.time;
+                let seq = state.next_seq();
+                (now, seq)
+            };
+            let (due, timer_kind, legacy) = if kind == "legacy_wait" {
+                (now + duration.max(0.029), TimerKind::LegacyWait, true)
+            } else {
+                (now + duration, TimerKind::TaskWait, false)
+            };
+            let timer = Timer {
+                due,
+                seq,
+                thread: id,
+                start: now,
+                kind: timer_kind,
+                args: Vec::new(),
+            };
+            let mut state = host.borrow_mut();
+            if legacy {
+                state.legacy_timers.push(timer);
+            } else {
+                state.timers.push(timer);
+            }
+            Ok(())
+        }
+        "phase" => {
+            let parallel = matches!(
+                payload.first(),
+                Some(Value::String(value)) if value.as_bytes().as_ref() == b"desync"
+            );
+            let mut state = host.borrow_mut();
+            if let Some(thread) = state.threads.get_mut(&id) {
+                thread.parallel = parallel;
+            }
+            state.runnable.push_back(Runnable {
+                thread: id,
+                parallel: None,
+            });
+            Ok(())
+        }
+        "signal_wait" | "require" => Ok(()),
+        _ => {
+            let script = host.borrow().threads.get(&id).and_then(|thread| thread.script);
+            let message = lua.create_string("script yielded unexpectedly")?;
+            fail_thread(
+                lua,
+                host,
+                id,
+                script,
+                Value::String(message),
+                String::from("stack traceback:\n\t[C]: in ?"),
+            );
+            Ok(())
+        }
+    }
+}
+
+fn number_value(value: &Value) -> Option<f64> {
+    match value {
+        Value::Integer(value) => Some(*value as f64),
+        Value::Number(value) => Some(*value),
+        _ => None,
+    }
+}
+
+/// The Luau thread handle for a scheduler thread id.
+pub(crate) fn thread_value(
+    host: &Rc<RefCell<HostState>>,
+    id: u64,
+) -> Result<Thread, ScriptError> {
+    host.borrow()
+        .threads
+        .get(&id)
+        .map(|thread| thread.thread.clone())
+        .ok_or(ScriptError::InvalidThreadState("unknown thread"))
+}
+
+/// Appends a deferred job at the back of the queue.
+pub(crate) fn push_deferred(host: &Rc<RefCell<HostState>>, job: DeferredJob) {
+    host.borrow_mut().deferred.push_back(job);
+}
+
+/// Runs every timer due at or before the current simulated time, in
+/// `(due, sequence)` order. Legacy timers run first when `legacy_first`.
+pub(crate) fn resume_due_timers(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    legacy_first: bool,
+) -> Result<(), ScriptError> {
+    resume_selected_timers(lua, host, true, true, legacy_first)
+}
+
+/// Runs only the due task-wait and task-delay timers.
+pub(crate) fn resume_due_task_timers(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+) -> Result<(), ScriptError> {
+    resume_selected_timers(lua, host, true, false, false)
+}
+
+/// Runs only the due legacy `wait`/`spawn`/`delay` timers.
+pub(crate) fn resume_due_legacy_timers(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+) -> Result<(), ScriptError> {
+    resume_selected_timers(lua, host, false, true, true)
+}
+
+fn resume_selected_timers(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    include_task: bool,
+    include_legacy: bool,
+    legacy_first: bool,
+) -> Result<(), ScriptError> {
+    let (legacy, task, now) = {
+        let mut state = host.borrow_mut();
+        let now = state.time;
+        let legacy = if include_legacy {
+            std::mem::take(&mut state.legacy_timers)
+        } else {
+            Vec::new()
+        };
+        let task = if include_task {
+            std::mem::take(&mut state.timers)
+        } else {
+            Vec::new()
+        };
+        (legacy, task, now)
+    };
+    let (mut legacy_due, legacy_keep) = split_due(legacy, now);
+    let (mut task_due, task_keep) = split_due(task, now);
+    {
+        let mut state = host.borrow_mut();
+        state.legacy_timers.extend(legacy_keep);
+        state.timers.extend(task_keep);
+    }
+    sort_due(&mut legacy_due);
+    sort_due(&mut task_due);
+    let (first, second) = if legacy_first {
+        (legacy_due, task_due)
+    } else {
+        (task_due, legacy_due)
+    };
+    for timer in first.into_iter().chain(second) {
+        run_timer(lua, host, timer)?;
+        drain_workpoint(lua, host)?;
+    }
+    Ok(())
+}
+
+fn split_due(timers: Vec<Timer>, now: f64) -> (Vec<Timer>, Vec<Timer>) {
+    let mut due = Vec::new();
+    let mut keep = Vec::new();
+    for timer in timers {
+        if timer.due <= now {
+            due.push(timer);
+        } else {
+            keep.push(timer);
+        }
+    }
+    (due, keep)
+}
+
+fn sort_due(timers: &mut [Timer]) {
+    timers.sort_by(|left, right| {
+        left.due
+            .partial_cmp(&right.due)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(left.seq.cmp(&right.seq))
+    });
+}
+
+fn run_timer(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    timer: Timer,
+) -> Result<(), ScriptError> {
+    let now = host.borrow().time;
+    let elapsed = (now - timer.start).max(0.0);
+    let args = match timer.kind {
+        TimerKind::TaskWait => vec![Value::Number(timer_elapsed(elapsed))],
+        TimerKind::TaskDelay => timer.args,
+        TimerKind::LegacyWait => vec![Value::Number(elapsed), Value::Number(now)],
+        TimerKind::LegacySpawn => vec![Value::Number(elapsed), Value::Number(now)],
+        TimerKind::LegacyDelay => Vec::new(),
+    };
+    resume_thread(lua, host, timer.thread, MultiValue::from_vec(args), None)
+}
+
+/// The recorded elapsed time for a `task.wait` resumption.
+///
+/// A zero-duration wait resumed in the same scheduler point as its call
+/// observes a tiny positive elapsed time, matching the observable contract
+/// that a `task.wait(0)` resumption reports lateness greater than zero.
+fn timer_elapsed(elapsed: f64) -> f64 {
+    if elapsed > 0.0 { elapsed } else { 1.0e-6 }
+}
+
+/// Runs a queued script start.
+fn run_start_job(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    script: Ref,
+    epoch: u64,
+) -> Result<(), ScriptError> {
+    let instance = match host.borrow().instance(script) {
+        Some(instance) => instance,
+        None => return Ok(()),
+    };
+    let (enabled, current_epoch) = {
+        let mut state = host.borrow_mut();
+        let runtime = state.script_runtime(script);
+        (runtime.enabled, runtime.epoch)
+    };
+    if !enabled || epoch != current_epoch {
+        return Ok(());
+    }
+    let eligible = {
+        let state = host.borrow();
+        is_eligible(&state, &instance)
+    };
+    if !eligible {
+        return Ok(());
+    }
+    let source = host.borrow().source_of(&instance);
+    let full_name = instance.get_full_name();
+    let environment = globals::chunk_environment(lua, host, &instance)?;
+    let function = match lua
+        .load(&source)
+        .set_name(&full_name)
+        .set_environment(environment)
+        .into_function()
+    {
+        Ok(function) => function,
+        Err(error) => {
+            report_compile_error(lua, host, script, error.to_string());
+            return Ok(());
+        }
+    };
+    let thread = create_function_thread(
+        lua,
+        host,
+        vec![Value::Function(function)],
+        0,
+        Some(script),
+        true,
+        None,
+        Vec::new(),
+    )?;
+    {
+        let mut state = host.borrow_mut();
+        if let Some(runtime) = state.script_states.get_mut(&script) {
+            runtime.thread = Some(thread);
+        }
+    }
+    resume_thread(lua, host, thread, MultiValue::new(), None)
+}
+
+/// Records and reports an uncaught thread error.
+pub(crate) fn report_uncaught(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    script: Option<Ref>,
+    error: Value,
+    trace: String,
+    fire_signal: bool,
+) {
+    let message = match &error {
+        Value::String(text) => text.to_str().ok().map(|text| text.to_string()),
+        other => other.to_string().ok(),
+    }
+    .unwrap_or_else(|| "unknown error".to_owned());
+    let script_instance = script.and_then(|referent| host.borrow().instance(referent));
+    let suppress = {
+        let state = host.borrow();
+        state.reporting_error
+    };
+    {
+        let mut state = host.borrow_mut();
+        state.errors.push(ErrorRecord {
+            message: message.clone(),
+            trace: trace.clone(),
+            script: script_instance.clone(),
+        });
+    }
+    if suppress || !fire_signal {
+        return;
+    }
+    let Some(script_context) = host.borrow().script_context else {
+        return;
+    };
+    let script_value = match script_instance {
+        Some(instance) => match instance_api::instance_value(lua, host, &instance) {
+            Ok(value) => Value::UserData(value),
+            Err(_) => Value::Nil,
+        },
+        None => Value::Nil,
+    };
+    let args = match lua.create_string(&message) {
+        Ok(message) => vec![
+            Value::String(message),
+            match lua.create_string(&trace) {
+                Ok(trace) => Value::String(trace),
+                Err(_) => Value::Nil,
+            },
+            script_value,
+        ],
+        Err(_) => return,
+    };
+    {
+        let mut state = host.borrow_mut();
+        state.reporting_error = true;
+    }
+    let _ = signal_api::fire_named(lua, host, script_context, "Error", args);
+    host.borrow_mut().reporting_error = false;
+}
+
+/// Records and reports a compile error.
+pub(crate) fn report_compile_error(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    script: Ref,
+    message: String,
+) {
+    let instance = host.borrow().instance(script);
+    let full_name = instance
+        .as_ref()
+        .map_or_else(String::new, Instance::get_full_name);
+    let text = if message.starts_with(&full_name) {
+        message
+    } else {
+        format!("{full_name}: {message}")
+    };
+    {
+        let mut state = host.borrow_mut();
+        state.errors.push(ErrorRecord {
+            message: text.clone(),
+            trace: String::from("stack traceback:\n\t[C]: in ?"),
+            script: instance.clone(),
+        });
+    }
+    let Some(script_context) = host.borrow().script_context else {
+        return;
+    };
+    let script_value = match instance {
+        Some(instance) => match instance_api::instance_value(lua, host, &instance) {
+            Ok(value) => Value::UserData(value),
+            Err(_) => Value::Nil,
+        },
+        None => Value::Nil,
+    };
+    let Ok(message) = lua.create_string(&text) else {
+        return;
+    };
+    let Ok(trace) = lua.create_string("stack traceback:\n\t[C]: in ?") else {
+        return;
+    };
+    {
+        let mut state = host.borrow_mut();
+        state.reporting_error = true;
+    }
+    let _ = signal_api::fire_named(
+        lua,
+        host,
+        script_context,
+        "Error",
+        vec![Value::String(message), Value::String(trace), script_value],
+    );
+    host.borrow_mut().reporting_error = false;
+}
+
+/// Flushes every pending DOM occurrence.
+pub(crate) fn flush(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+) -> Result<(), ScriptError> {
+    loop {
+        let events = {
+            let state = host.borrow();
+            state.dom.drain_events()
+        };
+        if events.is_empty() {
+            return Ok(());
+        }
+        for event in events {
+            signal_api::dispatch_dom_event(lua, host, &event)?;
+        }
+    }
+}
+
+/// Resets a suspended thread so it can never run, and makes it dead from
+/// Luau's perspective.
+pub(crate) fn kill_thread(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    id: u64,
+) -> Result<(), ScriptError> {
+    let (thread, was_active) = {
+        let mut state = host.borrow_mut();
+        let active = state.active.last().copied() == Some(id);
+        let Some(record) = state.threads.get_mut(&id) else {
+            return Ok(());
+        };
+        record.cancelled = true;
+        (record.thread.clone(), active)
+    };
+    remove_thread_work(host, id);
+    if was_active {
+        return Ok(());
+    }
+    let empty = {
+        let state = host.borrow();
+        state
+            .functions
+            .empty
+            .clone()
+            .ok_or_else(|| ScriptError::Lua("host functions are not installed".to_owned()))?
+    };
+    let _ = thread.reset(empty);
+    let _ = thread.resume::<MultiValue>(());
+    if let Some(record) = host.borrow_mut().threads.get_mut(&id) {
+        record.finished = true;
+        record.cancelled = true;
+    }
+    let _ = lua;
+    Ok(())
+}
+
+/// Drops timers, queued invocations and hidden `Wait` connections owned by a
+/// thread.
+pub(crate) fn remove_thread_work(host: &Rc<RefCell<HostState>>, id: u64) {
+    let mut state = host.borrow_mut();
+    state.timers.retain(|timer| timer.thread != id);
+    state.legacy_timers.retain(|timer| timer.thread != id);
+    state.runnable.retain(|runnable| runnable.thread != id);
+    state.deferred.retain(|job| match job {
+        DeferredJob::RunThread { thread, .. } => *thread != id,
+        DeferredJob::ResumeWaiter { thread, .. } => *thread != id,
+        _ => true,
+    });
+    let removed: Vec<(u64, HostSignal)> = state
+        .connection_records
+        .iter()
+        .filter(|(_, record)| matches!(record.handler, ConnectionHandler::Waiter(waiter) if waiter == id))
+        .map(|(connection, record)| (*connection, record.signal.clone()))
+        .collect();
+    for (connection, signal) in removed {
+        if let Some(record) = state.connection_records.get_mut(&connection) {
+            record.live = false;
+        }
+        if let Some(order) = state.connections.get_mut(&signal) {
+            order.retain(|candidate| *candidate != connection);
+        }
+    }
+}
+
+/// Cancels every script thread and queued start for a script.
+pub(crate) fn cancel_script(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    script: Ref,
+) -> Result<(), ScriptError> {
+    let thread = {
+        let mut state = host.borrow_mut();
+        let Some(runtime) = state.script_states.get_mut(&script) else {
+            return Ok(());
+        };
+        runtime.epoch += 1;
+        runtime.thread.take()
+    };
+    if let Some(thread) = thread {
+        kill_thread(lua, host, thread)?;
+    }
+    let mut state = host.borrow_mut();
+    state.deferred.retain(|job| match job {
+        DeferredJob::StartScript { script: queued, .. } => *queued != script,
+        _ => true,
+    });
+    Ok(())
+}
+
+/// The depth at which a new nested unit would run, or an error at the limit.
+pub(crate) fn next_depth(state: &HostState) -> Result<u32, ScriptError> {
+    let depth = state.current_depth() + 1;
+    if depth > MAX_REENTRANCY {
+        Err(ScriptError::Reentrancy)
+    } else {
+        Ok(depth)
+    }
+}
+
+/// Task-library helpers shared with other modules.
+pub(crate) mod tasks {
+    use super::*;
+
+    pub(crate) fn spawn(
+        lua: &Lua,
+        host: &Rc<RefCell<HostState>>,
+        target: Value,
+        args: Vec<Value>,
+    ) -> Result<Thread, ScriptError> {
+        match target {
+            Value::Function(function) => {
+                let depth = {
+                    let state = host.borrow();
+                    state.current_depth()
+                };
+                let script = {
+                    let state = host.borrow();
+                    state
+                        .active
+                        .last()
+                        .and_then(|id| state.threads.get(id))
+                        .and_then(|thread| thread.script)
+                };
+                let id = create_function_thread(
+                    lua,
+                    host,
+                    vec![Value::Function(function)],
+                    depth,
+                    script,
+                    false,
+                    None,
+                    Vec::new(),
+                )?;
+                resume_thread(lua, host, id, MultiValue::from_vec(args), None)?;
+                Ok(host
+                    .borrow()
+                    .threads
+                    .get(&id)
+                    .expect("thread record exists")
+                    .thread
+                    .clone())
+            }
+            Value::Thread(thread) => {
+                let id = {
+                    let state = host.borrow();
+                    thread_id(&state, &thread)
+                };
+                let id = match id {
+                    Some(id) => id,
+                    None => {
+                        let (depth, script) = {
+                            let state = host.borrow();
+                            (
+                                state.current_depth(),
+                                state
+                                    .active
+                                    .last()
+                                    .and_then(|id| state.threads.get(id))
+                                    .and_then(|thread| thread.script),
+                            )
+                        };
+                        register_raw_thread(lua, host, thread.clone(), depth, script)
+                    }
+                };
+                resume_thread(lua, host, id, MultiValue::from_vec(args), None)?;
+                Ok(thread)
+            }
+            _ => Err(ScriptError::InvalidArgument {
+                member: "spawn",
+                position: 1,
+                expected: "function or thread",
+            }),
+        }
+    }
+
+    pub(crate) fn schedule(
+        lua: &Lua,
+        host: &Rc<RefCell<HostState>>,
+        target: Value,
+        depth: u32,
+        script: Option<Ref>,
+    ) -> Result<u64, ScriptError> {
+        match target {
+            Value::Function(function) => create_function_thread(
+                lua,
+                host,
+                vec![Value::Function(function)],
+                depth,
+                script,
+                false,
+                None,
+                Vec::new(),
+            ),
+            Value::Thread(thread) => {
+                let known = {
+                    let state = host.borrow();
+                    thread_id(&state, &thread)
+                };
+                Ok(match known {
+                    Some(id) => id,
+                    None => register_raw_thread(lua, host, thread, depth, script),
+                })
+            }
+            _ => Err(ScriptError::InvalidArgument {
+                member: "delay",
+                position: 2,
+                expected: "function or thread",
+            }),
+        }
+    }
+}
+

@@ -1,4 +1,28 @@
 //! Luau scripting host: VM integration and the engine API exposed to scripts.
+//!
+//! One [`ScriptContext`] owns one Luau VM, one instance-tree root, a module
+//! cache, signal connections and a deterministic scheduler. The host never
+//! reads a wall clock: callers advance simulated time with
+//! [`ScriptContext::advance`], which runs one scheduler frame and every
+//! resumption point in the order described by `docs/spec/frame-pipeline.md`.
+//!
+//! The host exposes only the primitives needed by the script host itself:
+//! [`ScriptMetadata`] supplies class defaults and enum declarations, and the
+//! caller supplies the instance tree. The Luau-facing environment follows
+//! `docs/spec/script-host.md`.
 
-#[allow(dead_code)]
-mod datatypes;
+mod convert;
+mod enum_api;
+mod error;
+mod frame;
+mod globals;
+mod host;
+mod instance_api;
+mod metadata;
+mod require;
+mod signal_api;
+mod task;
+
+pub use error::{ErrorRecord, OutputKind, OutputRecord, ScriptError};
+pub use host::{ScriptContext, ScriptContextKind};
+pub use metadata::ScriptMetadata;

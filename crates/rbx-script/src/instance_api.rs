@@ -1,0 +1,780 @@
+//! The `Instance` userdata: property access, methods and signal lookup.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use mlua::{AnyUserData, Lua, MetaMethod, Table, UserData, UserDataFields, UserDataMethods, Value};
+use rbx_variant::{EnumValue, ProtectedString, Variant};
+
+use crate::convert::{lua_to_variant, variant_to_lua};
+use crate::enum_api::{self, EnumItemData};
+use crate::error::{IntoLuaResult, ScriptError};
+use crate::host::{self, flush, is_a, HostState};
+use crate::signal_api::{self, HostSignal};
+
+/// One `Instance` userdata.
+#[derive(Clone)]
+pub(crate) struct InstanceData {
+    pub(crate) instance: rbx_dom::Instance,
+    pub(crate) host: Rc<RefCell<HostState>>,
+}
+
+impl UserData for InstanceData {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field("__type", "Instance");
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Index, |lua, this, key: Value| {
+            let key = key_string(&key, "Instance")?;
+            member_value(lua, this, &key)
+        });
+        methods.add_meta_method(
+            MetaMethod::NewIndex,
+            |lua, this, (key, value): (Value, Value)| {
+                let key = key_string(&key, "Instance")?;
+                write_property(lua, &this.host, &this.instance, &key, value, true)
+                    .map_err(mlua::Error::from)
+            },
+        );
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(this.instance.get_full_name())
+        });
+    }
+}
+
+fn key_string(value: &Value, class: &str) -> mlua::Result<String> {
+    match value {
+        Value::String(text) => Ok(text
+            .to_str()
+            .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?
+            .to_string()),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "attempt to index {class} with {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Returns the cached userdata for an instance.
+pub(crate) fn instance_value(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+) -> Result<AnyUserData, ScriptError> {
+    let referent = instance.referent();
+    let cached = host.borrow().instance_objects.get(&referent).cloned();
+    if let Some(cached) = cached {
+        return Ok(cached);
+    }
+    let value = lua.create_userdata(InstanceData {
+        instance: instance.clone(),
+        host: Rc::clone(host),
+    })?;
+    host.borrow_mut()
+        .instance_objects
+        .insert(referent, value.clone());
+    Ok(value)
+}
+
+fn instance_self(this: &AnyUserData) -> mlua::Result<(rbx_dom::Instance, Rc<RefCell<HostState>>)> {
+    let data = this
+        .borrow::<InstanceData>()
+        .map_err(|_| mlua::Error::RuntimeError("expected an Instance".to_owned()))?;
+    Ok((data.instance.clone(), Rc::clone(&data.host)))
+}
+
+/// Reads a script-visible member of an instance.
+fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value> {
+    if let Some(value) = special_property(lua, this, key)? {
+        return Ok(value);
+    }
+    if let Some(signal) = instance_signal(this, key) {
+        let signal = signal_api::signal_value(lua, &this.host, signal)?;
+        return Ok(Value::UserData(signal));
+    }
+    if let Some(function) = this
+        .host
+        .borrow()
+        .functions
+        .instance_methods
+        .get(key)
+        .cloned()
+    {
+        return Ok(Value::Function(function));
+    }
+    if let Some(value) = stored_property(lua, this, key)? {
+        return Ok(value);
+    }
+    if let Some(child) = this.instance.find_first_child(key, false) {
+        return Ok(Value::UserData(instance_value(
+            lua,
+            &this.host,
+            &child,
+        )?));
+    }
+    Err(mlua::Error::RuntimeError(format!(
+        "{key} is not a valid member of {}",
+        this.instance.class_name()
+    )))
+}
+
+/// Special-case properties the host owns rather than the tree.
+fn special_property(
+    lua: &Lua,
+    this: &InstanceData,
+    key: &str,
+) -> mlua::Result<Option<Value>> {
+    let instance = &this.instance;
+    let host = &this.host;
+    let class = instance.class_name();
+    match key {
+        "Name" => return Ok(Some(Value::String(lua.create_string(instance.name())?))),
+        "Parent" => {
+            return Ok(Some(match instance.parent() {
+                Some(parent) => Value::UserData(instance_value(lua, host, &parent)?),
+                None => Value::Nil,
+            }));
+        }
+        "ClassName" => return Ok(Some(Value::String(lua.create_string(&class)?))),
+        "Archivable" => {
+            return Ok(Some(Value::Boolean(instance.archivable())));
+        }
+        "Enabled" | "Disabled" => {
+            let metadata = host.borrow().metadata.clone();
+            if !is_a(metadata.as_ref(), &class, "BaseScript") {
+                return Err(unknown_member(&class, key));
+            }
+            let enabled = host.borrow().script_enabled(instance.referent());
+            let value = if key == "Enabled" { enabled } else { !enabled };
+            return Ok(Some(Value::Boolean(value)));
+        }
+        "Source" => {
+            let metadata = host.borrow().metadata.clone();
+            if is_a(metadata.as_ref(), &class, "LuaSourceContainer") {
+                return Err(mlua::Error::RuntimeError(
+                    "Source is not accessible from a game script".to_owned(),
+                ));
+            }
+            return Ok(None);
+        }
+        "RunContext" => {
+            let metadata = host.borrow().metadata.clone();
+            let is_local = is_a(metadata.as_ref(), &class, "LocalScript") || class == "LocalScript";
+            let is_script = is_a(metadata.as_ref(), &class, "Script") && !is_local;
+            if !is_script && !is_local {
+                return Err(unknown_member(&class, key));
+            }
+            let value = if is_local {
+                0
+            } else {
+                host.borrow().run_context(instance)
+            };
+            let enum_name = host
+                .borrow()
+                .metadata
+                .property_enum(&class, "RunContext")
+                .unwrap_or_else(|| "RunContext".to_owned());
+            return Ok(Some(enum_value_for(lua, host, &enum_name, value)?));
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
+fn enum_value_for(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    enum_name: &str,
+    value: u32,
+) -> mlua::Result<Value> {
+    let items = host
+        .borrow()
+        .metadata
+        .enum_items(enum_name)
+        .unwrap_or_default();
+    if let Some((name, _)) = items.iter().find(|(_, item)| *item == value) {
+        let item = enum_api::item_value(lua, host, enum_name, name)?;
+        return Ok(Value::UserData(item));
+    }
+    Ok(Value::Integer(i64::from(value)))
+}
+
+fn unknown_member(class: &str, member: &str) -> mlua::Error {
+    mlua::Error::RuntimeError(format!("{member} is not a valid member of {class}"))
+}
+
+/// The named or DOM signal for an instance event member.
+fn instance_signal(this: &InstanceData, key: &str) -> Option<HostSignal> {
+    let instance = &this.instance;
+    let signal = match key {
+        "Changed" => HostSignal::Dom(instance.changed_signal()),
+        "ChildAdded" => HostSignal::Dom(instance.child_added_signal()),
+        "ChildRemoved" => HostSignal::Dom(instance.child_removed_signal()),
+        "DescendantAdded" => HostSignal::Dom(instance.descendant_added_signal()),
+        "DescendantRemoving" => HostSignal::Dom(instance.descendant_removing_signal()),
+        "AncestryChanged" => HostSignal::Dom(instance.ancestry_changed_signal()),
+        "AttributeChanged" => HostSignal::Dom(instance.attribute_changed_signal()),
+        "Destroying" => HostSignal::Dom(instance.destroying_signal()),
+        _ => {
+            let class = instance.class_name();
+            let metadata = this.host.borrow().metadata.clone();
+            if !metadata.has_event(&class, key) {
+                return None;
+            }
+            HostSignal::Named {
+                instance: instance.referent(),
+                name: key.to_owned(),
+            }
+        }
+    };
+    Some(signal)
+}
+
+/// Reads a stored or declared-default property.
+fn stored_property(
+    lua: &Lua,
+    this: &InstanceData,
+    key: &str,
+) -> mlua::Result<Option<Value>> {
+    let instance = &this.instance;
+    let class = instance.class_name();
+    if let Some(value) = instance.get_property(key) {
+        return Ok(Some(property_value(lua, &this.host, &class, key, &value)?));
+    }
+    let metadata = this.host.borrow().metadata.clone();
+    let Some(value) = metadata.default_property(&class, key) else {
+        return Ok(None);
+    };
+    Ok(Some(property_value(lua, &this.host, &class, key, &value)?))
+}
+
+fn property_value(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    class: &str,
+    key: &str,
+    value: &Variant,
+) -> mlua::Result<Value> {
+    if let Variant::Enum(EnumValue(number)) = value {
+        let enum_name = host.borrow().metadata.property_enum(class, key);
+        if let Some(enum_name) = enum_name {
+            return enum_value_for(lua, host, &enum_name, *number);
+        }
+    }
+    variant_to_lua(lua, host, value).map_err(mlua::Error::from)
+}
+
+/// Writes a property, applying host-owned rules, then flushes occurrences.
+///
+/// `from_script` is false for host tooling, which may write `Source`.
+pub(crate) fn write_property(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+    name: &str,
+    value: Value,
+    from_script: bool,
+) -> Result<(), ScriptError> {
+    let class = instance.class_name();
+    match name {
+        "Parent" => {
+            let parent = match &value {
+                Value::Nil => None,
+                Value::UserData(userdata) if userdata.is::<InstanceData>() => {
+                    let data = userdata.borrow::<InstanceData>()?;
+                    Some(data.instance.clone())
+                }
+                _ => {
+                    return Err(ScriptError::InvalidPropertyType {
+                        property: name.to_owned(),
+                        expected: "Instance or nil",
+                    });
+                }
+            };
+            instance.set_parent(parent.as_ref())?;
+            flush(lua, host)?;
+            Ok(())
+        }
+        "Name" => {
+            let text = expect_string(&value, "Name")?;
+            instance.set_name(&text)?;
+            flush(lua, host)?;
+            Ok(())
+        }
+        "ClassName" => Err(ScriptError::ReadOnlyProperty(name.to_owned())),
+        "Source" => {
+            if from_script {
+                return Err(ScriptError::ReadOnlyProperty(name.to_owned()));
+            }
+            let text = expect_string(&value, "Source")?;
+            instance.set_property(
+                "Source",
+                Variant::ProtectedString(ProtectedString(text)),
+            )?;
+            flush(lua, host)?;
+            Ok(())
+        }
+        "Enabled" | "Disabled" => {
+            let metadata = host.borrow().metadata.clone();
+            if !is_a(metadata.as_ref(), &class, "BaseScript") {
+                return Err(ScriptError::UnknownMember {
+                    class,
+                    member: name.to_owned(),
+                });
+            }
+            let written = match &value {
+                Value::Boolean(value) => *value,
+                _ => {
+                    return Err(ScriptError::InvalidPropertyType {
+                        property: name.to_owned(),
+                        expected: "boolean",
+                    });
+                }
+            };
+            let enabled = if name == "Enabled" { written } else { !written };
+            write_enabled(lua, host, instance, name, enabled)
+        }
+        "RunContext" => write_run_context(lua, host, instance, &class, name, &value),
+        _ => {
+            let metadata = host.borrow().metadata.clone();
+            let known = instance.get_property(name).is_some()
+                || metadata.default_property(&class, name).is_some();
+            if !known {
+                return Err(ScriptError::UnknownMember {
+                    class,
+                    member: name.to_owned(),
+                });
+            }
+            let variant = lua_to_variant(lua, host, &value)?;
+            instance.set_property(name, variant)?;
+            flush(lua, host)?;
+            Ok(())
+        }
+    }
+}
+
+fn write_enabled(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+    written: &str,
+    enabled: bool,
+) -> Result<(), ScriptError> {
+    let referent = instance.referent();
+    let current = host.borrow().script_enabled(referent);
+    if current == enabled {
+        return Ok(());
+    }
+    // The tree keeps the serialized `Disabled` view. Its occurrence records
+    // are replaced by the canonical alias order below.
+    instance.set_property("Disabled", Variant::Bool(!enabled))?;
+    {
+        let state = host.borrow();
+        state.dom.drain_events();
+    }
+    let thread = {
+        let mut state = host.borrow_mut();
+        let runtime = state.script_runtime(referent);
+        runtime.enabled = enabled;
+        runtime.epoch += 1;
+        if enabled {
+            None
+        } else {
+            runtime.thread.take()
+        }
+    };
+    if let Some(thread) = thread {
+        host::kill_thread(lua, host, thread)?;
+    }
+    let alias = if written == "Enabled" {
+        "Disabled"
+    } else {
+        "Enabled"
+    };
+    let changed = Value::String(lua.create_string(written)?);
+    signal_api::fire_dom_signal(
+        lua,
+        host,
+        instance.changed_signal(),
+        vec![changed],
+    )?;
+    signal_api::fire_dom_signal(
+        lua,
+        host,
+        instance.get_property_changed_signal(written),
+        Vec::new(),
+    )?;
+    signal_api::fire_dom_signal(
+        lua,
+        host,
+        instance.get_property_changed_signal(alias),
+        Vec::new(),
+    )?;
+    if enabled {
+        let mut state = host.borrow_mut();
+        if state.booted {
+            let epoch = state.script_runtime(referent).epoch;
+            state
+                .deferred
+                .push_back(host::DeferredJob::StartScript {
+                    script: referent,
+                    epoch,
+                });
+        }
+    }
+    Ok(())
+}
+
+fn write_run_context(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+    class: &str,
+    name: &str,
+    value: &Value,
+) -> Result<(), ScriptError> {
+    let metadata = host.borrow().metadata.clone();
+    let is_local = is_a(metadata.as_ref(), class, "LocalScript") || class == "LocalScript";
+    if is_local {
+        let number = enum_number(value).unwrap_or(u32::MAX);
+        if number != 0 {
+            return Err(ScriptError::ReadOnlyProperty(name.to_owned()));
+        }
+        return Ok(());
+    }
+    if !is_a(metadata.as_ref(), class, "Script") {
+        return Err(ScriptError::UnknownMember {
+            class: class.to_owned(),
+            member: name.to_owned(),
+        });
+    }
+    let number = enum_number(value).ok_or_else(|| ScriptError::InvalidPropertyType {
+        property: name.to_owned(),
+        expected: "RunContext",
+    })?;
+    if number > 3 {
+        return Err(ScriptError::InvalidPropertyType {
+            property: name.to_owned(),
+            expected: "RunContext",
+        });
+    }
+    let current = host.borrow().run_context(instance);
+    if current == number {
+        return Ok(());
+    }
+    instance.set_property(name, Variant::Enum(EnumValue(number)))?;
+    flush(lua, host)?;
+    let referent = instance.referent();
+    let thread = {
+        let mut state = host.borrow_mut();
+        let runtime = state.script_runtime(referent);
+        runtime.epoch += 1;
+        runtime.thread.take()
+    };
+    if let Some(thread) = thread {
+        host::kill_thread(lua, host, thread)?;
+    }
+    {
+        let mut state = host.borrow_mut();
+        if state.booted {
+            let epoch = state.script_runtime(referent).epoch;
+            state
+                .deferred
+                .push_back(host::DeferredJob::StartScript {
+                    script: referent,
+                    epoch,
+                });
+        }
+    }
+    Ok(())
+}
+
+fn enum_number(value: &Value) -> Option<u32> {
+    match value {
+        Value::UserData(userdata) if userdata.is::<EnumItemData>() => userdata
+            .borrow::<EnumItemData>()
+            .ok()
+            .map(|item| item.value),
+        Value::Integer(value) => Some((*value).max(0) as u32),
+        Value::Number(value) if value.is_finite() && *value >= 0.0 => Some(*value as u32),
+        _ => None,
+    }
+}
+
+fn expect_string(value: &Value, member: &str) -> Result<String, ScriptError> {
+    match value {
+        Value::String(text) => Ok(text
+            .to_str()
+            .map_err(|error| ScriptError::Lua(error.to_string()))?
+            .to_string()),
+        _ => Err(ScriptError::InvalidPropertyType {
+            property: member.to_owned(),
+            expected: "string",
+        }),
+    }
+}
+
+/// Cheaply deep-copies a table argument at a `BindableEvent` boundary.
+pub(crate) fn boundary_copy(
+    lua: &Lua,
+    value: &Value,
+    seen: &mut HashMap<usize, Table>,
+    depth: u32,
+) -> Result<Value, ScriptError> {
+    if depth > 64 {
+        return Err(ScriptError::UnsupportedValue(
+            "table nesting is too deep".to_owned(),
+        ));
+    }
+    match value {
+        Value::Table(table) => {
+            let pointer = table.to_pointer() as usize;
+            if let Some(copy) = seen.get(&pointer) {
+                return Ok(Value::Table(copy.clone()));
+            }
+            let copy = lua.create_table()?;
+            seen.insert(pointer, copy.clone());
+            for pair in table.clone().pairs::<Value, Value>() {
+                let (key, item) = pair?;
+                let key = boundary_copy(lua, &key, seen, depth + 1)?;
+                let item = boundary_copy(lua, &item, seen, depth + 1)?;
+                copy.raw_set(key, item)?;
+            }
+            Ok(Value::Table(copy))
+        }
+        Value::UserData(_) | Value::Function(_) | Value::Thread(_) => Ok(value.clone()),
+        other => Ok(other.clone()),
+    }
+}
+
+/// Installs instance member functions into the context.
+pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
+    // `Instance` constructor table.
+    let instance_new = lua.create_function(|lua, (class, parent): (Value, Option<Value>)| {
+        let host = host_from_lua(lua)?;
+        let class = class_string(&class)?;
+        let parent = parent.as_ref().map(expect_instance).transpose()?;
+        let instance = {
+            let state = host.borrow();
+            state
+                .dom
+                
+                .new_instance_with_parent(&class, parent.as_ref())
+                .lua()?
+        };
+        flush(lua, &host)?;
+        Ok(Value::UserData(instance_value(lua, &host, &instance)?))
+    })?;
+    let from_existing = lua.create_function(|lua, existing: AnyUserData| {
+        let (instance, host) = instance_self(&existing)?;
+        let copy = instance.copy_without_descendants().lua()?;
+        Ok(Value::UserData(instance_value(lua, &host, &copy)?))
+    })?;
+    {
+        let mut state = host.borrow_mut();
+        state.functions.instance_new = Some(instance_new);
+        state.functions.instance_from_existing = Some(from_existing);
+    }
+
+    macro_rules! method {
+        ($state:ident, $name:literal, $function:expr) => {{
+            let function = lua.create_function($function)?;
+            $state.functions.instance_methods.insert($name, function);
+        }};
+    }
+    let mut state = host.borrow_mut();
+    method!(state, "FindFirstChild", |lua, (this, name, recursive): (AnyUserData, String, Option<bool>)| {
+        let (instance, host) = instance_self(&this)?;
+        Ok(match instance.find_first_child(&name, recursive.unwrap_or(false)) {
+            Some(child) => Value::UserData(instance_value(lua, &host, &child)?),
+            None => Value::Nil,
+        })
+    });
+    method!(state, "FindFirstChildOfClass", |lua, (this, class): (AnyUserData, String)| {
+        let (instance, host) = instance_self(&this)?;
+        Ok(match instance.find_first_child_of_class(&class) {
+            Some(child) => Value::UserData(instance_value(lua, &host, &child)?),
+            None => Value::Nil,
+        })
+    });
+    method!(state, "FindFirstChildWhichIsA", |lua, (this, class, recursive): (AnyUserData, String, Option<bool>)| {
+        let (instance, host) = instance_self(&this)?;
+        Ok(match instance.find_first_child_which_is_a(&class, recursive.unwrap_or(false)) {
+            Some(child) => Value::UserData(instance_value(lua, &host, &child)?),
+            None => Value::Nil,
+        })
+    });
+    method!(state, "FindFirstAncestor", |lua, (this, name): (AnyUserData, String)| {
+        let (instance, host) = instance_self(&this)?;
+        Ok(match instance.find_first_ancestor(&name) {
+            Some(child) => Value::UserData(instance_value(lua, &host, &child)?),
+            None => Value::Nil,
+        })
+    });
+    method!(state, "FindFirstAncestorOfClass", |lua, (this, class): (AnyUserData, String)| {
+        let (instance, host) = instance_self(&this)?;
+        Ok(match instance.find_first_ancestor_of_class(&class) {
+            Some(child) => Value::UserData(instance_value(lua, &host, &child)?),
+            None => Value::Nil,
+        })
+    });
+    method!(state, "FindFirstAncestorWhichIsA", |lua, (this, class): (AnyUserData, String)| {
+        let (instance, host) = instance_self(&this)?;
+        Ok(match instance.find_first_ancestor_which_is_a(&class) {
+            Some(child) => Value::UserData(instance_value(lua, &host, &child)?),
+            None => Value::Nil,
+        })
+    });
+    method!(state, "GetChildren", |lua, this: AnyUserData| {
+        let (instance, host) = instance_self(&this)?;
+        let table = lua.create_table()?;
+        for (index, child) in instance.children().iter().enumerate() {
+            table.raw_set(index + 1, Value::UserData(instance_value(lua, &host, child)?))?;
+        }
+        Ok(table)
+    });
+    method!(state, "GetDescendants", |lua, this: AnyUserData| {
+        let (instance, host) = instance_self(&this)?;
+        let table = lua.create_table()?;
+        for (index, child) in instance.descendants().iter().enumerate() {
+            table.raw_set(index + 1, Value::UserData(instance_value(lua, &host, child)?))?;
+        }
+        Ok(table)
+    });
+    method!(state, "Destroy", |lua, this: AnyUserData| {
+        let (instance, host) = instance_self(&this)?;
+        instance.destroy().lua()?;
+        flush(lua, &host)?;
+        Ok(())
+    });
+    method!(state, "Clone", |lua, this: AnyUserData| {
+        let (instance, host) = instance_self(&this)?;
+        Ok(match instance.clone_instance().lua()? {
+            Some(copy) => Value::UserData(instance_value(lua, &host, &copy)?),
+            None => Value::Nil,
+        })
+    });
+    method!(state, "IsA", |_, (this, class): (AnyUserData, String)| {
+        let (instance, _) = instance_self(&this)?;
+        Ok(instance.is_a(&class))
+    });
+    method!(state, "GetAttribute", |lua, (this, name): (AnyUserData, String)| {
+        let (instance, host) = instance_self(&this)?;
+        Ok(match instance.get_attribute(&name) {
+            Some(value) => variant_to_lua(lua, &host, &value).map_err(mlua::Error::from)?,
+            None => Value::Nil,
+        })
+    });
+    method!(state, "SetAttribute", |lua, (this, name, value): (AnyUserData, String, Value)| {
+        let (instance, host) = instance_self(&this)?;
+        match value {
+            Value::Nil => instance.remove_attribute(&name).lua()?,
+            value => {
+                let variant = lua_to_variant(lua, &host, &value)?;
+                instance.set_attribute(&name, variant).lua()?;
+            }
+        }
+        flush(lua, &host)?;
+        Ok(())
+    });
+    method!(state, "GetAttributes", |lua, this: AnyUserData| {
+        let (instance, host) = instance_self(&this)?;
+        let table = lua.create_table()?;
+        for (name, value) in instance.attributes() {
+            table.raw_set(name, variant_to_lua(lua, &host, &value).map_err(mlua::Error::from)?)?;
+        }
+        Ok(table)
+    });
+    method!(state, "GetPropertyChangedSignal", |lua, (this, name): (AnyUserData, String)| {
+        let (instance, host) = instance_self(&this)?;
+        let signal = signal_api::signal_value(lua, &host, HostSignal::Dom(instance.get_property_changed_signal(&name)))?;
+        Ok(Value::UserData(signal))
+    });
+    method!(state, "GetAttributeChangedSignal", |lua, (this, name): (AnyUserData, String)| {
+        let (instance, host) = instance_self(&this)?;
+        let signal = signal_api::signal_value(lua, &host, HostSignal::Dom(instance.get_attribute_changed_signal(&name)))?;
+        Ok(Value::UserData(signal))
+    });
+    method!(state, "GetFullName", |_, this: AnyUserData| {
+        let (instance, _) = instance_self(&this)?;
+        Ok(instance.get_full_name())
+    });
+    method!(state, "GetService", |lua, (this, class): (AnyUserData, String)| {
+        let (instance, host) = instance_self(&this)?;
+        if instance.class_name() != "DataModel" {
+            return Err(mlua::Error::RuntimeError("GetService expects a DataModel".to_owned()));
+        }
+        let service = instance.get_service(&class).lua()?;
+        flush(lua, &host)?;
+        match service {
+            Some(service) => Ok(Value::UserData(instance_value(lua, &host, &service)?)),
+            None => Err(mlua::Error::RuntimeError(format!("{class} is not a valid service"))),
+        }
+    });
+    method!(state, "FindService", |lua, (this, class): (AnyUserData, String)| {
+        let (instance, host) = instance_self(&this)?;
+        if instance.class_name() != "DataModel" {
+            return Err(mlua::Error::RuntimeError("FindService expects a DataModel".to_owned()));
+        }
+        let service = instance.find_service(&class).lua()?;
+        Ok(match service {
+            Some(service) => Value::UserData(instance_value(lua, &host, &service)?),
+            None => Value::Nil,
+        })
+    });
+    method!(state, "Fire", |lua, (this, args): (AnyUserData, mlua::MultiValue)| {
+        let (instance, host) = instance_self(&this)?;
+        let class = instance.class_name();
+        if !is_a(host.borrow().metadata.as_ref(), &class, "BindableEvent") {
+            return Err(mlua::Error::RuntimeError(format!("{class} has no Fire method")));
+        }
+        let mut seen = HashMap::new();
+        let mut captured = Vec::new();
+        for value in args {
+            captured.push(boundary_copy(lua, &value, &mut seen, 0)?);
+        }
+        signal_api::fire_named(lua, &host, instance.referent(), "Event", captured)?;
+        Ok(())
+    });
+    drop(state);
+    crate::frame::install_run_service(lua, host)?;
+    Ok(())
+}
+
+fn host_from_lua(lua: &Lua) -> mlua::Result<Rc<RefCell<HostState>>> {
+    lua.app_data_ref::<HostHandle>()
+        .map(|handle| Rc::clone(&handle.0))
+        .ok_or_else(|| mlua::Error::RuntimeError("script host is not installed".to_owned()))
+}
+
+/// Application data for closures that have no userdata receiver.
+pub(crate) struct HostHandle(pub(crate) Rc<RefCell<HostState>>);
+
+fn class_string(value: &Value) -> mlua::Result<String> {
+    match value {
+        Value::String(text) => Ok(text
+            .to_str()
+            .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?
+            .to_string()),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "Instance.new expects a class name, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn expect_instance(value: &Value) -> mlua::Result<rbx_dom::Instance> {
+    match value {
+        Value::UserData(userdata) if userdata.is::<InstanceData>() => {
+            let data = userdata.borrow::<InstanceData>()?;
+            Ok(data.instance.clone())
+        }
+        other => Err(mlua::Error::RuntimeError(format!(
+            "expected an Instance, got {}",
+            other.type_name()
+        ))),
+    }
+}
+

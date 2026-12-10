@@ -1,0 +1,273 @@
+//! Frame phases, `RunService` signals and render-step bindings.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use mlua::{AnyUserData, Lua, Value};
+use rbx_variant::Ref;
+
+use crate::error::ScriptError;
+use crate::host::{
+    self, drain_workpoint, resume_due_legacy_timers, resume_due_task_timers,
+    resume_due_timers, HostState, RenderBinding, ScriptContextKind,
+};
+use crate::instance_api::InstanceData;
+use crate::signal_api;
+
+/// The base physics worldstep rate.
+const WORLDS_PER_SECOND: f64 = 240.0;
+
+/// The per-frame worldstep ceiling.
+const MAX_WORLDSTEPS: f64 = 16.0;
+
+/// Runs one scheduler frame and every resumption point in canonical order.
+pub(crate) fn run_frame(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    frame_delta: f64,
+) -> Result<(), ScriptError> {
+    let (sim_time, sim_delta, run_service, kind) = {
+        let state = host.borrow();
+        (
+            state.sim_time,
+            sim_delta(frame_delta),
+            state.run_service,
+            state.kind,
+        )
+    };
+    if let Some(run_service) = run_service {
+        fire(
+            lua,
+            host,
+            run_service,
+            "PreAnimation",
+            vec![Value::Number(sim_delta)],
+        )?;
+    }
+    drain_workpoint(lua, host)?;
+    if let Some(run_service) = run_service {
+        fire(
+            lua,
+            host,
+            run_service,
+            "Stepped",
+            vec![Value::Number(sim_time), Value::Number(sim_delta)],
+        )?;
+        fire(
+            lua,
+            host,
+            run_service,
+            "PreSimulation",
+            vec![Value::Number(sim_delta)],
+        )?;
+    }
+    drain_workpoint(lua, host)?;
+    if let Some(run_service) = run_service {
+        fire(
+            lua,
+            host,
+            run_service,
+            "PostSimulation",
+            vec![Value::Number(sim_delta)],
+        )?;
+    }
+    drain_workpoint(lua, host)?;
+
+    match kind {
+        ScriptContextKind::Server | ScriptContextKind::Plugin => {
+            resume_due_timers(lua, host, true)?;
+        }
+        ScriptContextKind::Client => {
+            resume_due_task_timers(lua, host)?;
+        }
+    }
+
+    if let Some(run_service) = run_service {
+        fire(
+            lua,
+            host,
+            run_service,
+            "Heartbeat",
+            vec![Value::Number(frame_delta)],
+        )?;
+    }
+    drain_workpoint(lua, host)?;
+
+    if kind == ScriptContextKind::Client {
+        run_render_bindings(lua, host, frame_delta)?;
+        if let Some(run_service) = run_service {
+            fire(
+                lua,
+                host,
+                run_service,
+                "RenderStepped",
+                vec![Value::Number(frame_delta)],
+            )?;
+            fire(
+                lua,
+                host,
+                run_service,
+                "PreRender",
+                vec![Value::Number(frame_delta)],
+            )?;
+        }
+        drain_workpoint(lua, host)?;
+        resume_due_legacy_timers(lua, host)?;
+    }
+
+    host.borrow_mut().sim_time += sim_delta;
+    Ok(())
+}
+
+/// The simulation time one frame advances: whole 1/240 s worldsteps, capped.
+fn sim_delta(frame_delta: f64) -> f64 {
+    if !frame_delta.is_finite() || frame_delta <= 0.0 {
+        return 0.0;
+    }
+    let steps = (frame_delta * WORLDS_PER_SECOND).round();
+    steps.min(MAX_WORLDSTEPS) / WORLDS_PER_SECOND
+}
+
+fn fire(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    run_service: Ref,
+    name: &str,
+    args: Vec<Value>,
+) -> Result<(), ScriptError> {
+    signal_api::fire_named(lua, host, run_service, name, args)
+}
+
+fn run_render_bindings(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    frame_delta: f64,
+) -> Result<(), ScriptError> {
+    let mut bindings: Vec<(String, i64, u64, mlua::Function, Option<Ref>)> = {
+        let state = host.borrow();
+        state
+            .render_bindings
+            .iter()
+            .map(|binding| {
+                (
+                    binding.name.clone(),
+                    binding.priority,
+                    binding.seq,
+                    binding.callback.clone(),
+                    binding.script,
+                )
+            })
+            .collect()
+    };
+    bindings.sort_by(|left, right| left.1.cmp(&right.1).then(left.2.cmp(&right.2)));
+    for (_, _, _, callback, script) in bindings {
+        let thread = host::create_function_thread(
+            lua,
+            host,
+            vec![Value::Function(callback)],
+            1,
+            script,
+            false,
+            None,
+            Vec::new(),
+        )?;
+        host::resume_thread(
+            lua,
+            host,
+            thread,
+            mlua::MultiValue::from_vec(vec![Value::Number(frame_delta)]),
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+/// Installs `RunService` methods on the shared instance member table.
+pub(crate) fn install_run_service(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+) -> Result<(), ScriptError> {
+    let bind_host = Rc::clone(host);
+    let bind = lua.create_function(
+        move |lua, (this, name, priority, callback): (AnyUserData, String, Value, Value)| {
+            let data = this
+                .borrow::<InstanceData>()
+                .map_err(|_| mlua::Error::RuntimeError("expected an Instance".to_owned()))?;
+            let instance = data.instance.clone();
+            let host = Rc::clone(&data.host);
+            if instance.class_name() != "RunService" {
+                return Err(mlua::Error::RuntimeError(
+                    "BindToRenderStep is a RunService method".to_owned(),
+                ));
+            }
+            if bind_host.borrow().kind != ScriptContextKind::Client {
+                return Err(mlua::Error::RuntimeError(
+                    "BindToRenderStep is only available on the client".to_owned(),
+                ));
+            }
+            let priority = match priority {
+                Value::Integer(value) => value,
+                Value::Number(value) => value as i64,
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #2 to 'BindToRenderStep' (number expected, got {})",
+                        other.type_name()
+                    )));
+                }
+            };
+            let Value::Function(callback) = callback else {
+                return Err(mlua::Error::RuntimeError(
+                    "invalid argument #3 to 'BindToRenderStep' (function expected)".to_owned(),
+                ));
+            };
+            let script = host.borrow().current_script();
+            let seq = host.borrow_mut().next_seq();
+            let mut state = host.borrow_mut();
+            if let Some(existing) = state
+                .render_bindings
+                .iter_mut()
+                .find(|binding| binding.name == name)
+            {
+                existing.priority = priority;
+                existing.callback = callback;
+                existing.script = script;
+            } else {
+                state.render_bindings.push(RenderBinding {
+                    name,
+                    priority,
+                    seq,
+                    callback,
+                    script,
+                });
+            }
+            let _ = lua;
+            Ok(())
+        },
+    )?;
+    let unbind_host = Rc::clone(host);
+    let unbind = lua.create_function(move |_, (this, name): (AnyUserData, String)| {
+        let data = this
+            .borrow::<InstanceData>()
+            .map_err(|_| mlua::Error::RuntimeError("expected an Instance".to_owned()))?;
+        if data.instance.class_name() != "RunService" {
+            return Err(mlua::Error::RuntimeError(
+                "UnbindFromRenderStep is a RunService method".to_owned(),
+            ));
+        }
+        let mut state = unbind_host.borrow_mut();
+        state
+            .render_bindings
+            .retain(|binding| binding.name != name);
+        Ok(())
+    })?;
+    let mut state = host.borrow_mut();
+    state
+        .functions
+        .instance_methods
+        .insert("BindToRenderStep", bind);
+    state
+        .functions
+        .instance_methods
+        .insert("UnbindFromRenderStep", unbind);
+    Ok(())
+}

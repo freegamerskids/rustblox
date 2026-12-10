@@ -1,0 +1,170 @@
+//! Shared fixture metadata and helpers for the script-host tests.
+
+use std::rc::Rc;
+
+use rbx_dom::{ClassRegistry, Instance};
+use rbx_script::{ScriptContext, ScriptContextKind, ScriptMetadata};
+use rbx_variant::{EnumValue, ProtectedString, Variant};
+
+/// Metadata for the script-host fixture: the classes and enums the vectors use.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FixtureMetadata;
+
+const SERVICES: &[&str] = &[
+    "Workspace",
+    "ServerScriptService",
+    "ReplicatedFirst",
+    "ReplicatedStorage",
+    "ServerStorage",
+    "ScriptContext",
+    "RunService",
+    "Players",
+    "CollectionService",
+];
+
+impl ClassRegistry for FixtureMetadata {
+    fn is_known(&self, _class: &str) -> bool {
+        true
+    }
+
+    fn inherits(&self, class: &str, base: &str) -> bool {
+        if base == "Object" || base == "Instance" {
+            return true;
+        }
+        if class == "LocalScript" {
+            return matches!(
+                base,
+                "Script" | "BaseScript" | "LuaSourceContainer"
+            );
+        }
+        if class == "Script" {
+            return matches!(base, "BaseScript" | "LuaSourceContainer");
+        }
+        if class == "ModuleScript" || class == "BaseScript" {
+            return base == "LuaSourceContainer";
+        }
+        false
+    }
+
+    fn is_creatable(&self, class: &str) -> bool {
+        class != "DataModel" && !SERVICES.contains(&class) && class != "BaseScript"
+    }
+
+    fn is_service(&self, class: &str) -> bool {
+        SERVICES.contains(&class)
+    }
+
+    fn default_name(&self, class: &str) -> String {
+        class.to_owned()
+    }
+}
+
+impl ScriptMetadata for FixtureMetadata {
+    fn default_property(&self, class: &str, property: &str) -> Option<Variant> {
+        match (class, property) {
+            ("Workspace", "SignalBehavior") => Some(Variant::Enum(EnumValue(0))),
+            (_, "Disabled") => Some(Variant::Bool(false)),
+            (_, "RunContext") => Some(Variant::Enum(EnumValue(0))),
+            (_, "Archivable") => Some(Variant::Bool(true)),
+            ("Script" | "LocalScript" | "ModuleScript", "Source") => {
+                Some(Variant::ProtectedString(ProtectedString(String::new())))
+            }
+            _ => None,
+        }
+    }
+
+    fn enum_names(&self) -> Vec<String> {
+        ["SignalBehavior", "RunContext", "Material", "RenderPriority"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn enum_items(&self, enumeration: &str) -> Option<Vec<(String, u32)>> {
+        let items: &[(&str, u32)] = match enumeration {
+            "SignalBehavior" => &[
+                ("Default", 0),
+                ("Immediate", 1),
+                ("Deferred", 2),
+                ("AncestryDeferred", 3),
+            ],
+            "RunContext" => &[("Legacy", 0), ("Server", 1), ("Client", 2), ("Plugin", 3)],
+            "Material" => &[("Plastic", 256)],
+            "RenderPriority" => &[
+                ("First", 0),
+                ("Input", 100),
+                ("Camera", 200),
+                ("Character", 300),
+                ("Last", 2000),
+            ],
+            _ => return None,
+        };
+        Some(
+            items
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), *value))
+                .collect(),
+        )
+    }
+
+    fn property_enum(&self, class: &str, property: &str) -> Option<String> {
+        match (class, property) {
+            ("Workspace", "SignalBehavior") => Some("SignalBehavior".to_owned()),
+            ("Script" | "LocalScript", "RunContext") => Some("RunContext".to_owned()),
+            _ => None,
+        }
+    }
+
+    fn has_event(&self, class: &str, event: &str) -> bool {
+        if class == "BindableEvent" && event == "Event" {
+            return true;
+        }
+        if class == "ScriptContext" && event == "Error" {
+            return true;
+        }
+        class == "RunService"
+            && matches!(
+                event,
+                "PreRender"
+                    | "RenderStepped"
+                    | "PreAnimation"
+                    | "Stepped"
+                    | "PreSimulation"
+                    | "PostSimulation"
+                    | "Heartbeat"
+            )
+    }
+}
+
+/// A context with the fixture metadata.
+pub fn context(kind: ScriptContextKind) -> ScriptContext {
+    ScriptContext::with_metadata(kind, Rc::new(FixtureMetadata)).expect("context setup")
+}
+
+/// Creates a script instance with source.
+pub fn make_script(
+    context: &mut ScriptContext,
+    parent: &Instance,
+    name: &str,
+    class: &str,
+    source: &str,
+) -> Instance {
+    let instance = context
+        .new_instance(class, Some(parent))
+        .unwrap_or_else(|error| panic!("create {name}: {error}"));
+    context
+        .set_property(&instance, "Name", Variant::String(name.to_owned()))
+        .unwrap();
+    context
+        .set_property(&instance, "Source", Variant::String(source.to_owned()))
+        .unwrap();
+    instance
+}
+
+/// A service from the fixture context.
+pub fn service(context: &mut ScriptContext, class: &str) -> Instance {
+    context
+        .get_service(class)
+        .unwrap_or_else(|error| panic!("service {class}: {error}"))
+        .unwrap_or_else(|| panic!("{class} is not a service"))
+}
