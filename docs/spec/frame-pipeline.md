@@ -290,7 +290,7 @@ dispatched in the order shown.
 | 2 | `PreAnimation` | `PreAnimation(simDelta)` | Drain after dispatch | Begin the simulation group. Animation and Humanoid work uses `simDelta`. |
 | 3 | Animation and Humanoid | none | none | Animators, Humanoid state and joint targets advance. |
 | 4 | Pre-simulation | `Stepped(stepTime, simDelta)` then `PreSimulation(simDelta)` | Drain after `PreSimulation` dispatch | Last Luau point before physics; velocity and force changes here affect this frame's worldsteps. |
-| 5 | Physics | none | none | Zero to sixteen worldsteps of 1/240 s (fixed mode); adaptive islands step at their own rate. `simDelta` counts the base worldsteps. |
+| 5 | Physics | `Touched` / `TouchEnded` after the worldsteps (see physics.md §5.17) | Drain after touch dispatch | Zero to sixteen worldsteps of 1/240 s (fixed mode); adaptive islands step at their own rate. `simDelta` counts the base worldsteps. Contact transitions accumulated over the worldsteps are dispatched once, before `PostSimulation`. |
 | 6 | `PostSimulation` | `PostSimulation(simDelta)` | Drain after dispatch | Read the simulation result. |
 | 7 | Waiting threads | none | Drain; resume due `task.wait`/`task.delay` threads | "Resume delayed threads". `Heartbeat:Wait()` is still blocked. |
 | 8 | `Heartbeat` | `Heartbeat(frameDelta)` | Drain after dispatch | Most scripts run here. The frame's simulation work is complete. |
@@ -335,7 +335,7 @@ render groups. Its tick target is 60 Hz. [S8][S13]
 | 2 | `PreAnimation` | `PreAnimation(simDelta)` | Drain after dispatch | Decision: fires on the server. |
 | 3 | Animation and Humanoid | none | none | Server-side Animators and Humanoid state advance. |
 | 4 | Pre-simulation | `Stepped(stepTime, simDelta)` then `PreSimulation(simDelta)` | Drain after `PreSimulation` dispatch | Last Luau point before physics. |
-| 5 | Physics | none | none | Zero to sixteen worldsteps of 1/240 s; server-owned assemblies simulate here. |
+| 5 | Physics | `Touched` / `TouchEnded` after the worldsteps (see physics.md §5.17) | Drain after touch dispatch | Zero to sixteen worldsteps of 1/240 s; server-owned assemblies simulate here. Contact transitions are dispatched once, before `PostSimulation`. |
 | 6 | `PostSimulation` | `PostSimulation(simDelta)` | Drain after dispatch | Read simulation results. |
 | 7 | Waiting threads | none | Drain; resume due task and legacy waiters, legacy first | Combined point; see the decision in section 3.4. |
 | 8 | `Heartbeat` | `Heartbeat(frameDelta)` | Drain after dispatch | End of the server simulation work. |
