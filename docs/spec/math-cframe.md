@@ -6,10 +6,12 @@ This spec covers the engine's `CFrame` value type as it is reimplemented by
 `rbx-math`:
 
 - storage, component order and value semantics;
-- the constructors that build a frame from a position, a look target, Euler
-  angles in `XYZ` and `YXZ` order (`Angles`, `fromEulerAnglesXYZ`,
-  `fromEulerAnglesYXZ`, `fromOrientation`), an axis and angle, rotation-matrix
-  columns (`fromMatrix`), and the twelve-number position-plus-matrix form;
+- the constructors that build a frame from a position, a look target, a look
+  direction (`lookAlong`), Euler angles in `XYZ` and `YXZ` order (`Angles`,
+  `fromEulerAnglesXYZ`, `fromEulerAnglesYXZ`, `fromOrientation`), an axis and
+  angle, a quaternion, rotation-matrix columns (`fromMatrix`), a pair of
+  vectors (`fromRotationBetweenVectors`), and the twelve-number
+  position-plus-matrix form;
 - the `Position`, `Rotation`, `X`, `Y`, `Z`, `RightVector`, `UpVector` and
   `LookVector` properties;
 - the operations `CFrame * CFrame`, `CFrame * Vector3`, `CFrame + Vector3` and
@@ -17,14 +19,12 @@ This spec covers the engine's `CFrame` value type as it is reimplemented by
 - the methods `Inverse`, `Lerp`, `ToWorldSpace`, `ToObjectSpace`,
   `PointToWorldSpace`, `PointToObjectSpace`, `VectorToWorldSpace`,
   `VectorToObjectSpace`, `GetComponents`, `ToEulerAnglesXYZ`,
-  `ToEulerAnglesYXZ`, `ToOrientation`, `ToAxisAngle` and `Orthonormalize`;
+  `ToEulerAnglesYXZ`, `ToOrientation`, `ToAxisAngle`, `AngleBetween`,
+  `FuzzyEq` and `Orthonormalize`;
 - the edge cases that the public documentation either defines or leaves open.
 
 Out of scope, because this wave does not implement them:
 
-- the seven-argument quaternion constructor `CFrame.new(x, y, z, qx, qy, qz, qw)`;
-- `CFrame.lookAlong` and `CFrame.fromRotationBetweenVectors`;
-- `CFrame:AngleBetween` and `CFrame:FuzzyEq`;
 - the deprecated lowercase aliases (`cframe:inverse()`, `cframe:lerp()`, and so
   on), which behave like their capitalized counterparts;
 - conversion between Luau userdata and Rust values;
@@ -40,16 +40,25 @@ Rust API names use `snake_case`. The Luau overloads map as follows:
   also the default-up form of `CFrame.lookAt`;
 - `CFrame.new(x, y, z, R00..R22)` becomes
   `CFrame::from_components(x, y, z, R00..R22)`;
+- `CFrame.new(x, y, z, qX, qY, qZ, qW)` becomes
+  `CFrame::from_quaternion(x, y, z, qx, qy, qz, qw)`;
 - `CFrame.fromMatrix(pos, vX, vY)` and
   `CFrame.fromMatrix(pos, vX, vY, vZ)` become `CFrame::from_matrix` and
   `CFrame::from_matrix_with_back`;
 - `CFrame.lookAt(at, lookAt, up?)` becomes `CFrame::look_at` and
   `CFrame::look_at_with_up`;
+- `CFrame.lookAlong(at, direction, up?)` becomes `CFrame::look_along` and
+  `CFrame::look_along_with_up`;
+- `CFrame.fromRotationBetweenVectors(from, to)` becomes
+  `CFrame::from_rotation_between_vectors`;
 - `CFrame.fromAxisAngle(axis, angle)` becomes `CFrame::from_axis_angle`;
 - `CFrame.fromEulerAnglesXYZ`, `CFrame.Angles`,
   `CFrame.fromEulerAnglesYXZ` and `CFrame.fromOrientation` become
   `CFrame::from_euler_angles_xyz`, `CFrame::angles`,
   `CFrame::from_euler_angles_yxz` and `CFrame::from_orientation`;
+- `CFrame:AngleBetween(other)` becomes `angle_between(other)`;
+- `CFrame:FuzzyEq(other, epsilon?)` becomes `fuzzy_eq(other)` and
+  `fuzzy_eq_with(other, epsilon)`;
 - methods and properties drop the leading capital and use `snake_case`, for
   example `CFrame:GetComponents()` is `get_components()` and
   `CFrame.LookVector` is `look_vector()`.
@@ -64,6 +73,11 @@ Official documentation:
   <https://create.roblox.com/docs/workspace/cframes>
 - Roblox Creator Documentation, `RotationOrder` enum:
   <https://create.roblox.com/docs/reference/engine/enums/RotationOrder>
+- Roblox Creator Documentation, `CFrame:FuzzyEq` and `CFrame:AngleBetween`
+  reference pages:
+  <https://create.roblox.com/docs/reference/engine/datatypes/CFrame/FuzzyEq>
+  and
+  <https://create.roblox.com/docs/reference/engine/datatypes/CFrame/AngleBetween>
 
 Public community observations used only to corroborate the documentation
 (no code or prose is copied from them):
@@ -192,6 +206,15 @@ implementation cited above, which supports the column layout and the fallback
 choice; the API documentation still does not state the straight-down case, so
 it remains an open question. `at == lookAt` leaves the direction undefined.
 
+**Look along.**
+
+`CFrame.lookAlong(at, direction, up = Vector3.yAxis)` is defined as
+`CFrame.lookAt(at, at + direction, up)`. The frame sits at `at` and its look
+vector is the unit vector along `direction`; the length of `direction` has no
+effect. All of the look-at rules above, including the fallback when the look
+direction is parallel to `up`, apply unchanged. A zero `direction` makes the
+target equal `at`, so the result is undefined.
+
 **Rotation matrix columns.**
 
 `CFrame.fromMatrix(pos, vX, vY, vZ?)` stores `vX`, `vY` and `vZ` as the three
@@ -214,6 +237,39 @@ R = [ t x^2 + c    t x y - s z   t x z + s y ]
     [ t x y + s z  t y^2 + c     t y z - s x ]
     [ t x z - s y  t y z + s x   t z^2 + c   ]
 ```
+
+**Quaternion.**
+
+`CFrame.new(x, y, z, qX, qY, qZ, qW)` stores the position `(x, y, z)` and
+builds the rotation from the quaternion `(qX, qY, qZ, qW)`. The documentation
+expects a unit quaternion but normalizes it when it is not, so `q` and any
+non-zero scalar multiple of `q` describe the same rotation. For a unit
+quaternion `(x, y, z, w)` the matrix is:
+
+```
+R = [ 1 - 2(y^2 + z^2)   2(x y - w z)       2(x z + w y)     ]
+    [ 2(x y + w z)       1 - 2(x^2 + z^2)   2(y z - w x)     ]
+    [ 2(x z - w y)       2(y z + w x)       1 - 2(x^2 + y^2) ]
+```
+
+The zero quaternion cannot be normalized; its rotation is undefined.
+
+**Rotation between vectors.**
+
+`CFrame.fromRotationBetweenVectors(from, to)` builds a frame with position
+`(0, 0, 0)` and the shortest-arc rotation that turns `from` toward `to`.
+Both inputs are normalized first, so their lengths do not matter. Writing
+`c = clamp(normalize(from) dot normalize(to), -1, 1)`:
+
+- when `c == 1`, the vectors are aligned and the result is the identity;
+- when `c == -1`, the vectors are opposite and every half-turn about an axis
+  perpendicular to `from` is a valid answer. This implementation uses the
+  world axis least aligned with `from`, projected into `from`'s perpendicular
+  plane and normalized, then rotates by `pi` about it;
+- otherwise the axis is `from cross to` and the angle is `acos(c)`, following
+  the right-hand rule.
+
+A zero input has no direction and leaves the result undefined.
 
 ### Properties and direction vectors
 
@@ -318,6 +374,29 @@ is the identity, the angle is `0` and the axis is `(0, 0, 1)`. If the angle
 is `pi`, the axis and its negation describe the same rotation, so the sign is
 not fixed.
 
+### Orientation comparison
+
+`angle_between(other)` ignores both positions. With the rotation matrices
+`RA` and `RB`, it forms the relative rotation `R = RA * RB^T` and returns
+
+```
+acos(clamp((trace(R) - 1) / 2, -1, 1))
+```
+
+which lies in `[0, pi]`. For orthonormal rotations this is the shortest
+rotation angle that takes one orientation to the other. The trace formula is
+still total for non-orthonormal finite matrices, but it no longer has that
+geometric meaning.
+
+`fuzzy_eq(other)` compares with the default tolerance
+`CFrame::FUZZY_EPSILON = 1e-5`; `fuzzy_eq_with(other, epsilon)` takes an
+explicit tolerance. Position passes when every component satisfies
+`|a - b| <= epsilon`. Rotation passes when [`angle_between`](#orientation-comparison)
+is at most `epsilon`. The public documentation describes the rotation test as
+a "fast approximation of the angle difference" but does not pin the formula;
+this spec uses the relative angle directly. A negative or `NaN` `epsilon`
+makes every comparison fail.
+
 ### GetComponents
 
 `get_components()` returns the twelve stored values in the order
@@ -354,6 +433,12 @@ questions.
 | `lookAt == at` | Undefined; the look direction cannot be normalized. |
 | `fromMatrix` with parallel or zero `vX`, `vY` | The default back column is `cross(vX, vY)` divided by zero length, so it is non-finite. Supplying `vZ` explicitly avoids this. |
 | Zero axis in `fromAxisAngle` | Undefined; the axis cannot be normalized. |
+| Zero direction in `lookAlong` | Equivalent to `lookAt(at, at)`; the look direction is undefined. |
+| Zero quaternion in the seven-argument constructor | Normalization divides by zero, so the rotation components are non-finite. |
+| Zero input to `fromRotationBetweenVectors` | Undefined; the vector has no direction. |
+| Exactly opposite inputs to `fromRotationBetweenVectors` | A half-turn about an arbitrary perpendicular axis; the axis sign is not unique. |
+| `AngleBetween` on a non-orthonormal frame | The trace formula still returns a value in `[0, pi]`, but it is not a geometric angle. |
+| `FuzzyEq` with the default tolerance | Position components and the relative rotation angle must both be within `1e-5`. |
 | Euler gimbal lock (`ry = ±pi/2` for XYZ, `rx = ±pi/2` for YXZ) | Decomposition sets the third angle to `0` and folds it into the first; many equivalent triples exist. |
 | Identity `ToAxisAngle` | Axis `(0,0,1)`, angle `0`. |
 | `ToAxisAngle` with angle `pi` | Axis sign is arbitrary; `(axis, pi)` and `(-axis, pi)` describe the same rotation. |
@@ -406,10 +491,27 @@ questions.
    pitch; this spec uses the mathematically stable cross-product form and
    does not attempt to reproduce any specific error pattern, so exact
    agreement in that range is unverified.
-10. **Deferred API.** `lookAlong`, `fromRotationBetweenVectors`, the
-    seven-argument quaternion constructor, `AngleBetween` and `FuzzyEq` are
-    documented but outside this wave's scope. They need a follow-up spec
-    before implementation.
+10. **`FuzzyEq` rotation formula.** The reference says the rotation test is a
+    "fast approximation of the angle difference" but does not give the
+    approximation. This spec computes the relative rotation angle from the
+    matrix trace and compares it with `epsilon` directly. It also treats the
+    position check as an absolute per-component tolerance rather than the
+    magnitude-scaled tolerance that `Vector3:FuzzyEq` uses. Both choices need
+    corroboration against the engine.
+11. **`FuzzyEq` tolerance domain.** The reference asks for a small positive
+    `epsilon` but does not define other values. This crate does not validate
+    it: negative and `NaN` tolerances make the comparison fail.
+12. **Opposite vectors in `fromRotationBetweenVectors`.** The shortest arc is
+    not unique for antiparallel inputs. The reference does not state which
+    perpendicular axis the engine chooses; this spec uses a stable world-axis
+    fallback, and only the resulting half-turn is pinned by tests, not the
+    axis sign.
+13. **Zero quaternion.** The reference says the quaternion is normalized but
+    does not define the zero quaternion. This crate performs the division and
+    yields non-finite rotation components.
+14. **Zero direction in `lookAlong`.** The reference defines the constructor
+    as `lookAt(at, at + direction)` but does not discuss a zero direction.
+    This spec treats it as undefined, like `lookAt(at, at)`.
 
 ## Test vectors
 
@@ -629,3 +731,57 @@ The position is preserved in both cases. For example,
 
 An already orthonormal rotation is unchanged within tolerance by
 `Orthonormalize`.
+
+### V15: lookAlong
+
+| Expression | Expected |
+| --- | --- |
+| `lookAlong((1,2,3), (0,-2,0))` | equal to `lookAt((1,2,3), (1,0,3))`; position `(1,2,3)`, look `(0,-1,0)` |
+| `lookAlong((1,2,3), (0,0,5), up = (1,0,0))` | look `(0,0,1)`, up `(1,0,0)` |
+| `lookAlong(at, (0,0,0))` | undefined; equivalent to `lookAt(at, at)` |
+
+### V16: quaternion constructor
+
+| Expression | Expected |
+| --- | --- |
+| `new(1,2,3)` with quaternion `(0,0,0,1)` | `new(1,2,3)` |
+| quaternion `(0, sin(pi/4), 0, cos(pi/4))` at the origin | `Angles(0, pi/2, 0)` |
+| quaternion `(0,2,0,2)`, not unit length | the same rotation as the row above |
+| quaternion `(0,0,0,-1)` | identity rotation |
+| quaternion `(0,0,0,0)` | undefined; the rotation components are non-finite |
+
+### V17: fromRotationBetweenVectors
+
+| Expression | Expected |
+| --- | --- |
+| `fromRotationBetweenVectors((0,2,0), (3,0,0))` | position `(0,0,0)`, `(0,1,0)` maps to `(1,0,0)`, rotation equals `fromAxisAngle((0,0,-1), pi/2)` |
+| `fromRotationBetweenVectors((5,0,0), (2,0,0))` | identity rotation |
+| `fromRotationBetweenVectors((0,1,0), (0,-3,0))` | `(0,1,0)` maps to `(0,-1,0)`, rotation equals `fromAxisAngle((1,0,0), pi)` |
+| `fromRotationBetweenVectors((1,1,0), (1,-1,0))` | normalized `(1,1,0)` maps to normalized `(1,-1,0)` |
+| either input `(0,0,0)` | undefined |
+
+### V18: AngleBetween
+
+| Expression | Expected |
+| --- | --- |
+| `identity:AngleBetween(Angles(0, pi/2, 0))` | `pi/2` |
+| `Angles(0, pi/2, 0):AngleBetween(identity)` | `pi/2` |
+| `identity:AngleBetween(Angles(0, 3*pi/2, 0))` | `pi/2` (shortest orientation difference) |
+| `new(5,6,7):AngleBetween(new(-1,-2,-3))` | `0` (position is ignored) |
+| `Angles(0, pi/2, 0):AngleBetween(Angles(0, -pi/2, 0))` | `pi` |
+| `a:AngleBetween(b)` versus `b:AngleBetween(a)` | equal, and both in `[0, pi]` |
+
+### V19: FuzzyEq
+
+Let `frame = new(10,20,30) * Angles(0, pi/2, 0)`.
+
+| Expression | Expected |
+| --- | --- |
+| `frame:FuzzyEq(frame)` | `true` |
+| `frame:FuzzyEq(frame + (1e-6, -1e-6, 1e-6))` | `true` at the default tolerance |
+| `frame:FuzzyEq(frame + (1e-4, 0, 0))` | `false` at the default tolerance |
+| `frame:FuzzyEq(frame + (0.02, 0, 0), 0.01)` | `false` |
+| `frame:FuzzyEq(frame * Angles(0.005, 0, 0), 0.01)` | `true` |
+| `frame:FuzzyEq(frame * Angles(0.02, 0, 0), 0.01)` | `false` |
+| `frame:FuzzyEq(frame + (1e-6, 0, 0), 0)` | `false` |
+| any comparison with a negative or `NaN` tolerance | `false` |
