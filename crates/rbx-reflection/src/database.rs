@@ -7,9 +7,9 @@ use rbx_variant::Variant;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
-    CallbackDescriptor, ClassDescriptor, DefaultOverride, DefaultSource, DefaultValue,
+    CallbackDescriptor, ClassDescriptor, DefaultKind, DefaultOverride, DefaultSource, DefaultValue,
     EnumDescriptor, EnumItem, EventDescriptor, FORMAT_VERSION, FunctionDescriptor,
-    PropertyDescriptor, Provenance, SerializedForm, zero_variant,
+    PropertyDescriptor, Provenance, SerializedForm, has_zero, zero_variant,
 };
 
 /// A failure while building, decoding or encoding the database.
@@ -470,6 +470,34 @@ impl ReflectionDatabase {
     pub fn default_source(&self, class: &str, property: &str) -> Option<&DefaultSource> {
         self.default_override(class, property)
             .map(|default| &default.source)
+    }
+
+    /// Classifies how the effective default of a property is resolved.
+    ///
+    /// Returns `None` when the class or property does not exist, or when the
+    /// property has no override and its type has no defined zero value (for
+    /// example an enum without a default). This lets a consumer distinguish a
+    /// value that came from the dump or the curated layer from a type-zero
+    /// placeholder that may not match the engine's documented default.
+    pub fn default_kind(&self, class: &str, property: &str) -> Option<DefaultKind> {
+        let descriptor = self.property(class, property)?;
+        if let Some(default) = self.default_override(class, property) {
+            return Some(match default.source {
+                DefaultSource::Dump => DefaultKind::Dump,
+                DefaultSource::CreatorDocs { .. } | DefaultSource::Fixture { .. } => {
+                    DefaultKind::Curated
+                }
+            });
+        }
+        if property == "Name" {
+            return Some(DefaultKind::Name);
+        }
+        match &descriptor.value_type {
+            crate::PropertyValueType::Variant(ty) => {
+                has_zero(*ty).then_some(DefaultKind::ZeroFallback)
+            }
+            crate::PropertyValueType::Unsupported(_) => None,
+        }
     }
 
     /// Resolves the effective default of a property.

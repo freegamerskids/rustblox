@@ -5,7 +5,7 @@
 //! struct field changes the on-disk format, so the format version in
 //! [`Provenance`] must be bumped at the same time.
 
-use rbx_math::NumberSequenceKeypoint;
+use rbx_math::{ColorSequence, ColorSequenceKeypoint, NumberSequenceKeypoint};
 use rbx_variant::{
     Axes, CFrame, Color3, Content, ContentId, EnumValue, Faces, NumberRange, NumberSequence,
     ProtectedString, Ray, Rect, UDim, UDim2, Variant, VariantType, Vector2, Vector3, Vector3int16,
@@ -13,7 +13,7 @@ use rbx_variant::{
 use serde::{Deserialize, Serialize};
 
 /// The database format version understood by this crate.
-pub const FORMAT_VERSION: u16 = 2;
+pub const FORMAT_VERSION: u16 = 3;
 
 /// Where the committed database came from.
 ///
@@ -369,6 +369,8 @@ pub enum DefaultValue {
     Vector3int16(i16, i16, i16),
     /// Floating-point colour default.
     Color3(f32, f32, f32),
+    /// Colour-sequence default, as `(time, red, green, blue)` keypoints.
+    ColorSequence(Vec<[f32; 4]>),
     /// Coordinate-frame default, position followed by the row-major rotation.
     CFrame([f32; 12]),
     /// UI dimension default.
@@ -442,6 +444,15 @@ impl DefaultValue {
             Self::Vector3(x, y, z) => Variant::Vector3(Vector3::new(*x, *y, *z)),
             Self::Vector3int16(x, y, z) => Variant::Vector3int16(Vector3int16::new(*x, *y, *z)),
             Self::Color3(r, g, b) => Variant::Color3(Color3::new(*r, *g, *b)),
+            Self::ColorSequence(points) => {
+                let mut keypoints = Vec::with_capacity(points.len());
+                for [time, red, green, blue] in points {
+                    keypoints.push(
+                        ColorSequenceKeypoint::new(*time, Color3::new(*red, *green, *blue)).ok()?,
+                    );
+                }
+                Variant::ColorSequence(ColorSequence::from_keypoints(keypoints).ok()?)
+            }
             Self::CFrame(components) => Variant::CFrame(CFrame::from_components(
                 components[0],
                 components[1],
@@ -526,6 +537,7 @@ impl DefaultValue {
             Self::Vector3(..) => VariantType::Vector3,
             Self::Vector3int16(..) => VariantType::Vector3int16,
             Self::Color3(..) => VariantType::Color3,
+            Self::ColorSequence(_) => VariantType::ColorSequence,
             Self::CFrame(_) => VariantType::CFrame,
             Self::UDim { .. } => VariantType::UDim,
             Self::UDim2 { .. } => VariantType::UDim2,
@@ -562,6 +574,21 @@ pub enum DefaultSource {
         /// `Roblox/rbx-test-files` commit the fixture was read from.
         revision: String,
     },
+}
+
+/// How [`ReflectionDatabase::default_value`] resolved a property default.
+///
+/// [`ReflectionDatabase::default_value`]: crate::ReflectionDatabase::default_value
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DefaultKind {
+    /// An explicit default published by the pinned API dump.
+    Dump,
+    /// An explicit curated default with a Creator Docs or fixture citation.
+    Curated,
+    /// No explicit default; the property's type-zero value was used.
+    ZeroFallback,
+    /// No explicit default; `Name` used the queried class name.
+    Name,
 }
 
 /// One explicit default override declared on a class.
@@ -817,6 +844,49 @@ impl<'de> Deserialize<'de> for PropertyValueType {
             }
         })
     }
+}
+
+/// Whether a property of this type has a defined zero fallback.
+pub(crate) fn has_zero(ty: VariantType) -> bool {
+    matches!(
+        ty,
+        VariantType::Bool
+            | VariantType::Int32
+            | VariantType::Int64
+            | VariantType::Float32
+            | VariantType::Float64
+            | VariantType::String
+            | VariantType::BinaryString
+            | VariantType::ProtectedString
+            | VariantType::Content
+            | VariantType::ContentId
+            | VariantType::Axes
+            | VariantType::Faces
+            | VariantType::CFrame
+            | VariantType::OptionalCFrame
+            | VariantType::Color3
+            | VariantType::Color3uint8
+            | VariantType::ColorSequence
+            | VariantType::NumberSequence
+            | VariantType::NumberRange
+            | VariantType::Font
+            | VariantType::PhysicalProperties
+            | VariantType::Rect
+            | VariantType::Ref
+            | VariantType::Region3
+            | VariantType::Region3int16
+            | VariantType::SharedString
+            | VariantType::UDim
+            | VariantType::UDim2
+            | VariantType::UniqueId
+            | VariantType::Vector2
+            | VariantType::Vector2int16
+            | VariantType::Vector3
+            | VariantType::Vector3int16
+            | VariantType::SecurityCapabilities
+            | VariantType::Tags
+            | VariantType::Attributes
+    )
 }
 
 /// A zero value for a property type, when one is defined.
