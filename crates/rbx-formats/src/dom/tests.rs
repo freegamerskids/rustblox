@@ -7,7 +7,7 @@ use rbx_math::{
     BrickColor, CFrame, Color3, ColorSequence, ColorSequenceKeypoint, NumberRange, NumberSequence,
     NumberSequenceKeypoint, Rect, UDim, UDim2, Vector2, Vector3,
 };
-use rbx_variant::{Color3uint8, Font, FontStyle, Tags as TagList, Variant};
+use rbx_variant::{Color3uint8, Font, FontStyle, Tags as TagList, UniqueId, Variant};
 
 use super::*;
 
@@ -150,7 +150,7 @@ fn round_trips_nested_forest_with_refs_aliases_attributes_and_tags() {
         Some(Variant::Ref(Some(target.referent())))
     );
 
-    let round_trip = dom_to_tree(&report.roots);
+    let round_trip = dom_to_tree(&report.roots).expect("export");
     assert_eq!(round_trip, tree);
 }
 
@@ -183,7 +183,7 @@ fn semantic_blobs_are_normalized_to_their_stored_types() {
     assert_eq!(folder.tags(), vec!["One".to_owned()]);
     assert_eq!(folder.get_attribute("Weight"), Some(Variant::Float64(1.5)));
 
-    let round_trip = dom_to_tree(&report.roots);
+    let round_trip = dom_to_tree(&report.roots).expect("export");
     let item = &round_trip.items[&reference(1)];
     assert_eq!(
         item.properties.get("Tags"),
@@ -232,7 +232,7 @@ fn non_archivable_subtree_is_skipped() {
     assert_eq!(report.imported.len(), 3);
     assert!(!find(&report, "Hidden").archivable());
 
-    let round_trip = dom_to_tree(&report.roots);
+    let round_trip = dom_to_tree(&report.roots).expect("export");
     assert_eq!(round_trip.roots, vec![reference(1)]);
     assert_eq!(round_trip.items.len(), 1);
     let item = &round_trip.items[&reference(1)];
@@ -240,7 +240,7 @@ fn non_archivable_subtree_is_skipped() {
     assert_eq!(item.properties.get("Value"), Some(&Variant::Ref(None)));
 
     let hidden_instance = find(&report, "Hidden");
-    let empty = dom_to_tree([hidden_instance]);
+    let empty = dom_to_tree([hidden_instance]).expect("export");
     assert!(empty.roots.is_empty());
     assert!(empty.items.is_empty());
 }
@@ -279,11 +279,11 @@ fn references_outside_the_export_set_become_nil() {
         Some(Variant::Ref(None))
     );
 
-    let round_trip = dom_to_tree([&a]);
+    let round_trip = dom_to_tree([&a]).expect("export");
     let item = &round_trip.items[&reference(1)];
     assert_eq!(item.properties.get("Value"), Some(&Variant::Ref(None)));
 
-    let mesh_tree = dom_to_tree([&mesh]);
+    let mesh_tree = dom_to_tree([&mesh]).expect("export");
     let item = &mesh_tree.items[&reference(1)];
     assert_eq!(
         item.properties.get("MeshContent"),
@@ -327,7 +327,7 @@ fn unknown_classes_are_kept_and_unknown_known_class_properties_are_skipped() {
         }]
     );
 
-    let round_trip = dom_to_tree(&report.roots);
+    let round_trip = dom_to_tree(&report.roots).expect("export");
     assert_eq!(
         round_trip.items[&reference(1)].properties.get("Mystery"),
         Some(&Variant::String("opaque".to_owned()))
@@ -341,7 +341,7 @@ fn unknown_classes_are_kept_and_unknown_known_class_properties_are_skipped() {
     known
         .set_property("Mystery", Variant::Bool(true))
         .expect("stored");
-    let round_trip = dom_to_tree([known]);
+    let round_trip = dom_to_tree([known]).expect("export");
     assert_eq!(
         round_trip.items[&reference(1)].properties.get("Mystery"),
         None
@@ -405,7 +405,7 @@ fn malformed_blobs_are_preserved_verbatim() {
             if *referent == b && property == "AttributesSerialize"
     )));
 
-    let round_trip = dom_to_tree(&report.roots);
+    let round_trip = dom_to_tree(&report.roots).expect("export");
     assert_eq!(round_trip, tree);
 }
 
@@ -482,7 +482,7 @@ fn services_are_created_through_the_reflection_registry() {
     );
     assert_eq!(find(&report, "Thing").parent(), Some(dom.root()));
 
-    let round_trip = dom_to_tree([workspace_instance]);
+    let round_trip = dom_to_tree([workspace_instance]).expect("export");
     assert_eq!(round_trip.roots, vec![reference(1)]);
     assert_eq!(round_trip.items.len(), 2);
     assert_eq!(round_trip.items[&reference(1)].class, "Workspace");
@@ -631,7 +631,7 @@ fn serialized_alias_wins_when_both_forms_are_present() {
         Some(Variant::Color3(Color3::from_rgb(0.0, 255.0, 0.0)))
     );
 
-    let round_trip = dom_to_tree(&report.roots);
+    let round_trip = dom_to_tree(&report.roots).expect("export");
     let properties = &round_trip.items[&reference(1)].properties;
     assert_eq!(
         properties.get("size"),
@@ -739,7 +739,7 @@ fn reflection_backed_import_resolves_forward_references_and_maps_aliases() {
         Some(Variant::Ref(Some(brick.referent())))
     );
 
-    let round_trip = dom_to_tree(&report.roots);
+    let round_trip = dom_to_tree(&report.roots).expect("export");
     let brick_item = &round_trip.items[&reference(2)];
     assert_eq!(
         brick_item.properties.get("size"),
@@ -766,7 +766,7 @@ fn reflection_backed_import_resolves_forward_references_and_maps_aliases() {
 }
 
 #[test]
-fn reflection_backed_trees_report_hidden_blob_rejections() {
+fn reflection_backed_trees_preserve_malformed_blobs_through_loader_writes() {
     let folder = reference(1);
     let mut tree = Tree {
         roots: vec![folder],
@@ -785,15 +785,108 @@ fn reflection_backed_trees_report_hidden_blob_rejections() {
         ImportNote::MalformedBlob { referent, property }
             if *referent == folder && property == "Tags"
     )));
-    assert!(report.notes.iter().any(|note| matches!(
-        note,
-        ImportNote::PropertyRejected { referent, property, .. }
-            if *referent == folder && property == "Tags"
-    )));
+    assert!(
+        !report
+            .notes
+            .iter()
+            .any(|note| matches!(note, ImportNote::PropertyRejected { .. }))
+    );
     assert!(find(&report, "Blob").tags().is_empty());
 
-    let round_trip = dom_to_tree(&report.roots);
-    assert_eq!(round_trip.items[&reference(1)].properties.get("Tags"), None);
+    // The XML reader supplies a `BinaryString`; the load-mode write
+    // normalises the carrier to the reflected `SharedString` without
+    // changing the bytes.
+    let round_trip = dom_to_tree(&report.roots).expect("export");
+    assert_eq!(
+        round_trip.items[&reference(1)].properties.get("Tags"),
+        Some(&Variant::SharedString(SharedString::new(vec![0xFF])))
+    );
+}
+
+#[test]
+fn non_default_hidden_values_round_trip_through_load_writes() {
+    let dom = Dom::new(ReflectionClasses::default());
+    let folder = dom.new_instance("Folder").expect("Folder");
+    folder.set_name("Hidden").expect("name");
+    folder
+        .load_property("SerializedOverrides", Variant::BinaryString(vec![1, 2, 3]))
+        .expect("SerializedOverrides");
+    folder
+        .load_property(
+            "HistoryId",
+            Variant::UniqueId(UniqueId {
+                index: 9,
+                time: 7,
+                random: 5,
+            }),
+        )
+        .expect("HistoryId");
+
+    let tree = dom_to_tree([&folder]).expect("export");
+    let item = &tree.items[&reference(1)];
+    // Creation defaults are not serialized data.
+    assert_eq!(item.properties.get("Tags"), None);
+    assert_eq!(item.properties.get("AttributesSerialize"), None);
+    assert_eq!(
+        item.properties.get("SerializedOverrides"),
+        Some(&Variant::BinaryString(vec![1, 2, 3]))
+    );
+    assert_eq!(
+        item.properties.get("HistoryId"),
+        Some(&Variant::UniqueId(UniqueId {
+            index: 9,
+            time: 7,
+            random: 5
+        }))
+    );
+
+    let second = Dom::new(ReflectionClasses::default());
+    let report = tree_to_dom(&tree, &second, None);
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    let restored = find(&report, "Hidden");
+    // Hidden properties are not script-readable, but the stored map has them.
+    assert_eq!(restored.get_property("SerializedOverrides"), None);
+    assert_eq!(
+        restored.properties().get("SerializedOverrides"),
+        Some(&Variant::BinaryString(vec![1, 2, 3]))
+    );
+    assert_eq!(
+        restored.properties().get("HistoryId"),
+        Some(&Variant::UniqueId(UniqueId {
+            index: 9,
+            time: 7,
+            random: 5
+        }))
+    );
+
+    let round_trip = dom_to_tree(&report.roots).expect("export");
+    assert_eq!(round_trip, tree);
+}
+
+#[test]
+fn exporting_roots_from_different_trees_is_a_typed_error() {
+    let first = Dom::new(PermissiveClasses);
+    let a = first.new_instance("Folder").expect("Folder");
+    let second = Dom::new(PermissiveClasses);
+    let b = second.new_instance("Folder").expect("Folder");
+
+    let error = dom_to_tree([&a, &b]).expect_err("mixed trees must fail");
+    assert_eq!(
+        error,
+        ExportError::MixedTrees {
+            first: a.dom_identity(),
+            second: b.dom_identity(),
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "the exported roots belong to different instance trees"
+    );
+
+    // Duplicates and clones from one tree are not mixed.
+    let tree = dom_to_tree([&a, &a.clone()]).expect("same tree");
+    assert_eq!(tree.roots.len(), 1);
 }
 
 /// A reflection-backed demo forest: a Folder with a Part child and an
@@ -826,6 +919,19 @@ fn demo_dom() -> (Dom, Instance, Instance) {
     brick
         .set_attribute("Label", Variant::String("hi".to_owned()))
         .expect("attribute");
+    brick
+        .load_property("SerializedOverrides", Variant::BinaryString(vec![1, 2, 3]))
+        .expect("SerializedOverrides");
+    brick
+        .load_property(
+            "HistoryId",
+            Variant::UniqueId(UniqueId {
+                index: 5,
+                time: 100,
+                random: 42,
+            }),
+        )
+        .expect("HistoryId");
 
     let link = dom.new_instance("ObjectValue").expect("ObjectValue");
     link.set_name("Link").expect("name");
@@ -837,7 +943,7 @@ fn demo_dom() -> (Dom, Instance, Instance) {
 #[test]
 fn dom_tree_xml_tree_dom_round_trip() {
     let (_dom, root, link) = demo_dom();
-    let tree = dom_to_tree([&root, &link]);
+    let tree = dom_to_tree([&root, &link]).expect("export");
 
     let mut document = Vec::new();
     crate::xml::write(&tree, &mut document).expect("XML write");
@@ -849,14 +955,14 @@ fn dom_tree_xml_tree_dom_round_trip() {
     let second = Dom::new(ReflectionClasses::default());
     let report = tree_to_dom(&parsed, &second, None);
     assert!(report.skipped.is_empty(), "{:?}", report.skipped);
-    let round_trip = dom_to_tree(&report.roots);
+    let round_trip = dom_to_tree(&report.roots).expect("export");
     assert_eq!(round_trip, tree);
 }
 
 #[test]
 fn dom_tree_binary_tree_dom_round_trip() {
     let (_dom, root, link) = demo_dom();
-    let tree = dom_to_tree([&root, &link]);
+    let tree = dom_to_tree([&root, &link]).expect("export");
 
     let mut document = Vec::new();
     crate::binary::write(&tree, &mut document).expect("binary write");
@@ -865,7 +971,7 @@ fn dom_tree_binary_tree_dom_round_trip() {
     let second = Dom::new(ReflectionClasses::default());
     let report = tree_to_dom(&parsed, &second, None);
     assert!(report.skipped.is_empty(), "{:?}", report.skipped);
-    let round_trip = dom_to_tree(&report.roots);
+    let round_trip = dom_to_tree(&report.roots).expect("export");
     assert_eq!(round_trip, tree);
 }
 
@@ -1026,7 +1132,7 @@ fn metadata_and_nested_root_deduplication() {
 
     let mut metadata = BTreeMap::new();
     metadata.insert("ExplicitAutoJoints".to_owned(), "true".to_owned());
-    let tree = dom_to_tree_with_metadata([&parent, &child], metadata.clone());
+    let tree = dom_to_tree_with_metadata([&parent, &child], metadata.clone()).expect("export");
     assert_eq!(tree.metadata, metadata);
     assert_eq!(tree.roots, vec![reference(1)]);
     assert_eq!(tree.items.len(), 2);
@@ -1359,7 +1465,7 @@ fn export_writes_name_and_omits_default_archivable() {
         .set_property("Archivable", Variant::Bool(true))
         .expect("archivable");
 
-    let tree = dom_to_tree([&folder]);
+    let tree = dom_to_tree([&folder]).expect("export");
     assert_eq!(tree.items[&reference(1)].properties.get("Archivable"), None);
     assert_eq!(
         tree.items[&reference(1)].properties.get("Name"),
