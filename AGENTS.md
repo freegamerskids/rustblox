@@ -27,16 +27,17 @@ If a task would require breaking these rules, stop and report it. Do not work ar
 |---|---|---|
 | `rbx-math` | value types | nothing internal |
 | `rbx-variant` | `Variant` property values, `Ref` instance ids | math |
-| `rbx-reflection` | class/property metadata | math, variant |
+| `rbx-reflection` | class/property metadata (embedded generated database) | math, variant |
+| `rbx-reflection-gen` | dev-time generator for the reflection database | reflection |
 | `rbx-dom` | instance tree | math, variant, reflection |
-| `rbx-formats` | rbxl/rbxm I/O to its own plain `Tree` | math, variant, reflection (dom only via later integration) |
-| `rbx-script` | Luau host + engine API | dom, variant, math |
-| `rbx-physics` | simulation | dom, math |
+| `rbx-formats` | rbxl/rbxm I/O, plus `Tree` <-> dom conversion | math, variant, reflection, dom |
+| `rbx-script` | Luau host + engine API; world services reached through traits it defines | dom, variant, math |
+| `rbx-physics` | mass, assemblies, queries, simulation (plain ids, dom-independent) | math |
 | `rbx-render` | rendering | dom, math |
-| `rbx-net` | replication | dom, variant, reflection, math |
-| `rbx-audio` | sound | dom |
-| `rbx-input` | input devices | math |
-| `player` | binary that wires everything | all |
+| `rbx-net` | replication over our own protocol | dom, variant, reflection, math |
+| `rbx-audio` | sound engine (plain ids, dom-independent) | math |
+| `rbx-input` | input pipeline (plain structs, dom-independent) | math |
+| `player` | engine wiring: maps the dom onto subsystems, implements rbx-script's service traits, CLI | all |
 
 - Never add an edge that goes up a row or between peer subsystems. If two subsystems need to talk, put the shared type in a lower crate or connect them in `player`.
 - Adding a new crate or changing the layering is an integration change. Only the integration owner does it, never a swarm worker.
