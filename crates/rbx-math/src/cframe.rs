@@ -5,6 +5,7 @@
 //! look direction is its negation. This mirrors the component order that the
 //! engine exposes through `CFrame:GetComponents()`.
 
+use std::f32::consts::PI;
 use std::ops::{Add, Mul, Sub};
 
 use crate::Vector3;
@@ -40,6 +41,9 @@ impl CFrame {
         position: Vector3::ZERO,
         rotation: IDENTITY_ROTATION,
     };
+
+    /// The tolerance that [`CFrame::fuzzy_eq`] uses when none is supplied.
+    pub const FUZZY_EPSILON: f32 = 1e-5;
 
     /// A frame at `(x, y, z)` with no rotation.
     pub const fn new(x: f32, y: f32, z: f32) -> Self {
@@ -83,6 +87,28 @@ impl CFrame {
         Self {
             position: Vector3::new(x, y, z),
             rotation: [r00, r01, r02, r10, r11, r12, r20, r21, r22],
+        }
+    }
+
+    /// A frame at `(x, y, z)` with the rotation described by the quaternion
+    /// `(qx, qy, qz, qw)`.
+    ///
+    /// This is the seven-argument `CFrame.new` overload. The quaternion is
+    /// expected to have unit length and is normalized here, so any non-zero
+    /// scalar multiple produces the same rotation. The zero quaternion has no
+    /// unit form and leaves the rotation undefined.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_quaternion(x: f32, y: f32, z: f32, qx: f32, qy: f32, qz: f32, qw: f32) -> Self {
+        Self {
+            position: Vector3::new(x, y, z),
+            rotation: Quaternion {
+                x: qx,
+                y: qy,
+                z: qz,
+                w: qw,
+            }
+            .normalized()
+            .to_matrix(),
         }
     }
 
@@ -148,6 +174,25 @@ impl CFrame {
         }
     }
 
+    /// A frame at `at` whose look direction points along `direction`, with
+    /// world `Y` as the reference up direction.
+    ///
+    /// This is the `CFrame.lookAlong` constructor and is equivalent to
+    /// [`CFrame::look_at`] with the target `at + direction`. The length of
+    /// `direction` does not matter; a zero direction is undefined.
+    pub fn look_along(at: Vector3, direction: Vector3) -> Self {
+        Self::look_at(at, at + direction)
+    }
+
+    /// A frame at `at` whose look direction points along `direction`, using
+    /// `up` as the reference for the frame's up direction.
+    ///
+    /// Equivalent to [`CFrame::look_at_with_up`] with the target
+    /// `at + direction`. A zero direction is undefined.
+    pub fn look_along_with_up(at: Vector3, direction: Vector3, up: Vector3) -> Self {
+        Self::look_at_with_up(at, at + direction, up)
+    }
+
     /// A frame with no translation, rotated by `angle` radians around `axis`
     /// using the right-hand rule.
     ///
@@ -174,6 +219,28 @@ impl CFrame {
                 one_minus_cos * y * z + sin * x,
                 one_minus_cos * z * z + cos,
             ],
+        }
+    }
+
+    /// A frame with no translation whose rotation turns `from` toward `to`
+    /// along the shortest arc.
+    ///
+    /// Both inputs are normalized first, so their lengths do not matter. For
+    /// non-parallel vectors the rotation axis is `from.Cross(to)` and the
+    /// angle is the unsigned angle between them, following the right-hand
+    /// rule. Exactly aligned vectors produce the identity. Exactly opposite
+    /// vectors produce a half-turn about a well-conditioned unit vector
+    /// perpendicular to `from`. A zero input leaves the result undefined.
+    pub fn from_rotation_between_vectors(from: Vector3, to: Vector3) -> Self {
+        let from = normalize(from);
+        let to = normalize(to);
+        let cosine = from.dot(to).clamp(-1.0, 1.0);
+        if cosine >= 1.0 {
+            Self::IDENTITY
+        } else if cosine <= -1.0 {
+            Self::from_axis_angle(orthogonal_unit(from), PI)
+        } else {
+            Self::from_axis_angle(from.cross(to), cosine.acos())
         }
     }
 
@@ -395,6 +462,42 @@ impl CFrame {
     /// Alias for [`CFrame::to_euler_angles_yxz`], matching `CFrame:ToOrientation`.
     pub fn to_orientation(self) -> (f32, f32, f32) {
         self.to_euler_angles_yxz()
+    }
+
+    /// The angle in radians between this frame's orientation and `other`'s.
+    ///
+    /// The position of either frame is ignored. The result is in `[0, pi]`
+    /// and is the rotation angle of `self.inverse() * other`, read from the
+    /// trace of the relative rotation matrix. Orthonormal rotations are
+    /// assumed for the geometric meaning, but the calculation is total for
+    /// any finite matrices.
+    pub fn angle_between(self, other: Self) -> f32 {
+        let relative = multiply(&self.rotation, &transpose(&other.rotation));
+        let cosine = ((relative[0] + relative[4] + relative[8]) - 1.0) * 0.5;
+        cosine.clamp(-1.0, 1.0).acos()
+    }
+
+    /// Whether `other` is within [`CFrame::FUZZY_EPSILON`] of this frame in
+    /// both position and rotation.
+    pub fn fuzzy_eq(self, other: Self) -> bool {
+        self.fuzzy_eq_with(other, Self::FUZZY_EPSILON)
+    }
+
+    /// Whether `other` is within `epsilon` of this frame in both position and
+    /// rotation.
+    ///
+    /// Every position component must satisfy `|a - b| <= epsilon`, and the
+    /// rotation angle from [`CFrame::angle_between`] must also be at most
+    /// `epsilon`. The public documentation describes the rotation test as a
+    /// fast approximation without pinning a formula; this crate compares the
+    /// relative angle directly. `epsilon` is not validated, and a negative or
+    /// `NaN` tolerance makes every comparison fail.
+    pub fn fuzzy_eq_with(self, other: Self, epsilon: f32) -> bool {
+        let offset = self.position - other.position;
+        if offset.x.abs() > epsilon || offset.y.abs() > epsilon || offset.z.abs() > epsilon {
+            return false;
+        }
+        self.angle_between(other) <= epsilon
     }
 
     /// Decomposes the rotation into a unit axis and an angle in radians.
@@ -1168,5 +1271,122 @@ mod tests {
 
         let rotated = CFrame::angles(0.3, -0.7, 1.1);
         assert_rotation_approx(rotated.orthonormalize(), rotated);
+    }
+
+    #[test]
+    fn look_along_is_look_at_toward_the_sum() {
+        let at = Vector3::new(1.0, 2.0, 3.0);
+        let direction = Vector3::new(0.0, -2.0, 0.0);
+        let along = CFrame::look_along(at, direction);
+        assert_frame_approx(along, CFrame::look_at(at, at + direction));
+        assert_vector_approx(along.position(), at);
+        assert_vector_approx(along.look_vector(), -Vector3::Y_AXIS);
+
+        let up = Vector3::X_AXIS;
+        let direction = Vector3::new(0.0, 0.0, 5.0);
+        let along = CFrame::look_along_with_up(at, direction, up);
+        let target = CFrame::look_at_with_up(at, at + direction, up);
+        assert_frame_approx(along, target);
+        assert_vector_approx(along.look_vector(), Vector3::Z_AXIS);
+        assert_vector_approx(along.up_vector(), Vector3::X_AXIS);
+    }
+
+    #[test]
+    fn quaternion_constructor_normalizes_and_builds_the_rotation() {
+        assert_eq!(
+            CFrame::from_quaternion(1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0),
+            CFrame::new(1.0, 2.0, 3.0)
+        );
+
+        let (sin, cos) = FRAC_PI_4.sin_cos();
+        let quarter = CFrame::from_quaternion(0.0, 0.0, 0.0, 0.0, sin, 0.0, cos);
+        assert_rotation_approx(quarter, CFrame::angles(0.0, FRAC_PI_2, 0.0));
+
+        let scaled = CFrame::from_quaternion(0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 2.0);
+        assert_rotation_approx(scaled, quarter);
+
+        let negated = CFrame::from_quaternion(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0);
+        assert_rotation_approx(negated, CFrame::IDENTITY);
+
+        let positioned = CFrame::from_quaternion(4.0, 5.0, 6.0, 0.0, sin, 0.0, cos);
+        assert_vector_approx(positioned.position(), Vector3::new(4.0, 5.0, 6.0));
+        assert_rotation_approx(positioned, quarter);
+    }
+
+    #[test]
+    fn rotation_between_vectors_aligns_the_inputs() {
+        let frame = CFrame::from_rotation_between_vectors(
+            Vector3::new(0.0, 2.0, 0.0),
+            Vector3::new(3.0, 0.0, 0.0),
+        );
+        assert_eq!(frame.position(), Vector3::ZERO);
+        assert_vector_approx(frame * Vector3::Y_AXIS, Vector3::X_AXIS);
+        assert_rotation_approx(frame, CFrame::from_axis_angle(-Vector3::Z_AXIS, FRAC_PI_2));
+
+        let aligned = CFrame::from_rotation_between_vectors(
+            Vector3::new(5.0, 0.0, 0.0),
+            Vector3::new(2.0, 0.0, 0.0),
+        );
+        assert_rotation_approx(aligned, CFrame::IDENTITY);
+
+        let opposite =
+            CFrame::from_rotation_between_vectors(Vector3::Y_AXIS, Vector3::new(0.0, -3.0, 0.0));
+        assert_vector_approx(opposite * Vector3::Y_AXIS, -Vector3::Y_AXIS);
+        assert_rotation_approx(opposite, CFrame::from_axis_angle(Vector3::X_AXIS, PI));
+
+        let diagonal = CFrame::from_rotation_between_vectors(
+            Vector3::new(1.0, 1.0, 0.0),
+            Vector3::new(1.0, -1.0, 0.0),
+        );
+        assert_vector_approx(
+            diagonal * normalize(Vector3::new(1.0, 1.0, 0.0)),
+            normalize(Vector3::new(1.0, -1.0, 0.0)),
+        );
+    }
+
+    #[test]
+    fn angle_between_compares_orientation_only() {
+        let quarter = CFrame::angles(0.0, FRAC_PI_2, 0.0);
+        assert_approx(CFrame::IDENTITY.angle_between(quarter), FRAC_PI_2);
+        assert_approx(quarter.angle_between(CFrame::IDENTITY), FRAC_PI_2);
+
+        assert_approx(
+            CFrame::new(5.0, 6.0, 7.0).angle_between(CFrame::new(-1.0, -2.0, -3.0)),
+            0.0,
+        );
+
+        let three_quarters = CFrame::angles(0.0, 3.0 * FRAC_PI_2, 0.0);
+        assert_approx(CFrame::IDENTITY.angle_between(three_quarters), FRAC_PI_2);
+
+        let opposite = quarter.angle_between(CFrame::angles(0.0, -FRAC_PI_2, 0.0));
+        assert_approx(opposite, PI);
+
+        let a = CFrame::angles(0.3, -0.7, 1.1);
+        let b = CFrame::angles(-0.2, 0.8, 0.1);
+        assert_approx(a.angle_between(b), b.angle_between(a));
+        assert!((0.0..=PI).contains(&a.angle_between(b)));
+    }
+
+    #[test]
+    fn fuzzy_eq_checks_position_components_and_rotation_angle() {
+        let frame = CFrame::new(10.0, 20.0, 30.0) * CFrame::angles(0.0, FRAC_PI_2, 0.0);
+        assert!(frame.fuzzy_eq(frame));
+
+        let close = frame + Vector3::new(1e-6, -1e-6, 1e-6);
+        assert!(frame.fuzzy_eq(close));
+        assert!(!frame.fuzzy_eq_with(close, 0.0));
+
+        let far = frame + Vector3::new(0.02, 0.0, 0.0);
+        assert!(!frame.fuzzy_eq_with(far, 0.01));
+
+        let rotated = frame * CFrame::angles(0.005, 0.0, 0.0);
+        assert!(frame.fuzzy_eq_with(rotated, 0.01));
+        let rotated = frame * CFrame::angles(0.02, 0.0, 0.0);
+        assert!(!frame.fuzzy_eq_with(rotated, 0.01));
+
+        assert!(frame.fuzzy_eq(frame + Vector3::new(9e-6, 0.0, 0.0)));
+        assert!(!frame.fuzzy_eq(frame + Vector3::new(1e-4, 0.0, 0.0)));
+        assert!(!frame.fuzzy_eq_with(frame, -1.0));
+        assert!(!frame.fuzzy_eq_with(frame, f32::NAN));
     }
 }
