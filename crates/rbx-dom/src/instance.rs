@@ -1266,12 +1266,29 @@ impl Ops {
 ///
 /// Clones of an [`Instance`] share this tree. All mutation goes through the
 /// tree's state, and every mutation appends ordered occurrences to the event
-/// queue.
+/// queue. Cloning a [`Dom`] itself creates another handle to the same tree
+/// (see the [`Clone`] implementation), not a copy.
 pub struct Dom {
     inner: Rc<RefCell<Inner>>,
     hub: Rc<EventHub>,
     root: Ref,
     arena: u64,
+}
+
+impl Clone for Dom {
+    /// Creates another handle to the same instance tree.
+    ///
+    /// Every [`Instance`] from either handle belongs to the same tree, so
+    /// properties, parenting and occurrences are shared. The clone is a
+    /// handle, not a copy of the tree.
+    fn clone(&self) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+            hub: Rc::clone(&self.hub),
+            root: self.root,
+            arena: self.arena,
+        }
+    }
 }
 
 impl Dom {
