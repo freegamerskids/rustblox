@@ -2,6 +2,7 @@
 
 mod cframe;
 mod color3;
+mod geometry;
 mod ranges;
 mod rect;
 mod udim;
@@ -11,6 +12,7 @@ mod vector_int16;
 
 pub use cframe::CFrame;
 pub use color3::{Color3, HexColorError};
+pub use geometry::{Axes, BrickColor, Faces, Ray, Region3, Region3int16};
 pub use ranges::{
     ColorSequence, ColorSequenceKeypoint, NumberRange, NumberRangeError, NumberSequence,
     NumberSequenceKeypoint, SequenceError,

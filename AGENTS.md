@@ -16,6 +16,7 @@ This project is an independent reimplementation. Roblox's code is proprietary.
 
 - **Allowed as reference:** `API-Dump.json`, `Mini-API-Dump.json`, `Full-API-Dump.json`, `ReflectionMetadata.xml`, `CppTree.txt`, `DeepStrings.txt` and `FVariables.txt`. Use them to learn names, types, flags, enum values and which features exist, and cite the file and tracker version in the spec.
 - **Never vendor them:** do not commit these files or bulk copies of them, and never copy description text from `ReflectionMetadata.xml`. Our own module design comes from our specs; do not mirror `CppTree.txt` structure class-for-class.
+- **One exception, approved by the owner:** `rbx-reflection` commits a database *generated* from a pinned `Full-API-Dump.json` by its own generator tool. The database holds functional facts only: class, member and enum names, types, tags, security, serialization flags, enum values and defaults. It records the tracker commit it came from and never includes description text. The raw dump itself stays uncommitted.
 - **Off-limits:** `shaders/`, `scripts/`, `LuaPackages/`, `BuiltInPlugins/`, `BuiltInStandalonePlugins/`, `CompiledPackages/`, `textures/`, `avatar/`, `studio-svg-textures/`, `QtResources/` and `translations/`. These hold Roblox's code and assets.
 
 If a task would require breaking these rules, stop and report it. Do not work around them.
@@ -25,13 +26,14 @@ If a task would require breaking these rules, stop and report it. Do not work ar
 | Crate | Owns | May depend on |
 |---|---|---|
 | `rbx-math` | value types | nothing internal |
-| `rbx-reflection` | class/property metadata | math |
-| `rbx-dom` | instance tree | math, reflection |
-| `rbx-formats` | rbxl/rbxm I/O | dom, reflection, math |
-| `rbx-script` | Luau host + engine API | dom, math |
+| `rbx-variant` | `Variant` property values, `Ref` instance ids | math |
+| `rbx-reflection` | class/property metadata | math, variant |
+| `rbx-dom` | instance tree | math, variant, reflection |
+| `rbx-formats` | rbxl/rbxm I/O to its own plain `Tree` | math, variant, reflection (dom only via later integration) |
+| `rbx-script` | Luau host + engine API | dom, variant, math |
 | `rbx-physics` | simulation | dom, math |
 | `rbx-render` | rendering | dom, math |
-| `rbx-net` | replication | dom, reflection, math |
+| `rbx-net` | replication | dom, variant, reflection, math |
 | `rbx-audio` | sound | dom |
 | `rbx-input` | input devices | math |
 | `player` | binary that wires everything | all |
@@ -43,7 +45,8 @@ If a task would require breaking these rules, stop and report it. Do not work ar
 
 - Work in your own isolated checkout (an ovnfs checkout or a branch). Never work directly in the shared folder.
 - Stay inside the crate(s) your task names. Touching another crate's public API needs its owner's agreement.
-- Shared files have conflict hot spots: the root `Cargo.toml`, `Cargo.lock`, `AGENTS.md` and `.github/`. Keep edits there minimal. Declare external dependencies once under `[workspace.dependencies]` and use them with `dep.workspace = true`. Rebase before landing and regenerate `Cargo.lock` rather than hand-merging it.
+- Shared files have conflict hot spots: the root `Cargo.toml`, `Cargo.lock`, `AGENTS.md` and `.github/`. Keep edits there minimal. Declare external dependencies once under `[workspace.dependencies]` and use them with `dep.workspace = true`; workers may add one line there per dependency they need, and nothing else in the root manifest. Prefer pure-Rust, widely used, MIT/Apache-compatible crates. Rebase before landing and regenerate `Cargo.lock` rather than hand-merging it.
+- Shared contracts (`rbx-variant`, the `rbx-formats` `Tree`, and the `rbx-math` type fields) change only through the integration owner. If you need a change, report it instead of making it.
 - Keep commits small and focused on one crate. Use the subject format `<crate>: <imperative summary>`.
 
 ## Code rules

@@ -14,3 +14,4 @@ workspace = true
 rbx-dom.workspace = true
 rbx-reflection.workspace = true
 rbx-math.workspace = true
+rbx-variant.workspace = true

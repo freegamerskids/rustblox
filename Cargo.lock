@@ -16,6 +16,7 @@ dependencies = [
  "rbx-reflection",
  "rbx-render",
  "rbx-script",
+ "rbx-variant",
 ]
 
 [[package]]
@@ -31,6 +32,7 @@ version = "0.1.0"
 dependencies = [
  "rbx-math",
  "rbx-reflection",
+ "rbx-variant",
 ]
 
 [[package]]
@@ -40,6 +42,7 @@ dependencies = [
  "rbx-dom",
  "rbx-math",
  "rbx-reflection",
+ "rbx-variant",
 ]
 
 [[package]]
@@ -60,6 +63,7 @@ dependencies = [
  "rbx-dom",
  "rbx-math",
  "rbx-reflection",
+ "rbx-variant",
 ]
 
 [[package]]
@@ -75,6 +79,7 @@ name = "rbx-reflection"
 version = "0.1.0"
 dependencies = [
  "rbx-math",
+ "rbx-variant",
 ]
 
 [[package]]
@@ -90,5 +95,13 @@ name = "rbx-script"
 version = "0.1.0"
 dependencies = [
  "rbx-dom",
+ "rbx-math",
+ "rbx-variant",
+]
+
+[[package]]
+name = "rbx-variant"
+version = "0.1.0"
+dependencies = [
  "rbx-math",
 ]

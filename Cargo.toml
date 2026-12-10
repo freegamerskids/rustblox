@@ -13,6 +13,7 @@ repository = "https://github.com/freegamerskids/rustblox"
 [workspace.dependencies]
 # Internal crates. Layering is documented in AGENTS.md; do not add upward edges.
 rbx-math = { path = "crates/rbx-math" }
+rbx-variant = { path = "crates/rbx-variant" }
 rbx-reflection = { path = "crates/rbx-reflection" }
 rbx-dom = { path = "crates/rbx-dom" }
 rbx-formats = { path = "crates/rbx-formats" }
