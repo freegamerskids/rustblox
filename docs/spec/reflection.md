@@ -396,8 +396,9 @@ A default value is one of:
 Property defaults are stored per class, not only on the declaring property. Every stored
 override also records a `DefaultSource`: the pinned dump, a Creator Documentation property
 page, or an official fixture, together with the pinned revision. The file layout and the
-precedence rules are described in Sections 4.3 and 4.5. The resolution order for
-`default(class, property)` is:
+precedence rules are described in Sections 4.3 and 4.5. `default_kind(class, property)`
+reports how the result is resolved: `Dump`, `Curated`, `ZeroFallback` or `Name`. The
+resolution order for `default(class, property)` is:
 
 1. Walk from `class` up the superclass chain. The first class whose `defaults` list contains
    the property supplies the value.
@@ -940,24 +941,23 @@ encoding is independent of input order:
 
 The crate embeds the file with `include_bytes!` and decodes it once per process behind a
 `LazyLock`. There is no runtime file access, no environment-dependent path and no network
-access. The current file is 651,528 bytes (about 636 KiB) for the whole pinned API surface,
+access. The current file is 655,019 bytes (about 640 KiB) for the whole pinned API surface,
 including the curated default sources.
 
-`format_version` is `2`. Adding, removing or reinterpreting a wire field or enum variant
+`format_version` is `3`. Adding, removing or reinterpreting a wire field or enum variant
 means bumping it, regenerating the database and updating this spec.
 
 ### 4.5 Defaults coverage
 
-The database stores 2,716 explicit default overrides. Of these, 2,672 remain from the
-dump's own `Default` fields and 44 come from the curated file
-`crates/rbx-reflection/data/default_overrides.json`; eight curated entries replace a dump
+The database stores 2,753 explicit default overrides. Of these, 2,670 remain from the
+dump's own `Default` fields and 83 come from the curated file
+`crates/rbx-reflection/data/default_overrides.json`; 10 curated entries replace a dump
 entry for the same class and property so the source is more specific. The dump publishes a
 default only on the class that declares a property, and only for classes Studio could
 instantiate: declarations on abstract or otherwise non-creatable classes carry a sentinel
-instead. Six dump-published defaults are not encoded because their source spelling is not a
-literal this crate can represent: five `ColorSequence` values use an undocumented packed
-string and one `TweenInfo` value uses a textual descriptor. They are skipped rather than
-guessed.
+instead. Six dump-published spellings are still not parsed: five `ColorSequence` values use
+a packed string and one `TweenInfo` value uses a textual descriptor. The five colour
+sequences are supplied by curated entries instead; `TweenInfo` remains unsupported.
 
 The curated file is our own schema: one entry per class and canonical property, a typed
 value, and a source object. Each entry cites either a Creator Documentation property page
@@ -969,14 +969,34 @@ reference, a duplicate class/property entry and a target that does not resolve;
 `from_parts` rejects a value whose type does not match the property and an enum item whose
 numeric value or enumeration is wrong.
 
-Coverage includes the physics defaults (`CanCollide`, `CanQuery` and `CanTouch` true,
-`CollisionGroup = "Default"`, `Material = Plastic`, `Size = (4, 1, 2)`, grey `Color`,
-`CastShadow`, and `Enabled` true on `JointInstance`, `Constraint` and `WeldConstraint`),
-`FormFactorPart.FormFactor`, the common `GuiObject` visual/layout fields (`Visible`,
-`ZIndex`, `BorderSizePixel`, border and background colours, `Size`/`Position`,
-`SizeConstraint`, and text-independent visibility flags), `Script.Enabled`,
-`Sound.Volume`/`PlaybackSpeed`, `Lighting` brightness/time/shadow, and
-`Camera.FieldOfView`/`CameraType`.
+Coverage now includes:
+
+- **Physics and BasePart/Part.** `CanCollide`, `CanQuery` and `CanTouch` true,
+  `CollisionGroup = "Default"`, `Material = Plastic`, `Size = (4, 1, 2)`, grey `Color`,
+  `CastShadow`, `FormFactorPart.FormFactor`, and `Enabled` true on `JointInstance`,
+  `Constraint` and `WeldConstraint`.
+- **Workspace physics.** `Gravity = 196.2`, `FallenPartsDestroyHeight = -500`,
+  `FallHeightEnabled = true`, `AirDensity = 0.001225`, `AirTurbulenceIntensity = 0`,
+  `GlobalWind = (0, 0, 0)`, and `FluidForces = Default`. The documented streaming radii
+  (`StreamingMinRadius = 64`, `StreamingTargetRadius = 1024`) are also recorded.
+- **GUI.** `LayerCollector.Enabled`/`ResetOnSpawn` true and `ZIndexBehavior = Sibling`;
+  `SurfaceGuiBase.Active` true; `GuiObject.Size = (0, 100, 0, 100)`, `Interactable` true,
+  `InputSink = None`; `GuiButton.InputSink = Activate`, `AutoButtonColor` true and
+  `Style = Custom`; plus the earlier visual/layout fields (`Visible`, `ZIndex`,
+  `BorderSizePixel`, background and border colours, `Position`, `SizeConstraint`,
+  `AutoLocalize`).
+- **Lighting.** `Ambient = black`, `GlobalShadows = true`, `ShadowSoftness = 0.2`,
+  `Brightness = 1` and `ClockTime = 14`. These follow the Creator Documentation and the
+  rendering spec where the dump and the all-instances fixture disagree.
+- **Local lights.** `Light.Enabled` true, `Brightness = 1`, `Color = white`,
+  `Shadows = false`; `PointLight.Range = 8`; `SpotLight.Range = 16`,
+  `SpotLight.Angle = 90`; `SurfaceLight.Range = 16`, `SurfaceLight.Angle = 90`.
+- **Post effects and sound.** `PostEffect.Enabled` true, `SoundEffect.Enabled` true and
+  `SoundEffect.Priority = 0`, alongside the earlier `Sound.Volume`/`PlaybackSpeed`.
+- **Rendering gradients.** `Beam`, `Trail`, `ParticleEmitter`, `ParticleEmitter2D` and
+  `UIGradient` `Color` default to a constant white `ColorSequence`.
+- **Script and Camera.** `Script.Enabled = true`, `Camera.FieldOfView = 70` and
+  `Camera.CameraType = Fixed`.
 
 Runtime resolution is:
 
@@ -985,13 +1005,47 @@ Runtime resolution is:
 3. otherwise the type's zero value, when the type defines one;
 4. an enum-typed property with no override has no implicit zero and returns `None`.
 
-`ReflectionDatabase::default_override` and `default_source` expose the winning override
-and its public source. The earlier gap is closed for the curated list: `Part.Shape`,
-`Part.Name`, `Part.Size`, `Part.Color`, `Part.CanCollide`, `Part.Material`,
-`Weld.Enabled`, and common GUI/Script/Sound/Lighting/Camera values now resolve. Vector
-P-12 through P-15 therefore use the curated values. P-18 (`RunService` name) remains open
-because no curated service-name override is recorded, and properties outside the curated
-list still use the type-zero fallback or return `None` for enums.
+`ReflectionDatabase::default_kind` classifies the result as `Dump`, `Curated`,
+`ZeroFallback` or `Name`; `default_override` and `default_source` expose the winning
+override and its public source. `ZeroFallback` is the signal that materialised data may
+still contradict the engine: a property can legitimately use a type zero, but nil content,
+empty references, zero velocities, font faces and several constraint/streaming values are
+still placeholders until a source is recorded.
+
+The audit test in `crates/rbx-reflection/tests/defaults_audit.rs` covers the rendering,
+GUI, lighting, light, sound, physics, Humanoid and Camera areas. It counts properties
+declared on a class in those areas, excluding read-only, hidden, not-scriptable, write-only
+and deprecated declarations, and records **113** remaining zero fallbacks. The list is
+printed when the recorded number changes; it is a coverage metric, not a claim that all 113
+are wrong (many are legitimately nil, empty or zero).
+
+Decisions and derivations:
+
+- **`GuiObject.Size = (0, 100, 0, 100)`.** The GUI layout spec selects 100×100 as the
+  rustblox constructor default, but the Creator Documentation page for `Size` does not print
+  a default and the all-instances fixture records a Studio-saved `Frame` at `0, 0, 0, 0`.
+  The entry is therefore a project decision with the property page as its citation, not a
+  verbatim documented default.
+- **Lighting values follow the public reference, not the dump/fixture.** `Ambient` defaults
+  to black and `ShadowSoftness` to `0.2` in the Creator Documentation, and `GlobalShadows`
+  is true in the public lighting guide; the dump and the all-instances fixture record the
+  older `0.5`/`0.5`/`false` values. The curated values match the documented engine and the
+  rendering spec.
+
+Two values need their derivation stated even though they are facts:
+
+- **`Workspace.AirDensity = 0.001225`.** The Workspace page says the default is realistic
+  sea-level density; the exact RMU/stud³ value is the one recorded in the project's physics
+  units reference. The JSON number is finite in single precision.
+- **GUI interaction defaults.** `GuiObject.Interactable = true`,
+  `GuiButton.AutoButtonColor = true`, `GuiObject.InputSink = None`,
+  `GuiButton.InputSink = Activate`, `LayerCollector.Enabled`/`ResetOnSpawn = true` and
+  `ZIndexBehavior = Sibling` come from the Creator Documentation or the all-instances
+  fixture. `InputSink` is explicitly documented as `None` on a `GuiObject` and `Activate`
+  on a `GuiButton`; the remaining values are the documented interaction defaults.
+
+P-12 through P-15 use the curated values. P-18 (`RunService` name) remains open because no
+curated service-name override is recorded.
 
 ### 4.6 Serialized-name aliases
 
@@ -1075,13 +1129,15 @@ database by hand.
 - **D1/D2/D3 - resolved.** The owner approved the dump as the source, the generator as the
   authoring workflow, and a committed generated database as the artefact. `NOTICE.md` now
   carries the tracker, creator-docs and fixture attributions.
-- **D4 - Defaults policy.** Resolved for the documented physics and common
-  BasePart/Part/GuiObject/Script/Sound/Lighting/Camera defaults: they live in the curated
-  file with public citations. Remaining open questions are which further properties deserve
-  entries, whether every curated value must appear in a fixture rather than a property
-  page, and whether a service instance name (`RunService` -> `Run Service`) should be added
-  as a curated `Name` override. Enum defaults outside the curated list still return
-  `None` rather than a guessed item.
+- **D4 - Defaults policy.** The documented physics, Workspace physics, GUI, lighting,
+  local-light, post-effect, sound-effect and gradient defaults are curated with public
+  citations. The area audit records 113 remaining script-visible zero fallbacks; expanding
+  or deliberately accepting that list is ongoing, with the exact scope documented in 4.5.
+  Two entries are project decisions rather than verbatim published defaults:
+  `GuiObject.Size = (0, 100, 0, 100)` and the choice to prefer the Creator Documentation's
+  lighting values over the older dump/fixture values. A service instance name
+  (`RunService` -> `Run Service`) is still not curated, and enum defaults outside the list
+  still return `None` rather than a guessed item.
 - **D5 - Value representation.** Defaults are typed `DefaultValue` values in
   `rbx-reflection` and convert to `rbx_variant::Variant`; property types use
   `rbx_variant::VariantType` where one exists. Keeping the value layer in `rbx-variant`
@@ -1352,11 +1408,12 @@ must not be filled by guessing.
    declarations and any alias the dump does not express remain unknown and are not guessed.
    Every new alias needed by file I/O should be added as a reviewed entry.
 5. **Default values.** The dump publishes defaults only on declarations of creatable
-   classes: 2,680 dump defaults are converted, eight are replaced by curated entries for
-   the same class/property, and the database ends with 2,672 dump-sourced plus 44 curated
+   classes: 2,680 dump defaults are converted, ten are replaced by curated entries for the
+   same class/property, and the database ends with 2,670 dump-sourced plus 83 curated
    overrides. Declarations on non-creatable classes carry a sentinel. Six dump spellings
-   (`ColorSequence`, `TweenInfo`) are not parsed. Properties outside both sources still use
-   the type-zero fallback or return `None` for enums; expanding coverage is D4.
+   (`ColorSequence`, `TweenInfo`) are not parsed; the five colour-sequence values are
+   supplied by curated entries and `TweenInfo` remains unsupported. The area audit still
+   records 113 script-visible zero fallbacks; expanding coverage is D4.
 6. **`Instance.new` vs Studio insertion defaults.** The ModuleScript fixture's non-empty
    source is the concrete case; constructor defaults and editor templates can differ.
    Which one the engine models is D4.
