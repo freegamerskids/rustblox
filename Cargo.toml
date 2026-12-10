@@ -24,6 +24,7 @@ rbx-net = { path = "crates/rbx-net" }
 rbx-audio = { path = "crates/rbx-audio" }
 rbx-input = { path = "crates/rbx-input" }
 rbx-gui = { path = "crates/rbx-gui" }
+rbx-anim = { path = "crates/rbx-anim" }
 
 # External crates: declare versions here only, reference with `.workspace = true`.
 base64 = "0.23"
