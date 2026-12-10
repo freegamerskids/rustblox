@@ -105,9 +105,11 @@ defines the generator, format and regeneration procedure.
 - Not used: `RobloxPlayer`, decompilers or disassemblers, `ReflectionMetadata.xml`, and
   `rbx-dom`'s generated database. No description or prose field from any source is stored
   in our database.
-- The public reference `[S1][S2]` and the official fixtures `[S3]` explain semantics and
-  test expectations. They are not merged into the generated database, so a fact that
-  appears only there is a documented gap rather than a silent addition.
+- The public reference `[S1][S2]` and the official fixtures `[S3]` supply semantics, test
+  expectations and individually cited curated defaults (Section 4.5). They are not
+  bulk-copied into the database: a fact enters only through a reviewed entry that names
+  its page or fixture, and anything else remains a documented gap rather than a silent
+  addition.
 
 ## 3. Behaviour
 
@@ -131,11 +133,15 @@ was built. It contains:
 - `tracker_commit`, the pinned `Roblox-Client-Tracker` commit;
 - `client_version`, the Roblox client version that commit corresponds to.
 
-The generated database has exactly one provenance for all entries. The earlier draft's
-per-entry `Docs`/`Fixture`/`Community`/`Project` markers are not part of the committed
-database (Section 4.7): every entry comes from the same pinned dump, and the transformation
-rules applied to it are project rules documented in Section 4. A fact the dump does not
-publish is absent rather than borrowed from another source.
+The generated database has exactly one structural provenance: every class, member and
+enumeration comes from the same pinned dump, and the transformation rules are project
+rules documented in Section 4. Defaults are the exception: every explicit default override
+also carries a `DefaultSource`, either `Dump`, `CreatorDocs { page, revision }` or
+`Fixture { path, revision }`, so a curated value can name its public source (Section 4.5).
+The earlier draft's per-entry `Docs`/`Fixture`/`Community`/`Project` markers for arbitrary
+members are not part of the committed database; a fact the dump does not publish is absent
+rather than borrowed from another source unless the curated defaults file adds it with a
+citation.
 
 All name sequences iterate in ascending byte-wise order of their keys. The engine needs one
 deterministic order for tests and for reproducible serialization; ascending names satisfy
@@ -387,10 +393,13 @@ A default value is one of:
 - a class/reference `nil`;
 - no value at all for an optional value.
 
-Property defaults are stored per class, not only on the declaring property. The resolution
-order for `default(class, property)` is:
+Property defaults are stored per class, not only on the declaring property. Every stored
+override also records a `DefaultSource`: the pinned dump, a Creator Documentation property
+page, or an official fixture, together with the pinned revision. The file layout and the
+precedence rules are described in Sections 4.3 and 4.5. The resolution order for
+`default(class, property)` is:
 
-1. Walk from `class` up the superclass chain. The first class whose `defaults` map contains
+1. Walk from `class` up the superclass chain. The first class whose `defaults` list contains
    the property supplies the value.
 2. If no class supplies a value and the property is `Instance.Name`, the default is the
    class name. This is the behaviour shown by the official default `Part` and `Folder`
@@ -399,8 +408,8 @@ order for `default(class, property)` is:
 3. Otherwise use the type's zero value: `false`, numeric zero, empty string, zero-valued
    data type, or nil for class references and optionals.
 4. If the type has no defined zero (notably an enum) and no class supplied a value, the
-   database is invalid. A missing enum default is never repaired by picking the first item,
-   because that would be an invented semantic.
+   lookup returns `None`. A missing enum default is never repaired by picking the first
+   item, because that would be an invented semantic.
 
 Validation also checks that the default's type matches the canonical property type. A
 default for a property that no class declares is a build error.
@@ -409,9 +418,8 @@ Defaults are engine defaults, not Studio document templates. The official
 `default-inserted-modulescript` fixture contains a starter module body, while a module
 script created directly by the engine is expected to have an empty source; therefore a
 fixture is evidence for *some* default surface but is not automatically the engine
-constructor default. Where the two differ, the engine default is the one the database
-stores, and the difference is recorded. Which one is normative for this project is an open
-decision (Section 4.5 and D4 in Section 4.9).
+constructor default. Curated entries use constructor defaults where the two can be told
+apart; the remaining policy question is D4 in Section 4.9.
 
 #### 3.4.3 Scriptability and security
 
@@ -800,9 +808,11 @@ message text is not part of the contract.
 - The database pins the tracker commit and the client version. Pinning a commit makes a
   rebuild reproducible and makes source drift visible. The database must not embed a build
   timestamp, because that would make otherwise identical builds differ.
-- There is no per-entry provenance marker: the whole database shares one source and one
-  set of conversion rules (Section 4). Gaps, such as unpublished defaults or ambiguous
-  aliases, are documented rather than filled from a different source.
+- Structural entries have no per-entry provenance marker: the whole database shares one
+  dumped source and one set of conversion rules (Section 4). Explicit default overrides
+  additionally carry a per-default source, because the curated layer in Section 4.5 draws
+  from creator-docs pages and official fixtures. Gaps, such as unpublished defaults or
+  ambiguous aliases, are documented rather than filled without a citation.
 - The tracker repository states no licence. The owner-approved `AGENTS.md` exception covers
   the generated functional database. The raw dump may not be committed or redistributed,
   and it must not be described as MIT or CC-licensed. A distribution NOTICE naming the
@@ -870,10 +880,16 @@ is why the generator takes the version as a separate recorded constant.
    `--input`).
 2. Verify its SHA-256 against the pin.
 3. Parse the v1 schema and convert each entry into the project's descriptor types.
-4. Build a `ReflectionDatabase` with `from_parts`, which sorts every collection, validates
+4. Read the committed curated defaults
+   (`crates/rbx-reflection/data/default_overrides.json`, override with `--defaults`),
+   reject the `Dump` source, empty source references, duplicate class/property entries and
+   entries that do not resolve to an existing property, then replace or add those
+   overrides. A curated entry wins over a dump default for the same class and property.
+5. Build a `ReflectionDatabase` with `from_parts`, which sorts every collection, validates
    the hierarchy and rejects duplicate names, missing superclasses, cycles, duplicate
-   serialized forms, unresolved defaults and duplicate enum values.
-5. Encode the database with Postcard and write
+   serialized forms, unresolved defaults, defaults whose value type does not match the
+   property and duplicate enum values.
+6. Encode the database with Postcard and write
    `crates/rbx-reflection/data/reflection.bin` (override with `--output`).
 
 The conversion is deliberately strict: an unknown class tag, property tag, member tag,
@@ -924,20 +940,43 @@ encoding is independent of input order:
 
 The crate embeds the file with `include_bytes!` and decodes it once per process behind a
 `LazyLock`. There is no runtime file access, no environment-dependent path and no network
-access. The current file is 644,919 bytes (about 630 KiB) for the whole pinned API surface.
+access. The current file is 651,528 bytes (about 636 KiB) for the whole pinned API surface,
+including the curated default sources.
 
-`schema_version`/`format_version` is `1`. Adding, removing or reinterpreting a wire field
-or enum variant means bumping it, regenerating the database and updating this spec.
+`format_version` is `2`. Adding, removing or reinterpreting a wire field or enum variant
+means bumping it, regenerating the database and updating this spec.
 
 ### 4.5 Defaults coverage
 
-The generated database stores 2,680 explicit default overrides. The dump publishes a
+The database stores 2,716 explicit default overrides. Of these, 2,672 remain from the
+dump's own `Default` fields and 44 come from the curated file
+`crates/rbx-reflection/data/default_overrides.json`; eight curated entries replace a dump
+entry for the same class and property so the source is more specific. The dump publishes a
 default only on the class that declares a property, and only for classes Studio could
 instantiate: declarations on abstract or otherwise non-creatable classes carry a sentinel
-instead. Six published defaults are not encoded because their source spelling is not a
+instead. Six dump-published defaults are not encoded because their source spelling is not a
 literal this crate can represent: five `ColorSequence` values use an undocumented packed
 string and one `TweenInfo` value uses a textual descriptor. They are skipped rather than
 guessed.
+
+The curated file is our own schema: one entry per class and canonical property, a typed
+value, and a source object. Each entry cites either a Creator Documentation property page
+(CC BY 4.0) pinned at `8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa`, or an official
+`Roblox/rbx-test-files` fixture (MIT) pinned at
+`91182f4016e67a8d162fc41176a9ae3275463fd1`. Only facts are stored; no prose, description
+or documentation table is copied. The generator rejects a `Dump` source, an empty
+reference, a duplicate class/property entry and a target that does not resolve;
+`from_parts` rejects a value whose type does not match the property and an enum item whose
+numeric value or enumeration is wrong.
+
+Coverage includes the physics defaults (`CanCollide`, `CanQuery` and `CanTouch` true,
+`CollisionGroup = "Default"`, `Material = Plastic`, `Size = (4, 1, 2)`, grey `Color`,
+`CastShadow`, and `Enabled` true on `JointInstance`, `Constraint` and `WeldConstraint`),
+`FormFactorPart.FormFactor`, the common `GuiObject` visual/layout fields (`Visible`,
+`ZIndex`, `BorderSizePixel`, border and background colours, `Size`/`Position`,
+`SizeConstraint`, and text-independent visibility flags), `Script.Enabled`,
+`Sound.Volume`/`PlaybackSpeed`, `Lighting` brightness/time/shadow, and
+`Camera.FieldOfView`/`CameraType`.
 
 Runtime resolution is:
 
@@ -946,12 +985,13 @@ Runtime resolution is:
 3. otherwise the type's zero value, when the type defines one;
 4. an enum-typed property with no override has no implicit zero and returns `None`.
 
-This means `Part.Shape` resolves to `PartType.Block` and `Part.Name` to `"Part"`, while a
-fixture-sourced default such as `BasePart.Size` is not present because the dump only emits
-the sentinel for `BasePart` declarations. Vectors in Section 5 that rely on such defaults
-(P-12 through P-15) describe the intended curated layer, not the current generated data;
-adding them would require a separately sourced and reviewed defaults patch. The engine
-does not invent them.
+`ReflectionDatabase::default_override` and `default_source` expose the winning override
+and its public source. The earlier gap is closed for the curated list: `Part.Shape`,
+`Part.Name`, `Part.Size`, `Part.Color`, `Part.CanCollide`, `Part.Material`,
+`Weld.Enabled`, and common GUI/Script/Sound/Lighting/Camera values now resolve. Vector
+P-12 through P-15 therefore use the curated values. P-18 (`RunService` name) remains open
+because no curated service-name override is recorded, and properties outside the curated
+list still use the type-zero fallback or return `None` for enums.
 
 ### 4.6 Serialized-name aliases
 
@@ -978,22 +1018,23 @@ properties and are not file aliases.
 
 ### 4.7 Provenance, licence and attribution
 
-The committed database carries a single provenance record: format version, tracker commit
-and client version. It does not carry a build timestamp, so rebuilding the same inputs
-produces the same bytes, and it does not carry per-entry provenance: every entry comes
-from the same pinned dump, and the conversion rules in this section are the project rules
-applied to it.
+The committed database carries a single structural provenance record: format version,
+tracker commit and client version. It does not carry a build timestamp, so rebuilding the
+same inputs produces the same bytes. Every explicit default override additionally records
+a `DefaultSource` (`Dump`, `CreatorDocs` or `Fixture`) with the page or fixture path and
+revision, so the curated layer in 4.5 is auditable per value.
 
 The tracker repository states no licence. The owner-approved `AGENTS.md` exception covers
 generating and committing this functional database; the project must not describe the dump
 as MIT, CC BY or public-domain. The raw dump is excluded from Git and from the build. The
 source's functional facts are transformed into a different schema, and no description text
-is copied. A distribution NOTICE that names the tracker repository, the pinned commit and
-the client version is still an integration-owner decision (Section 4.9); it must not be
-omitted from a release.
+is copied. `NOTICE.md` names the tracker revision and, for the curated defaults, the
+creator-docs revision (CC BY 4.0) and the `rbx-test-files` revision (MIT). It must not be
+omitted from a release; any new curated source must be added to it.
 
-Builds and tests are offline and deterministic. The generator itself is the only component
-that expects the raw dump, and it is never run by `scripts/check.sh`.
+Builds and tests are offline and deterministic. The generator is the only component that
+expects the raw dump; it also reads the committed curated defaults file. Neither is
+consulted by `scripts/check.sh`.
 
 ### 4.8 Regeneration procedure
 
@@ -1012,25 +1053,35 @@ cargo test -p rbx-reflection
 scripts/check.sh
 ```
 
-`cargo run -p rbx-reflection-gen` writes
-`crates/rbx-reflection/data/reflection.bin`. Re-running the generator with the same input
-must leave the file byte-identical; the deterministic ordering in 4.4 is what makes that
-true. `target/` is ignored, so the raw dump cannot be committed accidentally.
+`cargo run -p rbx-reflection-gen` reads the committed curated defaults and writes
+`crates/rbx-reflection/data/reflection.bin`. Re-running the generator with the same dump
+and curated file must leave the binary byte-identical; the deterministic ordering in 4.4
+is what makes that true. `target/` is ignored, so the raw dump cannot be committed
+accidentally.
+
+The curated defaults file is a reviewed source file: add, remove or correct an entry
+there, regenerate, and review the binary diff plus the new attribution in `NOTICE.md`. It
+is not generated, and its entries must keep a Creator Docs page or fixture citation.
 
 To move to a newer tracker revision, update `PINNED_COMMIT`, `PINNED_VERSION` and
 `PINNED_SHA256` in `crates/rbx-reflection-gen/src/main.rs`, update Section 2.1 of this
 spec, regenerate, and review the database diff plus any test-vector changes as an API
-change. Do not edit the binary database by hand.
+change. To move to a newer creator-docs or fixture revision for a curated entry, update
+that entry's `revision` field and `NOTICE.md` at the same time. Do not edit the binary
+database by hand.
 
 ### 4.9 Decisions still needed
 
 - **D1/D2/D3 - resolved.** The owner approved the dump as the source, the generator as the
-  authoring workflow, and a committed generated database as the artefact. The exact
-  placement of the attribution notice in the distribution remains open.
-- **D4 - Defaults policy.** The current rule stores only dump-published defaults, skips
-  sentinels, and falls back to type zero. Whether to add a reviewed patch for
-  fixture-sourced defaults (`Part.Size`, `Part.Color`, `Part.Transparency`, service names)
-  is still open. Enum defaults without a source remain `None`.
+  authoring workflow, and a committed generated database as the artefact. `NOTICE.md` now
+  carries the tracker, creator-docs and fixture attributions.
+- **D4 - Defaults policy.** Resolved for the documented physics and common
+  BasePart/Part/GuiObject/Script/Sound/Lighting/Camera defaults: they live in the curated
+  file with public citations. Remaining open questions are which further properties deserve
+  entries, whether every curated value must appear in a fixture rather than a property
+  page, and whether a service instance name (`RunService` -> `Run Service`) should be added
+  as a curated `Name` override. Enum defaults outside the curated list still return
+  `None` rather than a guessed item.
 - **D5 - Value representation.** Defaults are typed `DefaultValue` values in
   `rbx-reflection` and convert to `rbx_variant::Variant`; property types use
   `rbx_variant::VariantType` where one exists. Keeping the value layer in `rbx-variant`
@@ -1301,10 +1352,11 @@ must not be filled by guessing.
    declarations and any alias the dump does not express remain unknown and are not guessed.
    Every new alias needed by file I/O should be added as a reviewed entry.
 5. **Default values.** The dump publishes defaults only on declarations of creatable
-   classes: 2,680 overrides are stored, while declarations on non-creatable classes carry a
-   sentinel. Six published spellings (`ColorSequence`, `TweenInfo`) are not parsed. The
-   engine must not silently choose an arbitrary value to fill the gap; fixture-sourced
-   defaults need the curated layer discussed in D4.
+   classes: 2,680 dump defaults are converted, eight are replaced by curated entries for
+   the same class/property, and the database ends with 2,672 dump-sourced plus 44 curated
+   overrides. Declarations on non-creatable classes carry a sentinel. Six dump spellings
+   (`ColorSequence`, `TweenInfo`) are not parsed. Properties outside both sources still use
+   the type-zero fallback or return `None` for enums; expanding coverage is D4.
 6. **`Instance.new` vs Studio insertion defaults.** The ModuleScript fixture's non-empty
    source is the concrete case; constructor defaults and editor templates can differ.
    Which one the engine models is D4.
