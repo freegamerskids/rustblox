@@ -28,36 +28,49 @@ filesystem. A process has one database for its lifetime.
 
 ## 2. Sources
 
-The source identifiers below are used throughout the document. All sources are public. No
-decompiler, disassembler or `RobloxPlayer` analysis was used for this spec, and the
-executable was not opened or run. The public API-dump option was reviewed through its
-documentation and its schema only; no dump data is included in the model.
+### 2.1 Owner decision and provenance
+
+The owner has decided that the reflection database is **generated from a pinned
+`Full-API-Dump.json`** published by the `MaximumADHD/Roblox-Client-Tracker` mirror, and
+committed in this project's own format. `AGENTS.md` records this as a narrow exception to
+the clean-room policy. The raw dump stays uncommitted; the committed database holds
+functional facts only (names, types, tags, security, serialization flags, enum values and
+defaults) and never description text.
+
+The pinned source is:
+
+| Field | Value |
+|---|---|
+| Repository | `MaximumADHD/Roblox-Client-Tracker` `[S5]` |
+| File | `Full-API-Dump.json` |
+| Tracker commit | `4b5c98b994505976bace94f57b458306d223e7f2` (2026-12-08) |
+| Client version | `0.750.0.7502041` (the tracker commit message) |
+| Dump schema | `Version: 1` |
+| SHA-256 | `4ba1d54b7202feecee68ccdaefea31ee2bb3bc7a24b02f94b7e6e6b937a6f2d1` |
+| File size | 8,879,055 bytes |
+
+The generator embeds the commit, version and digest; it refuses any other bytes. Section 4
+defines the generator, format and regeneration procedure.
+
+### 2.2 Source identifiers
 
 - **[S1] Roblox Creator Documentation, engine API reference.**
   <https://create.roblox.com/docs/reference/engine>.
-  The pages used for concrete examples are `Part`, `Object`, `Instance`, `BasePart`,
+  Used to cross-check semantics and to write the test vectors, not as generator input. The
+  pages used for concrete examples are `Part`, `Object`, `Instance`, `BasePart`,
   `DataModel`, `Workspace`, `ServiceProvider`, `RunService`, `RemoteFunction`, `HttpService`,
   `Model`, `PVInstance`, `Studio`, `RenderSettings`, the `Instance`, `Enum` and `EnumItem`
-  data types, and the `Material`, `PartType` and `FormFactor` enums. The repository version
-  of the same reference is [S2].
+  data types, and the `Material`, `PartType` and `FormFactor` enums.
 - **[S2] `Roblox/creator-docs`, the source of the Creator Documentation.**
-  <https://github.com/Roblox/creator-docs>. The repository README states that prose is
-  CC BY 4.0 and code samples are MIT; the API reference `.yaml` files are supplied read-only
-  and the README says they are provided so that readers can use them in their own projects.
-  Licence: CC BY 4.0 (content),
-  MIT (code). Snapshot consulted:
-  `8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa` (2026-12-10).
-  The generated API reference YAML is under
-  <https://github.com/Roblox/creator-docs/tree/main/content/en-us/reference/engine>.
+  <https://github.com/Roblox/creator-docs>. Prose is CC BY 4.0 and code samples are MIT;
+  the API reference YAML is supplied read-only for reuse in other projects. Snapshot
+  consulted: `8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa` (2026-12-10). Used as a semantic
+  cross-check for tags, security labels and scriptability; not generator input.
 - **[S3] `Roblox/rbx-test-files`, small official model and place fixtures.**
   <https://github.com/Roblox/rbx-test-files>. Licence: MIT, Copyright (c) 2020 Roblox
-  Corporation, see
-  <https://github.com/Roblox/rbx-test-files/blob/master/LICENSE.txt>. Snapshot consulted:
-  `91182f4016e67a8d162fc41176a9ae3275463fd1` (last updated 2023-01-30). Files used as
-  evidence include `models/default-inserted-part/xml.rbxmx`,
-  `models/default-inserted-folder/xml.rbxmx`,
-  `models/default-inserted-modulescript/xml.rbxmx`,
-  `places/baseplate-413/xml.rbxlx`, and the `three-*` value fixtures.
+  Corporation, see <https://github.com/Roblox/rbx-test-files/blob/master/LICENSE.txt>.
+  Snapshot consulted: `91182f4016e67a8d162fc41176a9ae3275463fd1`. Used as a cross-check for
+  serialized names and default values in Section 5; not generator input.
 - **[S4] Roblox Creator Documentation, Studio command-line interface, "API dump".**
   <https://create.roblox.com/docs/studio/command-line-interface#api-dump>. Documents the
   `--api`, `--fullApi` and `--apiV2` export flags. It does not state a licence for the
@@ -65,22 +78,17 @@ documentation and its schema only; no dump data is included in the model.
 - **[S5] `MaximumADHD/Roblox-Client-Tracker`, a public API-dump mirror.**
   <https://github.com/MaximumADHD/Roblox-Client-Tracker>. The README explains that the
   dumps are extracted from Roblox Studio, that the full dump adds hidden engine internals
-  and partial defaults, and that a second schema version exists. At the snapshot consulted,
-  the repository displayed no licence.
+  and partial defaults, and that a second schema version exists. The repository displayed
+  no licence at the snapshot consulted. The pinned revision used for generation is listed
+  in 2.1.
 - **[S6] "Technical issues with JSON API Dump v2", Roblox Developer Forum.**
   <https://devforum.roblox.com/t/technical-issues-with-json-api-dump-v2/4759892>.
-  A public report of differences between the two dump schemas, including wrong class
-  refinement in v2 signatures and inconsistent type objects.
-- **[S7] `rojo-rbx/rbx-dom`, MIT-licensed external tooling and its reflection crate.**
-  <https://github.com/rojo-rbx/rbx-dom>. Licence: MIT. The reflection types are documented
-  at <https://docs.rs/rbx_reflection>; the database-generation rationale and alias examples
-  used here are in
-  <https://github.com/rojo-rbx/rbx-dom/blob/master/docs/patching-database.md> and
-  <https://github.com/rojo-rbx/rbx-dom/blob/master/patches/parts.yml>. The generator that
-  produces their bundled database is in
-  <https://github.com/rojo-rbx/rbx-dom/blob/master/rbx_reflector/src/cli/generate.rs> and
-  <https://github.com/rojo-rbx/rbx-dom/blob/master/rbx_reflector/src/defaults.rs>.
-  Snapshot consulted: `3cc6d4bbd5adf27eb9d508741878248873bff2c7` (2026-11-18).
+  A public report of differences between the two dump schemas. It is why the pin uses
+  schema version 1, whose shape the generator's parser is written against.
+- **[S7] `rojo-rbx/rbx-dom`, MIT-licensed external tooling.**
+  <https://github.com/rojo-rbx/rbx-dom>. Consulted only as a conceptual cross-check for
+  alias and migration concepts; its bundled database and patch files are not read by the
+  generator. Snapshot consulted: `3cc6d4bbd5adf27eb9d508741878248873bff2c7`.
 - **[S8] `RobloxAPI/spec`, a community format specification.**
   <https://github.com/RobloxAPI/spec>. Licence: CC BY-SA 4.0. Used only as an alternative
   cross-check for file-format facts, not as a data source.
@@ -89,16 +97,17 @@ documentation and its schema only; no dump data is included in the model.
   <https://creativecommons.org/licenses/by-sa/4.0/> (CC BY-SA 4.0),
   <https://opensource.org/license/mit> (MIT).
 
-Two observations about the sources matter for the rest of the document:
+### 2.3 What is and is not used
 
-1. The rendered API-reference pages `[S1]` and their Markdown form omit the structured
-   `tags` list that the YAML form `[S2]` carries, and the rendered `access` field is not
-   always accurate. For example, the rendered block for `Object.ClassName` says
-   `"access": "ReadWrite"` while the YAML has the `ReadOnly` tag and the prose says the
-   property is read-only. The YAML is the better source for tags and security.
-2. Public class and member metadata does not systematically publish default values or the
-   names used inside place/model files. Those two facts are obtained from the official
-   fixtures `[S3]` where they exist, and otherwise remain open questions (Section 6).
+- Used from the tracker: only `Full-API-Dump.json` at the pinned commit. No shaders,
+  scripts, Lua or plugin packages, textures, avatar data, translations or other tracker
+  directories are read.
+- Not used: `RobloxPlayer`, decompilers or disassemblers, `ReflectionMetadata.xml`, and
+  `rbx-dom`'s generated database. No description or prose field from any source is stored
+  in our database.
+- The public reference `[S1][S2]` and the official fixtures `[S3]` explain semantics and
+  test expectations. They are not merged into the generated database, so a fact that
+  appears only there is a documented gap rather than a silent addition.
 
 ## 3. Behaviour
 
@@ -110,36 +119,25 @@ descendants; enums are a separate namespace.
 
 ```
 ReflectionDatabase
-├── schema_version : u16
-├── snapshot       : SnapshotInfo
-├── classes        : name -> ClassDescriptor
-└── enums          : name -> EnumDescriptor
+├── provenance     : Provenance
+├── classes        : Vec<ClassDescriptor>, sorted by name
+└── enums          : Vec<EnumDescriptor>, sorted by name
 ```
 
-`SnapshotInfo` records the provenance of the data, not the time at which the binary was
-built. It contains at least:
+`Provenance` records where the generated data came from, not the time at which the binary
+was built. It contains:
 
-- a `docs_revision` string (the pinned `[S2]` commit, or the date of an equivalent snapshot);
-- a `fixtures_revision` string (the pinned `[S3]` commit);
-- a licence/attribution note (for the distribution notice, see Section 4.5);
-- an optional list of per-entry exceptions. The normal case is inherited from the
-  database-level snapshot; entries based on a different source, or on a project decision,
-  carry a `Provenance` value instead.
+- `format_version` (`u16`), the on-disk shape of the committed database;
+- `tracker_commit`, the pinned `Roblox-Client-Tracker` commit;
+- `client_version`, the Roblox client version that commit corresponds to.
 
-`Provenance` is a small tag plus an optional short note:
+The generated database has exactly one provenance for all entries. The earlier draft's
+per-entry `Docs`/`Fixture`/`Community`/`Project` markers are not part of the committed
+database (Section 4.7): every entry comes from the same pinned dump, and the transformation
+rules applied to it are project rules documented in Section 4. A fact the dump does not
+publish is absent rather than borrowed from another source.
 
-| Value | Meaning |
-|---|---|
-| `Docs` | Taken from the official API reference metadata `[S1]`, pinned through `[S2]`. |
-| `Fixture` | Observed in an official MIT fixture `[S3]`. |
-| `Community` | Taken from a public community format write-up, with the specific write-up named. Used only where the first two sources are silent. |
-| `Project` | A deliberate engine rule chosen by this project, not a claim about the original engine. The reason must be recorded. |
-
-A `Provenance` is not a runtime behaviour switch. It exists so that an implementer or
-reviewer can see why a value is in the database, and so that licence notices can be
-generated or checked.
-
-All name maps iterate in ascending byte-wise order of their keys. The engine needs one
+All name sequences iterate in ascending byte-wise order of their keys. The engine needs one
 deterministic order for tests and for reproducible serialization; ascending names satisfy
 that. Signature parameter order, return-value order and enum-item order are defined
 separately below.
@@ -413,7 +411,7 @@ script created directly by the engine is expected to have an empty source; there
 fixture is evidence for *some* default surface but is not automatically the engine
 constructor default. Where the two differ, the engine default is the one the database
 stores, and the difference is recorded. Which one is normative for this project is an open
-decision (Section 4.5).
+decision (Section 4.5 and D4 in Section 4.9).
 
 #### 3.4.3 Scriptability and security
 
@@ -796,21 +794,23 @@ message text is not part of the contract.
 
 ### 3.9 Versioning and provenance
 
-- `schema_version` is a small integer for the shape of this model. It changes when a field
-  is added, removed or reinterpreted, and the change is called out in the spec/crate
-  changelog. It is not the Roblox release number.
-- `SnapshotInfo` pins the documentation revision and fixture revision. Pinning a commit
-  makes a database rebuild reproducible and makes source drift visible. The engine must not
-  embed a build timestamp in the database, because that would make otherwise identical
-  builds differ.
-- Every entry whose provenance is not `Docs` carries a provenance marker. The fixture-based
-  defaults and aliases and every project-chosen rule are therefore visible.
-- The distribution must include the attribution required by CC BY 4.0 and the MIT notice
-  required by the fixture and community sources that contributed. The exact placement is a
-  project-level decision (Section 4.5); it is not optional if the data is shipped.
-- Updating the snapshot is a deliberate action: refresh `SnapshotInfo`, re-run validation
-  and the test vectors, and review any changed class/member/enum. There is no automatic
-  network refresh.
+- `format_version` is a small integer for the shape of the committed database. It changes
+  when a wire field or enum variant is added, removed or reinterpreted. It is not the
+  Roblox release number.
+- The database pins the tracker commit and the client version. Pinning a commit makes a
+  rebuild reproducible and makes source drift visible. The database must not embed a build
+  timestamp, because that would make otherwise identical builds differ.
+- There is no per-entry provenance marker: the whole database shares one source and one
+  set of conversion rules (Section 4). Gaps, such as unpublished defaults or ambiguous
+  aliases, are documented rather than filled from a different source.
+- The tracker repository states no licence. The owner-approved `AGENTS.md` exception covers
+  the generated functional database. The raw dump may not be committed or redistributed,
+  and it must not be described as MIT or CC-licensed. A distribution NOTICE naming the
+  tracker repository, the pinned commit and the client version is required; its placement
+  is an integration-owner decision (Sections 4.7 and 4.9).
+- Updating the pin is a deliberate action: change the generator constants, regenerate, run
+  validation and the test vectors, review any changed class/member/enum, and update this
+  spec. There is no automatic network refresh.
 
 ### 3.10 Consumers and boundaries
 
@@ -826,223 +826,226 @@ The reflection crate depends on the value-type layer (`rbx-math`) but not on `rb
 `rbx-formats`, `rbx-script` or `rbx-net`. The value-type layer must expose the data types
 and literal constructors needed by `DefaultValue`; if the project instead places values in
 a new crate below `rbx-reflection`, that is an integration change and must be agreed first
-(Section 4.5).
+(D5 in Section 4.9).
 
 ## 4. Obtaining the class and enum database
 
-No single public source contains everything this model needs. The table summarises the
-realistic options; the subsections explain licence and provenance risk.
+### 4.1 Owner decision
 
-| Option | Explicit licence | Where the data comes from | Strengths | Main risks |
-|---|---|---|---|---|
-| Official API reference `[S1][S2]` plus official fixtures `[S3]` | CC BY 4.0 for reference content; MIT for fixtures | Roblox-published documentation and official test files | First-party, explicitly reusable, structured enough, no reverse engineering | No serialized names or defaults in the reference; manual effort; CC BY attribution |
-| Studio API dump `[S4]`, locally generated | None stated for the dump | Studio's exporter from the proprietary engine | Complete, machine-readable, versioned, includes tags/security/member shapes | Engine-generated data; no licence for the file; full dump includes internal members; schema churn |
-| Public dump mirror `[S5]` | None (repository shows no licence) | A datamining mirror of Studio output | Convenient, no Studio install needed, frequently updated | Same as above, plus unlicensed redistribution and mirror reliability |
-| `rbx-dom` database `[S7]` | MIT (repository) | Generated from Studio's full dump plus a saved defaults place, then patched | Ready-made model with aliases, migrations and defaults | Data's provenance is engine-generated; tracks all classes, not our subset; large dependency; MIT on code does not independently license the underlying engine data |
-| Community format spec `[S8]` | CC BY-SA 4.0 | Community reverse-engineering/write-ups | Fills format gaps | Share-alike obligations; community accuracy; not first-party |
+The project owner approved generating the reflection database from a pinned
+`Full-API-Dump.json` instead of hand-curating an API subset. The decision has four parts:
 
-### 4.1 Official documentation and official fixtures (recommended basis)
+1. The source is a pinned commit of the public `Roblox-Client-Tracker` mirror, using only
+   its `Full-API-Dump.json`.
+2. The generated database is committed in this project's own compact format; the raw dump
+   is downloaded into the ignored `target/reflection-dump/` directory and is never
+   committed.
+3. The database stores functional facts only: classes, superclasses, tags, properties,
+   events, functions, callbacks and their signatures, security, serialization flags,
+   defaults and enum values. It stores no description text.
+4. The database records the tracker commit and the client version it was generated from.
 
-The Creator Documentation repository `[S2]` publishes the API reference as YAML with a
-first-party licence: CC BY 4.0 for prose and MIT for code samples, and the YAML itself is
-provided for readers to reuse. The licence claim here is taken from the repository, so the
-licensed source of record is the repository form, not a scrape of the rendered site. Each
-class YAML gives:
+`AGENTS.md` records this as the project's narrow exception to the clean-room policy. No
+other tracker directory is read, and neither the proprietary executable nor binary-analysis
+tools are involved.
 
-- `name`, `type`, immediate `inherits`, class `tags` and `memory_category`;
-- per property: canonical name, type, tags, security, category, serialization flags and
-  deprecation message;
-- per method/event/callback: name, parameter types and optional markers, return types,
-  tags, security and yield tags;
-- per enum: name, class-level tags, items with names, values and tags.
+### 4.2 The pinned dump
 
-That covers the structural half of the database, including the exact field vocabulary used
-in Section 3. It does **not** cover:
+The pinned revision is listed in Section 2.1. The generator checks the complete file's
+SHA-256, so a dump from a different commit or a locally edited copy is rejected before any
+data is converted. The dump is a single JSON object with `Version`, `Classes` and `Enums`;
+this pin uses schema `Version: 1` because the v2 schema has documented shape problems
+`[S6]`.
 
-- serialized property names (`size`, `Color3uint8`, `shape`, `formFactorRaw`);
-- effective default values for most properties;
-- a guarantee that the rendered `access` field is correct (it omits tags).
+The pinned dump contains 975 classes, 670 enumerations, 4,391 property declarations,
+3,753 functions, 1,148 events and 21 callbacks. The tracker commit message is the client
+version (`0.750.0.7502041`); the dump file itself does not contain a client version, which
+is why the generator takes the version as a separate recorded constant.
 
-The official `rbx-test-files` repository `[S3]` fills the first two gaps where its fixtures
-reach. It is first-party and MIT-licensed, and it is explicitly a corpus for implementations
-of the model format. The default Part fixture pins, among other things, the default name,
-size, colour, material, shape and serialized forms. The value fixtures pin the wire
-encodings of numbers, strings, `Color3`, `BrickColor` and references. Using a fixture value
-as an engine default still requires care: a fixture records a saved object, and the
-`default-inserted-modulescript` case shows that editor templates can differ from constructor
-defaults. Note that these are published test files rather than prose documentation; if the
-project reads the narrow "public documentation only" rule as excluding test fixtures, then
-this part of the recommendation needs an explicit owner exception (D1).
+### 4.3 Generator
 
-The remaining aliases (for example `Sound.MaxDistance` -> `xmlRead_MaxDistance_3`) come from
-public community format documentation `[S7][S8]`. The external project's documentation is
-MIT-licensed and shows the pattern; the facts are also visible in public place/model files.
-Each such use must be recorded with its source, and only aliases needed by implemented
-classes should be admitted.
+`crates/rbx-reflection-gen` is a developer binary, not a build script. Its steps are:
 
-**Licence risk:** manageable and explicit. Attribution and an indication of changes are
-required for CC BY 4.0 content; the MIT notice is required for substantial portions of the
-fixtures and for community code/data. The project must ship a NOTICE/attribution block.
-**Provenance risk:** low. The sources are first-party publications with reuse intent; no
-decompilation or binary analysis is involved.
+1. Read the input dump (default `target/reflection-dump/Full-API-Dump.json`, override with
+   `--input`).
+2. Verify its SHA-256 against the pin.
+3. Parse the v1 schema and convert each entry into the project's descriptor types.
+4. Build a `ReflectionDatabase` with `from_parts`, which sorts every collection, validates
+   the hierarchy and rejects duplicate names, missing superclasses, cycles, duplicate
+   serialized forms, unresolved defaults and duplicate enum values.
+5. Encode the database with Postcard and write
+   `crates/rbx-reflection/data/reflection.bin` (override with `--output`).
 
-### 4.2 Official or mirrored API dump
+The conversion is deliberately strict: an unknown class tag, property tag, member tag,
+security label or member type fails generation rather than being dropped. Three
+exceptions are intentional:
 
-The Studio CLI documents `--api`, `--fullApi` and `--apiV2` exports `[S4]`. The public
-mirror `[S5]` archives the resulting JSON and describes how it is produced. The dump is the
-most complete machine-readable description of the class/member graph, and it has fields
-the reference YAML does not: a property-level `Serialization` object with separate
-`CanLoad`/`CanSave`, a `Security` pair, member `Tags`, `ThreadSafety`, and (in the v2
-schema) flags such as `isSerialized`, `isScriptable`, `isReplicated`, and enum defaults.
+- Tag lists in the dump mix strings with descriptive objects. The descriptive objects are
+  ignored because they carry tooling hints (preferred descriptor names, thread safety), not
+  functional facts this crate models.
+- A property type category or name the generator does not map is preserved as
+  `PropertyValueType::Unsupported`, not guessed or discarded.
+- A default value of `__api_dump_class_not_creatable__`, `__api_dump_skipped_class__`,
+  `__api_dump_no_string_value__` or another `__api_dump_*` sentinel means "no published
+  default" and is not a value.
 
-Problems:
+Property type mapping:
 
-- **Licence:** the Studio documentation describes how to create the file but does not state
-  a licence for the file or for its redistribution. The mirror repository shows no licence
-  at all at the snapshot consulted. Being downloadable is not a licence.
-- **Provenance:** the file is produced by the proprietary engine. It is not decompiled code,
-  but it is a bulk data table exported from the binary. The clean-room policy explicitly
-  treats bulk-copied data tables as off limits, so importing the dump would sit awkwardly
-  with the project's stated posture even though the export is an official feature.
-- **Completeness traps:** the full dump includes hidden/internal classes and members; the
-  ordinary dump excludes internals but still contains members that are not useful to this
-  implementation. Default values are sentinel strings in many cases
-  (`__api_dump_class_not_creatable__`, `__api_dump_skipped_class__`), not a usable defaults
-  source.
-- **Schema churn:** the v1 and v2 schemas differ, and the v2 change has documented bugs in
-  class refinement and type shape `[S6]`. A consumer must pin a schema and validate it.
-- **No aliases:** the dump does not publish serialized property names, so the most
-  error-prone part of the model would still need the fixtures/community docs.
+| Dump spelling | Database value type |
+|---|---|
+| `Primitive`: `bool`, `int`, `int64`, `float`, `double`, `string` | `VariantType::{Bool, Int32, Int64, Float32, Float64, String}` |
+| `DataType`: `Axes`, `BinaryString`, `BrickColor`, `CFrame`, `Color3`, `Color3uint8`, `ColorSequence`, `Content`, `ContentId`, `Faces`, `Font`, `NumberRange`, `NumberSequence`, `OptionalCoordinateFrame`, `PhysicalProperties`, `ProtectedString`, `Ray`, `Rect`, `Region3int16`, `SecurityCapabilities`, `SharedString`, `UDim`, `UDim2`, `UniqueId`, `Vector2`, `Vector3`, `Vector3int16`, `InstanceRef` | the same-named `VariantType`, with `InstanceRef` becoming `Ref` |
+| `Enum` | `VariantType::Enum`, with the enum name kept separately |
+| `Class` | `VariantType::Ref`, with the class name kept separately |
+| any other category or name | `PropertyValueType::Unsupported { category, name }` |
 
-The dump is best treated as a **development-time comparison oracle** for the hand-curated
-subset, not as a source for committed data. Even that use should be an explicit owner
-decision, because it reads engine-generated data and can blur the clean-room boundary.
+Security labels are normalised: `PluginSecurity` becomes `Plugin`,
+`LocalUserSecurity` becomes `LocalUser`, `RobloxScriptSecurity` becomes `RobloxScript`,
+`RobloxSecurity`/`RobloxEngineSecurity` becomes `RobloxEngine`, and
+`NotAccessibleSecurity` becomes `NotAccessible`. Everything else, including a new label,
+fails generation.
 
-### 4.3 Community database such as `rbx-dom`
+Signatures keep the source category and name for each parameter and return value. A
+parameter is optional when the dump gives it a `Default`. A return type object is one
+return value; an array is several. The primitive `null` return type means no return values.
 
-`rbx-dom` is an MIT-licensed project with a well-tested reflection model. It is useful as a
-reference for modelling concepts: canonical names, serialized aliases, migrations,
-scriptability and defaults. Its hand-written patch files and documentation are a public
-community format write-up and can be cited.
+### 4.4 Committed format and runtime loading
 
-Its bundled `rbx_reflection_database` is not a public-documentation artefact. The project's
-generator runs Roblox Studio to emit the full API dump and creates a defaults place in
-Studio, then applies hand-written patches `[S7]`. The baked database therefore inherits the
-engine-generated provenance of 4.2. The repository's MIT licence covers the project's code
-and patches; it does not independently establish that the generated data is free of the
-engine's terms. It also carries the entire live Roblox API, not the subset this engine
-implements, and brings its own value-type definitions and release cadence.
+The committed database is a Postcard encoding of our own schema: provenance, a sorted
+class list, and a sorted enum list. Postcard is compact and fast to decode; it is not the
+API dump's JSON and is not readable as the dump. Collections are sorted at construction, so
+encoding is independent of input order:
 
-For those reasons, depending on the crate, vendoring its database, or translating it into
-our schema is not recommended. Its docs and patches may still be consulted for a specific
-alias or migration that cannot be determined from the official fixtures, with a citation
-and a provenance marker.
+- classes and enums by name;
+- declared properties, events, functions and callbacks by name;
+- serialized forms by name;
+- defaults by property name;
+- enum items by numeric value, then name.
 
-### 4.4 Community format specification
+The crate embeds the file with `include_bytes!` and decodes it once per process behind a
+`LazyLock`. There is no runtime file access, no environment-dependent path and no network
+access. The current file is 644,919 bytes (about 630 KiB) for the whole pinned API surface.
 
-`RobloxAPI/spec` `[S8]` is a CC BY-SA 4.0 community description of the file formats. It can
-clarify wire encodings and historical quirks. Share-alike adds obligations to derivative
-works, and it is community-maintained rather than first-party. Use it only as a cross-check
-for a specific fact, cited as such; do not make it the primary database source.
+`schema_version`/`format_version` is `1`. Adding, removing or reinterpreting a wire field
+or enum variant means bumping it, regenerating the database and updating this spec.
 
-### 4.5 Recommendation
+### 4.5 Defaults coverage
 
-**Author a small, first-party, curated database in this project's schema, using the
-official CC BY 4.0 API reference `[S1][S2]` as the normative source for classes, members,
-tags, security, categories and enum values, and the official MIT fixtures `[S3]` as the
-normative source for serialized names and observable defaults. Use public community format
-write-ups only for a named alias or migration that those two sources do not cover, with a
-per-entry citation. Do not vendor or generate from the API dump or from an external
-reflection database.**
+The generated database stores 2,680 explicit default overrides. The dump publishes a
+default only on the class that declares a property, and only for classes Studio could
+instantiate: declarations on abstract or otherwise non-creatable classes carry a sentinel
+instead. Six published defaults are not encoded because their source spelling is not a
+literal this crate can represent: five `ColorSequence` values use an undocumented packed
+string and one `TweenInfo` value uses a textual descriptor. They are skipped rather than
+guessed.
 
-In the vocabulary of the brief, this is the hand-written-from-public-documentation option:
-a hand-curated subset, whether the transcription is manual or assisted by a reviewed
-one-off helper (D2). It is not "generate a database from the engine's own dump".
+Runtime resolution is:
 
-Why this option:
+1. the nearest class in the superclass chain with an explicit override;
+2. `Instance.Name` defaults to the queried class name;
+3. otherwise the type's zero value, when the type defines one;
+4. an enum-typed property with no override has no implicit zero and returns `None`.
 
-1. **Licence clarity.** Both primary sources have explicit, compatible licences and reuse
-   intent. The dump and the mirror do not state a licence; the external database's data is
-   engine-generated even though its code is MIT.
-2. **Clean-room posture.** The project can point to Roblox's published documentation and
-   official test corpus rather than to an export of the proprietary engine or a
-   third-party generated database. This is defensible in review.
-3. **Scope control.** This engine implements a subset of the API. Curating only the
-   supported classes avoids shipping a database of thousands of classes and value types
-   that do not exist here, and avoids implying support that is not implemented.
-4. **Auditability.** Per-entry provenance, a pinned documentation revision and a pinned
-   fixture revision make every non-obvious value reviewable. A generated dump gives a
-   complete answer but a much weaker explanation of where each fact came from.
-5. **No build fragility.** The database is compiled-in source, not a network fetch or a
-   runtime parse. Builds stay deterministic and offline.
+This means `Part.Shape` resolves to `PartType.Block` and `Part.Name` to `"Part"`, while a
+fixture-sourced default such as `BasePart.Size` is not present because the dump only emits
+the sentinel for `BasePart` declarations. Vectors in Section 5 that rely on such defaults
+(P-12 through P-15) describe the intended curated layer, not the current generated data;
+adding them would require a separately sourced and reviewed defaults patch. The engine
+does not invent them.
 
-The cost is manual work and incompleteness: aliases and defaults must be collected from
-fixtures and cited community write-ups, and some classes cannot be completed until their
-value types exist. That cost is bounded by the supported subset and is visible as explicit
-`Provenance`/open-question entries instead of hidden guesses.
+### 4.6 Serialized-name aliases
 
-Implementation rules that follow from the recommendation:
+The dump represents legacy serialized names as separate properties tagged `Hidden` and
+`NotScriptable`, with serialization flags. The generator pairs those declarations with a
+canonical property on the same class using these rules:
 
-- Keep the curated data in the repository as reviewed source. Do not add a build script
-  that downloads or regenerates it. Do not add the API dump or `rbx-dom` as a dependency.
-- Pin the documentation and fixture revisions in `SnapshotInfo`; record per-entry
-  `Fixture`/`Community`/`Project` provenance where it is not `Docs`.
-- Include the CC BY 4.0 and MIT attribution notices in the distributed project. The exact
-  file is an integration-owner decision because it is outside this spec's file; it must not
-  be omitted.
-- Do not copy documentation prose or tables. Encode the facts in the schema and write any
-  explanation in our own words.
-- If a one-off extraction helper is ever used to reduce transcription errors, it must be
-  an explicitly reviewed developer tool with an allowlist of classes, no network at build
-  or test time, and output that is reviewed like hand-written source. It does not change
-  the licence analysis; it only changes the authoring workflow. This needs owner approval
-  (D2).
+1. the candidate is not itself `Hidden` + `NotScriptable`;
+2. the value types match, or the alias stores `Color3uint8` and the candidate is a `Color`
+   property of type `Color3`;
+3. the names match ignoring ASCII case, or after stripping the historical decorations
+   `_xml`, `_XML`, `xmlRead_` (with an optional trailing `_<number>`) or a trailing `Raw`;
+4. when several candidates remain, prefer a non-deprecated one; if the tie persists the
+   alias is left unpaired instead of guessing.
 
-### 4.6 Decisions needed from the project owner
+This produces 16 aliases, including `BasePart.size` -> `Size`, `Part.shape` -> `Shape`,
+`BasePart.Color3uint8` -> `Color`, `Humanoid.Health_XML` -> `Health`,
+`Sound.xmlRead_MaxDistance_3` -> `MaxDistance` and `Fire.heat_xml` -> `Heat`. Each form
+records its name, target property, stored value type, `CanLoad`/`CanSave` and the
+conversion (`Identity` or `Color3uint8ToColor3`). A property lookup by serialized name is
+deliberately absent: `size` is not a property. The other 198 hidden, not-scriptable
+declarations have no matching canonical property; they remain ordinary (hidden)
+properties and are not file aliases.
 
-- **D1 - Source and attribution policy.** Approve the official reference `[S2]` (CC BY 4.0)
-  and official fixtures `[S3]` (MIT) as the primary sources, and decide where the required
-  attribution/NOTICE lives. The fixtures are first-party published test files rather than
-  documentation; if the narrow "public documentation only" rule excludes them, approve
-  them as an explicit exception or accept that serialized names and most defaults will
-  remain unsourced. A root `NOTICE` or a section in the repository README are the obvious
-  attribution homes, but adding or changing a root file is an integration change.
-- **D2 - Authoring workflow.** Decide whether the first database is transcribed entirely by
-  hand, or whether an allowlisted, reviewable extraction tool may transform the official
-  YAML into our schema. If a tool is allowed, decide whether its output is committed and
-  how the documented revision is pinned. No build-time or test-time network access in
-  either case.
-- **D3 - API dump and external data.** Confirm the recommendation to keep the API dump
-  `[S4][S5]` and the `rbx-dom` database `[S7]` out of the repository and out of CI. If any
-  use is permitted, specify whether it is limited to a local, uncommitted drift check, and
-  whether community patch knowledge may be consulted for aliases. How narrowly to read the
-  clean-room policy here is the owner's call; this is the decision with the largest
-  provenance impact.
-- **D4 - Defaults policy.** Decide:
-  - whether engine defaults follow `Instance.new` or Studio-insert defaults where they
-    differ (the ModuleScript starter source is the concrete example);
-  - whether a property with no documented or fixture-sourced default may fall back to its
-    type zero (the model's current rule) or must always carry an explicit source record;
-  - who owns per-class default data, since defaults are not present in the API reference.
-    Enum-typed properties always require an explicit default item.
-- **D5 - Value and default representation.** Decide where the runtime property-value type
-  lives. `rbx-reflection` may depend only on `rbx-math`; if defaults need `Color3`, `CFrame`
-  and other types, either `rbx-math` must own a variant-capable value type, or a new
-  lower-level crate must be introduced. The latter is an integration change. Related:
-  decide whether the reflection crate stores typed defaults or whether a separate defaults
-  table is read by `rbx-dom`.
-- **D6 - Script identity policy.** Confirm the identity table in 3.4.3 (Game, Plugin,
-  LocalUser, Engine) and the mapping of `PluginSecurity`, `LocalUserSecurity`,
-  `RobloxScriptSecurity` and `RobloxEngineSecurity`. The public sources give labels but no
-  authoritative ordering or identity hierarchy. Enforcement lives in `rbx-script`; the
-  reflection crate only stores and evaluates the labels.
-- **D7 - Snapshot and update policy.** Decide how often the pinned documentation/fixture
-  revisions are refreshed and whether a database change is reviewed like an API change.
-  Also decide whether this spec's data snapshot is date-pinned in the crate metadata.
-- **D8 - Partial classes and unsupported types.** Decide whether a class whose value types
-  are not yet implemented is omitted from the database (recommended, so no silent gaps) or
-  included in a marked "reference-only" form for file recognition. If the latter, define
-  how scripts and serializers must refuse to use the unsupported members.
+### 4.7 Provenance, licence and attribution
+
+The committed database carries a single provenance record: format version, tracker commit
+and client version. It does not carry a build timestamp, so rebuilding the same inputs
+produces the same bytes, and it does not carry per-entry provenance: every entry comes
+from the same pinned dump, and the conversion rules in this section are the project rules
+applied to it.
+
+The tracker repository states no licence. The owner-approved `AGENTS.md` exception covers
+generating and committing this functional database; the project must not describe the dump
+as MIT, CC BY or public-domain. The raw dump is excluded from Git and from the build. The
+source's functional facts are transformed into a different schema, and no description text
+is copied. A distribution NOTICE that names the tracker repository, the pinned commit and
+the client version is still an integration-owner decision (Section 4.9); it must not be
+omitted from a release.
+
+Builds and tests are offline and deterministic. The generator itself is the only component
+that expects the raw dump, and it is never run by `scripts/check.sh`.
+
+### 4.8 Regeneration procedure
+
+From the repository root:
+
+```sh
+mkdir -p target/reflection-dump
+curl -sSL \
+  -o target/reflection-dump/Full-API-Dump.json \
+  https://raw.githubusercontent.com/MaximumADHD/Roblox-Client-Tracker/4b5c98b994505976bace94f57b458306d223e7f2/Full-API-Dump.json
+sha256sum target/reflection-dump/Full-API-Dump.json
+# must print 4ba1d54b7202feecee68ccdaefea31ee2bb3bc7a24b02f94b7e6e6b937a6f2d1
+
+cargo run -p rbx-reflection-gen
+cargo test -p rbx-reflection
+scripts/check.sh
+```
+
+`cargo run -p rbx-reflection-gen` writes
+`crates/rbx-reflection/data/reflection.bin`. Re-running the generator with the same input
+must leave the file byte-identical; the deterministic ordering in 4.4 is what makes that
+true. `target/` is ignored, so the raw dump cannot be committed accidentally.
+
+To move to a newer tracker revision, update `PINNED_COMMIT`, `PINNED_VERSION` and
+`PINNED_SHA256` in `crates/rbx-reflection-gen/src/main.rs`, update Section 2.1 of this
+spec, regenerate, and review the database diff plus any test-vector changes as an API
+change. Do not edit the binary database by hand.
+
+### 4.9 Decisions still needed
+
+- **D1/D2/D3 - resolved.** The owner approved the dump as the source, the generator as the
+  authoring workflow, and a committed generated database as the artefact. The exact
+  placement of the attribution notice in the distribution remains open.
+- **D4 - Defaults policy.** The current rule stores only dump-published defaults, skips
+  sentinels, and falls back to type zero. Whether to add a reviewed patch for
+  fixture-sourced defaults (`Part.Size`, `Part.Color`, `Part.Transparency`, service names)
+  is still open. Enum defaults without a source remain `None`.
+- **D5 - Value representation.** Defaults are typed `DefaultValue` values in
+  `rbx-reflection` and convert to `rbx_variant::Variant`; property types use
+  `rbx_variant::VariantType` where one exists. Keeping the value layer in `rbx-variant`
+  rather than a new crate is the current choice.
+- **D6 - Security identity policy.** Labels are stored and normalised, but the mapping from
+  a script identity (game, plugin, local user, internal) to allowed labels is still a
+  project rule for `rbx-script`.
+- **D7 - Refresh cadence.** The pin is updated deliberately, never automatically, and a
+  refresh is reviewed like an API change.
+- **D8 - Partial classes.** Every class from the dump is included even when some property
+  types have no `rbx_variant` mapping; those types are exposed as
+  `PropertyValueType::Unsupported`. Confirm that a complete generated mirror is preferable
+  to omitting classes.
+- **Alias gaps.** Ambiguous historical aliases are skipped. If file I/O later needs one,
+  add an explicit reviewed alias entry rather than widening the heuristic.
 
 ## 5. Test vectors
 
@@ -1289,15 +1292,19 @@ must not be filled by guessing.
    the replication spec.
 3. **Service names.** The public reference gives `RunService` -> `Run Service` as an example
    of a service whose instance name differs from its class name, but does not publish a
-   complete table. The database stores observed overrides; missing ones are open. A
-   systematic source is needed if many services are implemented.
-4. **Serialized names and aliases.** The API reference does not publish them. Official
-   fixtures cover common classes but not the whole API. Every alias for an implemented
-   class needs a fixture or a cited community write-up; otherwise it remains unknown.
-5. **Default values.** The API reference does not publish property defaults. Fixtures cover
-   a few default objects, and some defaults are stated in prose (for example `Part.Shape`
-   defaulting to `Block`). The rest are open. The engine must not silently choose an
-   arbitrary value to fill the gap.
+   complete table. The generated database stores no name overrides, so the `Name` fallback
+   yields the class name (`"RunService"`). A curated override table is needed if the engine
+   is to match the observed names.
+4. **Serialized names and aliases.** The API reference does not publish them. The pinned
+   dump declares legacy forms as hidden, not-scriptable properties; the generator pairs 16
+   of them with canonical properties using the rules in 4.6. The remaining hidden
+   declarations and any alias the dump does not express remain unknown and are not guessed.
+   Every new alias needed by file I/O should be added as a reviewed entry.
+5. **Default values.** The dump publishes defaults only on declarations of creatable
+   classes: 2,680 overrides are stored, while declarations on non-creatable classes carry a
+   sentinel. Six published spellings (`ColorSequence`, `TweenInfo`) are not parsed. The
+   engine must not silently choose an arbitrary value to fill the gap; fixture-sourced
+   defaults need the curated layer discussed in D4.
 6. **`Instance.new` vs Studio insertion defaults.** The ModuleScript fixture's non-empty
    source is the concrete case; constructor defaults and editor templates can differ.
    Which one the engine models is D4.
@@ -1313,9 +1320,10 @@ must not be filled by guessing.
    spec permits same-kind function/event/callback overrides with changed signatures, while
    requiring a shadowing property to keep its value type. If the engine needs stricter
    compatibility, that is a change to this rule.
-10. **Partial classes.** If a class references a data type the value-type layer does not
-    implement, this spec prefers to omit the class. Whether to expose a partial,
-    reference-only class is D8.
+10. **Partial classes.** The generated database includes every class from the dump. A
+    property whose type has no value-type mapping is exposed as
+    `PropertyValueType::Unsupported`, and a class is never omitted. Whether consumers
+    should filter such classes, or whether the engine should eventually omit them, is D8.
 11. **One-to-many migrations.** The model supports a single migration target. Historical
     data contains one-to-many migrations (one old property becoming several new ones) in
     external tooling. Those are out of scope until a concrete class needs one; extending
