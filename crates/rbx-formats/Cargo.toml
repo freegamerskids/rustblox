@@ -11,6 +11,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+lz4_flex.workspace = true
+ruzstd.workspace = true
 rbx-dom.workspace = true
 rbx-reflection.workspace = true
 rbx-math.workspace = true

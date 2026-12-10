@@ -1909,8 +1909,9 @@ exactly what this project currently assumes.
    (CFrameQuat) are documented by S3/S4 but absent from the current S2 type
    table, so their use by current Studio output is unconfirmed. `0x1D` is
    Bytecode in S1, reserved/`SignedString` in S3, and absent from the current
-   S2 type table. This project does not emit any of them and skips them when
-   reading, except that it recognises `0x0F`'s layout for diagnostics.
+   S2 type table. This implementation reads and writes `0x0F` through
+   `Variant::Vector2int16`, reads `0x1D` as `BinaryString` and writes it only
+   for binary strings, and skips `0x11`; see section 9.2.
 8. **SSTR hash validation.** S1 says the hash is unused; S3 says it was MD5
    and is now zero; S6 validates it strictly. This project ignores it. It is
    unclear whether current Studio checks it during upload.
@@ -1918,7 +1919,9 @@ exactly what this project currently assumes.
    instance; other implementations read per-instance flags. This document
    treats any nonzero byte as a service and zero as a regular instance, and
    tells writers to write `1`. Whether Studio accepts `0` for a service-class
-   chunk is unverified.
+   chunk is unverified. This implementation consumes the markers on read but
+   cannot represent them in a `Tree`, so it writes object format `0`; see
+   section 9.3.
 10. **Metadata keys beyond `ExplicitAutoJoints`.** S1 and S14 name only that
     key. Future or internal Studio builds may write other keys; readers
     ignore them, but a complete inventory is unknown.
@@ -1942,3 +1945,163 @@ exactly what this project currently assumes.
 - Unknown chunks are skipped; unknown property types cause the rest of that
   `PROP` chunk to be skipped; neither aborts the load.
 - `END` is uncompressed, last, and its payload is `</roblox>`.
+
+## 9. Implementation clarifications
+
+This section records the choices made by the implementation in
+`crates/rbx-formats/src/binary`. Where sections 1–8 leave a latitude or are
+silent, these are the behaviours this project tests and maintains. They are
+part of the specification, not notes about a particular build.
+
+### 9.1 Referent identity in a `Tree`
+
+- Binary referents are non-negative `i32` values, with `-1` as the null
+  referent. The tree's `Ref` type is a nonzero `u64`. The reader maps binary
+  referent `n` to `Ref(n + 1)`, and the writer maps `Ref(n + 1)` back to
+  binary referent `n`, so a read/write round trip preserves referents exactly.
+  `Option<Ref>::None` is the null referent.
+- A `Ref` larger than `i32::MAX + 1` cannot be represented as a binary
+  referent; writing it returns `BinaryError::UnsupportedReferent`.
+- The writer preserves the caller's referent values rather than renumbering
+  to `0..N-1`; section 2.7 allows any unique non-negative referent. A tree
+  read from another binary file therefore keeps its identity on rewrite.
+
+### 9.2 Value mapping and canonicalization
+
+The container carries some information that a `Variant` cannot distinguish.
+The reader picks the least surprising `Variant`; the writer selects the type
+listed in section 2.8.
+
+| Binary type | Reader produces | Writer accepts |
+|:------------|:----------------|:---------------|
+| `0x01` String | `String` when the bytes are UTF-8, otherwise `BinaryString` | `String`, `ProtectedString`, `ContentId`, and `BinaryString` in a mixed string-family property |
+| `0x1D` Bytecode | `BinaryString` | `BinaryString` |
+| `0x0F` Vector2int16 | `Vector2int16` | `Vector2int16` |
+| `0x11` CFrameQuat | skipped | not writable |
+| `0x23` AssetContentMap | parsed for validation, then skipped | not writable |
+
+Consequences:
+
+- The difference between `String`, `ProtectedString` and `ContentId` is not
+  present in the container. A file read back after writing any of the three
+  yields `String`. Reflection metadata is what distinguishes them for a live
+  engine.
+- Valid-UTF-8 binary blobs written with type `0x01` also return as `String`;
+  the bytes are preserved, but the variant kind is not. Blobs whose bytes are
+  not valid UTF-8 return as `BinaryString` with their exact bytes.
+- An invalid-UTF-8 value read from a `0x01` chunk becomes `BinaryString`.
+  If every value of that property is a `BinaryString`, a rewrite uses
+  `0x1D`; the bytes survive, but the original `0x01`/`0x1D` distinction is
+  not recoverable without reflection metadata.
+- One class may have a property whose instances hold `String` on some
+  instances and `BinaryString` on others. Because both share the `0x01` byte
+  layout, the writer chooses `0x01` when any value is a plain string and `0x1D`
+  only when every value is a `BinaryString`. The reader's per-value UTF-8 rule
+  then makes a mixed text/non-UTF-8 property round-trip exactly; a
+  `BinaryString` holding valid UTF-8 canonicalizes to `String`.
+- `Tags`, `Attributes`, `Region3` and `Region3int16` have no container
+  encoding. Writing a tree containing them returns
+  `BinaryError::UnsupportedValue(VariantType)`. A reader never produces them,
+  because their wire forms are blobs or runtime-only values.
+- `0x0F` is read and written because `Variant` has an exact representation
+  for it. A tree that explicitly carries a `Vector2int16` is treated as the
+  explicit request section 3.34 requires for a legacy encoding.
+- `AssetContentMap` is validated against section 3.33 (flags `00`, `01`,
+  `02`, `03`; non-negative entry count; reserved flag bits ignored) and then
+  skipped, since there is no `Variant` for it. An unknown future type is
+  skipped without being decoded.
+- An `Optional` value whose inner type is not CFrame is skipped; only
+  `OptionalCFrame` has a `Variant`. For CFrame, the presence type byte must
+  be `0x02`, and a mismatch is a malformed property.
+- A `BrickColor` number larger than `u16::MAX` is a malformed property: the
+  mapping in section 4 stores the palette number in 16 bits.
+- `Font.cached_face_id` is `None` when the cached-face string is empty, and
+  the writer emits an empty string for `None`. A `Some("")` value therefore
+  reads back as `None`; the two are indistinguishable on the wire.
+- `PhysicalProperties` has no acoustic-absorption field in the `Variant`.
+  Readers accept and discard the field when flag bit 1 is set. Writers emit
+  flag `0x01` followed by the five custom floats for `Some`, and `0x00` for
+  `None`; they never write the acoustic field.
+- `Content` source type `3` (opaque) becomes `Content::None`, as does an
+  object entry whose referent is `-1`. Writers emit types `0`, `1` and `2`
+  only, pool URIs and object referents in source-type order, and write an
+  external count of zero.
+- Sequence and range values are validated through the `rbx-math` types.
+  A malformed keypoint count, ordering, envelope or range is a typed
+  `InvalidProperty` error rather than a partial value. The fifth
+  `ColorSequence` float is ignored on read and written as `0.0`.
+- `CFrame` rotations are preserved bit-for-bit. The writer always emits
+  selector `00` and the nine raw little-endian matrix values; it never
+  substitutes a special rotation ID. This loses no information and avoids
+  snapping near-identity matrices.
+
+### 9.3 Writer behaviour
+
+- Class IDs are assigned in first-use order during the depth-first post-order
+  traversal; one `INST` chunk is written per class name.
+- `PRNT` associations follow the same post-order (all descendants before
+  their parent, siblings in tree order). A root has parent `-1`.
+- Every class is written with object format `0`. The `Tree` has no service
+  flag, so service markers read from a file are consumed and not preserved;
+  a tree cannot ask the writer to emit format `1`.
+- Every class gets a `Name` property of type String. If the tree omits it,
+  the writer emits the empty string for every instance. If any instance's
+  `Name` is not a string-family value, writing fails with
+  `BinaryError::InvalidTree`.
+- If instances of one class have different property sets, the missing values
+  are filled with the type's zero value. This implementation has no
+  reflection database, so these are format zero values (for example `""`,
+  `0`, `false`, identity `CFrame`, a constant `NumberSequence`), not the
+  class's documented defaults.
+- A property with different `Variant` kinds on different instances of the
+  same class is rejected unless the kinds share one binary type (`String`,
+  `ProtectedString`, `ContentId` and `BinaryString` share the string layout,
+  as described in 9.2).
+- A property of type `Ref` or a `Content::Object` value must name an item
+  present in the tree. The writer rejects a dangling property reference with
+  `BinaryError::InvalidTree`; readers still load such files, so a malformed
+  file can be inspected even though it cannot be rewritten unchanged.
+- Shared strings are deduplicated by bytes in first-use order. `SSTR` hashes
+  are sixteen zero bytes.
+- Properties are written in sorted serialized-name order within each class.
+- `META` is written only when the tree's metadata is non-empty.
+- Chunk payloads of at least 256 bytes are LZ4-block compressed when the
+  result is smaller; otherwise they are stored with compressed length `0`.
+  `END` is never compressed.
+
+### 9.4 Reader behaviour and limits
+
+- The header's class and instance counts are advisory and are not used for
+  allocation or validation. The reader derives both from the chunks.
+- A compressed chunk length of one to three bytes is rejected for every
+  chunk name, including unknown names. A chunk this reader decodes whose
+  declared compressed or uncompressed size exceeds `MAX_CHUNK_SIZE` is
+  rejected before allocation. Unknown chunks and `SIGN` are skipped by their
+  framing without being decompressed and are not subject to the output-size
+  limit (their payload still has to be present in the file).
+- Unknown chunk names are skipped. `SIGN` is skipped. The `END` footer bytes
+  are not verified; only the presence of the chunk is required. Bytes after
+  `END` are ignored. A second `META`, `SSTR` or `PRNT` is an error; a second
+  `END` is not observable because reading stops at the first one.
+- Exactly one `PRNT` is required. A second `PRNT` is an error.
+- `INST` referents and `PRNT` children must be non-negative; `PRNT` parents
+  may also be `-1`. Referents must be unique across `INST` chunks. A child
+  listed more than once, an unknown child or parent, an instance that is its
+  own parent, and any parent cycle are errors.
+- An instance that no `PRNT` association lists is treated as a root and is
+  appended after the listed roots.
+- `PROP` chunks are decoded in a second pass, so `SSTR` and `INST` chunks may
+  appear after them. A `PROP` that names a class with no `INST` chunk is an
+  error. A chunk that ends after the property name, or whose type ID is
+  unknown or unsupported, is ignored.
+- A known property type with malformed bytes is an error, not a silent skip.
+  This includes trailing bytes after the expected value count, unknown CFrame
+  selectors, bad Optional presence types, out-of-range shared-string indexes,
+  invalid sequences/ranges and oversized BrickColor numbers.
+- Duplicate metadata keys keep the last value. Duplicate property chunks for
+  the same class and name keep the last value.
+- The configured limits are: `MAX_CHUNK_SIZE` = 512 MiB,
+  `MAX_CHUNKS` = 1,000,000, `MAX_INSTANCES` = 16,777,216. Files exceeding
+  them produce `ChunkTooLarge`, `TooManyChunks` or `InvalidInstance`.
+- All referent arrays accumulate with wrapping arithmetic; the reader never
+  panics on `i32::MIN` deltas.
