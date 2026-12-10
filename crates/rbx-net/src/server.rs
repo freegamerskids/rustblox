@@ -408,6 +408,7 @@ impl ReplicationServer {
                     ));
                 }
                 self.ensure_net_id(referent)?;
+                self.ensure_player_gui(referent)?;
                 Some(referent)
             }
             None => None,
@@ -420,6 +421,24 @@ impl ReplicationServer {
         self.clients
             .insert(id, ClientSlot::new(id, transport, player));
         Ok(id)
+    }
+
+    /// Creates the default `PlayerGui` container for a joining player when the
+    /// host has not supplied one.
+    ///
+    /// `PlayerGui` is `NotCreatable`, so this uses the loader constructor
+    /// rather than `Instance.new`. The container is parented before the client
+    /// joins, so it is part of the initial snapshot and scoped to its owner.
+    fn ensure_player_gui(&self, player: Ref) -> Result<(), NetError> {
+        let Some(player) = self.dom.instance(player) else {
+            return Err(NetError::ForeignInstance);
+        };
+        if player.find_first_child_of_class("PlayerGui").is_some() {
+            return Ok(());
+        }
+        let gui = self.dom.create_for_load("PlayerGui")?;
+        gui.set_parent(Some(&player))?;
+        Ok(())
     }
 
     /// Disconnects a client from the server side.

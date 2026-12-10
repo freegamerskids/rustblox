@@ -1,61 +1,12 @@
-//! Class facts a replica tree needs, and reflection lookups for replication.
+//! Class facts and reflection lookups for replication.
 //!
-//! The server's data model uses real reflection-backed class semantics. A
-//! replica tree cannot: `rbx-dom`'s public constructor refuses non-creatable
-//! classes (`PlayerGui`), refuses services, and rejects writes to
-//! `ReadOnly`/`NotScriptable` properties that still replicate. This module
-//! supplies a [`ClassRegistry`] that reports real inheritance, services and
-//! default names while letting the replication layer construct any replica and
-//! write any replicated property. The creation record carries the server's
-//! complete state, so no reflected defaults are needed on the replica side.
+//! Replica trees are ordinary reflection-backed [`rbx_dom::Dom`] values: the
+//! client creates replicas with `Dom::create_for_load` and applies their state
+//! with `Instance::load_property`. This module keeps the class, property and
+//! service questions the replication layer asks the compiled-in reflection
+//! database.
 
-use rbx_dom::ClassRegistry;
 use rbx_reflection::{PropertyDescriptor, PropertyTag, ReflectionDatabase};
-
-/// A [`ClassRegistry`] for client replica trees.
-///
-/// It answers class names, inheritance and services from the compiled-in
-/// reflection database, reports every class as creatable (except `DataModel`)
-/// and supplies no property registry, so replicated writes are not filtered by
-/// script-access tags. Create one with [`ReplicaClasses::default`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ReplicaClasses;
-
-impl ReplicaClasses {
-    /// The database the registry answers from.
-    pub fn database(&self) -> &'static ReflectionDatabase {
-        rbx_reflection::database()
-    }
-}
-
-impl ClassRegistry for ReplicaClasses {
-    fn is_known(&self, _class: &str) -> bool {
-        true
-    }
-
-    fn inherits(&self, class: &str, base: &str) -> bool {
-        is_a(class, base)
-    }
-
-    fn is_creatable(&self, class: &str) -> bool {
-        class != "DataModel"
-    }
-
-    fn is_service(&self, class: &str) -> bool {
-        // Server-only services and starter templates do not exist on a
-        // client. Reporting them as non-services keeps DataModel:GetService
-        // from materialising them locally.
-        is_service(class) && !is_client_absent_service(class)
-    }
-
-    fn default_name(&self, class: &str) -> String {
-        default_name(class)
-    }
-
-    fn property_registry(&self) -> Option<&dyn rbx_dom::PropertyRegistry> {
-        None
-    }
-}
 
 /// Whether `class` is `base` or inherits from it.
 pub(crate) fn is_a(class: &str, base: &str) -> bool {
@@ -68,22 +19,6 @@ pub(crate) fn is_a(class: &str, base: &str) -> bool {
 /// Whether `class` is a data-model service.
 pub(crate) fn is_service(class: &str) -> bool {
     rbx_reflection::database().is_service(class)
-}
-
-/// Whether a service never exists in a client's data model.
-pub(crate) fn is_client_absent_service(class: &str) -> bool {
-    matches!(
-        class,
-        "ServerStorage" | "ServerScriptService" | "StarterGui" | "StarterPack" | "StarterPlayer"
-    )
-}
-
-/// The default `Name` for a class.
-pub(crate) fn default_name(class: &str) -> String {
-    match rbx_reflection::database().default_value(class, "Name") {
-        Some(rbx_variant::Variant::String(name)) => name,
-        _ => class.to_owned(),
-    }
 }
 
 /// Whether the class is tagged `NotReplicated`.

@@ -16,8 +16,8 @@
 //! - [`message`]: handshake, replication, remote and ownership messages.
 //! - [`server`] and [`client`]: the two endpoints, their scope model, remote
 //!   queues, throttling and replicated-state application.
-//! - [`classes`]: the class registry a replica tree uses, built from the
-//!   reflection database.
+//! - [`classes`]: class and property questions answered from the reflection
+//!   database.
 //!
 //! All types are single-threaded; a `Dom` and its instances are not `Send`.
 

@@ -1068,6 +1068,81 @@ fn player_containers_are_scoped_to_their_player() {
 }
 
 #[test]
+fn player_gui_is_created_and_replicates_to_its_player() {
+    let mut server = ReplicationServer::new();
+    let players = server
+        .dom()
+        .root()
+        .get_service("Players")
+        .expect("players")
+        .expect("service");
+    let alice = server.dom().new_instance("Player").expect("alice");
+    alice.set_name("Alice").expect("name");
+    alice.set_parent(Some(&players)).expect("parent");
+    let bob = server.dom().new_instance("Player").expect("bob");
+    bob.set_name("Bob").expect("name");
+    bob.set_parent(Some(&players)).expect("parent");
+
+    let (alice_server, alice_client) = LoopbackTransport::pair();
+    let (bob_server, bob_client) = LoopbackTransport::pair();
+    server
+        .connect(Box::new(alice_server), Some(&alice))
+        .expect("connect alice");
+    server
+        .connect(Box::new(bob_server), Some(&bob))
+        .expect("connect bob");
+
+    let alice_gui = alice
+        .find_first_child_of_class("PlayerGui")
+        .expect("the server creates PlayerGui for a joining player");
+    assert_eq!(alice_gui.class_name(), "PlayerGui");
+    assert_eq!(alice_gui.name(), "PlayerGui");
+    assert_eq!(alice_gui.parent(), Some(alice.clone()));
+    let bob_gui = bob
+        .find_first_child_of_class("PlayerGui")
+        .expect("each player gets its own PlayerGui");
+    assert_ne!(alice_gui, bob_gui);
+
+    let hud = server.dom().new_instance("Folder").expect("hud");
+    hud.set_name("Hud").expect("name");
+    hud.set_parent(Some(&alice_gui)).expect("parent");
+
+    let mut alice_client = ReplicationClient::new(Box::new(alice_client));
+    let mut bob_client = ReplicationClient::new(Box::new(bob_client));
+    for client in [&mut alice_client, &mut bob_client] {
+        client.send().expect("hello");
+    }
+    server.receive().expect("hello");
+    server.send().expect("welcome");
+    alice_client.receive().expect("welcome");
+    bob_client.receive().expect("welcome");
+
+    let alice_net = server.net_id(&alice).expect("alice net");
+    let alice_gui_net = server.net_id(&alice_gui).expect("alice PlayerGui net");
+    let bob_gui_net = server.net_id(&bob_gui).expect("bob PlayerGui net");
+    let hud_net = server.net_id(&hud).expect("hud net");
+    let alice_replica = alice_client.replica(alice_net).expect("alice player");
+    let alice_gui_replica = alice_client
+        .replica(alice_gui_net)
+        .expect("the owner receives PlayerGui");
+    assert_eq!(alice_gui_replica.class_name(), "PlayerGui");
+    assert_eq!(
+        alice_gui_replica.parent().map(|parent| parent.referent()),
+        Some(alice_replica.referent())
+    );
+    assert!(
+        alice_client.replica(hud_net).is_some(),
+        "PlayerGui contents follow their owner"
+    );
+    assert!(
+        alice_client.replica(bob_gui_net).is_none(),
+        "another player's PlayerGui is out of scope"
+    );
+    assert!(bob_client.replica(alice_gui_net).is_none());
+    assert!(bob_client.replica(bob_gui_net).is_some());
+}
+
+#[test]
 fn detached_remotes_still_deliver() {
     let mut world = World::new(1);
     let storage = world.service("ReplicatedStorage");

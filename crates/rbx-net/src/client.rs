@@ -7,7 +7,7 @@ use std::fmt;
 use rbx_dom::{Dom, Instance};
 use rbx_variant::Ref;
 
-use crate::classes::{self, ReplicaClasses};
+use crate::classes;
 use crate::error::{DiscardReason, NetError, ProtocolError};
 use crate::ids::{CallId, ClientId, NetId};
 use crate::message::{
@@ -183,7 +183,7 @@ impl fmt::Debug for ReplicationClient {
 }
 
 impl ReplicationClient {
-    /// Creates a client with a reflection-aware replica tree and default
+    /// Creates a client with a reflection-backed replica tree and default
     /// configuration.
     pub fn new(transport: Box<dyn Transport>) -> Self {
         Self::with_config(transport, ClientConfig::default())
@@ -195,14 +195,15 @@ impl ReplicationClient {
         transport: Box<dyn Transport>,
         config: ClientConfig,
     ) -> Result<Self, NetError> {
-        Self::with_dom_and_config(transport, Dom::new(ReplicaClasses), config)
+        Self::with_dom_and_config(transport, Dom::with_reflection(), config)
     }
 
     /// Creates a client over an existing replica tree.
     ///
-    /// The tree should use [`ReplicaClasses`] so service replicas can be
-    /// created and replicated properties are not filtered by script-access
-    /// tags.
+    /// The tree should be reflection-backed ([`Dom::with_reflection`]) so
+    /// replicas of `NotCreatable` classes can be created and replicated
+    /// properties are restored with `Instance::load_property`, which bypasses
+    /// script-access tags while still validating the declared type.
     pub fn with_dom_and_config(
         transport: Box<dyn Transport>,
         dom: Dom,
@@ -870,7 +871,7 @@ impl ReplicationClient {
                 .get_service(class)?
                 .ok_or(NetError::InvalidState("the class is not a service"))?
         } else {
-            self.dom.new_instance(class)?
+            self.dom.create_for_load(class)?
         };
         self.replicas.insert(id, instance.referent());
         self.net_of.insert(instance.referent(), id);
@@ -951,7 +952,7 @@ impl ReplicationClient {
                 let replicas = &self.replicas;
                 let variant =
                     value.to_variant(declared, &|net_id| replicas.get(&net_id).copied())?;
-                instance.set_property(&name, variant)?;
+                instance.load_property(&name, variant)?;
                 Ok(())
             }
             ReplicationOp::SetAttribute { id, name, value } => {
@@ -1044,7 +1045,7 @@ impl ReplicationClient {
             let declared = classes::property_value_type(&class, name);
             let replicas = &self.replicas;
             let variant = value.to_variant(declared, &|net_id| replicas.get(&net_id).copied())?;
-            instance.set_property(name, variant)?;
+            instance.load_property(name, variant)?;
         }
         if replace {
             let existing: Vec<String> = instance.attributes().keys().cloned().collect();
