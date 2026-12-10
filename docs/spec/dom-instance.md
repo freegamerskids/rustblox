@@ -1727,3 +1727,46 @@ appears, the decision should be revisited.
   chooses a deterministic canonical behaviour and records the divergence in
   section 10. Implementations should not reproduce the engine bugs listed there
   (double tag signals, NUL tag truncation, duplicate deserialized tags).
+
+## 12. Implementation clarifications (`rbx-dom`)
+
+This section resolves contradictions inside this document. It adds no
+source-backed behaviour.
+
+1. **Moved-subtree event traversal is level order.** Section 4.1 and the 8.2
+   list call the moved-subtree traversal "preorder", but test vector V6 pins
+   `A, B, C, D` for a tree whose preorder is `A, B, D, C`. The implementation
+   follows the concrete vector: `DescendantRemoving`, `DescendantAdded` and
+   `AncestryChanged` for a multi-node reparent visit the moved subtree in level
+   order, children in child order. `GetDescendants` remains preorder as V9
+   requires, and `Destroy` still recurses depth-first in child order as V6's
+   later events require.
+2. **V1's `B:FindFirstAncestor("W")` assertion is an erratum.** After
+   `A.Parent = R` the tree is `W -> R -> A -> B`, so `W` is an ancestor of `B`.
+   Section 5.3's ancestor walk returns `W`; the implementation and its V1 test
+   assert `Some(W)`.
+3. **Tag membership position.** Section 7.4 places membership signals after
+   the ancestry signals and before `Changed("Parent")`; the numbered list in
+   8.2 places them after the property signals. The implementation follows 7.4:
+   the tag phase runs after `AncestryChanged` for the moved subtree and before
+   `Changed("Parent")`/`GetPropertyChangedSignal("Parent")`. `ServiceAdded`
+   remains last.
+4. **Deferred tag-lifetime occurrences.** `TagAdded` and `TagRemoved` are
+   recorded at the transition that causes them but carry `Timing::Deferred`, so
+   a host delivers them at its next resumption point. All other occurrences are
+   `Timing::Immediate`.
+5. **Occurrences are not connections.** The tree records every occurrence and
+   does not model handler connections or `Destroy`'s disconnection step.
+   Consumers filter the stream to the signals they have connected. In
+   particular, V6's instruction not to connect to `A.ChildRemoved` or
+   `A.DescendantRemoving` means a consumer ignores those occurrences, not that
+   they are absent from the raw stream.
+6. **Attribute numbers are `Float64` only.** `SetAttribute` accepts
+   `Variant::Float64` for the documented `number` type; integer and `Float32`
+   variants are rejected as unsupported, because 6.1 requires Luau numbers.
+7. **CollectionService is a signal namespace.** Tag signals are addressed to a
+   `CollectionService` target in the tree's event API rather than requiring a
+   live `CollectionService` instance, so tags can be observed on a bare
+   `DataModel`. `Instance:AddTag`/`RemoveTag`/`HasTag`/`GetTags` and the
+   `CollectionService` queries operate on the same per-instance set. Cloning
+   the `DataModel` or a service raises instead of copying it (10.7 item 42).
