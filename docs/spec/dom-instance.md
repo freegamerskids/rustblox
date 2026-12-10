@@ -1904,3 +1904,95 @@ non-creatable and service classes, `is_a("Part", "BasePart")`, the numeric and
 enum coercions, read-only and not-scriptable refusal, dangling references, and
 the unchanged `PermissiveClasses` behaviour.
 
+## 14. Deserialization writes, clearing and tree identity (`rbx-dom`)
+
+This section extends the implementation choices in section 13. It adds no
+source-backed engine behaviour; it defines the host API used to restore
+serialized state and to compare trees.
+
+### 14.1 Loader writes
+
+`Instance::set_property` keeps the script-facing checks from 13.4, so it
+refuses `ReadOnly` and `NotScriptable` properties. Deserialization uses the
+separate method `Instance::load_property(name, value)`:
+
+- the property must still exist when the registry supplies reflection
+  metadata (`UnknownProperty` otherwise);
+- the value must still satisfy the reflected declaration: the same type and
+  coercion rules, enum-item validity, reference class compatibility and
+  referent existence as a script write;
+- `ReadOnly` and `NotScriptable` do not refuse the write;
+- `ClassName` remains immutable in both modes, because the class is fixed when
+  the instance is created;
+- change signals are recorded exactly as a script write records them. A host
+  that loads into a detached, not-yet-exposed tree therefore has no connections
+  to notify.
+
+This is the path for serialized properties that scripts cannot touch. The
+pinned database stores the following as `NotScriptable` on `Instance`, and all
+four are accepted by load mode:
+
+| Property | Reflected type |
+|---|---|
+| `AttributesSerialize` | `BinaryString` |
+| `HistoryId` | `UniqueId` |
+| `SerializedOverrides` | `BinaryString` |
+| `Tags` | `SharedString` |
+
+A registry without property metadata makes `load_property` behave exactly like
+`set_property`, because there are no declarations to bypass.
+
+### 14.2 Clearing stored values
+
+`Instance::clear_property(name)` removes the stored entry and resolves the
+creation value again:
+
+1. With property metadata, a property whose effective default is representable
+   (section 13.3 and reflection §4.5) has that default stored, so the property
+   reads as its creation default. A property with no representable default
+   becomes absent, and reads return `None`. Without metadata the entry is
+   simply removed.
+2. `Name` is reset to the registry's default name rather than removed.
+3. `Parent` is detached (`nil`), which is its creation value.
+4. `Archivable` removes the override, so the implicit `true` applies.
+5. `ClassName` cannot be cleared; it returns `ReadOnlyProperty`.
+
+`clear_property` is script-facing: when a registry supplies metadata it
+refuses `ReadOnly` and `NotScriptable` properties with the same errors as
+`set_property`. `Instance::clear_property_for_load` is the loader counterpart:
+existence is checked, but those two tags do not refuse the clear. `ClassName`
+stays un-clearable in both modes.
+
+A clear that changes the script-visible value records `Changed` and
+`GetPropertyChangedSignal` exactly like a write; clearing a value that is
+already the effective default records nothing.
+
+Examples against the pinned database:
+
+- `Part.Shape` set to `Cylinder` and then cleared reads back as
+  `PartType.Block` because the stored default is restored;
+- `Part.BackSurface` has no stored default, so setting it and clearing it
+  leaves the property absent;
+- `Part.AssemblyMass` is `ReadOnly`; `clear_property` refuses it, while
+  `clear_property_for_load` restores its `Float32` zero default;
+- a `Part`'s inherited `SerializedOverrides` is `NotScriptable`; load-mode
+  clearing restores its empty `BinaryString` default.
+
+### 14.3 Tree identity
+
+`Dom::identity` returns an opaque process-unique identity for a tree, and
+`Instance::dom_identity` returns the same value for every instance that tree
+created, including clones. `Instance::is_same_tree` compares two handles
+directly. The values have no other meaning and must be compared for equality
+only; they are not stable across processes or runs. Two instances with equal
+`Ref` values in different trees have different tree identities.
+
+### 14.4 Verification
+
+`crates/rbx-dom/tests/loader_and_identity.rs` covers loader restoration of
+`SerializedOverrides`, `HistoryId`, `AttributesSerialize` and `AssemblyMass`,
+the existence and type checks that remain in load mode, default restoration and
+absence after clearing, the tree-owned properties, script-mode refusal versus
+load-mode clearing, permissive clearing, and tree identity across two `Dom`
+values, a clone, and a foreign instance.
+
