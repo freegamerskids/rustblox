@@ -10,8 +10,10 @@
 //! binary, tests and later GUI work all drive the same [`Engine`].
 
 mod metadata;
+mod physics;
 
 pub use metadata::ReflectionMetadata;
+pub use physics::PhysicsWorldProvider;
 
 use std::fmt;
 use std::io::{self, Write};
@@ -22,11 +24,14 @@ use rbx_dom::{ClassRegistry, Dom, PropertyRegistry, ReflectionClasses};
 use rbx_formats::Tree;
 use rbx_formats::dom::{ImportNote, ImportReport, ImportSkip, tree_to_dom};
 use rbx_formats::xml::{Diagnostic, XmlReader};
+use rbx_math::{CFrame, Vector3};
+use rbx_reflection::PropertyDescriptor;
 use rbx_reflection::ReflectionDatabase;
 use rbx_script::{
     ErrorRecord, OutputKind, OutputRecord, ScriptContext, ScriptContextKind, ScriptError,
     ScriptMetadata,
 };
+use rbx_variant::{EnumValue, Variant};
 
 /// The leading bytes of every binary place or model file.
 const BINARY_MAGIC: &[u8] = b"<roblox!";
@@ -121,7 +126,59 @@ impl ClassRegistry for PlaceClasses {
     }
 
     fn property_registry(&self) -> Option<&dyn PropertyRegistry> {
-        self.classes.property_registry()
+        Some(self)
+    }
+}
+
+impl PropertyRegistry for PlaceClasses {
+    fn property(&self, class: &str, name: &str) -> Option<&PropertyDescriptor> {
+        self.classes.property(class, name)
+    }
+
+    fn property_names(&self, class: &str) -> Vec<&str> {
+        self.classes.property_names(class)
+    }
+
+    fn default_value(&self, class: &str, name: &str) -> Option<Variant> {
+        physical_default(self, class, name).or_else(|| self.classes.default_value(class, name))
+    }
+
+    fn enum_has_item(&self, name: &str, value: u32) -> bool {
+        self.classes.enum_has_item(name, value)
+    }
+}
+
+/// Engine defaults for the physics-visible properties.
+///
+/// The reflection database stores only defaults that differ from the type's
+/// zero value, so the documented physical defaults (`CanCollide`,
+/// `CanQuery` and `CanTouch` true, `CollisionGroup = "Default"`, `Size =
+/// (4, 1, 2)`, `Material = Plastic`, and `Enabled` true on rigid joints) must
+/// be supplied here. Without this the tree would materialise the zero
+/// fallback and a fresh part would be invisible to queries, while a fresh
+/// weld would not connect its parts.
+fn physical_default(classes: &PlaceClasses, class: &str, name: &str) -> Option<Variant> {
+    if name == "Enabled"
+        && (classes.inherits(class, "JointInstance")
+            || classes.inherits(class, "WeldConstraint")
+            || classes.inherits(class, "RigidConstraint"))
+    {
+        return Some(Variant::Bool(true));
+    }
+    if !classes.inherits(class, "BasePart") || class == "Terrain" {
+        return None;
+    }
+    match name {
+        "CanCollide" | "CanQuery" | "CanTouch" => Some(Variant::Bool(true)),
+        "Anchored" | "Massless" => Some(Variant::Bool(false)),
+        "CollisionGroup" => Some(Variant::String("Default".to_owned())),
+        "RootPriority" => Some(Variant::Int32(0)),
+        "Material" => Some(Variant::Enum(EnumValue(256))),
+        "CFrame" => Some(Variant::CFrame(CFrame::IDENTITY)),
+        "Size" if class == "Part" || classes.inherits(class, "Part") => {
+            Some(Variant::Vector3(Vector3::new(4.0, 1.0, 2.0)))
+        }
+        _ => None,
     }
 }
 
@@ -396,7 +453,12 @@ impl Engine {
         kind: ScriptContextKind,
         metadata: Rc<dyn ScriptMetadata>,
     ) -> Result<Self, EngineError> {
-        let context = ScriptContext::new(kind, dom, metadata)?;
+        let mut context = ScriptContext::new(kind, dom, Rc::clone(&metadata))?;
+        let world = Rc::new(std::cell::RefCell::new(PhysicsWorldProvider::new(
+            context.dom(),
+            metadata,
+        )));
+        context.set_world_provider(world);
         Ok(Self {
             context,
             output_seen: 0,

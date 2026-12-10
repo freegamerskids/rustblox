@@ -1619,3 +1619,46 @@ and resolves query filter instances to part-id sets before calling the crate.
 - **Out of scope here.** Gravity, the fall plane, touch state, sleep, collision
   response and the constraint solver are owned by later tasks. Terrain is not
   modelled, so `IgnoreWater` has no effect and no query returns a terrain cell.
+- **Script-layer mapping (`player::engine`).** `PhysicsWorldProvider`
+  implements the `WorldQueries` trait of `docs/spec/script-host.md` section
+  14.6. It mirrors every `BasePart` that descends from the `Workspace` service,
+  skipping `Terrain` and nested `WorldModel` subtrees, and mirrors the rigid
+  joints that connect those parts: `Weld` and its subclasses, `Motor`,
+  `Motor6D`, `Snap`, `Glue`, `WeldConstraint`, and `RigidConstraint` resolved
+  through its two attachments' parent parts. A part's class chooses the shape
+  for the wedge classes and `Part.Shape` for plain parts; other `BasePart`
+  classes start as blocks.
+- **Engine defaults at the loader boundary.** The reflection database stores
+  only defaults that differ from the type's zero value. The load registry in
+  `player::engine` therefore supplies the physical defaults itself:
+  `CanCollide`, `CanQuery` and `CanTouch` are `true`; `Anchored` and
+  `Massless` are `false`; `CollisionGroup` is `"Default"`; `RootPriority` is
+  `0`; `Material` is `Plastic` (enum value 256); `Part`-family `Size` is
+  `(4, 1, 2)`; and a rigid joint's `Enabled` is `true`. Without these a fresh
+  part would read as unqueryable and a fresh weld would not join its parts.
+- **Lazy reconciliation.** The provider walks the tree before every query and
+  every derived-property read and applies only the fields that differ from
+  its previous DOM-derived snapshot. It therefore observes every mutation made
+  through the tree without installing a second emission observer; the script
+  host already owns the tree's observer. Physics-computed assembly poses are
+  not overwritten while the DOM frames are unchanged.
+- **CFrame writes.** A `CFrame` write moves a whole assembly in the engine.
+  When a mirrored part's DOM `CFrame` changes, the provider drops its mirrored
+  joints, applies each changed frame as a single-part move, and rebuilds the
+  joints afterwards. This keeps a loaded scene on its serialized frames and
+  lets a script move an assembly through one part.
+- **Filter resolution.** `IncludeInstances`/`ExcludeInstances` roots are
+  resolved descendant-or-self against the mirrored parts before the query. An
+  empty include set returns no candidates; exclusion wins; an unregistered
+  query collision group behaves as `Default`. The legacy
+  `FilterDescendantsInstances` list is unioned at the script boundary as
+  described in `script-host.md` section 14.6.
+- **Material result.** A `RaycastResult.Material` starts from the physics
+  material row and is mapped back to `Enum.Material` by name, so the result is
+  the declared item rather than an arbitrary enum with the same numeric
+  value.
+- **Script-layer tests.** `crates/player/tests/physics_queries.rs` runs a Luau
+  probe through `player::engine` and through `player run` on an `rbxlx`
+  fixture. It covers a raycast's instance, position, normal, distance and
+  material; include/exclude filtering; `GetPartsInPart`; and the assembly mass,
+  center of mass, root part and `GetMass` of a welded pair.
