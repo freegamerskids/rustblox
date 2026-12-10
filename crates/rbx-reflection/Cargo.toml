@@ -11,5 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+postcard.workspace = true
 rbx-math.workspace = true
 rbx-variant.workspace = true
+serde.workspace = true
