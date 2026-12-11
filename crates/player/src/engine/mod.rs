@@ -12,6 +12,7 @@
 mod anim;
 mod audio;
 mod gui;
+mod input;
 mod metadata;
 mod net;
 mod physics;
@@ -410,6 +411,7 @@ pub fn write_error(record: &ErrorRecord, stderr: &mut impl Write) -> io::Result<
 pub struct Engine {
     context: ScriptContext,
     audio: Rc<RefCell<AudioHost>>,
+    input: Option<Rc<input::InputRuntime>>,
     output_seen: usize,
     error_seen: usize,
 }
@@ -452,7 +454,7 @@ impl Engine {
         context.set_audio_service(service);
         let provider = Rc::new(RefCell::new(PhysicsWorldProvider::new(
             context.dom(),
-            metadata,
+            Rc::clone(&metadata),
         )));
         let world: Rc<RefCell<dyn WorldQueries>> = provider.clone();
         context.set_world_provider(world);
@@ -463,9 +465,17 @@ impl Engine {
             let step: Rc<RefCell<dyn PhysicsStep>> = provider;
             context.set_physics_step(step);
         }
+        let input = if kind == ScriptContextKind::Client {
+            let runtime = Rc::new(input::InputRuntime::new(context.dom(), metadata));
+            context.set_input_provider(runtime.clone());
+            Some(runtime)
+        } else {
+            None
+        };
         Ok(Self {
             context,
             audio,
+            input,
             output_seen: 0,
             error_seen: 0,
         })
@@ -510,6 +520,39 @@ impl Engine {
     /// Negative and non-finite deltas are treated as zero by the host.
     pub fn advance(&mut self, seconds: f64) {
         self.context.advance(seconds);
+    }
+
+    /// Queues normalized host input events for the next client frame.
+    ///
+    /// A window backend translates platform events and calls this once per
+    /// frame. The client frame dispatches the queued events as one batch at
+    /// the input row of `docs/spec/frame-pipeline.md`. On a server the call is
+    /// a no-op.
+    pub fn push_input(&mut self, events: Vec<rbx_input::HostEvent>) {
+        if let Some(input) = &self.input {
+            input.push(events);
+        }
+    }
+
+    /// Queues one normalized host input event for the next client frame.
+    pub fn push_input_event(&mut self, event: rbx_input::HostEvent) {
+        if let Some(input) = &self.input {
+            input.push([event]);
+        }
+    }
+
+    /// Sets the client-area size used by input layout and mouse locking.
+    pub fn set_client_size(&mut self, size: rbx_math::Vector2) {
+        if let Some(input) = &self.input {
+            input.set_client_size(size);
+        }
+    }
+
+    /// Sets the top-left GUI inset used by input coordinate conversion.
+    pub fn set_gui_inset(&mut self, inset: rbx_math::Vector2) {
+        if let Some(input) = &self.input {
+            input.set_gui_inset(inset);
+        }
     }
 
     /// Boots the host and then advances `frames` frames of `seconds` each.

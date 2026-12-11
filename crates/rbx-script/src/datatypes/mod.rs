@@ -10,6 +10,7 @@ mod color;
 mod convert;
 mod font;
 mod geometry;
+pub(crate) mod input_object;
 pub(crate) mod query;
 mod sequences;
 pub(crate) mod tween;

@@ -2977,3 +2977,54 @@ are descriptive, not additional behaviour.
   cancelled mouse button, while section 3.2.2 gives mouse and wheel inputs
   `KeyCode.None`, so the test uses the input type as the label for a `None`
   key code.
+- **Script bridge.** `crates/rbx-script` cannot depend on `rbx-input`, so it
+  defines the provider trait `rbx_script::InputProvider`. The player installs
+  an implementation over its `rbx_input::UserInputService` with
+  `ScriptContext::set_input_provider`. The trait passes raw numeric enum
+  values and shared `Rc<dyn InputObjectView>` handles; the script layer turns
+  them into `EnumItem` userdata and the `InputObject` userdata lazily, so the
+  engine enum tables stay in one place.
+- **`InputObject` userdata.** `crates/rbx-script/src/datatypes/input_object.rs`
+  caches one userdata per live view identity in a weak-valued Lua table, so an
+  object no script retains can be collected while identity is preserved for
+  every object still referenced. All five properties read the
+  live record; script writes go through the view's setters and are overwritten
+  by the engine on the next update. `Changed` and
+  `GetPropertyChangedSignal(name)` are named signals on the
+  `UserInputService` identity; the `InputObjectChanged` entries produced by
+  the pipeline fire `Changed` first and then the per-property signal, matching
+  section 3.4.3.
+- **Client frame position.** The player engine queues `HostEvent` values with
+  `Engine::push_input`; the client frame dispatches the queue as one batch at
+  row 10 of `docs/spec/frame-pipeline.md`, immediately after replication send,
+  then delivers the ordered signals and drains deferred work. The phase also
+  resets the per-frame `GetMouseDelta` accumulator before the batch, so the
+  value covers the current frame's batches and returns to zero on a frame with
+  no input. A server engine installs no provider and the phase is a no-op.
+- **GUI sink input.** The player input runtime rebuilds `GuiScene` and its
+  layout from the DOM for each batch and hands the resulting
+  `PlayerGuiHitTest` to `rbx-input`. `rbx-input` already converts pointer
+  coordinates to GUI space, so the layout viewport uses zero insets; the
+  configured `GuiService` inset is applied only by the input service. The
+  scene mapper reads stored enum values only, so the player input runtime
+  patches a target whose instance never assigned `InputSink` with the
+  reflection class default; a plain `GuiButton` therefore sinks as
+  `Activate` without a fixture assigning the property.
+- **Query mirror.** Scripts running inside a `ContextActionService` handler
+  execute while the service is mutably borrowed by the dispatch traversal. The
+  player runtime answers their `UserInputService` queries from a mirror
+  refreshed after the batch, so such a handler observes the state from before
+  its own event; signal handlers run after the batch and see the current
+  state. This corner is unobservable in the vectors and is recorded as the
+  canonical implementation choice.
+- **CAS binding from handlers.** `BindAction`, `BindActionAtPriority`,
+  `BindActionToInputTypes`, `UnbindAction` and `UnbindAllActions` made inside a
+  handler are queued; the script bridge applies them after the dispatch
+  traversal and before the next event, as section 3.13.7 requires. A queued
+  mutation that triggers a synthetic `Cancel` may enqueue further mutations;
+  the loop applies them in order.
+- **Luau handler returns.** The bridge invokes a CAS handler through a wrapped
+  Lua thread. A normal return of `Enum.ContextActionResult.Pass` continues the
+  traversal; `Sink`, any other value, `nil`, an error and a yield all sink the
+  input. A yielded handler thread continues under the normal scheduler, but
+  its eventual return does not change the already-recorded sink.

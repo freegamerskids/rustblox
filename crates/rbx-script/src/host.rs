@@ -198,6 +198,8 @@ pub(crate) struct HostFunctions {
     pub(crate) world_methods: HashMap<&'static str, Function>,
     pub(crate) anim_methods: HashMap<&'static str, Function>,
     pub(crate) net_methods: HashMap<&'static str, Function>,
+    pub(crate) input_methods: HashMap<&'static str, Function>,
+    pub(crate) input_action_helper: Option<Function>,
     pub(crate) instance_new: Option<Function>,
     pub(crate) instance_from_existing: Option<Function>,
     pub(crate) helper: Option<Function>,
@@ -270,6 +272,17 @@ pub(crate) struct HostState {
     pub(crate) remote_calls: HashMap<u64, u64>,
     /// Network receive or send failures, in occurrence order.
     pub(crate) network_errors: Vec<crate::NetworkError>,
+    /// The input provider installed by the integration layer.
+    pub(crate) input: Option<Rc<dyn crate::InputProvider>>,
+    /// The `UserInputService` instance that owns script-visible input signals.
+    pub(crate) input_service: Option<Ref>,
+    /// Cached `InputObject` userdata, keyed by view identity. The table has
+    /// weak values so an object no script retains can be collected.
+    pub(crate) input_objects: Option<Table>,
+    /// Binding mutations queued from inside a `ContextActionService` handler.
+    pub(crate) input_pending: Vec<crate::input::PendingInputOp>,
+    /// Whether a provider batch is currently dispatching.
+    pub(crate) input_dispatching: bool,
 }
 
 impl HostState {
@@ -334,6 +347,11 @@ impl HostState {
             on_client_invoke: HashMap::new(),
             remote_calls: HashMap::new(),
             network_errors: Vec::new(),
+            input: None,
+            input_service: None,
+            input_objects: None,
+            input_pending: Vec::new(),
+            input_dispatching: false,
         })
     }
 
@@ -604,6 +622,33 @@ impl ScriptContext {
     /// Removes the audio service.
     pub fn clear_audio_service(&mut self) {
         self.state.borrow_mut().audio = None;
+    }
+
+    /// Installs or replaces the client input provider.
+    ///
+    /// The provider owns the platform-neutral event queue, the input service
+    /// and the GUI hit tester. Without one, `UserInputService` and
+    /// `ContextActionService` members raise the wrong-context error and the
+    /// input frame phase does nothing.
+    pub fn set_input_provider(&mut self, provider: Rc<dyn crate::InputProvider>) {
+        let data_model = self.state.borrow().data_model.clone();
+        let service = data_model
+            .get_service("UserInputService")
+            .ok()
+            .flatten()
+            .map(|service| service.referent());
+        self.state.borrow().dom.drain_events();
+        let mut state = self.state.borrow_mut();
+        state.input = Some(provider);
+        state.input_service = service;
+    }
+
+    /// Removes the input provider, so input members raise the wrong-context
+    /// error again.
+    pub fn clear_input_provider(&mut self) {
+        let mut state = self.state.borrow_mut();
+        state.input = None;
+        state.input_service = None;
     }
 
     /// Every network receive or send failure recorded so far.

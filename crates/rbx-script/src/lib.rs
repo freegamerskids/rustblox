@@ -21,6 +21,7 @@ mod error;
 mod frame;
 mod globals;
 mod host;
+mod input;
 mod instance_api;
 mod metadata;
 mod net;
@@ -40,6 +41,10 @@ pub use audio::{
 };
 pub use error::{ErrorRecord, OutputKind, OutputRecord, ScriptError};
 pub use host::{ScriptContext, ScriptContextKind};
+pub use input::{
+    ActionCallView, ActionInputView, BoundActionInfoView, InputActionHandler, InputEventSink,
+    InputEventView, InputObjectView, InputProperty, InputProvider, InputProviderError,
+};
 pub use metadata::ScriptMetadata;
 pub use net::{
     MAX_REMOTE_TABLE_DEPTH, NetworkError, NetworkEvent, NetworkService, RemoteArgs, RemoteCall,

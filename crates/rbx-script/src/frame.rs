@@ -102,6 +102,9 @@ pub(crate) fn run_frame(
     }
     drain_workpoint(lua, host)?;
     crate::net::send_phase(host);
+    if kind == ScriptContextKind::Client {
+        crate::input::run_frame_input(lua, host)?;
+    }
 
     if kind == ScriptContextKind::Client {
         run_render_bindings(lua, host, frame_delta)?;

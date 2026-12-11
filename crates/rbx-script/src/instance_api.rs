@@ -93,6 +93,9 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     if let Some(function) = crate::net::member_function(&this.host, &this.instance, key) {
         return Ok(Value::Function(function));
     }
+    if let Some(function) = crate::input::member_function(&this.host, &this.instance, key) {
+        return Ok(Value::Function(function));
+    }
     if let Some(function) =
         crate::world_api::member_function(&this.host, &this.instance.class_name(), key)
     {
@@ -139,6 +142,11 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
     let class = instance.class_name();
     if let Some(value) =
         crate::net::special_property(lua, host, instance, key).map_err(mlua::Error::from)?
+    {
+        return Ok(Some(value));
+    }
+    if let Some(value) =
+        crate::input::special_property(lua, host, instance, key).map_err(mlua::Error::from)?
     {
         return Ok(Some(value));
     }
@@ -299,6 +307,9 @@ pub(crate) fn write_property(
         return Ok(());
     }
     if crate::audio::write_property(lua, host, instance, name, &value)? {
+        return Ok(());
+    }
+    if crate::input::write_member(host, instance, name, &value)? {
         return Ok(());
     }
     if crate::world_api::is_derived_property(host, &class, name) {

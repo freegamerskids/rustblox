@@ -1,0 +1,970 @@
+//! The client engine's input wiring.
+//!
+//! [`InputRuntime`] owns the `rbx-input` service and the DOM-to-GUI hit tester
+//! the service queries for sink decisions. The front end queues normalized
+//! [`HostEvent`] values with [`super::Engine::push_input`]; the client frame
+//! dispatches them as one batch at the input row of
+//! `docs/spec/frame-pipeline.md`, and the ordered signals are delivered to the
+//! script host through the provider trait in `rbx-script`.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+
+use rbx_dom::Dom;
+use rbx_gui::{Insets, Viewport};
+use rbx_input::{
+    ActionCall, ActionHandler, ActionInput, ContextActionResult, DeviceCapabilities, GuiTarget,
+    HostEvent, InputEvent, InputObject, InputObjectProperty, InputSink, KeyCode, MouseBehavior,
+    PreferredInput, UserInputService, UserInputState, UserInputType,
+};
+use rbx_math::{Vector2, Vector3};
+use rbx_script::{
+    ActionCallView, ActionInputView, BoundActionInfoView, InputActionHandler, InputEventSink,
+    InputEventView, InputObjectView, InputProperty, InputProvider, InputProviderError,
+    ScriptMetadata,
+};
+use rbx_variant::{EnumValue, Variant};
+
+use super::gui::{GuiScene, MonospaceFontMetrics, PlayerGuiHitTest};
+
+/// The default client area used before a front end supplies one.
+const DEFAULT_CLIENT_SIZE: Vector2 = Vector2::new(1920.0, 1080.0);
+
+/// The client input pipeline over the engine's DOM.
+pub(crate) struct InputRuntime {
+    dom: Rc<Dom>,
+    service: RefCell<UserInputService>,
+    objects: Rc<RefCell<HashMap<InputObject, Weak<ScriptInputObject>>>>,
+    mirror: RefCell<Mirror>,
+    pending: RefCell<Vec<HostEvent>>,
+    pending_mutations: RefCell<Vec<ServiceMutation>>,
+    client_size: Cell<Vector2>,
+    gui_inset: Cell<Vector2>,
+    mouse_icon_enabled: Cell<bool>,
+    touch_screen: bool,
+    metadata: Rc<dyn ScriptMetadata>,
+}
+
+/// The queryable state last read from the service.
+///
+/// Scripts running inside a `ContextActionService` callback execute while the
+/// service is mutably borrowed; their queries read this snapshot instead of
+/// re-entering the service. Signals are delivered after the batch, when the
+/// snapshot is current.
+#[derive(Debug)]
+struct Mirror {
+    keys: Vec<Rc<ScriptInputObject>>,
+    mouse_buttons: Vec<Rc<ScriptInputObject>>,
+    mouse_location: Vector2,
+    mouse_delta: Vector2,
+    last_input_type: UserInputType,
+    preferred_input: PreferredInput,
+    connected_gamepads: Vec<UserInputType>,
+    gamepad_state: Vec<(UserInputType, Vec<Rc<ScriptInputObject>>)>,
+    gamepad_held: Vec<(UserInputType, Vec<u32>)>,
+    focused_text_box: Option<u64>,
+    navigation_gamepads: Vec<UserInputType>,
+    bound_actions: Vec<BoundActionInfoView>,
+    mouse_behavior: MouseBehavior,
+    mouse_delta_sensitivity: f32,
+    mouse_enabled: bool,
+    keyboard_enabled: bool,
+    touch_enabled: bool,
+    gamepad_enabled: bool,
+}
+
+impl Mirror {
+    fn empty() -> Self {
+        Self {
+            keys: Vec::new(),
+            mouse_buttons: Vec::new(),
+            mouse_location: Vector2::ZERO,
+            mouse_delta: Vector2::ZERO,
+            last_input_type: UserInputType::None,
+            preferred_input: PreferredInput::KeyboardAndMouse,
+            connected_gamepads: Vec::new(),
+            gamepad_state: Vec::new(),
+            gamepad_held: Vec::new(),
+            focused_text_box: None,
+            navigation_gamepads: Vec::new(),
+            bound_actions: Vec::new(),
+            mouse_behavior: MouseBehavior::Default,
+            mouse_delta_sensitivity: 1.0,
+            mouse_enabled: true,
+            keyboard_enabled: true,
+            touch_enabled: true,
+            gamepad_enabled: false,
+        }
+    }
+}
+
+/// One service mutation that arrived while a dispatch owned the service.
+#[derive(Debug, Clone, Copy)]
+enum ServiceMutation {
+    MouseBehavior(MouseBehavior),
+    MouseDeltaSensitivity(f32),
+    MouseEnabled(bool),
+    KeyboardEnabled(bool),
+    TouchEnabled(bool),
+    GamepadsEnabled(bool),
+    NavigationGamepad(UserInputType, bool),
+}
+
+impl InputRuntime {
+    /// Builds a runtime over a DOM, with a permissive device profile.
+    pub(crate) fn new(dom: Rc<Dom>, metadata: Rc<dyn ScriptMetadata>) -> Self {
+        let service = UserInputService::new(DeviceCapabilities {
+            touch_screen: true,
+            keyboard_mouse: true,
+            gamepads: true,
+        });
+        let runtime = Self {
+            dom,
+            service: RefCell::new(service),
+            objects: Rc::new(RefCell::new(HashMap::new())),
+            mirror: RefCell::new(Mirror::empty()),
+            pending: RefCell::new(Vec::new()),
+            pending_mutations: RefCell::new(Vec::new()),
+            client_size: Cell::new(DEFAULT_CLIENT_SIZE),
+            gui_inset: Cell::new(Vector2::ZERO),
+            mouse_icon_enabled: Cell::new(true),
+            touch_screen: true,
+            metadata,
+        };
+        runtime.refresh();
+        runtime
+    }
+
+    /// Queues normalized host events for the next client frame.
+    pub(crate) fn push(&self, events: impl IntoIterator<Item = HostEvent>) {
+        self.pending.borrow_mut().extend(events);
+    }
+
+    /// Sets the client-area size used for layout and `LockCenter`.
+    pub(crate) fn set_client_size(&self, size: Vector2) {
+        self.client_size.set(size);
+        self.service.borrow_mut().set_client_size(size);
+    }
+
+    /// Sets the top-left GUI inset.
+    pub(crate) fn set_gui_inset(&self, inset: Vector2) {
+        self.gui_inset.set(inset);
+        self.service.borrow_mut().set_gui_inset(inset);
+    }
+
+    /// Rebuilds the GUI hit tester from the current DOM and layout.
+    fn install_gui(&self) {
+        let scene = GuiScene::from_dom(&self.dom);
+        // `rbx-input` hands the hit tester GUI-space points, so the layout
+        // viewport has no inset of its own.
+        let viewport = Viewport::new(self.client_size.get(), Insets::default());
+        let layout = scene.layout(&viewport, &MonospaceFontMetrics::default());
+        // The scene mapper reads stored enum values only. A `GuiButton` that
+        // never assigned `InputSink` therefore maps as `None`, while the
+        // reflection default is `Activate`; apply the class default here so a
+        // plain button still sinks its primary press.
+        let mut targets: HashMap<_, GuiTarget> = scene.targets().clone();
+        for (id, target) in &mut targets {
+            let Some(instance) = scene.instance(*id) else {
+                continue;
+            };
+            if target.input_sink != InputSink::None || instance.get_property("InputSink").is_some()
+            {
+                continue;
+            }
+            if let Some(Variant::Enum(EnumValue(value))) = self
+                .metadata
+                .default_property(&instance.class_name(), "InputSink")
+            {
+                target.input_sink = input_sink_from_value(value);
+            }
+        }
+        self.service
+            .borrow_mut()
+            .set_gui(Box::new(PlayerGuiHitTest::new(layout, targets)));
+    }
+
+    /// Reads the current service state into the mirror.
+    fn refresh(&self) {
+        let service = self.service.borrow();
+        let mut mirror = self.mirror.borrow_mut();
+        mirror.keys = service
+            .get_keys_pressed()
+            .iter()
+            .map(|input| self.object(input))
+            .collect();
+        mirror.mouse_buttons = service
+            .get_mouse_buttons_pressed()
+            .iter()
+            .map(|input| self.object(input))
+            .collect();
+        mirror.mouse_location = service.get_mouse_location();
+        mirror.mouse_delta = service.get_mouse_delta();
+        mirror.last_input_type = service.get_last_input_type();
+        mirror.preferred_input = service.preferred_input();
+        mirror.connected_gamepads = service.get_connected_gamepads();
+        mirror.gamepad_state = mirror
+            .connected_gamepads
+            .iter()
+            .map(|pad| {
+                let state = service
+                    .get_gamepad_state(*pad)
+                    .iter()
+                    .map(|input| self.object(input))
+                    .collect();
+                (*pad, state)
+            })
+            .collect();
+        mirror.gamepad_held = mirror
+            .gamepad_state
+            .iter()
+            .map(|(pad, state)| {
+                let held = state
+                    .iter()
+                    .filter(|input| service.is_gamepad_button_down(*pad, input.object.key_code()))
+                    .map(|input| input.object.key_code() as u32)
+                    .collect();
+                (*pad, held)
+            })
+            .collect();
+        mirror.focused_text_box = service
+            .get_focused_text_box()
+            .map(rbx_input::GuiTargetId::get);
+        mirror.navigation_gamepads = service.get_navigation_gamepads();
+        mirror.bound_actions = service
+            .context_action_ref()
+            .get_all_bound_action_info()
+            .iter()
+            .map(|info| BoundActionInfoView {
+                name: info.name.to_owned(),
+                priority: info.priority,
+                inputs: info.inputs.iter().map(map_action_input).collect(),
+                create_touch_button: info.create_touch_button,
+            })
+            .collect();
+        mirror.mouse_behavior = service.mouse_behavior();
+        mirror.mouse_delta_sensitivity = service.mouse_delta_sensitivity();
+        mirror.mouse_enabled = service.mouse_enabled();
+        mirror.keyboard_enabled = service.keyboard_enabled();
+        mirror.touch_enabled = service.touch_enabled();
+        mirror.gamepad_enabled = service.gamepad_enabled();
+    }
+
+    /// The shared view for one live input object.
+    fn object(&self, input: &InputObject) -> Rc<ScriptInputObject> {
+        object_rc(&self.objects, input)
+    }
+
+    /// Applies mutations that were queued while a dispatch owned the service.
+    fn apply_pending_mutations(&self) {
+        let mutations = std::mem::take(&mut *self.pending_mutations.borrow_mut());
+        if mutations.is_empty() {
+            return;
+        }
+        {
+            let mut service = self.service.borrow_mut();
+            for mutation in mutations {
+                apply_mutation(&mut service, mutation);
+            }
+        }
+        self.refresh();
+    }
+
+    /// Applies or queues a service mutation.
+    fn mutate(&self, mutation: ServiceMutation) {
+        match self.service.try_borrow_mut() {
+            Ok(mut service) => {
+                apply_mutation(&mut service, mutation);
+                drop(service);
+                self.refresh();
+            }
+            Err(_) => self.pending_mutations.borrow_mut().push(mutation),
+        }
+    }
+}
+
+impl InputProvider for InputRuntime {
+    fn begin_frame(&self) {
+        self.service.borrow_mut().begin_frame();
+    }
+
+    fn dispatch_frame(&self, time_ms: f32) -> Result<bool, InputProviderError> {
+        self.apply_pending_mutations();
+        let events = std::mem::take(&mut *self.pending.borrow_mut());
+        if events.is_empty() {
+            return Ok(false);
+        }
+        self.install_gui();
+        let result = {
+            let mut service = self.service.borrow_mut();
+            service.dispatch_batch(time_ms, &events)
+        };
+        self.apply_pending_mutations();
+        self.refresh();
+        result.map_err(|error| InputProviderError::HostEvent {
+            detail: error.to_string(),
+        })?;
+        Ok(true)
+    }
+
+    fn drain_events(&self, sink: &mut dyn InputEventSink) -> Result<(), InputProviderError> {
+        let events = self.service.borrow_mut().drain_events();
+        for event in events {
+            let view = self.convert_event(event);
+            sink.deliver(view)?;
+        }
+        Ok(())
+    }
+
+    fn is_key_down(&self, key_code: u32) -> bool {
+        KeyCode::from_value(key_code).is_some_and(|code| {
+            self.mirror
+                .borrow()
+                .keys
+                .iter()
+                .any(|input| input.object.key_code() == code)
+        })
+    }
+
+    fn get_keys_pressed(&self) -> Vec<Rc<dyn InputObjectView>> {
+        self.mirror
+            .borrow()
+            .keys
+            .iter()
+            .map(|input| Rc::clone(input) as Rc<dyn InputObjectView>)
+            .collect()
+    }
+
+    fn is_mouse_button_pressed(&self, input_type: u32) -> bool {
+        let Some(button) = user_input_type_from_value(input_type) else {
+            return false;
+        };
+        self.mirror
+            .borrow()
+            .mouse_buttons
+            .iter()
+            .any(|input| input.object.user_input_type() == button)
+    }
+
+    fn get_mouse_buttons_pressed(&self) -> Vec<Rc<dyn InputObjectView>> {
+        self.mirror
+            .borrow()
+            .mouse_buttons
+            .iter()
+            .map(|input| Rc::clone(input) as Rc<dyn InputObjectView>)
+            .collect()
+    }
+
+    fn get_mouse_location(&self) -> Vector2 {
+        self.mirror.borrow().mouse_location
+    }
+
+    fn get_mouse_delta(&self) -> Vector2 {
+        self.mirror.borrow().mouse_delta
+    }
+
+    fn get_last_input_type(&self) -> u32 {
+        self.mirror.borrow().last_input_type.value()
+    }
+
+    fn get_preferred_input(&self) -> u32 {
+        self.mirror.borrow().preferred_input as u32
+    }
+
+    fn is_gamepad_button_down(&self, pad: u32, key_code: u32) -> bool {
+        let Some(pad) = user_input_type_from_value(pad) else {
+            return false;
+        };
+        let Some(key) = KeyCode::from_value(key_code) else {
+            return false;
+        };
+        self.mirror
+            .borrow()
+            .gamepad_held
+            .iter()
+            .any(|(slot, held)| *slot == pad && held.contains(&(key as u32)))
+    }
+
+    fn get_gamepad_state(&self, pad: u32) -> Vec<Rc<dyn InputObjectView>> {
+        let Some(pad) = user_input_type_from_value(pad) else {
+            return Vec::new();
+        };
+        self.mirror
+            .borrow()
+            .gamepad_state
+            .iter()
+            .find(|(slot, _)| *slot == pad)
+            .map(|(_, state)| {
+                state
+                    .iter()
+                    .map(|input| Rc::clone(input) as Rc<dyn InputObjectView>)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn get_connected_gamepads(&self) -> Vec<u32> {
+        self.mirror
+            .borrow()
+            .connected_gamepads
+            .iter()
+            .map(|pad| pad.value())
+            .collect()
+    }
+
+    fn get_gamepad_connected(&self, pad: u32) -> bool {
+        user_input_type_from_value(pad)
+            .is_some_and(|pad| self.mirror.borrow().connected_gamepads.contains(&pad))
+    }
+
+    fn gamepad_supports(&self, pad: u32, key_code: u32) -> bool {
+        let Some(pad) = user_input_type_from_value(pad) else {
+            return false;
+        };
+        self.mirror
+            .borrow()
+            .gamepad_state
+            .iter()
+            .any(|(slot, state)| {
+                *slot == pad
+                    && state
+                        .iter()
+                        .any(|input| input.object.key_code() as u32 == key_code)
+            })
+    }
+
+    fn get_supported_gamepad_key_codes(&self, pad: u32) -> Vec<u32> {
+        let Some(pad) = user_input_type_from_value(pad) else {
+            return Vec::new();
+        };
+        self.mirror
+            .borrow()
+            .gamepad_state
+            .iter()
+            .find(|(slot, _)| *slot == pad)
+            .map(|(_, state)| {
+                state
+                    .iter()
+                    .map(|input| input.object.key_code() as u32)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn get_string_for_key_code(&self, key_code: u32) -> String {
+        let Some(code) = KeyCode::from_value(key_code) else {
+            return String::new();
+        };
+        self.service
+            .try_borrow()
+            .map(|service| service.get_string_for_key_code(code))
+            .unwrap_or_else(|_| code.name().to_owned())
+    }
+
+    fn is_modifier_key_down(&self, modifier: u32) -> bool {
+        let keys = &self.mirror.borrow().keys;
+        let down = |code: KeyCode| keys.iter().any(|input| input.object.key_code() == code);
+        match modifier {
+            0 => down(KeyCode::LeftShift) || down(KeyCode::RightShift),
+            1 => down(KeyCode::LeftControl) || down(KeyCode::RightControl),
+            2 => down(KeyCode::LeftAlt) || down(KeyCode::RightAlt),
+            3 => down(KeyCode::LeftMeta) || down(KeyCode::RightMeta),
+            _ => false,
+        }
+    }
+
+    fn get_focused_text_box(&self) -> Option<u64> {
+        self.mirror.borrow().focused_text_box
+    }
+
+    fn get_navigation_gamepads(&self) -> Vec<u32> {
+        self.mirror
+            .borrow()
+            .navigation_gamepads
+            .iter()
+            .map(|pad| pad.value())
+            .collect()
+    }
+
+    fn is_navigation_gamepad(&self, pad: u32) -> bool {
+        user_input_type_from_value(pad)
+            .is_some_and(|pad| self.mirror.borrow().navigation_gamepads.contains(&pad))
+    }
+
+    fn set_navigation_gamepad(&self, pad: u32, enabled: bool) {
+        if let Some(pad) = user_input_type_from_value(pad) {
+            self.mutate(ServiceMutation::NavigationGamepad(pad, enabled));
+        }
+    }
+
+    fn mouse_behavior(&self) -> u32 {
+        self.mirror.borrow().mouse_behavior as u32
+    }
+
+    fn set_mouse_behavior(&self, behavior: u32) -> Result<(), InputProviderError> {
+        let behavior =
+            mouse_behavior_from_value(behavior).ok_or(InputProviderError::InvalidValue {
+                kind: "MouseBehavior",
+                value: behavior,
+            })?;
+        self.mutate(ServiceMutation::MouseBehavior(behavior));
+        Ok(())
+    }
+
+    fn mouse_icon_enabled(&self) -> bool {
+        self.mouse_icon_enabled.get()
+    }
+
+    fn set_mouse_icon_enabled(&self, enabled: bool) {
+        self.mouse_icon_enabled.set(enabled);
+    }
+
+    fn mouse_delta_sensitivity(&self) -> f32 {
+        self.mirror.borrow().mouse_delta_sensitivity
+    }
+
+    fn set_mouse_delta_sensitivity(&self, sensitivity: f32) {
+        self.mutate(ServiceMutation::MouseDeltaSensitivity(sensitivity));
+    }
+
+    fn mouse_enabled(&self) -> bool {
+        self.mirror.borrow().mouse_enabled
+    }
+
+    fn set_mouse_enabled(&self, enabled: bool) {
+        self.mutate(ServiceMutation::MouseEnabled(enabled));
+    }
+
+    fn keyboard_enabled(&self) -> bool {
+        self.mirror.borrow().keyboard_enabled
+    }
+
+    fn set_keyboard_enabled(&self, enabled: bool) {
+        self.mutate(ServiceMutation::KeyboardEnabled(enabled));
+    }
+
+    fn touch_enabled(&self) -> bool {
+        self.mirror.borrow().touch_enabled
+    }
+
+    fn set_touch_enabled(&self, enabled: bool) {
+        self.mutate(ServiceMutation::TouchEnabled(enabled));
+    }
+
+    fn touch_screen_enabled(&self) -> bool {
+        self.touch_screen
+    }
+
+    fn gamepad_enabled(&self) -> bool {
+        self.mirror.borrow().gamepad_enabled
+    }
+
+    fn set_gamepads_enabled(&self, enabled: bool) {
+        self.mutate(ServiceMutation::GamepadsEnabled(enabled));
+    }
+
+    fn bind_action(
+        &self,
+        name: &str,
+        handler: InputActionHandler,
+        create_touch_button: bool,
+        priority: i32,
+        inputs: Vec<ActionInputView>,
+    ) -> Result<(), InputProviderError> {
+        let mut mapped = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            match input {
+                ActionInputView::Key(value) => {
+                    let code =
+                        KeyCode::from_value(value).ok_or(InputProviderError::InvalidValue {
+                            kind: "KeyCode",
+                            value,
+                        })?;
+                    mapped.push(ActionInput::Key(code));
+                }
+                ActionInputView::UserInput(value) => {
+                    let input_type = user_input_type_from_value(value).ok_or(
+                        InputProviderError::InvalidValue {
+                            kind: "UserInputType",
+                            value,
+                        },
+                    )?;
+                    mapped.push(ActionInput::UserInput(input_type));
+                }
+            }
+        }
+        let objects = Rc::clone(&self.objects);
+        let mut handler = handler;
+        let action_handler: ActionHandler = Box::new(move |call: &ActionCall<'_>| {
+            let object = object_rc(&objects, call.input_object);
+            let view = ActionCallView {
+                action_name: call.action_name.to_owned(),
+                input_state: call.input_state.value(),
+                input_object: object,
+            };
+            if handler(&view) {
+                ContextActionResult::Pass
+            } else {
+                ContextActionResult::Sink
+            }
+        });
+        self.service
+            .borrow_mut()
+            .context_action()
+            .bind_action_at_priority(name, action_handler, create_touch_button, priority, mapped);
+        self.refresh();
+        Ok(())
+    }
+
+    fn unbind_action(&self, name: &str) {
+        self.service
+            .borrow_mut()
+            .context_action()
+            .unbind_action(name);
+        self.refresh();
+    }
+
+    fn unbind_all_actions(&self) {
+        self.service
+            .borrow_mut()
+            .context_action()
+            .unbind_all_actions();
+        self.refresh();
+    }
+
+    fn get_bound_action_info(&self, name: &str) -> Option<BoundActionInfoView> {
+        self.mirror
+            .borrow()
+            .bound_actions
+            .iter()
+            .find(|info| info.name == name)
+            .cloned()
+    }
+
+    fn get_all_bound_action_info(&self) -> Vec<BoundActionInfoView> {
+        self.mirror.borrow().bound_actions.clone()
+    }
+}
+
+impl InputRuntime {
+    fn convert_event(&self, event: InputEvent) -> InputEventView {
+        match event {
+            InputEvent::InputObjectChanged { input, property } => {
+                InputEventView::InputObjectChanged {
+                    input: self.object(&input),
+                    property: map_property(property),
+                }
+            }
+            InputEvent::InputBegan {
+                input,
+                game_processed_event,
+            } => InputEventView::InputBegan {
+                input: self.object(&input),
+                game_processed_event,
+            },
+            InputEvent::InputChanged {
+                input,
+                game_processed_event,
+            } => InputEventView::InputChanged {
+                input: self.object(&input),
+                game_processed_event,
+            },
+            InputEvent::InputEnded {
+                input,
+                game_processed_event,
+            } => InputEventView::InputEnded {
+                input: self.object(&input),
+                game_processed_event,
+            },
+            InputEvent::TouchStarted {
+                touch,
+                game_processed_event,
+            } => InputEventView::TouchStarted {
+                touch: self.object(&touch),
+                game_processed_event,
+            },
+            InputEvent::TouchMoved {
+                touch,
+                game_processed_event,
+            } => InputEventView::TouchMoved {
+                touch: self.object(&touch),
+                game_processed_event,
+            },
+            InputEvent::TouchEnded {
+                touch,
+                game_processed_event,
+            } => InputEventView::TouchEnded {
+                touch: self.object(&touch),
+                game_processed_event,
+            },
+            InputEvent::TouchTap {
+                touch_positions,
+                game_processed_event,
+            } => InputEventView::TouchTap {
+                touch_positions,
+                game_processed_event,
+            },
+            InputEvent::TouchTapInWorld {
+                position,
+                processed_by_ui,
+            } => InputEventView::TouchTapInWorld {
+                position,
+                processed_by_ui,
+            },
+            InputEvent::TouchLongPress {
+                touch_positions,
+                state,
+                game_processed_event,
+            } => InputEventView::TouchLongPress {
+                touch_positions,
+                state: state.value(),
+                game_processed_event,
+            },
+            InputEvent::TouchDrag {
+                drag_direction,
+                number_of_touches,
+                game_processed_event,
+            } => InputEventView::TouchDrag {
+                drag_direction: drag_direction as u32,
+                number_of_touches,
+                game_processed_event,
+            },
+            InputEvent::TouchSwipe {
+                swipe_direction,
+                number_of_touches,
+                game_processed_event,
+            } => InputEventView::TouchSwipe {
+                swipe_direction: swipe_direction as u32,
+                number_of_touches,
+                game_processed_event,
+            },
+            InputEvent::TouchPan {
+                touch_positions,
+                total_translation,
+                velocity,
+                state,
+                game_processed_event,
+            } => InputEventView::TouchPan {
+                touch_positions,
+                total_translation,
+                velocity,
+                state: state.value(),
+                game_processed_event,
+            },
+            InputEvent::TouchPinch {
+                touch_positions,
+                scale,
+                velocity,
+                state,
+                game_processed_event,
+            } => InputEventView::TouchPinch {
+                touch_positions,
+                scale,
+                velocity,
+                state: state.value(),
+                game_processed_event,
+            },
+            InputEvent::TouchRotate {
+                touch_positions,
+                rotation,
+                velocity,
+                state,
+                game_processed_event,
+            } => InputEventView::TouchRotate {
+                touch_positions,
+                rotation,
+                velocity,
+                state: state.value(),
+                game_processed_event,
+            },
+            InputEvent::GamepadConnected { gamepad } => InputEventView::GamepadConnected {
+                gamepad: gamepad.value(),
+            },
+            InputEvent::GamepadDisconnected { gamepad } => InputEventView::GamepadDisconnected {
+                gamepad: gamepad.value(),
+            },
+            InputEvent::LastInputTypeChanged { last_input_type } => {
+                InputEventView::LastInputTypeChanged {
+                    last_input_type: last_input_type.value(),
+                }
+            }
+            InputEvent::PreferredInputChanged { preferred_input } => {
+                InputEventView::PreferredInputChanged {
+                    preferred_input: preferred_input as u32,
+                }
+            }
+            InputEvent::TextBoxFocused { text_box } => InputEventView::TextBoxFocused {
+                text_box: text_box.get(),
+            },
+            InputEvent::TextBoxFocusReleased { text_box } => InputEventView::TextBoxFocusReleased {
+                text_box: text_box.get(),
+            },
+            InputEvent::WindowFocused => InputEventView::WindowFocused,
+            InputEvent::WindowFocusReleased => InputEventView::WindowFocusReleased,
+        }
+    }
+}
+
+/// The shared view for one input object.
+fn object_rc(
+    objects: &RefCell<HashMap<InputObject, Weak<ScriptInputObject>>>,
+    input: &InputObject,
+) -> Rc<ScriptInputObject> {
+    let existing = objects.borrow().get(input).and_then(Weak::upgrade);
+    if let Some(existing) = existing {
+        return existing;
+    }
+    let object = Rc::new(ScriptInputObject {
+        object: input.clone(),
+    });
+    let mut map = objects.borrow_mut();
+    // Drop entries the script layer no longer holds so a long session does
+    // not pin every input object it has ever seen.
+    map.retain(|_, weak| weak.strong_count() > 0);
+    map.insert(input.clone(), Rc::downgrade(&object));
+    drop(map);
+    object
+}
+
+fn apply_mutation(service: &mut UserInputService, mutation: ServiceMutation) {
+    match mutation {
+        ServiceMutation::MouseBehavior(behavior) => service.set_mouse_behavior(behavior),
+        ServiceMutation::MouseDeltaSensitivity(sensitivity) => {
+            service.set_mouse_delta_sensitivity(sensitivity);
+        }
+        ServiceMutation::MouseEnabled(enabled) => service.set_mouse_enabled(enabled),
+        ServiceMutation::KeyboardEnabled(enabled) => service.set_keyboard_enabled(enabled),
+        ServiceMutation::TouchEnabled(enabled) => service.set_touch_enabled(enabled),
+        ServiceMutation::GamepadsEnabled(enabled) => service.set_gamepads_enabled(enabled),
+        ServiceMutation::NavigationGamepad(pad, enabled) => {
+            service.set_navigation_gamepad(pad, enabled);
+        }
+    }
+}
+
+fn map_property(property: InputObjectProperty) -> InputProperty {
+    match property {
+        InputObjectProperty::UserInputType => InputProperty::UserInputType,
+        InputObjectProperty::KeyCode => InputProperty::KeyCode,
+        InputObjectProperty::UserInputState => InputProperty::UserInputState,
+        InputObjectProperty::Position => InputProperty::Position,
+        InputObjectProperty::Delta => InputProperty::Delta,
+    }
+}
+
+fn map_action_input(input: &ActionInput) -> ActionInputView {
+    match input {
+        ActionInput::Key(code) => ActionInputView::Key(*code as u32),
+        ActionInput::UserInput(input_type) => ActionInputView::UserInput(input_type.value()),
+    }
+}
+
+/// The engine view of one `rbx-input` object.
+#[derive(Debug)]
+struct ScriptInputObject {
+    object: InputObject,
+}
+
+impl InputObjectView for ScriptInputObject {
+    fn user_input_type(&self) -> u32 {
+        self.object.user_input_type().value()
+    }
+
+    fn key_code(&self) -> u32 {
+        self.object.key_code() as u32
+    }
+
+    fn user_input_state(&self) -> u32 {
+        self.object.user_input_state().value()
+    }
+
+    fn position(&self) -> Vector3 {
+        self.object.position()
+    }
+
+    fn delta(&self) -> Vector3 {
+        self.object.delta()
+    }
+
+    fn set_user_input_type(&self, value: u32) {
+        if let Some(input_type) = user_input_type_from_value(value) {
+            self.object.set_user_input_type(input_type);
+        }
+    }
+
+    fn set_key_code(&self, value: u32) {
+        if let Some(key_code) = KeyCode::from_value(value) {
+            self.object.set_key_code(key_code);
+        }
+    }
+
+    fn set_user_input_state(&self, value: u32) {
+        if let Some(state) = user_input_state_from_value(value) {
+            self.object.set_user_input_state(state);
+        }
+    }
+
+    fn set_position(&self, value: Vector3) {
+        self.object.set_position(value);
+    }
+
+    fn set_delta(&self, value: Vector3) {
+        self.object.set_delta(value);
+    }
+}
+
+fn user_input_type_from_value(value: u32) -> Option<UserInputType> {
+    Some(match value {
+        0 => UserInputType::MouseButton1,
+        1 => UserInputType::MouseButton2,
+        2 => UserInputType::MouseButton3,
+        3 => UserInputType::MouseWheel,
+        4 => UserInputType::MouseMovement,
+        7 => UserInputType::Touch,
+        8 => UserInputType::Keyboard,
+        9 => UserInputType::Focus,
+        10 => UserInputType::Accelerometer,
+        11 => UserInputType::Gyro,
+        12 => UserInputType::Gamepad1,
+        13 => UserInputType::Gamepad2,
+        14 => UserInputType::Gamepad3,
+        15 => UserInputType::Gamepad4,
+        16 => UserInputType::Gamepad5,
+        17 => UserInputType::Gamepad6,
+        18 => UserInputType::Gamepad7,
+        19 => UserInputType::Gamepad8,
+        20 => UserInputType::TextInput,
+        21 => UserInputType::InputMethod,
+        22 => UserInputType::None,
+        _ => return None,
+    })
+}
+
+fn user_input_state_from_value(value: u32) -> Option<UserInputState> {
+    Some(match value {
+        0 => UserInputState::Begin,
+        1 => UserInputState::Change,
+        2 => UserInputState::End,
+        3 => UserInputState::Cancel,
+        4 => UserInputState::None,
+        _ => return None,
+    })
+}
+
+fn input_sink_from_value(value: u32) -> InputSink {
+    match value {
+        1 => InputSink::Activate,
+        100 => InputSink::All,
+        _ => InputSink::None,
+    }
+}
+
+fn mouse_behavior_from_value(value: u32) -> Option<MouseBehavior> {
+    Some(match value {
+        0 => MouseBehavior::Default,
+        1 => MouseBehavior::LockCenter,
+        2 => MouseBehavior::LockCurrentPosition,
+        _ => return None,
+    })
+}
