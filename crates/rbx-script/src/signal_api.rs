@@ -393,9 +393,12 @@ pub(crate) fn fire_signal(
                 continue;
             }
             let handler = match &record.handler {
-                ConnectionHandler::Function(function) => {
-                    Action::Call(function.clone(), record.script, record.signal.clone())
-                }
+                ConnectionHandler::Function(function) => Action::Call(
+                    function.clone(),
+                    record.script,
+                    record.core,
+                    record.signal.clone(),
+                ),
                 ConnectionHandler::Waiter(thread) => Action::Resume(*thread),
             };
             if record.once {
@@ -411,7 +414,7 @@ pub(crate) fn fire_signal(
             handler
         };
         match action {
-            Action::Call(function, script, signal) => {
+            Action::Call(function, script, core, signal) => {
                 let mut start = vec![Value::Function(function)];
                 start.extend(args.iter().cloned());
                 let suppress = matches!(
@@ -429,8 +432,13 @@ pub(crate) fn fire_signal(
                     None,
                     Vec::new(),
                 )?;
-                if suppress && let Some(record) = host.borrow_mut().threads.get_mut(&thread) {
-                    record.suppress_error_signal = true;
+                if let Some(record) = host.borrow_mut().threads.get_mut(&thread) {
+                    if suppress {
+                        record.suppress_error_signal = true;
+                    }
+                    if core {
+                        record.core = true;
+                    }
                 }
                 resume_thread(lua, host, thread, mlua::MultiValue::new(), None)?;
             }
@@ -452,7 +460,7 @@ pub(crate) fn fire_signal(
 }
 
 enum Action {
-    Call(Function, Option<Ref>, HostSignal),
+    Call(Function, Option<Ref>, bool, HostSignal),
     Resume(u64),
 }
 
@@ -599,7 +607,10 @@ fn register_connection(
     handler: ConnectionHandler,
     once: bool,
 ) -> Result<AnyUserData, ScriptError> {
-    let script = host.borrow().current_script();
+    let (script, core) = {
+        let state = host.borrow();
+        (state.current_script(), state.is_core_script_current())
+    };
     let net_signal = signal.clone();
     let mut state = host.borrow_mut();
     let id = state.next_connection;
@@ -617,6 +628,7 @@ fn register_connection(
             once,
             live: true,
             script,
+            core,
         },
     );
     drop(state);

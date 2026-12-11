@@ -4712,7 +4712,10 @@ fn begin_subscribe(
     let now = now_ms(host)?;
     let provider = messaging(host)?;
     let subscription = provider.subscribe(&topic, now).map_err(runtime_error)?;
-    let script = host.borrow().current_script();
+    let (script, core) = {
+        let state = host.borrow();
+        (state.current_script(), state.is_core_script_current())
+    };
     let connection = {
         let mut state = host.borrow_mut();
         let connection = state.next_connection;
@@ -4735,6 +4738,7 @@ fn begin_subscribe(
                 once: false,
                 live: true,
                 script,
+                core,
             },
         );
         state.service_host.subscriptions.insert(
@@ -5659,7 +5663,10 @@ fn begin_bind_receipt_handler(
             }
         }
     }
-    let script = host.borrow().current_script();
+    let (script, core) = {
+        let state = host.borrow();
+        (state.current_script(), state.is_core_script_current())
+    };
     let connection = {
         let mut state = host.borrow_mut();
         let connection = state.next_connection;
@@ -5682,6 +5689,7 @@ fn begin_bind_receipt_handler(
                 once: false,
                 live: true,
                 script,
+                core,
             },
         );
         state

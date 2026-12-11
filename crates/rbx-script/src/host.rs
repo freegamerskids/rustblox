@@ -169,6 +169,12 @@ pub(crate) struct ConnectionRecord {
     pub(crate) once: bool,
     pub(crate) live: bool,
     pub(crate) script: Option<Ref>,
+    /// Whether the handler runs with core (Roblox script) identity.
+    ///
+    /// The owning script is normally enough, but a connection made from a
+    /// core `task.spawn` thread has no script of its own; the identity must
+    /// still follow the connection, not the engine thread that fires it.
+    pub(crate) core: bool,
 }
 
 /// Per-script lifecycle state.
