@@ -661,12 +661,12 @@ pub fn font_alias_property(
         return None;
     }
     let class = instance.class_name();
-    metadata.property_spec(&class, name)?;
+    metadata.property_spec(class, name)?;
     match name {
         "FontSize" => {
             let size = instance
                 .get_property("TextSize")
-                .or_else(|| metadata.default_property(&class, "TextSize"))
+                .or_else(|| metadata.default_property(class, "TextSize"))
                 .and_then(|value| match value {
                     Variant::Float32(size) => Some(size),
                     Variant::Float64(size) => Some(size as f32),
@@ -678,7 +678,7 @@ pub fn font_alias_property(
         _ => {
             let face = instance
                 .get_property("FontFace")
-                .or_else(|| metadata.default_property(&class, "FontFace"));
+                .or_else(|| metadata.default_property(class, "FontFace"));
             let value = match face {
                 Some(Variant::Font(font)) => font_face_value(&font),
                 _ => UNKNOWN_FONT,
@@ -741,18 +741,18 @@ pub(crate) fn write_font_alias(
 pub fn normalize_loaded_font_aliases(metadata: &dyn ScriptMetadata, root: &rbx_dom::Instance) {
     for instance in root.descendants() {
         let class = instance.class_name();
-        if metadata.property_spec(&class, "TextSize").is_none() {
+        if metadata.property_spec(class, "TextSize").is_none() {
             continue;
         }
-        let default_size = match metadata.default_property(&class, "TextSize") {
+        let default_size = match metadata.default_property(class, "TextSize") {
             Some(Variant::Float32(size)) => size,
             _ => 8.0,
         };
-        let default_font = match metadata.default_property(&class, "FontSize") {
+        let default_font = match metadata.default_property(class, "FontSize") {
             Some(Variant::Enum(EnumValue(value))) => value,
             _ => 0,
         };
-        let default_face = match metadata.default_property(&class, "FontFace") {
+        let default_face = match metadata.default_property(class, "FontFace") {
             Some(Variant::Font(font)) => Some(font),
             _ => None,
         };

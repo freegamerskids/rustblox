@@ -285,7 +285,7 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
     if crate::api::is_font_alias(key) {
         let metadata = host.borrow().metadata.clone();
         if let Some(value) = crate::api::font_alias_property(metadata.as_ref(), instance, key) {
-            let value = crate::api::property_value(lua, host, &class, key, &value)?;
+            let value = crate::api::property_value(lua, host, class, key, &value)?;
             return Ok(Some(value));
         }
     }
