@@ -29,8 +29,8 @@ pub use overlay::{
     OverlayClipShape, OverlayCommand, OverlayCornerRadii, OverlayDrawList, OverlayError,
     OverlayFrame, OverlayGradient, OverlayGradientKind, OverlayGradientPaint, OverlayImage,
     OverlayLineJoin, OverlayMark, OverlayPass, OverlayRect, OverlayRotatedRect, OverlayStroke,
-    OverlayStrokeSizing, OverlayText, OverlayTextDirection, OverlayTextRun, OverlayTextStroke,
-    OverlayTextStyle, OverlayTextures, OverlayTileMode,
+    OverlayStrokeSizing, OverlaySubmission, OverlayText, OverlayTextDirection, OverlayTextRun,
+    OverlayTextStroke, OverlayTextStyle, OverlayTextures, OverlayTileMode,
 };
 pub use renderer::GpuRenderer;
 
@@ -54,6 +54,8 @@ pub enum GpuError {
     TargetsUnavailable,
     /// The readback buffer could not be mapped.
     Readback(String),
+    /// The 2D overlay pass failed.
+    Overlay(String),
 }
 
 impl std::fmt::Display for GpuError {
@@ -67,7 +69,14 @@ impl std::fmt::Display for GpuError {
             Self::Surface(message) => write!(formatter, "surface error: {message}"),
             Self::TargetsUnavailable => write!(formatter, "no render targets are allocated"),
             Self::Readback(message) => write!(formatter, "readback failed: {message}"),
+            Self::Overlay(message) => write!(formatter, "overlay failed: {message}"),
         }
+    }
+}
+
+impl From<OverlayError> for GpuError {
+    fn from(error: OverlayError) -> Self {
+        Self::Overlay(error.to_string())
     }
 }
 

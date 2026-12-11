@@ -89,11 +89,19 @@ struct AtlasTexture {
     generation: Option<u64>,
 }
 
+/// An uploaded image texture bound for sampling.
+#[derive(Debug)]
+struct OwnedImage {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    size: [u32; 2],
+}
+
 /// The wgpu overlay renderer.
 ///
 /// One pass owns its pipelines for every target format it has seen, a
-/// one-pixel white texture for fills, the glyph atlas texture and reusable
-/// instance, clip and ramp buffers.
+/// one-pixel white texture for fills, the glyph atlas texture, caller-uploaded
+/// image textures and reusable instance, clip and ramp buffers.
 #[derive(Debug)]
 pub struct OverlayPass {
     device: wgpu::Device,
@@ -115,6 +123,7 @@ pub struct OverlayPass {
     uniform_buffer: wgpu::Buffer,
     scene_bind_group: wgpu::BindGroup,
     atlas: Option<AtlasTexture>,
+    images: HashMap<ImageHandle, OwnedImage>,
 }
 
 impl OverlayPass {
@@ -240,7 +249,17 @@ impl OverlayPass {
             uniform_buffer,
             scene_bind_group,
             atlas: None,
+            images: HashMap::new(),
         }
+    }
+
+    /// Uploads `atlas` when its generation changed since the last upload.
+    ///
+    /// This is the infallible compatibility form; an atlas larger than the
+    /// device limit is ignored. Use [`OverlayPass::try_set_glyph_atlas`] to
+    /// observe that failure.
+    pub fn set_glyph_atlas(&mut self, atlas: &GlyphAtlas) {
+        let _ = self.try_set_glyph_atlas(atlas);
     }
 
     /// Uploads `atlas` when its generation changed since the last upload.
@@ -248,8 +267,16 @@ impl OverlayPass {
     /// Preparing an overlay frame can pack new glyphs, so callers prepare
     /// first and then call this before [`OverlayPass::encode`]. A same-size
     /// atlas is rewritten in place; a resized one replaces the texture and its
-    /// bind group.
-    pub fn set_glyph_atlas(&mut self, atlas: &GlyphAtlas) {
+    /// bind group. Fails with [`OverlayError::TextureTooLarge`] when the atlas
+    /// exceeds the device's texture limit.
+    pub fn try_set_glyph_atlas(&mut self, atlas: &GlyphAtlas) -> Result<(), OverlayError> {
+        let max = self.device.limits().max_texture_dimension_2d;
+        if atlas.width() > max || atlas.height() > max {
+            return Err(OverlayError::TextureTooLarge {
+                width: atlas.width(),
+                height: atlas.height(),
+            });
+        }
         let generation = atlas.generation();
         let size = [atlas.width(), atlas.height()];
         if self
@@ -257,7 +284,7 @@ impl OverlayPass {
             .as_ref()
             .is_some_and(|bound| bound.size == size && bound.generation == Some(generation))
         {
-            return;
+            return Ok(());
         }
         let recreate = self.atlas.as_ref().is_none_or(|bound| bound.size != size);
         if recreate {
@@ -287,10 +314,98 @@ impl OverlayPass {
             });
         }
         let Some(bound) = self.atlas.as_mut() else {
-            return;
+            return Ok(());
         };
         upload_rows(&self.queue, &bound.texture, atlas.pixels(), size);
         bound.generation = Some(generation);
+        Ok(())
+    }
+
+    /// Uploads a straight-alpha RGBA8 image for overlay [`ImageHandle`]s.
+    ///
+    /// The texture is created on first use and rewritten in place while its
+    /// size stays the same. Use [`OverlayPass::remove_image`] when the handle
+    /// is retired so its GPU memory is released.
+    pub fn upload_image(
+        &mut self,
+        handle: ImageHandle,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), OverlayError> {
+        let Some(expected) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return Err(OverlayError::InvalidTextureSize { texture: handle });
+        };
+        if width == 0 || height == 0 {
+            return Err(OverlayError::InvalidTextureSize { texture: handle });
+        }
+        let max = self.device.limits().max_texture_dimension_2d;
+        if width > max || height > max {
+            return Err(OverlayError::TextureTooLarge { width, height });
+        }
+        if rgba.len() != expected {
+            return Err(OverlayError::ImageDataSize {
+                texture: handle,
+                expected,
+                actual: rgba.len(),
+            });
+        }
+        let size = [width, height];
+        let recreate = self
+            .images
+            .get(&handle)
+            .is_none_or(|image| image.size != size);
+        if recreate {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("rbx-render overlay image"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group =
+                create_texture_bind_group(&self.device, &self.layouts[1], &view, &self.sampler);
+            self.images.insert(
+                handle,
+                OwnedImage {
+                    texture,
+                    bind_group,
+                    size,
+                },
+            );
+        }
+        let Some(image) = self.images.get(&handle) else {
+            return Ok(());
+        };
+        upload_rows(&self.queue, &image.texture, rgba, size);
+        Ok(())
+    }
+
+    /// Removes an uploaded image and returns whether it existed.
+    pub fn remove_image(&mut self, handle: ImageHandle) -> bool {
+        self.images.remove(&handle).is_some()
+    }
+
+    /// Removes every uploaded image.
+    pub fn clear_images(&mut self) {
+        self.images.clear();
+    }
+
+    /// The number of uploaded images.
+    pub fn image_count(&self) -> usize {
+        self.images.len()
     }
 
     /// Encodes the overlay into `target`.
@@ -345,6 +460,7 @@ impl OverlayPass {
         }
         for batch in &geometry.batches {
             if let TextureKey::Image(handle) = batch.texture
+                && !self.images.contains_key(&handle)
                 && textures.get(handle).is_none()
             {
                 return Err(OverlayError::MissingImage { texture: handle });
@@ -365,6 +481,7 @@ impl OverlayPass {
                 continue;
             }
             if let TextureKey::Image(handle) = batch.texture
+                && !self.images.contains_key(&handle)
                 && !image_bind_groups.iter().any(|(key, _)| *key == handle)
             {
                 let view = textures
@@ -405,11 +522,16 @@ impl OverlayPass {
                     &atlas.bind_group
                 }
                 TextureKey::Image(handle) => {
-                    let Some((_, group)) = image_bind_groups.iter().find(|(key, _)| *key == handle)
-                    else {
-                        continue;
-                    };
-                    group
+                    if let Some(image) = self.images.get(&handle) {
+                        &image.bind_group
+                    } else {
+                        let Some((_, group)) =
+                            image_bind_groups.iter().find(|(key, _)| *key == handle)
+                        else {
+                            continue;
+                        };
+                        group
+                    }
                 }
             };
             pass.set_bind_group(1, bind_group, &[]);

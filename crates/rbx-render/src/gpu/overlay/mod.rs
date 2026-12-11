@@ -23,7 +23,20 @@ pub use draw_list::{
 pub use geometry::{OverlayFrame, OverlayTextures};
 pub use pass::OverlayPass;
 
-use crate::text::TextError;
+use crate::text::{GlyphCache, TextError};
+
+/// A prepared overlay frame and the glyph cache it was built from.
+///
+/// The renderer uploads the cache's atlas when its generation changed and
+/// then encodes [`OverlayFrame`] after the 3D display pass. Prepare the frame
+/// for the same viewport size passed to the render call.
+#[derive(Debug, Clone, Copy)]
+pub struct OverlaySubmission<'a> {
+    /// CPU geometry resolved from an [`OverlayDrawList`].
+    pub frame: &'a OverlayFrame,
+    /// Glyphs and atlas used while the frame was prepared.
+    pub glyphs: &'a GlyphCache,
+}
 
 /// Why overlay geometry could not be built or drawn.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +59,22 @@ pub enum OverlayError {
     InvalidTextureSize {
         /// The image texture handle.
         texture: ImageHandle,
+    },
+    /// An uploaded image does not match its declared pixel size.
+    ImageDataSize {
+        /// The image texture handle.
+        texture: ImageHandle,
+        /// Required byte count, `width * height * 4`.
+        expected: usize,
+        /// Supplied byte count.
+        actual: usize,
+    },
+    /// A texture exceeds the device's maximum two-dimensional size.
+    TextureTooLarge {
+        /// Requested width.
+        width: u32,
+        /// Requested height.
+        height: u32,
     },
     /// The draw list references an image texture the frame did not supply.
     MissingImage {
@@ -80,6 +109,21 @@ impl std::fmt::Display for OverlayError {
                     formatter,
                     "image texture {} has no usable pixel size",
                     texture.0
+                )
+            }
+            Self::ImageDataSize {
+                texture,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "image texture {} needs {expected} bytes, got {actual}",
+                texture.0
+            ),
+            Self::TextureTooLarge { width, height } => {
+                write!(
+                    formatter,
+                    "texture size {width}x{height} exceeds the device limit"
                 )
             }
             Self::MissingImage { texture } => {

@@ -2438,10 +2438,17 @@ leaves implicit. They do not change the contract above.
   the fragment stage multiplies the exact rounded masks, so rotated and
   rounded clips stay correct. The display target carries sRGB-encoded pixels,
   so a non-sRGB target receives encoded output while an sRGB target receives
-  linear output and encodes in hardware. `GpuRenderer` still owns only the 3D
-  chain; the player encodes the overlay into the same display view after the
-  renderer's post pass, which is the integration seam a renderer-side hook
-  would use.
+  linear output and encodes in hardware. `GpuRenderer` owns an `OverlayPass`
+  and exposes `render_to_rgba_with_overlay`, `render_to_view_with_overlay` and
+  `render_to_surface_with_overlay`, which take an optional `OverlaySubmission`
+  (prepared frame plus glyph cache); the existing methods delegate with no
+  overlay and keep their signatures. The variants upload the submission's
+  glyph atlas, encode the frame into the `Rgba8Unorm` display image directly
+  after tonemap and colour correction, and only then blit to the host target
+  or read back, so the overlay is part of every output path. Caller images are
+  uploaded by `ImageHandle` through `GpuRenderer::upload_overlay_image`; the
+  pass keeps the RGBA8 textures and their bind groups, rewriting a handle in
+  place while its size is unchanged.
 - **Fonts and text.** `rbx_render::text` loads the platform font set through
   `fontdb` and bundles no font files. A request resolves the named family
   case-insensitively (comma-separated alternatives first), then the
@@ -2462,8 +2469,12 @@ leaves implicit. They do not change the contract above.
 - **Overlay tests.** `gpu::overlay::pass::tests::renders_gradient_rect_and_text_offscreen`
   renders a rounded gradient rectangle and a two-glyph text run offscreen,
   then checks the gradient direction, the clipped rounded corner, the rounded
-  interior and both glyph pixels. It is `#[ignore]`d with a reason. Default
-  tests validate `overlay.wgsl` with naga, compare its binding interface with
-  the Rust layout table, pin the uniform and instance sizes, exercise nested
-  clip resolution and check that a synthetic font packs the same atlas twice
-  with identical pixels.
+  interior and both glyph pixels.
+  `gpu::renderer::tests::renders_3d_and_overlay_to_rgba` renders a lit cube
+  plus a gradient rectangle, a glyph and an uploaded 2×2 RGBA image through
+  `render_to_rgba_with_overlay`, then checks the cube, the gradient direction,
+  the glyph and the image colour in the readback. Both are `#[ignore]`d with a
+  reason. Default tests validate `overlay.wgsl` with naga, compare its binding
+  interface with the Rust layout table, pin the uniform and instance sizes,
+  exercise nested clip resolution and check that a synthetic font packs the
+  same atlas twice with identical pixels.

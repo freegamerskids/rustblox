@@ -11,7 +11,8 @@ use crate::scene::{DrawItem, RenderSnapshot};
 use super::GpuError;
 use super::math::Mat4;
 use super::mesh_cache::{GpuMesh, MeshCache};
-use super::pipelines::{PassLayouts, Pipelines, ScenePipelines};
+use super::overlay::{ImageHandle, OverlayPass, OverlaySubmission, OverlayTextures};
+use super::pipelines::{FINAL_FORMAT, PassLayouts, Pipelines, ScenePipelines};
 use super::targets::{Samplers, Targets, TextureWithView, placeholder_shadow, shadow_texture};
 use super::uniforms::{
     self, BloomUniforms, FrameUniforms, FullscreenUniforms, LightUniform, MAX_LIGHTS,
@@ -61,6 +62,7 @@ pub struct GpuRenderer {
     shadow: TextureWithView,
     shadow_size: u32,
     targets: Option<Targets>,
+    overlay: OverlayPass,
 }
 
 impl GpuRenderer {
@@ -82,6 +84,7 @@ impl GpuRenderer {
             mapped_at_creation: false,
         });
         let shadow = placeholder_shadow(&device);
+        let overlay = OverlayPass::new(&device, &queue);
         let frame_bind_group = create_frame_bind_group(
             &device,
             &layouts,
@@ -103,6 +106,7 @@ impl GpuRenderer {
             shadow,
             shadow_size: 0,
             targets: None,
+            overlay,
         }
     }
 
@@ -116,6 +120,33 @@ impl GpuRenderer {
         &self.queue
     }
 
+    /// Uploads a straight-alpha RGBA8 image for overlay [`ImageHandle`]s.
+    ///
+    /// The overlay pass samples the texture when a command references the
+    /// same handle. Existing handles are rewritten in place while their size
+    /// is unchanged.
+    pub fn upload_overlay_image(
+        &mut self,
+        handle: ImageHandle,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), GpuError> {
+        self.overlay
+            .upload_image(handle, width, height, rgba)
+            .map_err(GpuError::from)
+    }
+
+    /// Removes an uploaded overlay image and returns whether it existed.
+    pub fn remove_overlay_image(&mut self, handle: ImageHandle) -> bool {
+        self.overlay.remove_image(handle)
+    }
+
+    /// Removes every uploaded overlay image.
+    pub fn clear_overlay_images(&mut self) {
+        self.overlay.clear_images();
+    }
+
     /// Renders one frame offscreen and returns tightly packed RGBA8 pixels.
     ///
     /// The row padding required by `copy_texture_to_buffer` is removed. The
@@ -127,7 +158,22 @@ impl GpuRenderer {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, GpuError> {
-        self.render_frame(snapshot, width, height, None)?;
+        self.render_to_rgba_with_overlay(snapshot, width, height, None)
+    }
+
+    /// Renders one frame and an optional 2D overlay offscreen.
+    ///
+    /// The overlay is encoded after the tonemap and colour-correction pass and
+    /// before the RGBA readback, so it is part of the returned pixels. The
+    /// submission's frame must be prepared for `width` × `height`.
+    pub fn render_to_rgba_with_overlay(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        width: u32,
+        height: u32,
+        overlay: Option<OverlaySubmission<'_>>,
+    ) -> Result<Vec<u8>, GpuError> {
+        self.render_frame(snapshot, width, height, None, overlay)?;
         self.read_final_rgba(width, height)
     }
 
@@ -144,7 +190,20 @@ impl GpuRenderer {
         width: u32,
         height: u32,
     ) -> Result<(), GpuError> {
-        self.render_frame(snapshot, width, height, Some((view, format)))
+        self.render_to_view_with_overlay(snapshot, view, format, width, height, None)
+    }
+
+    /// Renders one frame and an optional 2D overlay into a host texture view.
+    pub fn render_to_view_with_overlay(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        overlay: Option<OverlaySubmission<'_>>,
+    ) -> Result<(), GpuError> {
+        self.render_frame(snapshot, width, height, Some((view, format)), overlay)
     }
 
     /// Renders one frame into a configured surface and presents it.
@@ -153,6 +212,18 @@ impl GpuRenderer {
         snapshot: &RenderSnapshot,
         surface: &wgpu::Surface<'_>,
         config: &wgpu::SurfaceConfiguration,
+    ) -> Result<(), GpuError> {
+        self.render_to_surface_with_overlay(snapshot, surface, config, None)
+    }
+
+    /// Renders one frame and an optional 2D overlay into a surface, then
+    /// presents it.
+    pub fn render_to_surface_with_overlay(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        surface: &wgpu::Surface<'_>,
+        config: &wgpu::SurfaceConfiguration,
+        overlay: Option<OverlaySubmission<'_>>,
     ) -> Result<(), GpuError> {
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
@@ -171,6 +242,7 @@ impl GpuRenderer {
             config.width,
             config.height,
             Some((&view, config.format)),
+            overlay,
         )?;
         self.queue.present(frame);
         Ok(())
@@ -182,6 +254,7 @@ impl GpuRenderer {
         width: u32,
         height: u32,
         target: Option<(&wgpu::TextureView, wgpu::TextureFormat)>,
+        overlay: Option<OverlaySubmission<'_>>,
     ) -> Result<(), GpuError> {
         if width == 0 || height == 0 {
             return Err(GpuError::InvalidSize { width, height });
@@ -250,6 +323,23 @@ impl GpuRenderer {
         let color_source =
             self.encode_post(&mut encoder, snapshot, targets, width, height, &view_proj);
         self.encode_tonemap(&mut encoder, snapshot, targets, color_source);
+        if let Some(submission) = overlay
+            && !submission.frame.is_empty()
+        {
+            self.overlay
+                .try_set_glyph_atlas(submission.glyphs.atlas())
+                .map_err(GpuError::from)?;
+            self.overlay
+                .encode(
+                    &mut encoder,
+                    &targets.final_color.view,
+                    FINAL_FORMAT,
+                    (width, height),
+                    submission.frame,
+                    &OverlayTextures::new(),
+                )
+                .map_err(GpuError::from)?;
+        }
         if let (Some((view, format)), Some(pipeline)) = (target, final_pipeline) {
             let decode = format.has_srgb_suffix();
             let uniform = FullscreenUniforms {
@@ -779,7 +869,7 @@ fn clear_texture(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, c
 
 #[cfg(test)]
 mod tests {
-    use super::CLEAR_HDR;
+    use super::{CLEAR_HDR, GpuRenderer};
 
     #[test]
     fn final_format_is_readback_friendly() {
@@ -809,5 +899,228 @@ mod tests {
     #[test]
     fn clear_hdr_is_transparent_black() {
         assert_eq!(CLEAR_HDR.a, 0.0);
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn renders_3d_and_overlay_to_rgba() {
+        use rbx_math::{Color3, ColorSequence, NumberSequence, Rect, Vector2, Vector3};
+
+        use crate::gpu::{
+            ImageHandle, OverlayCommand, OverlayCornerRadii, OverlayDrawList, OverlayFrame,
+            OverlayGradient, OverlayGradientKind, OverlayGradientPaint, OverlayImage,
+            OverlayRotatedRect, OverlaySubmission, OverlayText, OverlayTextRun, OverlayTextStyle,
+            OverlayTileMode, open_default_device,
+        };
+        use crate::text::{
+            FontFace, FontSizeKey, GlyphAtlas, GlyphCache, GlyphProvider, RasterGlyph, TextError,
+        };
+        use crate::{
+            Camera, FrameInput, Geometry, Lighting, PartShape, QualityLevel, RenderId, Scene,
+            ScenePart, Technology,
+        };
+
+        #[derive(Debug)]
+        struct BlockGlyphs;
+
+        impl GlyphProvider for BlockGlyphs {
+            fn advance_char(&self, _character: char, _face: &FontFace, size: FontSizeKey) -> f32 {
+                size.to_px() * 0.5
+            }
+
+            fn ascent(&self, _face: &FontFace, size: FontSizeKey) -> f32 {
+                size.to_px() * 0.8
+            }
+
+            fn rasterize(
+                &self,
+                _face: &FontFace,
+                _size: FontSizeKey,
+                character: char,
+            ) -> Result<Option<RasterGlyph>, TextError> {
+                if character.is_whitespace() {
+                    return Ok(None);
+                }
+                Ok(Some(RasterGlyph {
+                    width: 6,
+                    height: 8,
+                    left: 0,
+                    top: -8,
+                    advance: 10.0,
+                    coverage: vec![255; 48],
+                }))
+            }
+        }
+
+        const WIDTH: u32 = 96;
+        const HEIGHT: u32 = 96;
+        let Ok((device, queue)) = open_default_device(&crate::gpu::GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored 3D + overlay test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let camera = Camera {
+            cframe: rbx_math::CFrame::look_at(Vector3::new(0.0, 0.0, 10.0), Vector3::ZERO),
+            ..Camera::with_viewport(Vector2::new(WIDTH as f32, HEIGHT as f32))
+        };
+        let part = ScenePart {
+            id: RenderId(1),
+            path: "Workspace.Cube".to_owned(),
+            cframe: rbx_math::CFrame::IDENTITY,
+            geometry: Geometry::Primitive {
+                shape: PartShape::Block,
+                size: Vector3::new(2.0, 2.0, 2.0),
+            },
+            ..ScenePart::default()
+        };
+        let input = FrameInput {
+            camera: Some(camera),
+            scene: Scene {
+                parts: vec![part],
+                ..Scene::default()
+            },
+            lighting: Lighting {
+                technology: Technology::ShadowMap,
+                ..Lighting::default()
+            },
+            quality: QualityLevel(14),
+            ..FrameInput::default()
+        };
+        let snapshot = input.build().expect("camera present");
+        let paint = OverlayGradientPaint {
+            color: ColorSequence::linear(Color3::new(1.0, 0.0, 0.0), Color3::new(0.0, 0.0, 1.0))
+                .expect("endpoints are in gamut"),
+            transparency: NumberSequence::constant(0.0),
+            kind: OverlayGradientKind::Linear,
+            rotation: 0.0,
+            offset: Vector2::ZERO,
+            scale: 1.0,
+            tile_mode: OverlayTileMode::Clamp,
+        };
+        let gradient_rect = Rect::from_corners(4.0, 4.0, 44.0, 44.0);
+        let image_rect = Rect::from_corners(4.0, 60.0, 24.0, 80.0);
+        let style = OverlayTextStyle {
+            size: Some(20.0),
+            color: Some(Color3::new(1.0, 1.0, 1.0)),
+            transparency: Some(0.0),
+            ..Default::default()
+        };
+        let list = OverlayDrawList {
+            commands: vec![
+                OverlayCommand::Gradient(OverlayGradient {
+                    rect: OverlayRotatedRect::axis_aligned(gradient_rect),
+                    corner: OverlayCornerRadii::uniform(6.0),
+                    paint,
+                    z_index: 0,
+                }),
+                OverlayCommand::Text(OverlayText {
+                    runs: vec![OverlayTextRun {
+                        text: "A".to_owned(),
+                        style,
+                        position: Vector2::new(50.0, 8.0),
+                        width: 10.0,
+                    }],
+                    gradient: None,
+                    stroke: None,
+                    rotation: 0.0,
+                    pivot: Vector2::ZERO,
+                    z_index: 1,
+                }),
+                OverlayCommand::Image(OverlayImage {
+                    rect: OverlayRotatedRect::axis_aligned(image_rect),
+                    clip: OverlayRotatedRect::axis_aligned(image_rect),
+                    source: Rect::from_corners(0.0, 0.0, 2.0, 2.0),
+                    texture_size: Vector2::new(2.0, 2.0),
+                    texture: ImageHandle(7),
+                    color: Color3::new(1.0, 1.0, 1.0),
+                    transparency: 0.0,
+                    corner: OverlayCornerRadii::default(),
+                    gradient: None,
+                    z_index: 2,
+                }),
+            ],
+            clips: Vec::new(),
+        };
+        let mut glyphs = GlyphCache::new(
+            Box::new(BlockGlyphs),
+            GlyphAtlas::new(64, 64, 1).expect("atlas is valid"),
+        );
+        let mut overlay = OverlayFrame::new();
+        overlay
+            .prepare(
+                &list,
+                &mut glyphs,
+                Vector2::new(WIDTH as f32, HEIGHT as f32),
+            )
+            .expect("overlay frame prepares");
+        renderer
+            .upload_overlay_image(
+                ImageHandle(7),
+                2,
+                2,
+                &[
+                    0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255,
+                ],
+            )
+            .expect("image uploads");
+        let pixels = renderer
+            .render_to_rgba_with_overlay(
+                &snapshot,
+                WIDTH,
+                HEIGHT,
+                Some(OverlaySubmission {
+                    frame: &overlay,
+                    glyphs: &glyphs,
+                }),
+            )
+            .expect("3D + overlay render succeeds");
+        assert_eq!(pixels.len(), (WIDTH * HEIGHT * 4) as usize);
+        let pixel = |x: u32, y: u32| {
+            let index = ((y * WIDTH + x) * 4) as usize;
+            [
+                pixels[index],
+                pixels[index + 1],
+                pixels[index + 2],
+                pixels[index + 3],
+            ]
+        };
+        let luminance = |x: u32, y: u32| {
+            let value = pixel(x, y);
+            0.2126 * f32::from(value[0]) / 255.0
+                + 0.7152 * f32::from(value[1]) / 255.0
+                + 0.0722 * f32::from(value[2]) / 255.0
+        };
+        assert_eq!(
+            pixel(90, 90)[3],
+            255,
+            "the display pass writes opaque alpha"
+        );
+        let center = luminance(48, 48);
+        let sky = luminance(90, 90);
+        assert!(center > 0.05, "the lit cube is not black: {center}");
+        assert!(
+            (center - sky).abs() > 0.01,
+            "the cube differs from the sky background"
+        );
+        let left = pixel(12, 24);
+        assert!(
+            left[0] > left[2] + 40,
+            "overlay gradient left side is not red: {left:?}"
+        );
+        let right = pixel(36, 24);
+        assert!(
+            right[2] > right[0] + 40,
+            "overlay gradient right side is not blue: {right:?}"
+        );
+        let text = pixel(52, 20);
+        assert!(
+            text[0] > 200 && text[1] > 200 && text[2] > 200,
+            "overlay glyph is not white: {text:?}"
+        );
+        let image = pixel(12, 70);
+        assert!(
+            image[1] > 200 && image[0] < 50 && image[2] < 50,
+            "uploaded image is not green: {image:?}"
+        );
     }
 }
