@@ -40,6 +40,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+use super::audio_out::AudioOutput;
 use super::input::InputTranslator;
 use super::overlay::{
     GuiFrame, GuiOverlay, ImageAssetResolver, NullImageResolver, StoreImageResolver,
@@ -72,6 +73,8 @@ pub struct PlayOptions {
     /// Explicit local content directory; `None` uses
     /// `<place-directory>/content`.
     pub content_dir: Option<PathBuf>,
+    /// Mute the system audio output instead of opening a device.
+    pub mute: bool,
 }
 
 impl PlayOptions {
@@ -278,6 +281,7 @@ struct WindowApp<'a> {
     pending: Vec<rbx_input::HostEvent>,
     state: Option<WindowState>,
     image_resolver: Option<Box<dyn ImageAssetResolver>>,
+    audio: AudioOutput,
     /// Top-left GUI inset in logical pixels.
     gui_inset: Vector2,
     stdout: &'a mut dyn Write,
@@ -298,6 +302,7 @@ impl<'a> WindowApp<'a> {
         max_frames: Option<u64>,
     ) -> Self {
         let clock = FrameClock::new(FrameCap::new(options.fps_cap));
+        let audio = AudioOutput::new(options.mute);
         Self {
             options,
             session,
@@ -306,6 +311,7 @@ impl<'a> WindowApp<'a> {
             pending: Vec::new(),
             state: None,
             image_resolver,
+            audio,
             gui_inset: Vector2::ZERO,
             stdout,
             stderr,
@@ -512,6 +518,13 @@ impl<'a> WindowApp<'a> {
                 client.advance(delta);
             }
         }
+        if let Some(client) = self.session.client_mut(0) {
+            self.audio.pump(|frames| client.render_audio_stereo(frames));
+        }
+        if let Err(error) = self.flush_audio_warnings() {
+            self.fail(event_loop, error);
+            return;
+        }
 
         if let Err(error) = self.refresh_gui() {
             self.fail(event_loop, error);
@@ -584,6 +597,17 @@ impl<'a> WindowApp<'a> {
         for (context, error) in &self.session.take_network_errors() {
             writeln!(self.stderr, "warning: [{context}] network: {error}")
                 .map_err(PlayError::Output)?;
+        }
+        Ok(())
+    }
+
+    /// Writes queued non-fatal audio warnings.
+    ///
+    /// Missing, unavailable or lost devices never stop the frame loop; they
+    /// only change playback to silence.
+    fn flush_audio_warnings(&mut self) -> Result<(), PlayError> {
+        while let Some(warning) = self.audio.take_warning() {
+            writeln!(self.stderr, "warning: audio: {warning}").map_err(PlayError::Output)?;
         }
         Ok(())
     }
@@ -735,6 +759,7 @@ fn run_session(
     // Boot output predates the first frame; stream it before the window loop
     // so an immediate close or a display failure loses nothing.
     app.drain_output()?;
+    app.flush_audio_warnings()?;
     let event_loop = EventLoop::new().map_err(PlayError::Display)?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let result = event_loop.run_app(&mut app);
@@ -812,6 +837,7 @@ mod tests {
             fps_cap: 0,
             session_clients: 1,
             content_dir: None,
+            mute: true,
         };
         let session = Session::new(camera_place(), 1, 1.0 / 60.0).expect("session");
         let event_loop = match test_event_loop() {
@@ -881,6 +907,7 @@ mod tests {
             fps_cap: 60,
             session_clients: 1,
             content_dir: None,
+            mute: true,
         };
         assert!(base.validate().is_ok());
         assert!(

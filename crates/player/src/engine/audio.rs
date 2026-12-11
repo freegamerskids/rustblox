@@ -46,6 +46,8 @@ use rbx_variant::{EnumValue, Ref, Variant};
 pub const SAMPLE_RATE: u32 = 48_000;
 /// The mixer's interleaved channel count.
 pub const CHANNELS: usize = 1;
+/// The stereo mixer's interleaved channel count.
+pub const STEREO_CHANNELS: usize = 2;
 
 /// A mirrored legacy `Sound` and its per-frame spatial state.
 struct SoundState {
@@ -56,6 +58,10 @@ struct SoundState {
     effects: Vec<LegacyEffect>,
     /// The rolloff gain computed from the current emitter and listener.
     rolloff_gain: f32,
+    /// The constant-power left gain for this sound's stereo image.
+    left_gain: f32,
+    /// The constant-power right gain for this sound's stereo image.
+    right_gain: f32,
     /// Whether the direct parent makes the sound positional.
     positional: bool,
     /// The last seen `SoundId` value, to detect asset writes.
@@ -73,6 +79,8 @@ impl SoundState {
             group: None,
             effects: Vec::new(),
             rolloff_gain: 1.0,
+            left_gain: 1.0,
+            right_gain: 1.0,
             positional: false,
             last_sound_id: String::new(),
             last_audio_content: String::new(),
@@ -360,7 +368,75 @@ impl AudioHost {
         output
     }
 
+    /// Renders `frames` interleaved stereo output frames from the current
+    /// state.
+    ///
+    /// This is the stereo variant of [`AudioHost::render_mix`]. Legacy voices
+    /// are panned with the constant-power gains computed from the current
+    /// listener and emitter; a global sound is duplicated to both channels.
+    /// The advanced graph renders through
+    /// [`rbx_audio::GraphMixer::render_stereo`]. Rendering is a pure read of
+    /// the playback state, exactly like the mono hook, and every sample is
+    /// clamped to `[-1, 1]`.
+    pub fn render_mix_stereo(&mut self, frames: usize) -> Vec<f32> {
+        let mut output = vec![0.0_f32; frames * STEREO_CHANNELS];
+        if frames == 0 {
+            return output;
+        }
+        for (referent, state) in &self.sounds {
+            if state.sound.is_playing()
+                && let Some(buffer) = self.assets.get(referent)
+            {
+                mix_legacy_sound_stereo(
+                    &mut output,
+                    &state.sound,
+                    buffer,
+                    &state.effects,
+                    &self.groups,
+                    state.group,
+                    VoiceGains {
+                        rolloff: state.rolloff_gain,
+                        left: state.left_gain,
+                        right: state.right_gain,
+                    },
+                );
+            }
+        }
+        for local in &self.local_sounds {
+            if local.sound.is_playing()
+                && let Some(buffer) = &local.source
+            {
+                mix_legacy_sound_stereo(
+                    &mut output,
+                    &local.sound,
+                    buffer,
+                    &local.effects,
+                    &self.groups,
+                    local.group,
+                    VoiceGains {
+                        rolloff: local.rolloff_gain,
+                        left: 1.0,
+                        right: 1.0,
+                    },
+                );
+            }
+        }
+        self.mix_graph_channels(&mut output, frames, STEREO_CHANNELS);
+        for sample in &mut output {
+            *sample = if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+        output
+    }
+
     fn mix_graph(&self, output: &mut [f32], frames: usize) {
+        self.mix_graph_channels(output, frames, CHANNELS);
+    }
+
+    fn mix_graph_channels(&self, output: &mut [f32], frames: usize, channels: usize) {
         let mut graph = self.graph.clone();
         let player_ids: Vec<u64> = graph
             .nodes()
@@ -376,12 +452,16 @@ impl AudioHost {
             }
         }
         let mut mixer = rbx_audio::GraphMixer::new(&mut graph, SAMPLE_RATE as f32);
-        mixer.set_channels(CHANNELS);
+        mixer.set_channels(channels);
         mixer.set_mixer_time(self.mixer_time);
         for (id, buffer) in &sources {
             mixer.add_source(*id, buffer.as_ref());
         }
-        let rendered = mixer.render(frames);
+        let rendered = if channels == STEREO_CHANNELS {
+            mixer.render_stereo(frames)
+        } else {
+            mixer.render(frames)
+        };
         for (target, sample) in output.iter_mut().zip(rendered) {
             *target += sample;
         }
@@ -859,6 +939,13 @@ impl AudioHost {
             (Some(emitter), Some(listener)) => Some((*emitter - listener.position()).magnitude()),
             _ => None,
         };
+        let (left_gain, right_gain) = match (&emitter, &listener) {
+            (Some(emitter), Some(listener)) => {
+                rbx_audio::pan_gains(listener.right_vector(), *emitter - listener.position())
+            }
+            (Some(_), None) => (0.0, 0.0),
+            (None, _) => (1.0, 1.0),
+        };
         let asset_changed = {
             let state = self.sounds.get_mut(&referent).expect("state was inserted");
             let asset = if sound_id != state.last_sound_id {
@@ -898,6 +985,8 @@ impl AudioHost {
                 (true, None) => 0.0,
                 (false, _) => 1.0,
             };
+            state.left_gain = left_gain;
+            state.right_gain = right_gain;
             asset_changed
         };
         if asset_changed {
@@ -2173,6 +2262,43 @@ fn mix_legacy_sound(
     };
     let mut voice = LegacyVoice::for_sound(&source, sound, effects, groups, options);
     voice.mix_into(output);
+}
+
+/// The per-frame gains applied to one legacy voice in a stereo render.
+#[derive(Debug, Clone, Copy)]
+struct VoiceGains {
+    /// The distance rolloff gain.
+    rolloff: f32,
+    /// The constant-power left pan gain.
+    left: f32,
+    /// The constant-power right pan gain.
+    right: f32,
+}
+
+/// Mixes one legacy voice into an interleaved stereo buffer with pan gains.
+fn mix_legacy_sound_stereo(
+    output: &mut [f32],
+    sound: &EngineSound,
+    buffer: &SampleBuffer,
+    effects: &[LegacyEffect],
+    groups: &SoundGroups,
+    group: Option<Ref>,
+    gains: VoiceGains,
+) {
+    let offset = sound.time_position() * f64::from(buffer.sample_rate());
+    let source = OffsetSource {
+        source: buffer,
+        offset,
+    };
+    let options = LegacyVoiceOptions {
+        start_group: group.map(Ref::get),
+        rolloff_gain: gains.rolloff,
+        doppler: 1.0,
+        output_sample_rate: SAMPLE_RATE as f32,
+        output_channels: STEREO_CHANNELS,
+    };
+    let mut voice = LegacyVoice::for_sound(&source, sound, effects, groups, options);
+    voice.mix_into_stereo(output, gains.left, gains.right);
 }
 
 /// A [`SampleSource`] view starting at a playback position.

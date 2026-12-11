@@ -27,8 +27,9 @@ rbx-gui.workspace = true
 rbx-anim.workspace = true
 rbx-assets.workspace = true
 rbx-services.workspace = true
-ureq.workspace = true
+cpal.workspace = true
 pollster.workspace = true
+ureq.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 

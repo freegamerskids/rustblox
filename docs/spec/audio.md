@@ -2115,13 +2115,16 @@ record the choices the numeric sections leave open.
   current `TimePosition`. It is not looped, has no observable events, and the
   source's `Playing` state is untouched. It is dropped when its one-shot
   playback completes.
-- **Rendering hook.** `AudioHost::render_mix(frames)` renders mono 48 kHz
-  interleaved `f32` from the current state without moving playheads; the
+- **Rendering hooks.** `AudioHost::render_mix(frames)` renders mono 48 kHz
+  interleaved `f32` from the current state without moving playheads;
+  `AudioHost::render_mix_stereo(frames)` is the two-channel variant that applies
+  the stored legacy pan gains and calls `GraphMixer::render_stereo`. The
   scheduler's row is the only thing that advances the clock. Legacy voices
   start at the sound's current `TimePosition`; the advanced graph is rendered
   from a clone of its state through `GraphMixer`, and both systems are summed
-  at the device before the final `[-1, 1]` clamp. A device host can call the
-  same hook from its audio callback.
+  at the device before the final `[-1, 1]` clamp. Both hooks allocate their
+  output, so a device host pulls them from a producer thread and never from a
+  real-time callback.
 - **Not covered by this revision.** `PlayOnRemove` detached playback,
   `GetWaveformAsync`, device enumeration, recording, speech nodes and the
   acoustic-simulation algorithms remain property-only or absent; their
@@ -2137,7 +2140,12 @@ record the choices the numeric sections leave open.
   centred. `rbx_audio::math::pan_gains` implements the law.
 - `LegacyVoice::mix_into_stereo` runs the voice's processing stages on the
   left/right pair and then applies the pan gains. A mono source feeds both
-  pre-pan channels; a stereo source keeps its first two channels.
+  pre-pan channels; a stereo source keeps its first two channels. The player
+  host computes each playing sound's `(left, right)` gains during its per-frame
+  tree sync: a positional sound uses `pan_gains(listener_right, emitter -
+  listener_position)`, a positional sound with no valid listener gets
+  `(0, 0)`, and a global sound gets `(1, 1)` so it is duplicated at full
+  amplitude rather than attenuated by the centre gains.
 - `GraphMixer::render_stereo` switches the mixer to two channels. Each listener
   down-mixes an emitter's stream to its first channel and pans that mono
   contribution with the same law; non-spatial paths are duplicated to both
@@ -2146,3 +2154,39 @@ record the choices the numeric sections leave open.
 - The constant-power law makes the two channel gains satisfy
   `left^2 + right^2 = 1`, so tests assert relative channel loudness rather than
   a particular centre level, per open question 15.
+
+### 12.3 System device output (rustblox choice)
+
+`player play` connects the host's stereo render hook to cpal's default output
+device. `crates/player/src/client/audio_out.rs` owns this path; `rbx-audio`
+stays device-independent.
+
+- **Rate.** The mixer stays at 48 kHz and the device keeps its default
+  configuration. The producer converts mixer frames to the device rate with a
+  streaming linear interpolator whose fractional position and previous frame
+  carry across blocks. A 44.1 kHz device therefore plays at wall-clock pace
+  instead of being forced to open at 48 kHz.
+- **Threading.** The frame loop is the only producer. After each scheduler
+  frame it renders `Engine::render_audio_stereo` into a bounded
+  single-producer/single-consumer ring and tops the ring up to 60 ms of device
+  frames. The ring stores 500 ms at most and travels as atomic `f32` bit
+  patterns, so the producer never waits for the consumer and no lock or
+  `unsafe` storage is needed.
+- **Consumer.** cpal's callback is the only consumer. It copies whole stereo
+  frames into the device buffer and maps them to the device's channel layout:
+  mono averages the pair, stereo keeps it, and extra channels stay silent. It
+  reuses a scratch buffer and does not lock, resample or call the engine.
+- **Underruns.** An empty ring leaves the remainder of the device buffer at the
+  sample format's silence value. A short silence is preferable to blocking the
+  frame loop or fabricating samples.
+- **Device loss.** A stream error is reported as one typed warning and the
+  producer stops; the host and all scripts keep running with silent audio.
+- **No device.** A missing default output device, an unsupported sample format
+  or a stream that cannot start or play is likewise a warning, not an error.
+  The command keeps the window and the session alive.
+- **Mute.** `player play --mute` skips device discovery and produces no
+  warning. It is the deterministic choice for tests and headless CI.
+- **Scope.** Device enumeration, output-device selection and recording remain
+  absent; the host always uses the default output device. The mixer clock and
+  script-observable playback state are unaffected by how much audio the ring
+  holds.

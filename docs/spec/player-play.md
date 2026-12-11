@@ -24,7 +24,8 @@ This spec covers:
 - the per-frame render hand-off: `engine::scene`, `rbx_render`'s wgpu backend
   and the window surface;
 - the GUI overlay pipeline: layout, real font metrics, `Absolute*` sync, hit-tester installation, draw-list conversion and image resolution;
-- graceful behaviour when no window system or no GPU adapter is available;
+- the system audio-output path: cpal device discovery, stereo mix pulling, resampling, the producer ring and its failure modes;
+- graceful behaviour when no window system, no GPU adapter or no audio device is available;
 - the host output stream and the smoke test.
 
 Out of scope:
@@ -41,7 +42,8 @@ Out of scope:
 - the place loader, script boot and headless commands: see
   `docs/spec/player-run.md`;
 - replication: `docs/spec/net-replication.md` owns the wire behaviour;
-- audio device output: this host does not open one.
+- the mixer itself, panning laws, gain composition and asset decoding: see
+  `docs/spec/audio.md`; this host only pulls its stereo render hook.
 
 ## 2. Sources
 
@@ -56,6 +58,7 @@ Out of scope:
 | W1 | winit 0.30 documentation, <https://docs.rs/winit/0.30.13> | window creation, `ApplicationHandler`, redraw scheduling, DPI events, input event fields |
 | W2 | wgpu 31 documentation, <https://docs.rs/wgpu/31.0.1> | instance, adapter, device, surface configuration and `Surface::configure` |
 | W3 | Roblox Creator Hub, `Camera` reference, <https://create.roblox.com/docs/reference/engine/classes/Camera> | `ViewportSize` is a read-only `Vector2` of the device-safe viewport |
+| W4 | cpal 0.15 documentation, <https://docs.rs/cpal/0.15.3> | default host and output device, stream configuration, sample formats, output callback and stream errors |
 
 No proprietary source, decompiled output, tracker data or Roblox asset is used.
 The window title is `rustblox`; the host sets no application icon.
@@ -69,7 +72,7 @@ behaviour. The decision is the canonical rustblox behaviour.
 
 ```
 player play <place> [--width W] [--height H] [--fps-cap N]
-                    [--session-clients N]
+                    [--session-clients N] [--mute]
 ```
 
 - `<place>` is one positional path accepted by the loader in R2. The container
@@ -83,6 +86,8 @@ player play <place> [--width W] [--height H] [--fps-cap N]
 - `--session-clients` takes a positive decimal integer and defaults to **1**.
   The visible client is client 1; additional clients run in the same session
   but are not displayed. Zero is a usage error.
+- `--mute` takes no value and disables the system audio output. It accepts
+  only `--mute`, not `--mute=value`, and is rejected by `run` and `session`.
 - `-h` and `--help` print the help text to stdout and exit with status 0. They
   are accepted after `play` as well as before it.
 - Options accept `--name value` and `--name=value`. `--` ends option parsing.
@@ -90,8 +95,8 @@ player play <place> [--width W] [--height H] [--fps-cap N]
   path.
 - Options belonging to another subcommand (`--frames`, `--dt`, `--context`,
   `--clients`, `--strict`, `--verbose`) and unknown options are usage errors.
-  `--width`, `--height`, `--fps-cap` and `--session-clients` are rejected by
-  `run` and `session`.
+  `--width`, `--height`, `--fps-cap`, `--session-clients` and `--mute` are
+  rejected by `run` and `session`.
 
 ### 3.2 Session model
 
@@ -374,16 +379,65 @@ using the session's context tags:
 | `warn` | stderr | `warning: [<context>] <text>` |
 | uncaught error | stderr | `error: [<context>] <message>`, then the trace lines when non-empty |
 | network failure | stderr | `warning: [<context>] network: <error>` |
+| audio warning | stderr | `warning: audio: <message>` |
 
 `<context>` is `server` or `clientN`, one-based, exactly as `player session`
 reports it. Records are drained in session order: server first, then clients in
-connection order.
+connection order. Audio warnings are drained once each: the unavailable-device
+warning before the event loop starts, and a device-loss warning on the frame
+that observes it. Neither is repeated.
 
 **Decision:** the window and the GUI pipeline produce no output of their own.
 The one font-fallback warning goes to stderr; all script output keeps the
 session tags so a windowed run can be compared with its headless equivalent.
 
-### 3.9 Testing
+### 3.9 Audio output
+
+The windowed host plays the client engine's stereo mix through the default
+system output device. The mixer runs at 48 kHz (`docs/spec/audio.md` 12.1); the
+device may run at another rate.
+
+- **Device selection.** `player play` asks cpal's default host for its default
+  output device and uses that device's default output configuration. There is
+  no device-name or device-index option. The stream's channel count is
+  honoured: one device channel receives the average of left and right, two
+  channels receive left and right, and extra channels stay silent.
+- **Producer.** After the server and every client have advanced, the frame loop
+  calls `Engine::render_audio_stereo` and writes the result into the ring. It
+  tops the ring up to a **60 ms** target and bounds both the mixer frames per
+  render and the render attempts per pump, so a pump cannot monopolise a
+  frame. Rendering is the pure read described in `docs/spec/audio.md` 12.1 and
+  12.2: it does not move playheads or produce events.
+- **Resampling.** The producer converts 48 kHz mixer frames to the device rate
+  with a streaming linear interpolator. The fractional position and the
+  previous frame carry across blocks, so a 44.1 kHz device stays at wall-clock
+  pace instead of playing fast or drifting.
+- **Ring buffer.** A bounded single-producer/single-consumer ring holds up to
+  **500 ms** of device frames. Samples travel as atomic `f32` bit patterns with
+  release/acquire indexes; a full ring rejects the frame instead of blocking,
+  so the frame loop never waits for the audio thread.
+- **Consumer and underruns.** cpal's callback drains the ring into its device
+  buffer. It reuses a scratch buffer and does not lock, resample or call the
+  engine. When the ring runs dry the remainder of the device buffer keeps the sample format's
+  silence value; an underrun is a short silence, never a stall.
+- **Device loss.** A stream error queues one typed warning,
+  `warning: audio: audio output device lost (<error>); playback continues
+  muted`. The producer stops, the frame loop keeps advancing and rendering,
+  and any later audio is silent.
+- **No device.** A host with no default output device, or whose stream cannot
+  be built or started, prints one `warning: audio: system audio output
+  unavailable (<error>); playback is muted` and runs silently. This is not a
+  `PlayError`; the window, scripts and exit status are unaffected.
+- **`--mute`.** Skips device discovery entirely and prints no warning. Window,
+  session, input and rendering are unchanged.
+
+**Decision:** sound is paced by the frame loop's wall-clock frames rather than
+by a second mixer clock. The ring can therefore hold several frames of the same
+playback state; playhead motion remains owned by the scheduler row in
+`docs/spec/audio.md` 12.1. Underruns and device loss degrade to silence because
+audio is a display-side convenience, not a reason to stop a place.
+
+### 3.10 Testing
 
 - Keyboard, mouse, wheel, focus, cursor and scale-factor translation are unit
   tests with synthetic winit events. `KeyEvent` cannot be constructed outside
@@ -398,6 +452,14 @@ session tags so a windowed run can be compared with its headless equivalent.
   `Absolute*` sync, hit-tester construction and the system-metric adapter.
 - The input-runtime override is tested by dispatching a real input batch and
   observing that the host's tester (not the monospace rebuild) receives it.
+- The audio-output module is unit-tested without a device: ring order, wrap,
+  full-ring rejection and sanitisation; the resampler at equal rates, as a 2×
+  downsampler, as a 2× upsampler and across block boundaries; and the pacing
+  maths for the 60 ms target and its source-frame cap. The pump is tested
+  against a ring and a synthetic render callback, including a muted host.
+- `a_short_synthetic_tone_plays_through_the_device` is `#[ignore]`d and needs
+  a system output device. It plays a 0.3 s 440 Hz stereo tone and prints the
+  unavailable-device reason instead of failing when no device exists.
 - `a_screen_gui_renders_through_the_overlay` is `#[ignore]`d and needs a GPU
   adapter. It renders a red `ScreenGui.Frame` plus a `TextLabel` through
   `render_to_rgba_with_overlay` and checks the composited pixels.
@@ -479,12 +541,16 @@ read-only property error.
 | `play place.rbxl --width 800 --height=600 --fps-cap 0 --session-clients 2` | those four values |
 | `play place.rbxl --width 0` | usage error |
 | `play place.rbxl --session-clients 0` | usage error |
+| `play place.rbxl --mute` | muted; no output device is opened |
+| `play place.rbxl --mute=yes` | usage error |
 | `play place.rbxl --frames 1` | usage error (`--frames` is for `run`/`session`) |
 | `run place.rbxl --width 2` | usage error |
-| `play --help` | help on stdout, status 0 |
+| `run place.rbxl --mute` | usage error |
+| `play --help` | help on stdout, status 0, including `--mute` |
 | `play missing.rbxl` | `error:` on stderr, status 1 |
 | `play place.rbxl` with no display | `error: could not open a window system: …`, status 1 |
 | `play place.rbxl` with no GPU adapter | `error: GPU setup or rendering failed: …`, status 1 |
+| `play place.rbxl` with no audio device | one `warning: audio: …` on stderr, window runs |
 
 ### V8. Draw-list conversion
 

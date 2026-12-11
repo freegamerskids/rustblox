@@ -91,6 +91,7 @@ Play options:
   --fps-cap <N>      Frames per second cap; 0 disables the cap (default 60)
   --session-clients <N>
                      Client contexts to join; at least 1 (default 1)
+  --mute             Mute the system audio output
   --content-dir <DIR>  Local content directory (default <place-directory>/content)
   -h, --help         Print this help
 ";
@@ -504,6 +505,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut height = DEFAULT_HEIGHT;
     let mut fps_cap = DEFAULT_FPS_CAP;
     let mut session_clients = DEFAULT_SESSION_CLIENTS;
+    let mut mute = false;
     let mut content_dir: Option<PathBuf> = None;
     let mut services = ServiceOptions::default();
     let mut positional_only = false;
@@ -617,6 +619,15 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         if session_clients == 0 {
                             return Err("--session-clients must be at least 1".to_owned());
                         }
+                    }
+                    "mute" => {
+                        if command != Command::Play {
+                            return Err("--mute is only valid for `play`".to_owned());
+                        }
+                        if inline.is_some() {
+                            return Err("--mute does not take a value".to_owned());
+                        }
+                        mute = true;
                     }
                     "content-dir" => {
                         let value = match inline {
@@ -808,6 +819,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             fps_cap,
             session_clients,
             content_dir,
+            mute,
         }),
     })
 }
@@ -964,6 +976,7 @@ mod tests {
             "0",
             "--session-clients",
             "2",
+            "--mute",
         ])
         .expect("parse") else {
             panic!("expected a play");
@@ -973,6 +986,7 @@ mod tests {
         assert_eq!(options.height, 600);
         assert_eq!(options.fps_cap, 0);
         assert_eq!(options.session_clients, 2);
+        assert!(options.mute);
     }
 
     #[test]
@@ -984,6 +998,7 @@ mod tests {
         assert_eq!(options.height, DEFAULT_HEIGHT);
         assert_eq!(options.fps_cap, DEFAULT_FPS_CAP);
         assert_eq!(options.session_clients, DEFAULT_SESSION_CLIENTS);
+        assert!(!options.mute);
         assert!(matches!(
             parse_args(&["play", "a.rbxl", "--help"]).expect("parse"),
             Invocation::Help
@@ -994,6 +1009,8 @@ mod tests {
         assert!(parse_args(&["play", "a.rbxl", "--fps-cap", "fast"]).is_err());
         assert!(parse_args(&["play", "a.rbxl", "--frames", "1"]).is_err());
         assert!(parse_args(&["play", "a.rbxl", "--strict"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--mute=yes"]).is_err());
+        assert!(parse_args(&["run", "a.rbxl", "--mute"]).is_err());
         assert!(parse_args(&["run", "a.rbxl", "--width", "2"]).is_err());
     }
 

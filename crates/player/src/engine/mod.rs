@@ -30,7 +30,8 @@ pub use assets::{
     ContentConfig, ContentError, ContentHost, ContextContentService, SharedContentHost, open_shared,
 };
 pub use audio::{
-    AudioHost, CHANNELS as AUDIO_CHANNELS, SAMPLE_RATE as AUDIO_SAMPLE_RATE, SoundAssetProbe,
+    AudioHost, CHANNELS as AUDIO_CHANNELS, SAMPLE_RATE as AUDIO_SAMPLE_RATE,
+    STEREO_CHANNELS as AUDIO_STEREO_CHANNELS, SoundAssetProbe,
 };
 pub use camera::{CameraBounds, CameraConfig, CameraController};
 pub use character::{CharacterConfig, build_default_character, build_default_character_at};
@@ -904,6 +905,16 @@ impl Engine {
     /// can drive frames with [`Engine::advance`] and then inspect the mix.
     pub fn render_audio(&mut self, frames: usize) -> Vec<f32> {
         self.audio.borrow_mut().render_mix(frames)
+    }
+
+    /// Renders `frames` interleaved stereo output frames from the current
+    /// mixer state.
+    ///
+    /// This is the stereo variant of [`Engine::render_audio`] used by the
+    /// system output host in `player play`. It reads the state the scheduler's
+    /// audio row produced and does not advance playback.
+    pub fn render_audio_stereo(&mut self, frames: usize) -> Vec<f32> {
+        self.audio.borrow_mut().render_mix_stereo(frames)
     }
 
     /// The mixer clock in seconds.
