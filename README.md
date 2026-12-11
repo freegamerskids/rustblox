@@ -16,7 +16,9 @@ subject to change. See [Limitations](#limitations).
 ## Quick start
 
 Requirements: Rust 1.100 (pinned in `rust-toolchain.toml`, edition 2024), and on Linux a C compiler
-plus ALSA development headers for audio output. A GPU and a display are needed only for `play`.
+plus ALSA development headers for audio output (`libasound2-dev` on Debian/Ubuntu,
+`alsa-lib-devel` on Fedora), plus `libwayland-dev` and `libxkbcommon-dev` on Linux. A GPU and a
+display are needed only for `play`.
 
 ```sh
 cargo build --release
