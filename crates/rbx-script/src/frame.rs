@@ -35,6 +35,7 @@ pub(crate) fn run_frame(
             state.kind,
         )
     };
+    crate::services_api::begin_frame(lua, host)?;
     crate::net::receive_phase(lua, host)?;
     if let Some(run_service) = run_service {
         fire(
@@ -80,6 +81,7 @@ pub(crate) fn run_frame(
         )?;
     }
     drain_workpoint(lua, host)?;
+    crate::services_api::post_simulation(lua, host)?;
 
     match kind {
         ScriptContextKind::Server | ScriptContextKind::Plugin => {
@@ -90,6 +92,7 @@ pub(crate) fn run_frame(
         }
     }
 
+    crate::services_api::heartbeat(lua, host)?;
     crate::anim_api::advance_tweens(lua, host, frame_delta)?;
     if let Some(run_service) = run_service {
         fire(

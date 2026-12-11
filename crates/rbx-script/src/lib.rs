@@ -29,6 +29,8 @@ mod instance_api;
 mod metadata;
 mod net;
 mod require;
+mod services;
+mod services_api;
 mod signal_api;
 mod task;
 mod terrain;
@@ -56,6 +58,15 @@ pub use metadata::ScriptMetadata;
 pub use net::{
     MAX_REMOTE_TABLE_DEPTH, NetworkError, NetworkEvent, NetworkService, RemoteArgs, RemoteCall,
     RemoteGraph, RemoteTable, RemoteTableId, RemoteValue,
+};
+pub use services::{
+    DataStoreProvider, DataStoreTransform, HashTransform, HttpProvider, HttpResponseView, KeyInfo,
+    MarketplaceProvider, MemoryHashMapUpdate, MemoryQueueRead, MemoryRangeBound, MemorySortKey,
+    MemorySortedEntry, MemorySortedUpdate, MemoryStoreProvider, MemoryUpdateDecision,
+    MessageDelivery, MessagingProvider, PromptEventKind, ServiceCallResult, ServiceCharge,
+    ServiceError, ServiceEvent, ServiceKey, ServicePages, ServiceRuntime, ServiceTable,
+    ServiceTicket, ServiceUnsupported, ServiceUpdateDecision, ServiceUpdateOutcome, ServiceValue,
+    SortedTransform, TeleportAsyncOutcome, TeleportProvider,
 };
 pub use terrain::{
     TerrainApiError, TerrainChannel, TerrainChannelRead, TerrainChannelWrite, TerrainProvider,

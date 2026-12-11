@@ -203,9 +203,13 @@ pub(crate) struct HostFunctions {
     pub(crate) character_methods: HashMap<&'static str, Function>,
     /// Lua-facing content methods, keyed by class and member name.
     pub(crate) content_methods: HashMap<(String, String), Function>,
+    /// Lua-facing server data-service methods, keyed by class and name.
+    pub(crate) service_methods: HashMap<(String, String), Function>,
     /// The `content_wait` yielding helper from the prelude.
     pub(crate) content_wait: Option<Function>,
     pub(crate) terrain_methods: HashMap<&'static str, Function>,
+    /// The `service_wait` yielding helper from the prelude.
+    pub(crate) service_wait: Option<Function>,
     pub(crate) instance_new: Option<Function>,
     pub(crate) instance_from_existing: Option<Function>,
     pub(crate) helper: Option<Function>,
@@ -287,6 +291,10 @@ pub(crate) struct HostState {
     pub(crate) remote_calls: HashMap<u64, u64>,
     /// Network receive or send failures, in occurrence order.
     pub(crate) network_errors: Vec<crate::NetworkError>,
+    /// The server data-service runtime installed by the integration layer.
+    pub(crate) services: Option<Rc<dyn crate::ServiceRuntime>>,
+    /// Host-owned server data-service state.
+    pub(crate) service_host: crate::services::HostServices,
     /// The input provider installed by the integration layer.
     pub(crate) input: Option<Rc<dyn crate::InputProvider>>,
     /// The `UserInputService` instance that owns script-visible input signals.
@@ -366,6 +374,8 @@ impl HostState {
             on_client_invoke: HashMap::new(),
             remote_calls: HashMap::new(),
             network_errors: Vec::new(),
+            services: None,
+            service_host: crate::services::HostServices::default(),
             input: None,
             input_service: None,
             input_objects: None,
@@ -706,6 +716,34 @@ impl ScriptContext {
     /// The content backend, when one is installed.
     pub fn content_service(&self) -> Option<Rc<RefCell<dyn crate::ContentService>>> {
         self.state.borrow().content.clone()
+    }
+
+    /// Installs or replaces the server data-service runtime.
+    ///
+    /// The runtime provides the DataStore, MemoryStore, Messaging, HTTP,
+    /// Teleport and Marketplace backends. Without one, every service method
+    /// reports that the backend is not installed.
+    pub fn set_service_runtime(&mut self, runtime: Rc<dyn crate::ServiceRuntime>) {
+        self.state.borrow_mut().services = Some(runtime);
+    }
+
+    /// Removes the server data-service runtime.
+    pub fn clear_service_runtime(&mut self) {
+        self.state.borrow_mut().services = None;
+    }
+
+    /// The installed server data-service runtime, when one exists.
+    pub fn service_runtime(&self) -> Option<Rc<dyn crate::ServiceRuntime>> {
+        self.state.borrow().services.clone()
+    }
+
+    /// Runs the shutdown sequence described by the server-services spec.
+    ///
+    /// `reason` is the numeric `Enum.CloseReason` passed to callbacks. The
+    /// sequence starts every `BindToClose` callback, waits up to the runtime's
+    /// shutdown budget, then fires `Players.PlayerRemoving` and stops scripts.
+    pub fn shutdown(&mut self, reason: u32) {
+        let _ = crate::services_api::shutdown(&self.lua, &self.state, reason);
     }
 
     /// Installs or replaces the client input provider.
@@ -1437,7 +1475,7 @@ fn handle_yield(
             });
             Ok(())
         }
-        "signal_wait" | "require" | "content_wait" => Ok(()),
+        "signal_wait" | "require" | "content_wait" | "service_wait" => Ok(()),
         "remote_call" => {
             crate::net::handle_remote_yield(host, id, &payload);
             Ok(())

@@ -96,12 +96,17 @@ local function content_wait()
     return request("content_wait")
 end
 
+local function service_wait()
+    return request("service_wait")
+end
+
 return {
     signal_wait = signal_wait,
     make_require = make_require,
     invoke_server = invoke_server,
     invoke_client = invoke_client,
     content_wait = content_wait,
+    service_wait = service_wait,
 }
 "#;
 
@@ -214,9 +219,11 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     let invoke_server: Function = prelude.get("invoke_server")?;
     let invoke_client: Function = prelude.get("invoke_client")?;
     let content_wait: Function = prelude.get("content_wait")?;
+    let service_wait: Function = prelude.get("service_wait")?;
     {
         let mut state = host.borrow_mut();
         state.functions.content_wait = Some(content_wait);
+        state.functions.service_wait = Some(service_wait);
         state.signal_wait_method = Some(signal_wait.clone());
         state.functions.signal_methods.insert("Wait", signal_wait);
         state.functions.require_factory = Some(require_factory);
@@ -231,6 +238,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     }
 
     crate::content::install(lua, host)?;
+    crate::services_api::install(lua, host)?;
     legacy_globals(lua, host)?;
 
     let _ = lua.sandbox(true);

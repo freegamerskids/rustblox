@@ -112,6 +112,9 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     if let Some(function) = crate::content::member_function(lua, &this.host, &this.instance, key) {
         return Ok(Value::Function(function));
     }
+    if let Some(function) = crate::services_api::member_function(&this.host, &this.instance, key) {
+        return Ok(Value::Function(function));
+    }
     if let Some(function) = crate::character_api::member_function(&this.host, &this.instance, key) {
         return Ok(Value::Function(function));
     }
@@ -173,6 +176,9 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
     if let Some(value) =
         crate::terrain_api::special_property(lua, host, instance, key).map_err(mlua::Error::from)?
     {
+        return Ok(Some(value));
+    }
+    if let Some(value) = crate::services_api::property(lua, host, instance, key)? {
         return Ok(Some(value));
     }
     match key {
@@ -320,6 +326,9 @@ pub(crate) fn write_property(
     from_script: bool,
 ) -> Result<(), ScriptError> {
     let class = instance.class_name();
+    if crate::services_api::write_member(lua, host, instance, name, &value, from_script)? {
+        return Ok(());
+    }
     if crate::net::write_member(lua, host, instance, name, &value)? {
         return Ok(());
     }
