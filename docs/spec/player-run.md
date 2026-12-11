@@ -303,8 +303,10 @@ player run|session|play --join <PLACE_ID> [options]
   `RUSTBLOX_ROBLOX_COOKIE`. `--job` and `--teleport` are forwarded to the
   ticket target.
 - `--frames N` is the number of client scheduler frames advanced after the
-  join, default **60**, each advancing **1/60 s**. `player play --join` keeps
-  the `play` default and does not open its window in this revision.
+  join, default **60**, each advancing **1/60 s**. For `player play --join`
+  it instead bounds the presented window frames and defaults to "until the
+  window closes"; `play --join` opens its window (see 5.7 and
+  `player-play.md` section 5).
 - `--join` with a local place path remains a usage error. `--frames` is
   rejected by `auth-ticket` and by `play` unless `--join` selected the live
   invocation.
@@ -389,6 +391,35 @@ prints the replica root child count.
   updates, and character spawning after the join;
 - the ticket routes themselves remain the unverified surface recorded in
   `auth-ticket.md` sections 12 and 14.5.
+
+### 5.7 Windowed `play --join` (2026-12-11)
+
+`player play --join <PLACE_ID>` now presents the joined replica. The command
+acquires the ticket, joins with `LiveClient::connect`, prints the `joined:`
+line, drains boot output and enters the window loop in `player::client`. Input,
+the client controller and camera, the render snapshot, the GUI overlay, the
+stereo audio output, the FPS cap and resize handling are the same window host
+as `player play <place>`; the displayed client is the live replica instead of
+an in-process session client.
+
+The window host is split around `player::client::PlayHost`, implemented by a
+`SessionClientView` for client 1 of a `Session` and by `LiveClient` itself.
+`FrameDriver` owns the window-independent per-frame work (input queue, host
+advance, GUI layout and hit tester, `FrameInput`), so the live play frame path
+is covered headlessly. A closed live transport fails the host health check
+with `error: the live connection closed` and status 1.
+
+The live replica still uses the engine's empty content host, so
+`--content-dir`, `--fetch-assets` and `--asset-cache-dir` do not resolve image
+or sound content for a live window in this revision; the options are accepted
+and ignored. `--session-clients` above one is a usage error with `--join`.
+
+`crates/player/tests/play_live.rs` joins a loopback `ServerSession` and drives
+the live replica through `FrameDriver`, asserting the replicated Part, the
+camera, the `ScreenGui` draw list and one input-driven camera move. Its
+`a_windowed_live_play_presents_frames` test is `#[ignore]`d and needs a window
+system and a GPU adapter. No default test contacts Roblox's servers; the
+stock-server gaps in 5.6 remain unverified.
 
 ## 6. In-process session transport (2026-12-11)
 

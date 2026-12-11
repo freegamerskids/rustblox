@@ -1,38 +1,38 @@
-//! The winit window host for one in-process client session.
+//! The winit window host for one player client.
 //!
-//! `player play` loads a place into a [`Session`] with one client and shows
-//! client 1 in a winit window. Each rendered frame:
+//! `player play <place>` loads a place into a [`Session`] with one client and
+//! shows client 1 in a winit window; `player play --join <PLACE_ID>` joins a
+//! live server and shows that replica. Both are the same window host driving a
+//! [`PlayHost`]: either a [`SessionClientView`] or an
+//! [`engine::live::LiveClient`].
+//!
+//! Each rendered frame:
 //!
 //! 1. starts the real-time clock and gets the measured inter-frame delta;
-//! 2. advances the server and then every client by that delta, which runs the
-//!    scheduler order of `docs/spec/frame-pipeline.md`;
-//! 3. queues the window's translated input for client 1 before its frame;
-//! 4. builds client 1's `PlayerGui` at the logical viewport, runs layout with
-//!    real system-font metrics, syncs the computed `Absolute*` properties and
-//!    installs the resulting hit tester on the client input runtime;
-//! 5. builds the immutable render snapshot with
-//!    [`crate::engine::build_snapshot`] and presents the scene plus the
-//!    prepared `rbx-gui` overlay through `rbx-render`'s wgpu backend.
+//! 2. queues the window's translated input and advances the host by that
+//!    delta, which runs the scheduler order of `docs/spec/frame-pipeline.md`;
+//! 3. builds the displayed client's `PlayerGui` at the logical viewport, runs
+//!    layout with real system-font metrics, syncs the computed `Absolute*`
+//!    properties and installs the resulting hit tester on the client input
+//!    runtime;
+//! 4. builds the immutable render snapshot with
+//!    [`engine::FrameInput::build`] and presents the scene plus the prepared
+//!    `rbx-gui` overlay through `rbx-render`'s wgpu backend.
 //!
 //! Image content is resolved through [`ImageAssetResolver`]; the default
 //! [`NullImageResolver`] draws no image pixels.
 
-use std::cell::RefCell;
 use std::fmt;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use rbx_dom::DomError;
-use rbx_gui::{Insets, Viewport as GuiViewport};
 use rbx_math::Vector2;
+use rbx_render::RenderSnapshot;
 use rbx_render::gpu::{GpuError, GpuRenderer, OverlayError, configure_surface};
 use rbx_render::text::TextError;
-use rbx_render::{QualityLevel, RenderSnapshot, Viewport};
-use rbx_script::OutputKind;
-use rbx_variant::Variant;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::error::{EventLoopError, OsError};
@@ -41,14 +41,15 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use super::audio_out::AudioOutput;
+use super::frame::FrameDriver;
+use super::host::{PlayHost, SessionClientView};
 use super::input::InputTranslator;
-use super::overlay::{
-    GuiFrame, GuiOverlay, ImageAssetResolver, NullImageResolver, StoreImageResolver,
-};
+use super::overlay::{GuiOverlay, ImageAssetResolver, NullImageResolver, StoreImageResolver};
 use super::timing::{FrameCap, FrameClock};
+use crate::engine::live::LiveClient;
 use crate::engine::{
-    self, ContentConfig, ContentHost, Engine, EngineError, RemoteConfig, SceneSettings,
-    ServicesConfig, ServicesHost, Session, SessionError,
+    self, ContentConfig, ContentHost, EngineError, RemoteConfig, ServicesConfig, ServicesHost,
+    Session, SessionError,
 };
 
 /// The simulated delta stored in the [`Session`] while it is built.
@@ -62,6 +63,9 @@ const SESSION_DELTA: f64 = 1.0 / 60.0;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayOptions {
     /// The place or model to load.
+    ///
+    /// A live join has no local place file; this is empty for
+    /// [`run_play_live`].
     pub place: PathBuf,
     /// Initial window client width in logical pixels.
     pub width: u32,
@@ -80,6 +84,12 @@ pub struct PlayOptions {
     pub asset_cache_dir: PathBuf,
     /// Mute the system audio output instead of opening a device.
     pub mute: bool,
+    /// Stop after this many presented frames; `None` runs until the window
+    /// closes.
+    ///
+    /// The command line sets this only for `play --join --frames N`. Tests and
+    /// embedding hosts use it to bound a window run.
+    pub max_frames: Option<u64>,
 }
 
 impl PlayOptions {
@@ -108,6 +118,8 @@ pub enum PlayError {
     Engine(EngineError),
     /// Building or driving the in-process session failed.
     Session(SessionError),
+    /// The live transport closed while the window was open.
+    LiveClosed,
     /// No window system is available, or the event loop failed.
     Display(EventLoopError),
     /// The window could not be created.
@@ -136,6 +148,7 @@ impl fmt::Display for PlayError {
             Self::Config(message) => formatter.write_str(message),
             Self::Engine(error) => write!(formatter, "{error}"),
             Self::Session(error) => write!(formatter, "{error}"),
+            Self::LiveClosed => formatter.write_str("the live connection closed"),
             Self::Display(error) => write!(formatter, "could not open a window system: {error}"),
             Self::Window(error) => write!(formatter, "could not create the client window: {error}"),
             Self::Surface(error) => {
@@ -155,7 +168,7 @@ impl fmt::Display for PlayError {
 impl std::error::Error for PlayError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Config(_) => None,
+            Self::Config(_) | Self::LiveClosed => None,
             Self::Engine(error) => Some(error),
             Self::Session(error) => Some(error),
             Self::Display(error) => Some(error),
@@ -248,13 +261,13 @@ pub fn run_play_with_services(
     let config = ContentConfig::resolve(&options.place, options.content_dir.clone())?.with_remote(
         RemoteConfig::new(options.fetch_assets, options.asset_cache_dir.clone()),
     );
-    let content = Rc::new(RefCell::new(ContentHost::new(&config)?));
+    let content = std::rc::Rc::new(std::cell::RefCell::new(ContentHost::new(&config)?));
     let services = services.map(ServicesHost::new).transpose()?;
     let session = Session::with_content_and_setup(
         loaded.dom,
         options.session_clients,
         SESSION_DELTA,
-        Some(Rc::clone(&content)),
+        Some(std::rc::Rc::clone(&content)),
         |server| {
             if let Some(services) = services {
                 server.install_services(services);
@@ -262,7 +275,13 @@ pub fn run_play_with_services(
         },
     )?;
     let resolver: Box<dyn ImageAssetResolver> = Box::new(StoreImageResolver::new(content));
-    run_session(options, session, Some(resolver), stdout, stderr, None)
+    run_host(
+        options,
+        Box::new(SessionClientView::new(session)),
+        Some(resolver),
+        stdout,
+        stderr,
+    )
 }
 
 /// Runs `player play` with an installed image content resolver.
@@ -277,13 +296,67 @@ pub fn run_play_with_image_resolver(
     let content = match &options.content_dir {
         Some(directory) => {
             let config = ContentConfig::resolve(&options.place, Some(directory.clone()))?;
-            Some(Rc::new(RefCell::new(ContentHost::new(&config)?)))
+            Some(std::rc::Rc::new(std::cell::RefCell::new(ContentHost::new(
+                &config,
+            )?)))
         }
         None => None,
     };
     let session =
         Session::with_content(loaded.dom, options.session_clients, SESSION_DELTA, content)?;
-    run_session(options, session, Some(resolver), stdout, stderr, None)
+    run_host(
+        options,
+        Box::new(SessionClientView::new(session)),
+        Some(resolver),
+        stdout,
+        stderr,
+    )
+}
+
+/// Runs `player play --join`: opens the window over an already-joined live
+/// client.
+///
+/// The caller acquires the ticket and joins before calling this; every join
+/// failure is therefore reported before a window exists. Image content uses
+/// [`NullImageResolver`] because the live replica has no content directory in
+/// this revision.
+pub fn run_play_live(
+    client: LiveClient,
+    options: PlayOptions,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<(), PlayError> {
+    validate_live_options(&options)?;
+    run_host(options, Box::new(client), None, stdout, stderr)
+}
+
+/// Opens a windowed live client on a caller-supplied event loop.
+///
+/// [`run_play_live`] creates the event loop on the calling thread, which winit
+/// requires to be the main thread on Linux. This variant is the seam for a
+/// caller that must build the loop itself, such as the ignored windowed live
+/// test on the test harness thread. The caller owns the loop's platform
+/// extensions; this function only drives the client through it.
+pub fn run_play_live_with_event_loop(
+    client: LiveClient,
+    options: PlayOptions,
+    event_loop: EventLoop<()>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<(), PlayError> {
+    validate_live_options(&options)?;
+    run_host_on(options, Box::new(client), None, event_loop, stdout, stderr)
+}
+
+/// Rejects options a live window cannot honour.
+fn validate_live_options(options: &PlayOptions) -> Result<(), PlayError> {
+    options.validate()?;
+    if options.session_clients != 1 {
+        return Err(PlayError::Config(
+            "a live window has exactly one client".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The GPU resources owned by one live window.
@@ -309,51 +382,45 @@ impl fmt::Debug for WindowState {
     }
 }
 
-/// The winit application that owns the session and presents frames.
+/// The winit application that owns the host and presents frames.
 struct WindowApp<'a> {
     options: PlayOptions,
-    session: Session,
+    host: Box<dyn PlayHost>,
+    driver: FrameDriver,
     translator: InputTranslator,
     clock: FrameClock,
     pending: Vec<rbx_input::HostEvent>,
     state: Option<WindowState>,
     image_resolver: Option<Box<dyn ImageAssetResolver>>,
     audio: AudioOutput,
-    /// Top-left GUI inset in logical pixels.
-    gui_inset: Vector2,
     stdout: &'a mut dyn Write,
     stderr: &'a mut dyn Write,
-    frame_index: u64,
-    /// Test hook: stop after this many presented frames.
-    max_frames: Option<u64>,
     error: Option<PlayError>,
 }
 
 impl<'a> WindowApp<'a> {
     fn new(
         options: PlayOptions,
-        session: Session,
+        host: Box<dyn PlayHost>,
         image_resolver: Option<Box<dyn ImageAssetResolver>>,
         stdout: &'a mut dyn Write,
         stderr: &'a mut dyn Write,
-        max_frames: Option<u64>,
     ) -> Self {
         let clock = FrameClock::new(FrameCap::new(options.fps_cap));
         let audio = AudioOutput::new(options.mute);
+        let driver = FrameDriver::new(Vector2::new(options.width as f32, options.height as f32));
         Self {
             options,
-            session,
+            host,
+            driver,
             translator: InputTranslator::new(1.0),
             clock,
             pending: Vec::new(),
             state: None,
             image_resolver,
             audio,
-            gui_inset: Vector2::ZERO,
             stdout,
             stderr,
-            frame_index: 0,
-            max_frames,
             error: None,
         }
     }
@@ -469,7 +536,7 @@ impl<'a> WindowApp<'a> {
         }
     }
 
-    /// Writes the client-area size into every client consumer and the current
+    /// Writes the client-area size into the host's input layout and the current
     /// camera's script-visible `ViewportSize` property.
     fn apply_client_size(&mut self) -> Result<(), PlayError> {
         let Some(state) = self.state.as_mut() else {
@@ -480,57 +547,27 @@ impl<'a> WindowApp<'a> {
             return Ok(());
         }
         let logical = physical.to_logical::<f32>(state.scale_factor);
-        state.viewport = Vector2::new(logical.width.max(1.0), logical.height.max(1.0));
-        let size = state.viewport;
-        if let Some(client) = self.session.client_mut(0) {
-            client.set_client_size(size);
-        }
-        if let Some(client) = self.session.client(0) {
-            write_camera_viewport(client, size)?;
-        }
-        Ok(())
+        let viewport = Vector2::new(logical.width.max(1.0), logical.height.max(1.0));
+        state.viewport = viewport;
+        self.driver.set_viewport(self.host.as_mut(), viewport)
     }
 
-    /// Rebuilds client 1's GUI layout, installs its hit tester and prepares the
+    /// Rebuilds the client GUI layout, installs its hit tester and prepares the
     /// overlay for the current viewport.
     fn refresh_gui(&mut self) -> Result<(), PlayError> {
         let Some(state) = self.state.as_mut() else {
             return Ok(());
         };
-        let viewport = GuiViewport::new(
-            state.viewport,
-            Insets {
-                top_left: self.gui_inset,
-                bottom_right: Vector2::ZERO,
-            },
-        );
-        let Some(client) = self.session.client(0) else {
-            return Ok(());
-        };
-        let dom = client.context().dom();
         let font = state.gui.font();
-        let selected = client
-            .selected_gui_object()
-            .map(|referent| rbx_gui::NodeId(referent.get()));
-        let gui_frame =
-            GuiFrame::build_with_selection(&dom, font, &viewport, self.gui_inset, selected)?;
-        let GuiFrame {
-            draw_list,
-            hit_test,
-            image_owners,
-        } = gui_frame;
+        let gui = self.driver.build_gui(self.host.as_mut(), font)?;
         let physical = Vector2::new(state.config.width as f32, state.config.height as f32);
         state.gui.prepare(
-            &draw_list,
-            &image_owners,
+            &gui.draw_list,
+            &gui.image_owners,
             state.scale_factor as f32,
             physical,
         )?;
         state.gui.upload_images(&mut state.renderer)?;
-        if let Some(client) = self.session.client_mut(0) {
-            client.set_gui_inset(self.gui_inset);
-            client.set_gui_hit_test(hit_test);
-        }
         Ok(())
     }
 
@@ -544,49 +581,67 @@ impl<'a> WindowApp<'a> {
             return;
         }
         let delta = self.clock.begin_frame(now);
-        let frame_delta = delta as f32;
 
         let pending = std::mem::take(&mut self.pending);
-        self.session.server_mut().advance(delta);
-        if let Some(client) = self.session.client_mut(0) {
-            if !pending.is_empty() {
-                client.push_input(pending);
+        let driven = match self.state.as_ref() {
+            Some(state) => {
+                let font = state.gui.font();
+                self.driver
+                    .advance(self.host.as_mut(), delta, pending, font)
             }
-            client.advance(delta);
-        }
-        for index in 1..self.session.client_count() {
-            if let Some(client) = self.session.client_mut(index) {
-                client.advance(delta);
+            None => return,
+        };
+        let driven = match driven {
+            Ok(driven) => driven,
+            Err(error) => {
+                self.fail(event_loop, error);
+                return;
             }
+        };
+        if let Err(error) = self.host.health() {
+            let _ = self.drain_output();
+            self.fail(event_loop, error);
+            return;
         }
-        if let Some(client) = self.session.client_mut(0) {
-            self.audio.pump(|frames| client.render_audio_stereo(frames));
-        }
+        let host = self.host.as_mut();
+        self.audio
+            .pump(|frames| host.engine_mut().render_audio_stereo(frames));
         if let Err(error) = self.flush_audio_warnings() {
             self.fail(event_loop, error);
             return;
         }
 
-        if let Err(error) = self.refresh_gui() {
+        let prepared = match self.state.as_mut() {
+            Some(state) => {
+                let physical = Vector2::new(state.config.width as f32, state.config.height as f32);
+                state
+                    .gui
+                    .prepare(
+                        &driven.gui.draw_list,
+                        &driven.gui.image_owners,
+                        state.scale_factor as f32,
+                        physical,
+                    )
+                    .map_err(PlayError::Overlay)
+                    .and_then(|()| {
+                        state
+                            .gui
+                            .upload_images(&mut state.renderer)
+                            .map_err(PlayError::Gpu)
+                    })
+            }
+            None => return,
+        };
+        if let Err(error) = prepared {
             self.fail(event_loop, error);
             return;
         }
 
-        let frame_index = self.frame_index;
+        let snapshot = driven.input.build();
         let presented = {
             let Some(state) = self.state.as_mut() else {
                 return;
             };
-            let settings = SceneSettings {
-                frame_index,
-                frame_delta,
-                viewport: Viewport::new(state.viewport),
-                quality: QualityLevel::AUTOMATIC,
-            };
-            let snapshot = self
-                .session
-                .client_mut(0)
-                .and_then(|client| client.build_snapshot(&settings));
             match snapshot {
                 Some(snapshot) => present_scene(state, &snapshot),
                 None => Ok(()),
@@ -597,47 +652,25 @@ impl<'a> WindowApp<'a> {
             return;
         }
 
-        self.frame_index += 1;
         if let Err(error) = self.drain_output() {
             self.fail(event_loop, error);
             return;
         }
-        if let Some(limit) = self.max_frames
-            && self.frame_index >= limit
+        if let Some(limit) = self.options.max_frames
+            && self.driver.frame_index() >= limit
         {
             event_loop.exit();
         }
     }
 
-    /// Writes the session's fresh output and error records.
+    /// Writes the host's fresh output, error and network records.
     fn drain_output(&mut self) -> Result<(), PlayError> {
-        for record in &self.session.take_outputs() {
-            match record.kind {
-                OutputKind::Print => {
-                    writeln!(self.stdout, "[{}] {}", record.context, record.text)
-                        .map_err(PlayError::Output)?;
-                }
-                OutputKind::Warn => {
-                    writeln!(self.stderr, "warning: [{}] {}", record.context, record.text)
-                        .map_err(PlayError::Output)?;
-                }
-            }
+        let output = self.host.drain_output();
+        for line in &output.stdout {
+            writeln!(self.stdout, "{line}").map_err(PlayError::Output)?;
         }
-        for record in &self.session.take_errors() {
-            writeln!(
-                self.stderr,
-                "error: [{}] {}",
-                record.context, record.record.message
-            )
-            .map_err(PlayError::Output)?;
-            let trace = record.record.trace.trim_end();
-            if !trace.is_empty() {
-                writeln!(self.stderr, "{trace}").map_err(PlayError::Output)?;
-            }
-        }
-        for (context, error) in &self.session.take_network_errors() {
-            writeln!(self.stderr, "warning: [{context}] network: {error}")
-                .map_err(PlayError::Output)?;
+        for line in &output.stderr {
+            writeln!(self.stderr, "{line}").map_err(PlayError::Output)?;
         }
         Ok(())
     }
@@ -657,6 +690,10 @@ impl<'a> WindowApp<'a> {
 impl ApplicationHandler for WindowApp<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.state.is_some() || self.error.is_some() {
+            return;
+        }
+        if self.options.max_frames == Some(0) {
+            event_loop.exit();
             return;
         }
         if let Err(error) = self.create_window(event_loop) {
@@ -761,49 +798,41 @@ fn present_scene(state: &mut WindowState, snapshot: &RenderSnapshot) -> Result<(
     }
 }
 
-/// Writes `Camera.ViewportSize` for the workspace's current camera.
-///
-/// `ViewportSize` is read-only to scripts, so this is an engine-side update
-/// through [`rbx_dom::Instance::load_property`]; script reads and
-/// `GetPropertyChangedSignal` still observe it. A tree without a `Workspace`
-/// or a current camera is not an error: the place may legitimately not render.
-fn write_camera_viewport(engine: &Engine, size: Vector2) -> Result<(), PlayError> {
-    let dom = engine.context().dom();
-    let root = dom.root();
-    let Some(workspace) = root.find_service("Workspace").map_err(PlayError::Dom)? else {
-        return Ok(());
-    };
-    let Some(Variant::Ref(Some(referent))) = workspace.get_property("CurrentCamera") else {
-        return Ok(());
-    };
-    let Some(camera) = dom.instance(referent) else {
-        return Ok(());
-    };
-    if camera.class_name() != "Camera" {
-        return Ok(());
-    }
-    camera
-        .load_property("ViewportSize", Variant::Vector2(size))
-        .map_err(PlayError::Dom)
-}
-
-/// Builds and runs one window event loop over an already-built session.
-fn run_session(
+/// Builds a window, drains boot output and lets the loop run.
+fn run_host(
     options: PlayOptions,
-    session: Session,
+    host: Box<dyn PlayHost>,
     image_resolver: Option<Box<dyn ImageAssetResolver>>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
-    max_frames: Option<u64>,
 ) -> Result<(), PlayError> {
-    let mut app = WindowApp::new(options, session, image_resolver, stdout, stderr, max_frames);
+    let mut app = WindowApp::new(options, host, image_resolver, stdout, stderr);
     // Boot output predates the first frame; stream it before the window loop
     // so an immediate close or a display failure loses nothing.
     app.drain_output()?;
     app.flush_audio_warnings()?;
     let event_loop = EventLoop::new().map_err(PlayError::Display)?;
+    run_app(event_loop, &mut app)
+}
+
+/// Drives an already-created event loop over a new window.
+fn run_host_on(
+    options: PlayOptions,
+    host: Box<dyn PlayHost>,
+    image_resolver: Option<Box<dyn ImageAssetResolver>>,
+    event_loop: EventLoop<()>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<(), PlayError> {
+    let mut app = WindowApp::new(options, host, image_resolver, stdout, stderr);
+    app.drain_output()?;
+    app.flush_audio_warnings()?;
+    run_app(event_loop, &mut app)
+}
+
+fn run_app(event_loop: EventLoop<()>, app: &mut WindowApp<'_>) -> Result<(), PlayError> {
     event_loop.set_control_flow(ControlFlow::Wait);
-    let result = event_loop.run_app(&mut app);
+    let result = event_loop.run_app(app);
     if let Some(error) = app.error.take() {
         return Err(error);
     }
@@ -812,11 +841,10 @@ fn run_session(
 
 #[cfg(test)]
 mod tests {
-    use super::{PlayError, PlayOptions, WindowApp, write_camera_viewport};
-    use crate::engine::{Engine, PlaceClasses, Session};
+    use super::{PlayError, PlayOptions, WindowApp};
+    use crate::client::host::{PlayHost, SessionClientView};
+    use crate::engine::{PlaceClasses, Session};
     use rbx_dom::Dom;
-    use rbx_math::Vector2;
-    use rbx_script::ScriptContextKind;
     use rbx_variant::Variant;
     use std::io;
     use winit::event_loop::EventLoop;
@@ -881,6 +909,7 @@ mod tests {
             fetch_assets: false,
             asset_cache_dir: "rbx-assets-cache".into(),
             mute: true,
+            max_frames: Some(1),
         };
         let session = Session::new(camera_place(), 1, 1.0 / 60.0).expect("session");
         let event_loop = match test_event_loop() {
@@ -892,7 +921,8 @@ mod tests {
         };
         let mut stdout = io::sink();
         let mut stderr = io::sink();
-        let mut app = WindowApp::new(options, session, None, &mut stdout, &mut stderr, Some(1));
+        let host: Box<dyn PlayHost> = Box::new(SessionClientView::new(session));
+        let mut app = WindowApp::new(options, host, None, &mut stdout, &mut stderr);
         let run = event_loop.run_app(&mut app);
         if let Some(error) = app.error.take() {
             match error {
@@ -907,38 +937,11 @@ mod tests {
             }
         }
         run.expect("event loop");
-        assert_eq!(app.frame_index, 1, "the host should present one frame");
-    }
-
-    #[test]
-    fn a_resize_writes_the_current_camera_viewport_size() {
-        let engine = Engine::new(camera_place(), ScriptContextKind::Client).expect("engine");
-        write_camera_viewport(&engine, Vector2::new(800.0, 600.0)).expect("viewport write");
-        let dom = engine.context().dom();
-        let workspace = dom
-            .root()
-            .find_service("Workspace")
-            .expect("workspace lookup")
-            .expect("workspace service");
-        let Some(Variant::Ref(Some(referent))) = workspace.get_property("CurrentCamera") else {
-            panic!("the current camera disappeared");
-        };
-        let camera = dom.instance(referent).expect("camera");
         assert_eq!(
-            camera.get_property("ViewportSize"),
-            Some(Variant::Vector2(Vector2::new(800.0, 600.0)))
+            app.driver.frame_index(),
+            1,
+            "the host should present one frame"
         );
-    }
-
-    #[test]
-    fn a_place_without_a_camera_accepts_a_viewport_write() {
-        let dom = Dom::new(PlaceClasses::default());
-        dom.root()
-            .get_service("Workspace")
-            .expect("workspace lookup")
-            .expect("workspace service");
-        let engine = Engine::new(dom, ScriptContextKind::Client).expect("engine");
-        write_camera_viewport(&engine, Vector2::new(320.0, 200.0)).expect("no camera is fine");
     }
 
     #[test]
@@ -953,6 +956,7 @@ mod tests {
             fetch_assets: false,
             asset_cache_dir: "rbx-assets-cache".into(),
             mute: true,
+            max_frames: None,
         };
         assert!(base.validate().is_ok());
         assert!(

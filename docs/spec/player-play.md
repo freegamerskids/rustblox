@@ -583,19 +583,127 @@ origin and a `TextLabel`, prepares the overlay at 64×64 and renders through
 `render_to_rgba_with_overlay`. Pixel `(4, 4)` is red with alpha 255, proving the
 2D overlay composited over the 3D display pass.
 
-## 4. Live join notes (2026-12-11)
+## 5. Windowed live join (2026-12-11)
 
-`player play --join <PLACE_ID>` keeps the command's established live-join
-shape: it parses as the `join` invocation and runs the client script host
-headlessly for the default 60 frames. It does **not** open the window in this
-revision. The window host in `player::client` is still constructed around an
-in-process `Session` (server plus clients), so displaying a live replica is a
-separate integration; until it lands, `play --join` accepts the play options
-that parsing already allows but the window, GPU, GUI overlay and audio paths
-are not entered. This is recorded as an open integration rather than silently
-falling back: no window is reported as opened.
+`player play --join <PLACE_ID>` opens the window over the live client. The
+command acquires one place ticket, joins the advertised server, imports the
+replica as `engine::live::LiveClient` does, and then shows that replica in the
+same winit host the in-process path uses. `player run --join` and
+`player session --join` keep the headless join described in
+`docs/spec/player-run.md` section 5; only `play --join` enters the window, GPU,
+GUI overlay and audio paths. The live library API and its frame points remain
+those of `docs/spec/player-run.md` section 5.
 
-The live library API and its frame points are documented in
-`docs/spec/player-run.md` section 5. For the windowed in-process path the
-existing frame loop, `Camera.ViewportSize` write, overlay and audio rules are
-unchanged.
+### 5.1 Command line
+
+- `play --join <ID>` accepts the play options `--width`, `--height`,
+  `--fps-cap` and `--mute`, plus the ticket options `--credential-file`,
+  `--job` and `--teleport`.
+- `--frames N` is valid only together with `--join` for `play`. It stops the
+  window after `N` presented frames; without it the window runs until the
+  user closes it. `--frames 0` closes after boot without presenting a frame.
+- `--session-clients` greater than one is a usage error with `--join`: a live
+  join has exactly one replica.
+- `--place` is a usage error for `play`; the place id comes from `--join`.
+  The local service options (`--data-*`, `--test-mode`, `--seed`,
+  `--clock-epoch-ms`, `--*-policy`, `--places-manifest`,
+  `--marketplace-catalog`, `--shutdown-timeout`, `--exit-on-empty`) do not
+  describe a live window and are accepted but ignored; the live client has no
+  local server backends.
+- `play --join` prints one `joined: place_id=… player_id=… peer_id=… mtu=…`
+  line before draining boot output, as `player join` does.
+
+**Decision:** `--frames` for a windowed run counts presented scheduler frames,
+not wall-clock time, so a capped window and an uncapped window stop after the
+same amount of simulated work.
+
+### 5.2 Host abstraction
+
+`player::client::PlayHost` is the seam between the window runner and the
+displayed client. It owns:
+
+- the per-frame `advance(seconds)`;
+- `push_input(events)` for the next displayed frame;
+- `set_client_size(size)`, which updates the input layout and writes the
+  script-visible `Camera.ViewportSize`;
+- `set_gui_inset(inset)` for input coordinate conversion;
+- `health()`, so a host that cannot continue closes the window with a typed
+  `PlayError`;
+- `drain_output()`, returning already-tagged stdout/stderr lines.
+
+`SessionClientView` implements the trait over client 1 of an in-process
+`Session`; the server and every client still advance in connection order and
+the non-displayed clients still drain output. `engine::live::LiveClient`
+implements the trait directly: `advance` runs the live receive, script,
+render-step and send rows, and the output drain tags records `client1`. Both
+implementations answer `health` with `Ok` until a live transport closes; a
+closed live transport is `PlayError::LiveClosed`, which the binary prints as
+`error: the live connection closed` and exits with status 1.
+
+`player::client::FrameDriver` is the window-independent half of the frame:
+it owns the render counter and the logical viewport, queues input, advances
+the host, rebuilds and installs the GUI hit tester, and builds the
+`rbx_render::FrameInput` with `QualityLevel::AUTOMATIC`. The window presents
+`FrameInput::build()`; a headless test can inspect the same `FrameInput` and
+GUI draw list without a display or GPU. `FrameDriver::set_viewport` is called
+on window creation and on every resize.
+
+### 5.3 Live frame behaviour
+
+The frame loop is the in-process loop of section 3.3 with the host swapped:
+
+1. the real-time clock and `--fps-cap` decide whether a frame runs;
+2. queued window input is pushed to the live client;
+3. `LiveClient::advance` adds the rounded milliseconds to the caller-owned
+   session clock and runs the client scheduler frame, including the live
+   receive and send rows;
+4. `health` must still be `Ok`;
+5. the GUI is laid out from the replica (`PlayerGui` when present, otherwise
+   `StarterGui`), its `Absolute*` properties are synced and its hit tester is
+   installed;
+6. the render `FrameInput` is built from the replica and `FrameInput::build()`
+   produces the snapshot the GPU presents;
+7. the stereo mixer is pumped into the system audio device and host output is
+   drained.
+
+`Camera.ViewportSize`, the GUI inset, the overlay conversion, the
+image-resolution rules and the audio-output behaviour are the same as the
+in-process path. The replica's `Workspace.CurrentCamera` supplies the camera;
+the client controller creates a camera if the snapshot did not carry one.
+
+### 5.4 Limitations and open items
+
+- The live replica is built by `LiveClient`, which uses the engine's empty
+  content host. `--content-dir`, `--fetch-assets` and `--asset-cache-dir`
+  therefore do not apply to a live window in this revision: image content
+  resolves through `NullImageResolver` and sound assets stay unloaded. The
+  options are accepted for command-line compatibility and ignored.
+- A live window is not exercised against Roblox's servers by the default
+  test suite. The deterministic coverage joins a loopback `ServerSession`,
+  and the windowed live test is `#[ignore]`d because it needs a display and a
+  GPU adapter.
+- The stock-server gaps in `docs/spec/player-run.md` section 5.6 also apply
+  to the window: schema decoding, incremental creation, streaming and
+  character spawning are covered only by the loopback harness.
+- The GUI inset stays zero, as section 3.6.1 records; the trait carries it so
+  a future top bar can set one.
+
+### 5.5 Test coverage
+
+`crates/player/tests/play_live.rs` starts a loopback `ServerSession`, joins a
+`LiveClient` through a synthetic ticket and drives the window-independent
+`FrameDriver` over the replica. It asserts that the replicated Part reaches
+`FrameInput::scene.parts` at its snapshot transform, that
+`Workspace.CurrentCamera` produces a render camera, that a `ScreenGui` Frame
+and TextLabel reach `rbx-gui`'s draw list, and that one `ArrowRight` input
+batch moves the camera. A second test,
+`a_windowed_live_play_presents_frames`, is `#[ignore]`d: it opens a real
+window over the same live replica for two frames and needs a window system
+and a GPU adapter.
+
+## 6. Superseded: headless `play --join` (retired 2026-12-11)
+
+Before this revision `player play --join` parsed as the headless `join`
+invocation and advanced 60 frames without opening a window. That fallback is
+retired: `play --join` always opens the window, and the headless live command
+is `player join` or `player run|session --join`.

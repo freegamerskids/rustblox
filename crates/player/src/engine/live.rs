@@ -514,6 +514,15 @@ impl LiveClient {
         self.mtu
     }
 
+    /// Whether the live transport is still joined and open.
+    ///
+    /// A window host checks this once per presented frame so a closed
+    /// connection closes the window instead of presenting a replica that can
+    /// no longer update.
+    pub fn is_connected(&self) -> bool {
+        self.network.borrow().is_connected()
+    }
+
     /// The local `Player` instance in the replica, when the snapshot had one.
     pub fn local_player(&self) -> Option<Ref> {
         self.local_player

@@ -38,6 +38,7 @@ Usage:
   player run <place.rbxl|place.rbxlx|model.rbxm|model.rbxmx> [options]
   player session <place> [options]
   player play <place> [options]
+  player play --join <ID> [options]
   player auth-ticket --place <ID> [--credential-file <FILE>]
   player join <PLACE_ID> [--credential-file <FILE>] [--job <ID>] [--teleport]
               [--frames N]
@@ -132,7 +133,8 @@ Play options:
   --marketplace-catalog <FILE>  Local product catalogue
   --shutdown-timeout <SECONDS>  BindToClose wait budget (default 30)
   --exit-on-empty    Close with ServerEmpty when the last player leaves
-  --join <ID>        Join this live place and run its client replica
+  --join <ID>        Join this live place and open its client replica
+  --frames <N>       Stop after N presented frames (only with --join)
   -h, --help         Print this help
 ";
 
@@ -203,6 +205,8 @@ enum Invocation {
     Session(SessionOptions),
     /// Open a window over an in-process client session.
     Play(PlayOptions, ServiceOptions),
+    /// Acquire a ticket, join the live place and open its client window.
+    PlayJoin(LivePlayOptions),
     /// Acquire and print one place ticket.
     AuthTicket(TicketOptions),
     /// Acquire a ticket and run the live client replica.
@@ -228,6 +232,16 @@ impl TicketOptions {
             teleport: self.teleport,
         }
     }
+}
+
+/// Options for a windowed live join.
+#[derive(Debug)]
+struct LivePlayOptions {
+    /// Ticket acquisition and the target place.
+    ticket: TicketOptions,
+    /// Window, render and audio settings; `play.place` is unused and the
+    /// presented-frame limit comes from `play.max_frames`.
+    play: PlayOptions,
 }
 
 /// Options for one headless run.
@@ -328,6 +342,7 @@ fn dispatch(
         Invocation::Run(options) => execute(options, stdout, stderr),
         Invocation::Session(options) => execute_session(options, stdout, stderr),
         Invocation::Play(options, services) => execute_play(options, services, stdout, stderr),
+        Invocation::PlayJoin(options) => execute_play_join(options, stdout, stderr),
         Invocation::AuthTicket(options) => execute_auth_ticket(options, stdout),
         Invocation::Join(options) => execute_join(options, stdout, stderr),
     }
@@ -649,6 +664,35 @@ fn execute_play(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Acquires a ticket, joins the live place and opens its client window.
+fn execute_play_join(
+    options: LivePlayOptions,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<ExitCode, CliError> {
+    let credential = auth::load_credential(options.ticket.credential_file.as_deref())
+        .map_err(CliError::Credential)?;
+    let mut provider =
+        auth::LiveTicketProvider::new(auth::UreqTicketHttp::new(), auth::SystemTicketClock);
+    let ticket = provider
+        .place_ticket(&credential, &options.ticket.target())
+        .map_err(CliError::Auth)?;
+    let client = engine::live::LiveClient::connect(&ticket).map_err(CliError::Live)?;
+    writeln!(
+        stdout,
+        "joined: place_id={} player_id={} peer_id={} mtu={}",
+        client.place_id(),
+        client.player_id(),
+        client.peer_id(),
+        client
+            .mtu()
+            .map_or_else(|| "none".to_owned(), |mtu| mtu.to_string())
+    )
+    .map_err(CliError::Output)?;
+    client::run_play_live(client, options.play, stdout, stderr).map_err(CliError::Play)?;
+    Ok(ExitCode::SUCCESS)
+}
+
 /// The subcommand selected on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
@@ -702,7 +746,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
 
     let mut args = args.peekable();
     let mut place = None;
-    let mut frames = DEFAULT_FRAMES;
+    let mut frames: Option<u64> = None;
     let mut dt = DEFAULT_DT;
     let mut kind = ScriptContextKind::Server;
     let mut clients = 1usize;
@@ -775,16 +819,14 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         join_place = Some(place_id_option(&mut args, inline, "--join")?);
                     }
                     "frames" => {
-                        if command == Command::Play {
-                            return Err("--frames is not valid for `play`".to_owned());
-                        }
                         if command == Command::AuthTicket {
                             return Err("--frames is not valid for `auth-ticket`".to_owned());
                         }
                         let value = option_value(&mut args, inline, "--frames")?;
-                        frames = value.parse::<u64>().map_err(|_| {
+                        let parsed = value.parse::<u64>().map_err(|_| {
                             format!("--frames expects a non-negative integer, got `{value}`")
                         })?;
+                        frames = Some(parsed);
                     }
                     "dt" => {
                         if command == Command::Play {
@@ -1068,13 +1110,33 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
         if place.is_some() {
             return Err("a place file is not valid with --join".to_owned());
         }
-        return Ok(Invocation::Join(TicketOptions {
+        let ticket = TicketOptions {
             place_id: join_place,
             credential_file,
             job_id,
             teleport,
-            frames,
-        }));
+            frames: frames.unwrap_or(DEFAULT_FRAMES),
+        };
+        if command == Command::Play {
+            if session_clients != DEFAULT_SESSION_CLIENTS {
+                return Err("--session-clients is not valid with --join".to_owned());
+            }
+            let play = PlayOptions {
+                place: PathBuf::new(),
+                width,
+                height,
+                fps_cap,
+                session_clients,
+                content_dir,
+                fetch_assets: fetch_assets.unwrap_or(true),
+                asset_cache_dir: asset_cache_dir
+                    .unwrap_or_else(|| PathBuf::from("rbx-assets-cache")),
+                mute,
+                max_frames: frames,
+            };
+            return Ok(Invocation::PlayJoin(LivePlayOptions { ticket, play }));
+        }
+        return Ok(Invocation::Join(ticket));
     }
     if matches!(command, Command::AuthTicket | Command::Join) {
         if place.is_some() {
@@ -1087,7 +1149,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             credential_file,
             job_id,
             teleport,
-            frames,
+            frames: frames.unwrap_or(DEFAULT_FRAMES),
         };
         return Ok(match command {
             Command::AuthTicket => Invocation::AuthTicket(options),
@@ -1106,7 +1168,11 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 .to_owned(),
         );
     }
+    if command == Command::Play && frames.is_some() {
+        return Err("--frames is only valid for `play` with --join".to_owned());
+    }
     let place = place.ok_or_else(|| "missing place file".to_owned())?;
+    let frames = frames.unwrap_or(DEFAULT_FRAMES);
     let fetch_assets = fetch_assets.unwrap_or(command == Command::Play);
     let asset_cache_dir = asset_cache_dir.unwrap_or_else(|| PathBuf::from("rbx-assets-cache"));
     Ok(match command {
@@ -1145,6 +1211,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 fetch_assets,
                 asset_cache_dir,
                 mute,
+                max_frames: None,
             },
             services,
         ),
@@ -1343,6 +1410,35 @@ mod tests {
         assert!(parse_args(&["play", "a.rbxl", "--mute=yes"]).is_err());
         assert!(parse_args(&["run", "a.rbxl", "--mute"]).is_err());
         assert!(parse_args(&["run", "a.rbxl", "--width", "2"]).is_err());
+        assert!(options.max_frames.is_none());
+        assert!(HELP.contains("--join <ID>"));
+        assert!(HELP.contains("player play --join <ID>"));
+    }
+
+    #[test]
+    fn play_join_parses_the_live_window() {
+        let Invocation::PlayJoin(options) =
+            parse_args(&["play", "--join", "1234", "--width", "800", "--mute"]).expect("parse")
+        else {
+            panic!("expected a live play");
+        };
+        assert_eq!(options.ticket.place_id, 1234);
+        assert_eq!(options.ticket.frames, DEFAULT_FRAMES);
+        assert_eq!(options.play.width, 800);
+        assert_eq!(options.play.height, DEFAULT_HEIGHT);
+        assert!(options.play.mute);
+        assert!(options.play.max_frames.is_none());
+
+        let Invocation::PlayJoin(options) =
+            parse_args(&["play", "--join=1234", "--frames", "5"]).expect("parse")
+        else {
+            panic!("expected a live play");
+        };
+        assert_eq!(options.play.max_frames, Some(5));
+        assert_eq!(options.ticket.frames, 5);
+
+        assert!(parse_args(&["play", "--join", "1234", "--session-clients", "2"]).is_err());
+        assert!(parse_args(&["play", "--join", "1234", "place.rbxl"]).is_err());
     }
 
     #[test]
@@ -1550,10 +1646,12 @@ mod tests {
         assert_eq!(options.place_id, 789);
         assert_eq!(options.credential_file, Some(PathBuf::from("cookie.txt")));
 
-        assert!(matches!(
-            parse_args(&["play", "--join=1"]).expect("parse"),
-            Invocation::Join(_)
-        ));
+        let Invocation::PlayJoin(options) = parse_args(&["play", "--join=1"]).expect("parse")
+        else {
+            panic!("expected play --join to select the live window");
+        };
+        assert_eq!(options.ticket.place_id, 1);
+        assert!(options.play.max_frames.is_none());
         let Invocation::Join(options) =
             parse_args(&["join", "--place", "1", "--frames", "7"]).expect("parse")
         else {

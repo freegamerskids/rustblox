@@ -296,6 +296,11 @@ impl LiveNetwork {
         self.session.mtu()
     }
 
+    /// Whether the transport is still joined and open.
+    pub(crate) fn is_connected(&self) -> bool {
+        self.session.is_joined() && !self.session.state().is_closed()
+    }
+
     /// Sets the clock used by the next receive and send call.
     pub(crate) fn set_now_ms(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
