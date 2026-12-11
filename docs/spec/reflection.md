@@ -941,7 +941,7 @@ encoding is independent of input order:
 
 The crate embeds the file with `include_bytes!` and decodes it once per process behind a
 `LazyLock`. There is no runtime file access, no environment-dependent path and no network
-access. The current file is 655,370 bytes (about 640 KiB) for the whole pinned API surface,
+access. The current file is 658,257 bytes (about 643 KiB) for the whole pinned API surface,
 including the curated default sources.
 
 `format_version` is `3`. Adding, removing or reinterpreting a wire field or enum variant
@@ -949,8 +949,8 @@ means bumping it, regenerating the database and updating this spec.
 
 ### 4.5 Defaults coverage
 
-The database stores 2,757 explicit default overrides. Of these, 2,670 remain from the
-dump's own `Default` fields and 87 come from the curated file
+The database stores 2,784 explicit default overrides. Of these, 2,670 remain from the
+dump's own `Default` fields and 114 come from the curated file
 `crates/rbx-reflection/data/default_overrides.json`; 10 curated entries replace a dump
 entry for the same class and property so the source is more specific. The dump publishes a
 default only on the class that declares a property, and only for classes Studio could
@@ -985,6 +985,28 @@ Coverage now includes:
   `Style = Custom`; plus the earlier visual/layout fields (`Visible`, `ZIndex`,
   `BorderSizePixel`, background and border colours, `Position`, `SizeConstraint`,
   `AutoLocalize`).
+- **Enum defaults omitted by the dump.** The dump publishes a default only on a
+  declaration of a creatable class; enum declarations on abstract and service classes
+  carry an `__api_dump_*` sentinel instead. The generator therefore does not drop a value
+  that is present: where the public source still states the value, the curated layer
+  records it. This pass covers 27 declarations: the four
+  `GuiBase2d.SelectionBehaviorUp`/`Down`/`Left`/`Right` directions are
+  `SelectionBehavior.Escape`; `GuiObject.AutomaticSize = None`; the six
+  `BasePart.*Surface` fields are `SurfaceType.Smooth`; `SpotLight.Face`,
+  `SurfaceLight.Face` and `SurfaceGuiBase.Face` are `NormalId.Front`;
+  `BaseScript.RunContext = Legacy`; `Player.CameraMode = Classic` and
+  `Player.DevCameraOcclusionMode = Zoom`; `StarterGui.ScreenOrientation = Sensor`;
+  `DraggerService.DraggerCoordinateSpace = Object` and
+  `DraggerService.DraggerMovementMode = Geometric`;
+  `RenderSettings.FrameRateManager = Automatic`,
+  `RenderSettings.GraphicsMode = Automatic` (value 1),
+  `RenderSettings.MeshPartDetailLevel = DistanceBased` and
+  `RenderSettings.ViewMode = None`; `RunService.RunState = Stopped`;
+  `FaceInstance.Face = Front`; and `TriangleMeshPart.FluidFidelity = Automatic`.
+  `GuiBase2d.SelectionBehavior*` resolves through inheritance, so
+  `GuiObject.SelectionBehaviorUp` and every concrete GUI class receive `Escape` rather
+  than `None`. The audit test records 84 further script-visible enum declarations that
+  still have no public default and therefore resolve to `None`.
 - **Lighting.** `Ambient = black`, `GlobalShadows = true`, `ShadowSoftness = 0.2`,
   `Brightness = 1` and `ClockTime = 14`. These follow the Creator Documentation and the
   rendering spec where the dump and the all-instances fixture disagree.
@@ -1145,14 +1167,15 @@ database by hand.
   authoring workflow, and a committed generated database as the artefact. `NOTICE.md` now
   carries the tracker, creator-docs and fixture attributions.
 - **D4 - Defaults policy.** The documented physics, Workspace physics, GUI, lighting,
-  local-light, post-effect, sound-effect, gradient and Players lifecycle defaults are
+  local-light, post-effect, sound-effect, gradient, enum and Players lifecycle defaults are
   curated with public citations. The area audit records 115 remaining script-visible zero
   fallbacks; expanding or deliberately accepting that list is ongoing, with the exact scope
-  documented in 4.5. Two entries are project decisions rather than verbatim published
-  defaults: `GuiObject.Size = (0, 100, 0, 100)` and the choice to prefer the Creator
-  Documentation's lighting values over the older dump/fixture values. A service instance
-  name (`RunService` -> `Run Service`) is still not curated, and enum defaults outside the
-  list still return `None` rather than a guessed item.
+  documented in 4.5. The enum audit records 84 remaining script-visible enum declarations
+  without a public default; these deliberately return `None` rather than a guessed item.
+  Two entries are project decisions rather than verbatim published defaults:
+  `GuiObject.Size = (0, 100, 0, 100)` and the choice to prefer the Creator Documentation's
+  lighting values over the older dump/fixture values. A service instance name
+  (`RunService` -> `Run Service`) is still not curated.
 - **D5 - Value representation.** Defaults are typed `DefaultValue` values in
   `rbx-reflection` and convert to `rbx_variant::Variant`; property types use
   `rbx_variant::VariantType` where one exists. Keeping the value layer in `rbx-variant`
@@ -1271,6 +1294,17 @@ inherits `Sub`.
 | P-26 | `default("Sub", "X")` | `2.5` |
 | P-27 | `default("Sibling", "X")` | `1.5` |
 | P-28 | `default("Leaf", "X")` | `2.5` |
+
+The compiled-in database also supplies enum defaults that the dump leaves as sentinels.
+These vectors run against the committed database, not the synthetic setup:
+
+| ID | Input | Expected |
+|---|---|---|
+| P-29 | `default("GuiObject", "SelectionBehaviorUp")` | `Enum(SelectionBehavior.Escape)`, value 0 (inherited from `GuiBase2d`) |
+| P-30 | `default("TextButton", "SelectionBehaviorRight")` | `Enum(SelectionBehavior.Escape)`, value 0 |
+| P-31 | `default("Player", "DevCameraOcclusionMode")` | `Enum(DevCameraOcclusionMode.Zoom)`, value 0 |
+| P-32 | `default("BasePart", "TopSurface")` | `Enum(SurfaceType.Smooth)`, value 0 |
+| P-33 | `default("GuiObject", "SelectionBehaviorUp")` with no declaration on `GuiBase2d` | absent (`None`); an enum has no implicit zero |
 
 ### 5.3 Enums
 
@@ -1424,11 +1458,12 @@ must not be filled by guessing.
    Every new alias needed by file I/O should be added as a reviewed entry.
 5. **Default values.** The dump publishes defaults only on declarations of creatable
    classes: 2,680 dump defaults are converted, ten are replaced by curated entries for the
-   same class/property, and the database ends with 2,670 dump-sourced plus 87 curated
+   same class/property, and the database ends with 2,670 dump-sourced plus 114 curated
    overrides. Declarations on non-creatable classes carry a sentinel. Six dump spellings
    (`ColorSequence`, `TweenInfo`) are not parsed; the five colour-sequence values are
    supplied by curated entries and `TweenInfo` remains unsupported. The area audit still
-   records 115 script-visible zero fallbacks; expanding coverage is D4.
+   records 115 script-visible zero fallbacks and the enum audit records 84 script-visible
+   enum declarations without a public default; expanding coverage is D4.
 6. **`Instance.new` vs Studio insertion defaults.** The ModuleScript fixture's non-empty
    source is the concrete case; constructor defaults and editor templates can differ.
    Which one the engine models is D4.

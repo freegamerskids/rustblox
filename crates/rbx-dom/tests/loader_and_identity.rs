@@ -127,18 +127,22 @@ fn clear_restores_the_reflected_default() {
 #[test]
 fn clear_removes_a_property_without_a_default() {
     let dom = dom();
-    let part = new_part(&dom);
-    assert_eq!(part.get_property("BackSurface"), None);
-    part.set_property("BackSurface", Variant::Enum(EnumValue(0)))
-        .expect("Smooth is a SurfaceType item");
+    let layout = dom
+        .new_instance("UIListLayout")
+        .expect("UIListLayout is creatable");
+    assert_eq!(layout.get_property("FillDirection"), None);
+    layout
+        .set_property("FillDirection", Variant::Enum(EnumValue(1)))
+        .expect("Vertical is a FillDirection item");
     assert_eq!(
-        part.get_property("BackSurface"),
-        Some(Variant::Enum(EnumValue(0)))
+        layout.get_property("FillDirection"),
+        Some(Variant::Enum(EnumValue(1)))
     );
-    part.clear_property("BackSurface")
-        .expect("BackSurface has no default");
-    assert_eq!(part.get_property("BackSurface"), None);
-    assert!(!part.properties().contains_key("BackSurface"));
+    layout
+        .clear_property("FillDirection")
+        .expect("FillDirection has no default");
+    assert_eq!(layout.get_property("FillDirection"), None);
+    assert!(!layout.properties().contains_key("FillDirection"));
 }
 
 #[test]

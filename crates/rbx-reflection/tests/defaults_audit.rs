@@ -8,9 +8,13 @@
 //! constructor defaults. A remaining zero fallback is a property whose value
 //! the engine materialises from its type's zero despite no dump or curated
 //! default; the list is printed when the recorded number changes.
+//!
+//! The enum audit records the same kind of gap for enum-typed properties:
+//! they have no implicit zero, so a declaration with neither a dump nor a
+//! curated default resolves to `None`.
 
-use rbx_reflection::{DefaultKind, PropertyTag, database};
-use rbx_variant::{Color3, UDim2, Variant, Vector3};
+use rbx_reflection::{DefaultKind, PropertyTag, PropertyValueType, database};
+use rbx_variant::{Color3, EnumValue, UDim2, Variant, VariantType, Vector3};
 
 /// Classes whose instances are mapped by the scene, GUI or physics layers.
 const AREA_ROOTS: &[&str] = &[
@@ -51,6 +55,10 @@ const AREA_CLASSES: &[&str] = &[
 
 /// Recorded number of remaining script-visible zero fallbacks in the areas.
 const EXPECTED_ZERO_FALLBACKS: usize = 115;
+
+/// Recorded number of script-visible enum declarations with no explicit
+/// default after the enum-default curation pass.
+const EXPECTED_ENUM_WITHOUT_DEFAULT: usize = 84;
 
 fn in_area(class: &str) -> bool {
     AREA_CLASSES.contains(&class) || AREA_ROOTS.iter().any(|root| database().is_a(class, root))
@@ -94,6 +102,129 @@ fn area_defaults_are_curated_or_recorded() {
         EXPECTED_ZERO_FALLBACKS,
         "remaining area zero fallbacks changed:\n{}",
         remaining.join("\n")
+    );
+}
+
+#[test]
+fn script_visible_enum_defaults_are_curated_or_recorded() {
+    let database = database();
+    let mut remaining = Vec::new();
+    for class in database.classes() {
+        for property in &class.properties {
+            if property.tags.iter().copied().any(excluded) {
+                continue;
+            }
+            if !matches!(
+                &property.value_type,
+                PropertyValueType::Variant(VariantType::Enum)
+            ) {
+                continue;
+            }
+            if database.default_kind(&class.name, &property.name).is_none() {
+                remaining.push(format!("{}.{}", class.name, property.name));
+            }
+        }
+    }
+    eprintln!(
+        "script-visible enum declarations without a default: {}",
+        remaining.len()
+    );
+    for name in &remaining {
+        eprintln!("  {name}");
+    }
+    assert_eq!(
+        remaining.len(),
+        EXPECTED_ENUM_WITHOUT_DEFAULT,
+        "remaining enum declarations without a default changed:\n{}",
+        remaining.join("\n")
+    );
+}
+
+#[test]
+fn curated_enum_defaults_resolve() {
+    let database = database();
+    let cases = [
+        ("GuiBase2d", "SelectionBehaviorUp", "SelectionBehavior", 0),
+        ("GuiBase2d", "SelectionBehaviorDown", "SelectionBehavior", 0),
+        ("GuiBase2d", "SelectionBehaviorLeft", "SelectionBehavior", 0),
+        (
+            "GuiBase2d",
+            "SelectionBehaviorRight",
+            "SelectionBehavior",
+            0,
+        ),
+        ("BasePart", "BackSurface", "SurfaceType", 0),
+        ("BasePart", "BottomSurface", "SurfaceType", 0),
+        ("BasePart", "FrontSurface", "SurfaceType", 0),
+        ("BasePart", "LeftSurface", "SurfaceType", 0),
+        ("BasePart", "RightSurface", "SurfaceType", 0),
+        ("BasePart", "TopSurface", "SurfaceType", 0),
+        ("SpotLight", "Face", "NormalId", 5),
+        ("SurfaceLight", "Face", "NormalId", 5),
+        ("SurfaceGuiBase", "Face", "NormalId", 5),
+        ("GuiObject", "AutomaticSize", "AutomaticSize", 0),
+        ("BaseScript", "RunContext", "RunContext", 0),
+        ("Player", "CameraMode", "CameraMode", 0),
+        (
+            "Player",
+            "DevCameraOcclusionMode",
+            "DevCameraOcclusionMode",
+            0,
+        ),
+        ("StarterGui", "ScreenOrientation", "ScreenOrientation", 4),
+        (
+            "DraggerService",
+            "DraggerCoordinateSpace",
+            "DraggerCoordinateSpace",
+            0,
+        ),
+        (
+            "DraggerService",
+            "DraggerMovementMode",
+            "DraggerMovementMode",
+            0,
+        ),
+        (
+            "RenderSettings",
+            "FrameRateManager",
+            "FramerateManagerMode",
+            0,
+        ),
+        ("RenderSettings", "GraphicsMode", "GraphicsMode", 1),
+        (
+            "RenderSettings",
+            "MeshPartDetailLevel",
+            "MeshPartDetailLevel",
+            0,
+        ),
+        ("RunService", "RunState", "RunState", 0),
+        ("FaceInstance", "Face", "NormalId", 5),
+        ("TriangleMeshPart", "FluidFidelity", "FluidFidelity", 0),
+        ("RenderSettings", "ViewMode", "ViewMode", 0),
+    ];
+    for (class, property, enum_name, value) in cases {
+        assert_eq!(
+            database.default_kind(class, property),
+            Some(DefaultKind::Curated),
+            "{class}.{property}"
+        );
+        assert_eq!(
+            database.default_value(class, property),
+            Some(Variant::Enum(EnumValue(value))),
+            "{class}.{property}"
+        );
+        assert_eq!(
+            database
+                .property(class, property)
+                .and_then(|property| property.enum_name.as_deref()),
+            Some(enum_name),
+            "{class}.{property}"
+        );
+    }
+    // GuiObject inherits the selection defaults from GuiBase2d.
+    assert_eq!(
+        database.default_value("TextButton", "SelectionBehaviorUp"),
+        Some(Variant::Enum(EnumValue(0)))
     );
 }
 
