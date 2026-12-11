@@ -8,3 +8,6 @@
 # Roblox CoreScripts/LuaPackages fetched at runtime, and the owner's shader reference: never committed.
 /rbx-corescripts-cache
 /shaders-from-roblox
+
+# Reference captures of the official client (Sober): never committed.
+/rbx-reference
