@@ -24,10 +24,10 @@ pub use draw::{
 pub use enums::{
     ApplyStrokeMode, AspectType, AutomaticSize, BorderStrokePosition, DominantAxis, FillDirection,
     FontFace, FontFamily, FontWeight, GradientType, GuiKind, HorizontalAlignment,
-    ItemLineAlignment, LineJoinMode, ScaleType, ScreenInsets, ScrollBarInset, ScrollingDirection,
-    SortOrder, StartCorner, StrokeSizingMode, SurfaceGuiSizingMode, TableMajorAxis, TextDirection,
-    TextTruncate, TextXAlignment, TextYAlignment, TileMode, UIFlexAlignment, UIFlexMode,
-    VerticalAlignment, ZIndexBehavior,
+    ItemLineAlignment, LineJoinMode, ResampleMode, ScaleType, ScreenInsets, ScrollBarInset,
+    ScrollingDirection, SortOrder, StartCorner, StrokeSizingMode, SurfaceGuiSizingMode,
+    TableMajorAxis, TextDirection, TextTruncate, TextXAlignment, TextYAlignment, TileMode,
+    UIFlexAlignment, UIFlexMode, VerticalAlignment, ZIndexBehavior,
 };
 pub use font::{
     DEFAULT_FAMILY_STEM, FontError, FontFaceDef, FontFamilyDef, FontLoadStrategy, FontRegistry,

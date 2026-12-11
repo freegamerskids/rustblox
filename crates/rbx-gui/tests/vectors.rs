@@ -3,11 +3,11 @@
 use rbx_gui::{
     AutomaticSize, BillboardGui, BorderStrokePosition, Content, Corner, FillDirection, FontFace,
     FontFamily, FontWeight, GridLayout, Gui, HorizontalAlignment, ImageProps, Insets, Layer,
-    ListLayout, Node, NodeId, ObjectNode, Padding, PageLayout, ResolvedObject, RichText, ScaleType,
-    ScreenGui, ScrollingProps, SizeConstraint, StrokeGeometry, SurfaceGui, SurfaceGuiSizingMode,
-    TableLayout, TextBoxProps, TextProps, TextStyle, TextTruncate, TextXAlignment, TextYAlignment,
-    VerticalAlignment, Viewport, ZIndexBehavior, draw::DrawCommand, layout::GuiLayout,
-    text::FontMetrics,
+    ListLayout, Node, NodeId, ObjectNode, Padding, PageLayout, ResampleMode, ResolvedObject,
+    RichText, ScaleType, ScreenGui, ScrollingProps, SizeConstraint, StrokeGeometry, SurfaceGui,
+    SurfaceGuiSizingMode, TableLayout, TextBoxProps, TextProps, TextStyle, TextTruncate,
+    TextXAlignment, TextYAlignment, VerticalAlignment, Viewport, ZIndexBehavior, draw::DrawCommand,
+    layout::GuiLayout, text::FontMetrics,
 };
 use rbx_math::{Color3, NormalId, Rect, UDim, UDim2, Vector2, Vector3};
 
@@ -1300,11 +1300,40 @@ fn draw_list_has_clip_and_primitives() {
             .iter()
             .any(|command| matches!(command, DrawCommand::Rect(_)))
     );
-    assert!(
-        laid.draws
-            .iter()
-            .any(|command| matches!(command, DrawCommand::Text(_)))
-    );
+    let text = laid
+        .draws
+        .iter()
+        .find_map(|command| match command {
+            DrawCommand::Text(text) => Some(text),
+            _ => None,
+        })
+        .expect("text command");
+    assert!(text.clip.half_size.x > 0.0 && text.clip.half_size.y > 0.0);
+}
+
+#[test]
+fn image_draw_carries_source_rect_and_resample() {
+    let mut label = ObjectNode::new(NodeId(3), rbx_gui::GuiKind::ImageLabel);
+    label.size = UDim2::from_offset(40.0, 40.0);
+    label.content = Content::Image(ImageProps {
+        image_size: Vector2::new(64.0, 64.0),
+        rect_offset: Vector2::new(8.0, 8.0),
+        rect_size: Vector2::new(16.0, 16.0),
+        resample: ResampleMode::Pixelated,
+        ..ImageProps::default()
+    });
+    let laid = layout(&screen(1, vec![object(label)]));
+    let image = laid
+        .draws
+        .iter()
+        .find_map(|command| match command {
+            DrawCommand::Image(image) => Some(image),
+            _ => None,
+        })
+        .expect("image command");
+    assert_eq!(image.source, Rect::from_corners(8.0, 8.0, 24.0, 24.0));
+    assert_eq!(image.resample, ResampleMode::Pixelated);
+    assert_eq!(image.clip.center, Vector2::new(20.0, 20.0));
 }
 
 #[test]

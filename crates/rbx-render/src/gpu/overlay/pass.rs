@@ -94,6 +94,7 @@ struct AtlasTexture {
 struct OwnedImage {
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    nearest_bind_group: wgpu::BindGroup,
     size: [u32; 2],
 }
 
@@ -111,6 +112,7 @@ pub struct OverlayPass {
     shader: wgpu::ShaderModule,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
+    nearest_sampler: wgpu::Sampler,
     white_bind_group: wgpu::BindGroup,
     _white_view: wgpu::TextureView,
     unit_buffer: wgpu::Buffer,
@@ -150,6 +152,16 @@ impl OverlayPass {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("rbx-render overlay nearest sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
@@ -237,6 +249,7 @@ impl OverlayPass {
             shader,
             pipelines: HashMap::new(),
             sampler,
+            nearest_sampler,
             white_bind_group,
             _white_view: white_view,
             unit_buffer,
@@ -377,11 +390,18 @@ impl OverlayPass {
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             let bind_group =
                 create_texture_bind_group(&self.device, &self.layouts[1], &view, &self.sampler);
+            let nearest_bind_group = create_texture_bind_group(
+                &self.device,
+                &self.layouts[1],
+                &view,
+                &self.nearest_sampler,
+            );
             self.images.insert(
                 handle,
                 OwnedImage {
                     texture,
                     bind_group,
+                    nearest_bind_group,
                     size,
                 },
             );
@@ -459,7 +479,7 @@ impl OverlayPass {
             return Err(OverlayError::MissingGlyphAtlas);
         }
         for batch in &geometry.batches {
-            if let TextureKey::Image(handle) = batch.texture
+            if let TextureKey::Image { handle, .. } = batch.texture
                 && !self.images.contains_key(&handle)
                 && textures.get(handle).is_none()
             {
@@ -475,21 +495,28 @@ impl OverlayPass {
                 pipeline
             }
         };
-        let mut image_bind_groups: Vec<(ImageHandle, wgpu::BindGroup)> = Vec::new();
+        let mut image_bind_groups: Vec<(ImageHandle, bool, wgpu::BindGroup)> = Vec::new();
         for batch in &geometry.batches {
             if batch.scissor[2] == 0 || batch.scissor[3] == 0 {
                 continue;
             }
-            if let TextureKey::Image(handle) = batch.texture
+            if let TextureKey::Image { handle, pixelated } = batch.texture
                 && !self.images.contains_key(&handle)
-                && !image_bind_groups.iter().any(|(key, _)| *key == handle)
+                && !image_bind_groups
+                    .iter()
+                    .any(|(key, nearest, _)| *key == handle && *nearest == pixelated)
             {
                 let view = textures
                     .get(handle)
                     .ok_or(OverlayError::MissingImage { texture: handle })?;
+                let sampler = if pixelated {
+                    &self.nearest_sampler
+                } else {
+                    &self.sampler
+                };
                 let group =
-                    create_texture_bind_group(&self.device, &self.layouts[1], view, &self.sampler);
-                image_bind_groups.push((handle, group));
+                    create_texture_bind_group(&self.device, &self.layouts[1], view, sampler);
+                image_bind_groups.push((handle, pixelated, group));
             }
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -521,12 +548,17 @@ impl OverlayPass {
                     };
                     &atlas.bind_group
                 }
-                TextureKey::Image(handle) => {
+                TextureKey::Image { handle, pixelated } => {
                     if let Some(image) = self.images.get(&handle) {
-                        &image.bind_group
+                        if pixelated {
+                            &image.nearest_bind_group
+                        } else {
+                            &image.bind_group
+                        }
                     } else {
-                        let Some((_, group)) =
-                            image_bind_groups.iter().find(|(key, _)| *key == handle)
+                        let Some((_, _, group)) = image_bind_groups
+                            .iter()
+                            .find(|(key, nearest, _)| *key == handle && *nearest == pixelated)
                         else {
                             continue;
                         };
@@ -863,7 +895,7 @@ mod tests {
     #[test]
     fn overlay_uniforms_and_instances_have_fixed_sizes() {
         assert_eq!(std::mem::size_of::<OverlayUniforms>(), 16);
-        assert_eq!(OverlayInstance::STRIDE, 224);
+        assert_eq!(OverlayInstance::STRIDE, 240);
     }
 
     #[test]
@@ -959,6 +991,10 @@ mod tests {
                     stroke: None,
                     rotation: 0.0,
                     pivot: Vector2::ZERO,
+                    clip: OverlayRotatedRect::axis_aligned(rbx_math::Rect::from_corners(
+                        0.0, 0.0, 100.0, 100.0,
+                    )),
+                    corner: OverlayCornerRadii::default(),
                     z_index: 1,
                 }),
             ],

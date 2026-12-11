@@ -36,6 +36,7 @@ struct VertexIn {
     @location(12) clip_index: vec4<u32>,
     @location(13) element: vec4<f32>,
     @location(14) element_meta: vec4<f32>,
+    @location(15) element_rot: vec4<f32>,
 };
 
 struct VertexOut {
@@ -55,6 +56,7 @@ struct VertexOut {
     @location(12) @interpolate(flat) clip_index: vec4<u32>,
     @location(13) @interpolate(flat) element: vec4<f32>,
     @location(14) @interpolate(flat) element_meta: vec4<f32>,
+    @location(15) @interpolate(flat) element_rot: vec4<f32>,
 };
 
 @vertex
@@ -95,6 +97,7 @@ fn vs_main(input: VertexIn) -> VertexOut {
     output.clip_index = input.clip_index;
     output.element = input.element;
     output.element_meta = input.element_meta;
+    output.element_rot = input.element_rot;
     return output;
 }
 
@@ -237,7 +240,7 @@ fn clip_coverage(world: vec2<f32>, base: u32, count: u32) -> f32 {
 }
 
 fn element_coverage(input: VertexOut) -> f32 {
-    let local = inverse_rotate(input.world, input.element.xy, input.gradient_rot) + input.element.zw;
+    let local = inverse_rotate(input.world, input.element.xy, input.element_rot.x) + input.element.zw;
     return coverage(sd_round_rect(local - input.element.zw, input.element.zw, input.element_meta));
 }
 

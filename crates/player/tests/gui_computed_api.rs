@@ -9,7 +9,7 @@
 use player::client::overlay::GuiFrame;
 use player::engine::{Engine, GuiScene, MonospaceFontMetrics, PlaceClasses};
 use rbx_dom::{Dom, Instance};
-use rbx_gui::{DrawCommand, NodeId, Viewport as GuiViewport};
+use rbx_gui::{DrawCommand, Insets, NodeId, Viewport as GuiViewport};
 use rbx_math::{UDim2, Vector2};
 use rbx_script::ScriptContextKind;
 use rbx_variant::{ProtectedString, Variant};
@@ -211,4 +211,66 @@ print("canvas", scroll.AbsoluteCanvasSize.X, scroll.AbsoluteCanvasSize.Y)
         .collect();
     let canvas_size = scroll_node.canvas_size.expect("canvas size laid out");
     assert_eq!(canvas, [canvas_size.x, canvas_size.y]);
+}
+
+#[test]
+fn canvas_group_clips_its_descendants() {
+    let dom = Dom::new(PlaceClasses::default());
+    let starter_gui = dom
+        .root()
+        .get_service("StarterGui")
+        .expect("create StarterGui")
+        .expect("StarterGui is a service");
+    let screen = make(&dom, "ScreenGui", &starter_gui, "Screen");
+    let group = make(&dom, "CanvasGroup", &screen, "Group");
+    set(
+        &group,
+        "Size",
+        Variant::UDim2(UDim2::from_offset(100.0, 100.0)),
+    );
+    set(
+        &group,
+        "Position",
+        Variant::UDim2(UDim2::from_offset(10.0, 20.0)),
+    );
+    let child = make(&dom, "Frame", &group, "Child");
+    set(
+        &child,
+        "Size",
+        Variant::UDim2(UDim2::from_offset(100.0, 100.0)),
+    );
+    set(
+        &child,
+        "Position",
+        Variant::UDim2(UDim2::from_offset(150.0, 0.0)),
+    );
+    let frame = GuiFrame::build(
+        &dom,
+        &MonospaceFontMetrics::default(),
+        &GuiViewport::new(CLIENT_SIZE, Insets::default()),
+        Vector2::ZERO,
+    )
+    .expect("gui frame");
+    let expected_center = Vector2::new(60.0, 70.0);
+    let mut active_clip = None;
+    let mut saw_child = false;
+    for command in &frame.draw_list.commands {
+        match command {
+            DrawCommand::Clip(clip) => active_clip = Some(*clip),
+            DrawCommand::Rect(rect)
+                if (rect.rect.center.x - 210.0).abs() < 1e-3
+                    && (rect.rect.center.y - 70.0).abs() < 1e-3 =>
+            {
+                let clip = active_clip.expect("the child has an active clip");
+                let region = &frame.draw_list.clips[clip.0.0];
+                assert!(region.shapes.iter().any(|shape| {
+                    (shape.center.x - expected_center.x).abs() < 1e-3
+                        && (shape.center.y - expected_center.y).abs() < 1e-3
+                }));
+                saw_child = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_child, "the out-of-bounds child still emits its fill");
 }

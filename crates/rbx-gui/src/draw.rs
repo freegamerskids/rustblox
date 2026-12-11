@@ -7,7 +7,7 @@
 
 use rbx_math::{Color3, Rect, Vector2};
 
-use crate::enums::{BorderStrokePosition, LineJoinMode};
+use crate::enums::{BorderStrokePosition, LineJoinMode, ResampleMode};
 use crate::geometry::{ClipRegion, CornerRadii, RotatedRect};
 use crate::gradient::GradientPaint;
 use crate::rich_text::{TextStrokeStyle, TextStyle};
@@ -64,6 +64,8 @@ pub struct ImageDraw {
     pub transparency: f32,
     /// Rounded corners applied to the image.
     pub corner: CornerRadii,
+    /// Texture sampling for this image.
+    pub resample: ResampleMode,
     /// Per-node gradient applied to the image fill.
     pub gradient: Option<GradientPaint>,
     /// The owning object's `ZIndex`, for diagnostics.
@@ -98,6 +100,11 @@ pub struct TextDraw {
     pub pivot: Vector2,
     /// The owning object's `ZIndex`, for diagnostics.
     pub z_index: i32,
+    /// The text's content rectangle in layer coordinates, clipped to the
+    /// object. Glyphs outside it are not drawn.
+    pub clip: RotatedRect,
+    /// Rounded corners of the clip rectangle.
+    pub corner: CornerRadii,
 }
 
 /// A stroke band between two rotated rectangles.

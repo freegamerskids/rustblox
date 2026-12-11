@@ -17,8 +17,9 @@ pub use draw_list::{
     ImageHandle, OverlayBorderStrokePosition, OverlayClip, OverlayClipCommand, OverlayClipId,
     OverlayClipShape, OverlayCommand, OverlayCornerRadii, OverlayDrawList, OverlayGradient,
     OverlayGradientKind, OverlayGradientPaint, OverlayImage, OverlayLineJoin, OverlayMark,
-    OverlayRect, OverlayRotatedRect, OverlayStroke, OverlayStrokeSizing, OverlayText,
-    OverlayTextDirection, OverlayTextRun, OverlayTextStroke, OverlayTextStyle, OverlayTileMode,
+    OverlayRect, OverlayResample, OverlayRotatedRect, OverlayStroke, OverlayStrokeSizing,
+    OverlayText, OverlayTextDirection, OverlayTextRun, OverlayTextStroke, OverlayTextStyle,
+    OverlayTileMode,
 };
 pub use geometry::{OverlayFrame, OverlayTextures};
 pub use pass::OverlayPass;

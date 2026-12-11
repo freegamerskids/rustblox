@@ -6,7 +6,10 @@
 use std::collections::BTreeMap;
 
 use crate::text::atlas::{AtlasEntry, FontSizeKey, GlyphAtlas, GlyphKey, RasterGlyph};
-use crate::text::{FontFace, GlyphProvider, SystemFonts, TextError, TextStyle};
+use crate::text::{FontFace, GlyphProvider, ShapedGlyph, SystemFonts, TextError, TextStyle};
+
+/// The largest number of shaped runs kept by one cache.
+const SHAPE_CACHE_LIMIT: usize = 512;
 
 /// A bounded glyph rasterisation cache.
 ///
@@ -19,6 +22,7 @@ pub struct GlyphCache {
     provider: Box<dyn GlyphProvider>,
     atlas: GlyphAtlas,
     entries: BTreeMap<GlyphKey, Option<AtlasEntry>>,
+    shapes: BTreeMap<(FontFace, FontSizeKey, String), Option<Vec<ShapedGlyph>>>,
 }
 
 impl GlyphCache {
@@ -28,6 +32,7 @@ impl GlyphCache {
             provider,
             atlas,
             entries: BTreeMap::new(),
+            shapes: BTreeMap::new(),
         }
     }
 
@@ -61,11 +66,7 @@ impl GlyphCache {
         size: FontSizeKey,
         character: char,
     ) -> Result<Option<AtlasEntry>, TextError> {
-        let key = GlyphKey {
-            face: face.clone(),
-            size,
-            character,
-        };
+        let key = GlyphKey::character(face.clone(), size, character);
         if let Some(cached) = self.entries.get(&key) {
             return Ok(*cached);
         }
@@ -79,6 +80,55 @@ impl GlyphCache {
         };
         self.entries.insert(key, entry);
         Ok(entry)
+    }
+
+    /// Ensures a shaped glyph id is in the atlas and returns its placement.
+    ///
+    /// The id must come from [`GlyphCache::shape`] with the same face and
+    /// size; a provider never substitutes another face's glyph id.
+    pub fn glyph_id(
+        &mut self,
+        face: &FontFace,
+        size: FontSizeKey,
+        glyph_id: u32,
+    ) -> Result<Option<AtlasEntry>, TextError> {
+        let key = GlyphKey::glyph(face.clone(), size, glyph_id);
+        if let Some(cached) = self.entries.get(&key) {
+            return Ok(*cached);
+        }
+        let raster: Option<RasterGlyph> = self.provider.rasterize_glyph(face, size, glyph_id)?;
+        let entry = match raster {
+            Some(raster) => {
+                let entry = self.atlas.insert(key.clone(), &raster)?;
+                Some(entry)
+            }
+            None => None,
+        };
+        self.entries.insert(key, entry);
+        Ok(entry)
+    }
+
+    /// The shaped glyph sequence of a run, cached by face, size and text.
+    ///
+    /// `None` means the provider does not shape runs; callers then place one
+    /// character at a time. Results are cached because the overlay asks for
+    /// the same runs every frame.
+    pub fn shape(
+        &mut self,
+        face: &FontFace,
+        size: FontSizeKey,
+        text: &str,
+    ) -> Option<Vec<ShapedGlyph>> {
+        let key = (face.clone(), size, text.to_owned());
+        if let Some(cached) = self.shapes.get(&key) {
+            return cached.clone();
+        }
+        let shaped = self.provider.shape(face, size, text);
+        if self.shapes.len() >= SHAPE_CACHE_LIMIT {
+            self.shapes.clear();
+        }
+        self.shapes.insert(key, shaped.clone());
+        shaped
     }
 
     /// The advance of one character, using the provider's quantised size.
@@ -110,6 +160,7 @@ impl GlyphCache {
     /// Drops every cached glyph and clears the atlas.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.shapes.clear();
         self.atlas.clear();
     }
 

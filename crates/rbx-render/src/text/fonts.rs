@@ -125,6 +125,21 @@ impl TextStyle {
     }
 }
 
+/// One glyph of a shaped run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapedGlyph {
+    /// The font's glyph index after GSUB substitution.
+    pub glyph_id: u32,
+    /// Horizontal advance in pixels at the requested size.
+    pub advance: f32,
+    /// Horizontal placement offset in pixels.
+    pub x_offset: f32,
+    /// Vertical placement offset in pixels, positive downward.
+    pub y_offset: f32,
+    /// Byte offset of the cluster the glyph came from.
+    pub cluster: u32,
+}
+
 /// A source of glyph metrics and rasterised coverage.
 ///
 /// The trait exists so tests and tools can supply a deterministic synthetic
@@ -169,6 +184,30 @@ pub trait GlyphProvider: std::fmt::Debug {
         size: FontSizeKey,
         character: char,
     ) -> Result<Option<RasterGlyph>, TextError>;
+
+    /// Shapes a run, returning the substituted glyph sequence.
+    ///
+    /// `None` means this provider has no run shaping; the renderer then
+    /// places the run one character at a time. A provider that shapes must
+    /// return the same advances the layout measured with, so ligature text
+    /// such as an icon name becomes one glyph and its advance.
+    fn shape(&self, _face: &FontFace, _size: FontSizeKey, _text: &str) -> Option<Vec<ShapedGlyph>> {
+        None
+    }
+
+    /// Rasterises one glyph id produced by [`GlyphProvider::shape`].
+    ///
+    /// `Ok(None)` when the shaping face has no outline for the id. The glyph
+    /// id is face-local; a provider must not substitute a glyph id from a
+    /// different face.
+    fn rasterize_glyph(
+        &self,
+        _face: &FontFace,
+        _size: FontSizeKey,
+        _glyph_id: u32,
+    ) -> Result<Option<RasterGlyph>, TextError> {
+        Ok(None)
+    }
 }
 
 impl<T: GlyphProvider + ?Sized> GlyphProvider for Arc<T> {
@@ -199,6 +238,19 @@ impl<T: GlyphProvider + ?Sized> GlyphProvider for Arc<T> {
         character: char,
     ) -> Result<Option<RasterGlyph>, TextError> {
         (**self).rasterize(face, size, character)
+    }
+
+    fn shape(&self, face: &FontFace, size: FontSizeKey, text: &str) -> Option<Vec<ShapedGlyph>> {
+        (**self).shape(face, size, text)
+    }
+
+    fn rasterize_glyph(
+        &self,
+        face: &FontFace,
+        size: FontSizeKey,
+        glyph_id: u32,
+    ) -> Result<Option<RasterGlyph>, TextError> {
+        (**self).rasterize_glyph(face, size, glyph_id)
     }
 }
 

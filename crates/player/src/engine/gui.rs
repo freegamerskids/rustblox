@@ -28,12 +28,12 @@ use rbx_gui::{
     BorderStrokePosition, ClipCommand, Content, Corner, CornerRadii, DominantAxis, DrawCommand,
     FillDirection, FlexItem, FontFace, FontMetrics, Gradient, GradientType, GridLayout, Gui,
     GuiKind, HorizontalAlignment, ImageProps, ItemLineAlignment, Layer, LineJoinMode, ListLayout,
-    Node, NodeId, ObjectNode, Padding, PageLayout, ResolvedObject, RotatedRect, Scale, ScaleType,
-    ScreenGui, ScreenInsets, ScrollBarInset, ScrollingDirection, ScrollingProps, SizeConstraint,
-    SortOrder, StartCorner, Stroke, StrokeDraw, StrokeSizingMode, TableLayout, TableMajorAxis,
-    TextBoxProps, TextDirection, TextProps, TextSizeConstraint, TextStroke, TextTruncate,
-    TextXAlignment, TextYAlignment, TileMode, UIFlexAlignment, UIFlexMode, VerticalAlignment,
-    Viewport, ZIndexBehavior,
+    Node, NodeId, ObjectNode, Padding, PageLayout, ResampleMode, ResolvedObject, RotatedRect,
+    Scale, ScaleType, ScreenGui, ScreenInsets, ScrollBarInset, ScrollingDirection, ScrollingProps,
+    SizeConstraint, SortOrder, StartCorner, Stroke, StrokeDraw, StrokeSizingMode, TableLayout,
+    TableMajorAxis, TextBoxProps, TextDirection, TextProps, TextSizeConstraint, TextStroke,
+    TextTruncate, TextXAlignment, TextYAlignment, TileMode, UIFlexAlignment, UIFlexMode,
+    VerticalAlignment, Viewport, ZIndexBehavior,
 };
 use rbx_input::{
     GuiDelivery, GuiHitTest, GuiNavigationTarget, GuiPointer, GuiTarget, GuiTargetId, InputSink,
@@ -950,7 +950,8 @@ fn map_object(
         automatic_size: enum_property(instance, "AutomaticSize")
             .map(automatic_size)
             .unwrap_or_default(),
-        clips_descendants: bool_property(instance, "ClipsDescendants").unwrap_or(false),
+        clips_descendants: bool_property(instance, "ClipsDescendants").unwrap_or(false)
+            || instance.class_name() == "CanvasGroup",
         background,
         border,
         content,
@@ -1098,6 +1099,9 @@ fn image_props(instance: &Instance) -> ImageProps {
             .unwrap_or_else(|| rbx_math::UDim2::from_scale(1.0, 1.0)),
         color: color3_property(instance, "ImageColor3").unwrap_or(Color3::new(1.0, 1.0, 1.0)),
         transparency: f32_property(instance, "ImageTransparency").unwrap_or(0.0),
+        resample: enum_property(instance, "ResampleMode")
+            .map(resample_mode)
+            .unwrap_or_default(),
     }
 }
 
@@ -1329,7 +1333,7 @@ fn map_gradient(instance: &Instance) -> Gradient {
 /// Maps the class name of a `GuiObject` derivative.
 fn gui_kind(class: &str) -> Option<GuiKind> {
     Some(match class {
-        "Frame" => GuiKind::Frame,
+        "Frame" | "CanvasGroup" => GuiKind::Frame,
         "TextLabel" => GuiKind::TextLabel,
         "TextButton" => GuiKind::TextButton,
         "TextBox" => GuiKind::TextBox,
@@ -1484,6 +1488,13 @@ fn line_join_mode(value: u32) -> LineJoinMode {
         1 => LineJoinMode::Bevel,
         2 => LineJoinMode::Miter,
         _ => LineJoinMode::Round,
+    }
+}
+
+fn resample_mode(value: u32) -> ResampleMode {
+    match value {
+        1 => ResampleMode::Pixelated,
+        _ => ResampleMode::Default,
     }
 }
 

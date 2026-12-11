@@ -158,6 +158,8 @@ pub struct ResolvedObject {
     pub image_color: rbx_math::Color3,
     /// The image transparency.
     pub image_transparency: f32,
+    /// The image texture sampling mode.
+    pub image_resample: crate::enums::ResampleMode,
     /// Enabled `UIStroke` bands.
     pub strokes: Vec<ResolvedStroke>,
     /// The clip region applied to this object's own drawing and hit area.
@@ -620,6 +622,7 @@ impl<'a> Builder<'a> {
             gradient: None,
             image_color: rbx_math::Color3::new(1.0, 1.0, 1.0),
             image_transparency: 0.0,
+            image_resample: crate::enums::ResampleMode::Default,
             strokes: Vec::new(),
             clip: placement.clip,
             children: Vec::new(),
@@ -713,6 +716,7 @@ impl<'a> Builder<'a> {
         let mut image = None;
         let mut image_color = rbx_math::Color3::new(1.0, 1.0, 1.0);
         let mut image_transparency = 0.0;
+        let mut image_resample = crate::enums::ResampleMode::Default;
         if let Content::Text(props) = &node.content {
             let constraint = text_size_constraint(node);
             text = Some(TextLayout::compute_scaled(
@@ -727,6 +731,7 @@ impl<'a> Builder<'a> {
             image = Some(ImageLayout::compute(props, absolute_size));
             image_color = props.color;
             image_transparency = props.transparency;
+            image_resample = props.resample;
         }
         let corner = corner_node(node).map(|corner| {
             let shorter = absolute_size.x.min(absolute_size.y);
@@ -790,6 +795,7 @@ impl<'a> Builder<'a> {
             .flatten();
         node_ref.image_color = image_color;
         node_ref.image_transparency = image_transparency;
+        node_ref.image_resample = image_resample;
         node_ref.strokes = strokes;
     }
 }
@@ -1330,6 +1336,7 @@ impl<'a> Builder<'a> {
                     color: node.image_color,
                     transparency: node.image_transparency,
                     corner,
+                    resample: node.image_resample,
                     gradient: gradient.clone(),
                     z_index: node.z_index,
                 }));
@@ -1372,6 +1379,13 @@ impl<'a> Builder<'a> {
                 if runs.is_empty() {
                     continue;
                 }
+                // Text is clipped to the label's content rectangle, so a
+                // run that is wider than the object cannot bleed over its
+                // neighbours.
+                let content_local = Rect::new(
+                    node.content_origin - node.absolute_position,
+                    node.content_origin + node.content_size - node.absolute_position,
+                );
                 commands.push(DrawCommand::Text(TextDraw {
                     runs,
                     gradient: gradient.clone(),
@@ -1379,6 +1393,8 @@ impl<'a> Builder<'a> {
                     rotation: node.absolute_rotation,
                     pivot: quad.center,
                     z_index: node.z_index,
+                    clip: quad.map_local(content_local),
+                    corner,
                 }));
             }
             if let Some(caret) = &text.caret {

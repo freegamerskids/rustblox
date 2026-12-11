@@ -47,15 +47,44 @@ impl Default for FontSizeKey {
     }
 }
 
-/// One cached glyph identity: face, quantised size and character.
+/// What a cached glyph is keyed by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GlyphKeyKind {
+    /// A character resolved through the face's character map.
+    Character(char),
+    /// A glyph id produced by shaping the run.
+    Glyph(u32),
+}
+
+/// One cached glyph identity: face, quantised size and character or glyph id.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GlyphKey {
     /// The matched font face request.
     pub face: FontFace,
     /// The quantised pixel size.
     pub size: FontSizeKey,
-    /// The character whose glyph is cached.
-    pub character: char,
+    /// The character or shaped glyph id whose outline is cached.
+    pub kind: GlyphKeyKind,
+}
+
+impl GlyphKey {
+    /// A key for one character.
+    pub fn character(face: FontFace, size: FontSizeKey, character: char) -> Self {
+        Self {
+            face,
+            size,
+            kind: GlyphKeyKind::Character(character),
+        }
+    }
+
+    /// A key for one shaped glyph id.
+    pub fn glyph(face: FontFace, size: FontSizeKey, glyph_id: u32) -> Self {
+        Self {
+            face,
+            size,
+            kind: GlyphKeyKind::Glyph(glyph_id),
+        }
+    }
 }
 
 /// A rasterised glyph as delivered by a [`crate::text::GlyphProvider`].
@@ -301,15 +330,15 @@ mod tests {
     use crate::text::{FontFace, FontFamily, TextError};
 
     fn key(character: char, size: u16) -> GlyphKey {
-        GlyphKey {
-            face: FontFace {
+        GlyphKey::character(
+            FontFace {
                 family: FontFamily::Default,
                 weight: crate::text::FontWeight::REGULAR,
                 italic: false,
             },
-            size: FontSizeKey::from_px(f32::from(size)),
+            FontSizeKey::from_px(f32::from(size)),
             character,
-        }
+        )
     }
 
     fn raster(width: u32, height: u32, advance: f32, shade: u8) -> RasterGlyph {

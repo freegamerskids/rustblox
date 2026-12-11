@@ -851,12 +851,16 @@ sheet from opening):
   (`GetClientFeaturesAsync`) under the pinned platform flags. The task is
   spawned by SettingsHub but does not abort the menu. The channel needs an
   `AvatarChatService` settings object or a matching platform flag pair.
-- BuilderIcons glyphs are ligature names (`speech-bubble-align-center`). The
-  renderer shapes one glyph per character and draws the raw name until the
-  icon family's GSUB ligatures are applied.
-- `rbxasset://textures/...` images in the core UI resolve to a placeholder in
-  the headless path (the `ImageLabel.Image` command exists, the decoded pixels
-  do not); the fallback chrome's vector icons are unaffected.
+- ~~BuilderIcons glyphs are ligature names (`speech-bubble-align-center`).~~
+  Resolved: the family resolves from its package JSON and the shaper applies
+  the font's GSUB `liga`/`rlig` substitution, so an icon name is one glyph and
+  `TextBounds` measures the substituted advance
+  (`docs/spec/client-content.md` 6.6, `docs/spec/gui-images.md` 7).
+- ~~`rbxasset://textures/...` images in the core UI resolve to a placeholder
+  in the headless path.~~ Resolved: the headless path shares the store-backed
+  image resolver, so `rbxasset://` topbar and sprite-sheet images decode and
+  upload; an unresolved reference draws nothing rather than a placeholder
+  (`docs/spec/gui-images.md` 3 and 4).
 - SettingsHub's Foundation `StyleLink`/`StyleSheet` tokens are not applied, so
   surfaces render black/opaque and some labels use the fallback font instead of
   the package face.
@@ -865,8 +869,9 @@ sheet from opening):
   `GuiService.ViewportDisplaySize`/`PreferredInput` need to match the desktop
   client.
 - The topbar's grouped-pill layout is present in the source tree but the
-  pinned Windows layout in this build is the legacy bar; images and icon font
-  are the visible difference from the reference capture.
+  pinned Windows layout in this build is the legacy bar. Images and icon-font
+  glyphs now draw; the remaining visible difference from the reference
+  capture is the pill layout and the Foundation style tokens (previous gap).
 - **Compiled-patch translation.** Resolved. The discrepancy was `FASTCALL`
   (opcode 68) being walked as a two-word instruction: stock `getOpLength`
   treats it as one word, so the following `GETIMPORT`/`GETUPVAL` kept its

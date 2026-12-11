@@ -323,6 +323,16 @@ pub enum ScaleType {
     Crop,
 }
 
+/// `ImageLabel.ResampleMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ResampleMode {
+    /// Smooth magnification and minification.
+    #[default]
+    Default,
+    /// Nearest-neighbour sampling for pixel art.
+    Pixelated,
+}
+
 /// `TextTruncate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TextTruncate {

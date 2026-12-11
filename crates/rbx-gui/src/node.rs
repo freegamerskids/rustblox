@@ -11,10 +11,11 @@ use rbx_math::{Color3, ColorSequence, NumberSequence, Rect, UDim, UDim2, Vector2
 
 use crate::enums::{
     ApplyStrokeMode, AspectType, AutomaticSize, BorderStrokePosition, DominantAxis, FillDirection,
-    FontFace, GradientType, HorizontalAlignment, ItemLineAlignment, LineJoinMode, ScaleType,
-    ScreenInsets, ScrollBarInset, ScrollingDirection, SortOrder, StartCorner, StrokeSizingMode,
-    SurfaceGuiSizingMode, TableMajorAxis, TextDirection, TextTruncate, TextXAlignment,
-    TextYAlignment, TileMode, UIFlexAlignment, UIFlexMode, VerticalAlignment, ZIndexBehavior,
+    FontFace, GradientType, HorizontalAlignment, ItemLineAlignment, LineJoinMode, ResampleMode,
+    ScaleType, ScreenInsets, ScrollBarInset, ScrollingDirection, SortOrder, StartCorner,
+    StrokeSizingMode, SurfaceGuiSizingMode, TableMajorAxis, TextDirection, TextTruncate,
+    TextXAlignment, TextYAlignment, TileMode, UIFlexAlignment, UIFlexMode, VerticalAlignment,
+    ZIndexBehavior,
 };
 
 /// An opaque, caller-assigned identity for one GUI node.
@@ -385,6 +386,8 @@ pub struct ImageProps {
     pub color: Color3,
     /// Image transparency.
     pub transparency: f32,
+    /// Texture sampling for magnification and minification.
+    pub resample: ResampleMode,
 }
 
 impl Default for ImageProps {
@@ -399,6 +402,7 @@ impl Default for ImageProps {
             tile_size: UDim2::from_scale(1.0, 1.0),
             color: Color3::new(1.0, 1.0, 1.0),
             transparency: 0.0,
+            resample: ResampleMode::Default,
         }
     }
 }

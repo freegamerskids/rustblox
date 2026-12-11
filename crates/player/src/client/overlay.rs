@@ -32,7 +32,7 @@ use rbx_render::gpu::{
     GpuError, GpuRenderer, ImageHandle, OverlayBorderStrokePosition, OverlayClip,
     OverlayClipCommand, OverlayClipId, OverlayClipShape, OverlayCommand, OverlayCornerRadii,
     OverlayDrawList, OverlayError, OverlayFrame, OverlayGradient, OverlayGradientKind,
-    OverlayGradientPaint, OverlayImage, OverlayLineJoin, OverlayMark, OverlayRect,
+    OverlayGradientPaint, OverlayImage, OverlayLineJoin, OverlayMark, OverlayRect, OverlayResample,
     OverlayRotatedRect, OverlayStroke, OverlayStrokeSizing, OverlaySubmission, OverlayText,
     OverlayTextDirection, OverlayTextRun, OverlayTextStroke, OverlayTextStyle, OverlayTileMode,
 };
@@ -174,6 +174,14 @@ impl FontMetrics for LayoutFont {
             Self::System(metrics) => metrics.advance(cluster, style),
             Self::Package(metrics) => FontMetrics::advance(metrics, cluster, style),
             Self::Monospace(metrics) => FontMetrics::advance(metrics, cluster, style),
+        }
+    }
+
+    fn shaped_advance(&self, text: &str, style: &GuiTextStyle) -> Option<f32> {
+        match self {
+            Self::System(metrics) => metrics.shaped_advance(text, style),
+            Self::Package(metrics) => FontMetrics::shaped_advance(metrics, text, style),
+            Self::Monospace(metrics) => FontMetrics::shaped_advance(metrics, text, style),
         }
     }
 }
@@ -554,7 +562,7 @@ fn convert_draw_list(
     images: &mut ImageCache,
     resolver: &mut dyn ImageAssetResolver,
 ) -> OverlayDrawList {
-    let clips = draw_list
+    let clips: Vec<OverlayClip> = draw_list
         .clips
         .iter()
         .map(|clip| convert_clip(clip, scale))
@@ -635,6 +643,10 @@ fn convert_image(
         color: image.color,
         transparency: image.transparency,
         corner: convert_corner(image.corner, scale),
+        resample: match image.resample {
+            rbx_gui::ResampleMode::Default => OverlayResample::Default,
+            rbx_gui::ResampleMode::Pixelated => OverlayResample::Pixelated,
+        },
         gradient: image.gradient.as_ref().map(convert_paint),
         z_index: image.z_index,
     }
@@ -654,6 +666,8 @@ fn convert_text(text: &TextDraw, scale: f32) -> OverlayText {
             .map(|stroke| convert_text_stroke(stroke, scale)),
         rotation: text.rotation,
         pivot: text.pivot * scale,
+        clip: convert_rotated_rect(text.clip, scale),
+        corner: convert_corner(text.corner, scale),
         z_index: text.z_index,
     }
 }
@@ -874,6 +888,7 @@ mod tests {
                     color: Color3::new(1.0, 1.0, 1.0),
                     transparency: 0.0,
                     corner: CornerRadii::default(),
+                    resample: rbx_gui::ResampleMode::Pixelated,
                     gradient: None,
                     z_index: 4,
                 }),
@@ -909,6 +924,8 @@ mod tests {
                     stroke: None,
                     rotation: 10.0,
                     pivot: Vector2::new(1.0, 2.0),
+                    clip: rect(0.0, 0.0, 100.0, 40.0),
+                    corner: CornerRadii::new(2.0, 2.0, 2.0, 2.0, Vector2::new(100.0, 40.0)),
                     z_index: 5,
                 }),
                 DrawCommand::Stroke(StrokeDraw {
@@ -931,6 +948,49 @@ mod tests {
 
     fn overlay() -> GuiOverlay {
         GuiOverlay::new(Box::new(NullImageResolver)).expect("overlay")
+    }
+
+    #[test]
+    fn images_carry_resample_and_text_carries_its_clip() {
+        #[derive(Debug, Clone, Copy)]
+        struct SolidResolver;
+
+        impl ImageAssetResolver for SolidResolver {
+            fn resolve(&mut self, _asset: &str) -> Option<ImageAsset> {
+                Some(ImageAsset {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![255, 255, 255, 255],
+                })
+            }
+        }
+
+        let mut overlay = GuiOverlay::new(Box::new(SolidResolver)).expect("overlay");
+        let list = overlay.convert(
+            &sample_draw_list(),
+            &[Some("rbxassetid://42".to_owned())],
+            1.0,
+        );
+        let image = list
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                OverlayCommand::Image(image) => Some(image),
+                _ => None,
+            })
+            .expect("image command");
+        assert_eq!(image.resample, rbx_render::gpu::OverlayResample::Pixelated);
+        let text = list
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                OverlayCommand::Text(text) => Some(text),
+                _ => None,
+            })
+            .expect("text command");
+        assert_eq!(text.clip.center, Vector2::new(50.0, 20.0));
+        assert_eq!(text.clip.half_size, Vector2::new(50.0, 20.0));
+        assert!((text.corner.top_left - 2.0).abs() < 1e-4);
     }
 
     #[test]

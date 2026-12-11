@@ -139,8 +139,13 @@ pub(crate) enum TextureKey {
     White,
     /// The glyph atlas uploaded from the caller's glyph cache.
     Atlas,
-    /// A caller-supplied image.
-    Image(ImageHandle),
+    /// A caller-supplied image, with its sampling mode.
+    Image {
+        /// The image texture.
+        handle: ImageHandle,
+        /// Whether the sampler must use nearest-neighbour filtering.
+        pixelated: bool,
+    },
 }
 
 /// One contiguous draw batch.
@@ -180,6 +185,7 @@ pub(crate) struct OverlayInstance {
     pub clip_index: [u32; 4],
     pub element: [f32; 4],
     pub element_meta: [f32; 4],
+    pub element_rot: [f32; 4],
 }
 
 impl OverlayInstance {
@@ -199,6 +205,7 @@ impl OverlayInstance {
         (12, wgpu::VertexFormat::Uint32x4, 176),
         (13, wgpu::VertexFormat::Float32x4, 192),
         (14, wgpu::VertexFormat::Float32x4, 208),
+        (15, wgpu::VertexFormat::Float32x4, 224),
     ];
 
     /// The byte stride of one instance.
@@ -268,6 +275,7 @@ struct InstanceSpec {
     gradient_rot_offset: [f32; 4],
     stops: [u32; 4],
     element: Option<(OverlayRotatedRect, OverlayCornerRadii)>,
+    element_rotation: f32,
     clip_base: u32,
     clip_count: u32,
 }
@@ -288,6 +296,7 @@ impl InstanceSpec {
             gradient_rot_offset: [rect.rotation.to_radians(), 0.0, 0.0, 0.0],
             stops: [0; 4],
             element: None,
+            element_rotation: 0.0,
             clip_base: 0,
             clip_count: 0,
         }
@@ -334,6 +343,7 @@ impl InstanceSpec {
                 element_corners.bottom_right,
                 element_corners.bottom_left,
             ],
+            element_rot: [self.element_rotation, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -517,6 +527,7 @@ impl<'a> Builder<'a> {
         spec.color = premultiplied(draw.color, draw.transparency);
         spec.flags |= FLAG_TEXTURE | FLAG_ELEMENT_CLIP;
         spec.element = Some((draw.clip, clamped_corners(draw.corner, draw.clip.half_size)));
+        spec.element_rotation = draw.clip.rotation.to_radians();
         spec.gradient_frame = [origin.x, origin.y, size.x, size.y];
         spec.gradient_rot_offset = [draw.clip.rotation.to_radians(), 0.0, 0.0, 0.0];
         if let Some(paint) = &draw.gradient {
@@ -524,7 +535,13 @@ impl<'a> Builder<'a> {
             spec.flags |= FLAG_GRADIENT;
             self.apply_gradient(&mut spec, gradient);
         }
-        self.push_spec(TextureKey::Image(draw.texture), spec)
+        self.push_spec(
+            TextureKey::Image {
+                handle: draw.texture,
+                pixelated: draw.resample == super::draw_list::OverlayResample::Pixelated,
+            },
+            spec,
+        )
     }
 
     fn stroke(&mut self, draw: &OverlayStroke) -> Result<(), OverlayError> {
@@ -566,6 +583,7 @@ impl<'a> Builder<'a> {
         };
         let rotation = draw.rotation.to_radians();
         let (origin, size) = rotated_frame(bounds, draw.pivot, draw.rotation);
+        let element = (draw.clip, clamped_corners(draw.corner, draw.clip.half_size));
         let gradient = draw
             .gradient
             .as_ref()
@@ -595,6 +613,9 @@ impl<'a> Builder<'a> {
                 let rect = rotated_rect(local, draw.pivot, draw.rotation);
                 let mut spec = InstanceSpec::new(rect);
                 spec.color = premultiplied(mark.color, mark.transparency);
+                spec.flags |= FLAG_ELEMENT_CLIP;
+                spec.element = Some(element);
+                spec.element_rotation = element.0.rotation.to_radians();
                 self.push_spec(TextureKey::White, spec)?;
             }
             let stroke = draw.stroke.or(run.style.stroke);
@@ -616,6 +637,7 @@ impl<'a> Builder<'a> {
                             rotation,
                             draw.pivot,
                             None,
+                            element,
                         )?;
                     }
                 }
@@ -630,6 +652,7 @@ impl<'a> Builder<'a> {
                 rotation,
                 draw.pivot,
                 gradient,
+                element,
             )?;
             if run.style.underline && run.width > 0.0 {
                 let thickness = (size_px * 0.05).max(0.5);
@@ -641,6 +664,9 @@ impl<'a> Builder<'a> {
                 let rect = rotated_rect(local, draw.pivot, draw.rotation);
                 let mut spec = InstanceSpec::new(rect);
                 spec.color = glyph_color;
+                spec.flags |= FLAG_ELEMENT_CLIP;
+                spec.element = Some(element);
+                spec.element_rotation = element.0.rotation.to_radians();
                 self.push_spec(TextureKey::White, spec)?;
             }
             if run.style.strikethrough && run.width > 0.0 {
@@ -653,6 +679,9 @@ impl<'a> Builder<'a> {
                 let rect = rotated_rect(local, draw.pivot, draw.rotation);
                 let mut spec = InstanceSpec::new(rect);
                 spec.color = glyph_color;
+                spec.flags |= FLAG_ELEMENT_CLIP;
+                spec.element = Some(element);
+                spec.element_rotation = element.0.rotation.to_radians();
                 self.push_spec(TextureKey::White, spec)?;
             }
         }
@@ -671,7 +700,35 @@ impl<'a> Builder<'a> {
         rotation: f32,
         pivot: Vector2,
         gradient: Option<GradientSpec>,
+        element: (OverlayRotatedRect, OverlayCornerRadii),
     ) -> Result<(), OverlayError> {
+        // A shaped run is drawn from its substituted glyph ids and advances;
+        // the per-character path below is the fallback for providers without
+        // run shaping (and for runs no single face covers).
+        if let Some(shaped) = self.glyphs.shape(face, size, &run.text) {
+            let mut pen = run.position.x;
+            for glyph in shaped {
+                if let Some(entry) = self.glyphs.glyph_id(face, size, glyph.glyph_id)?
+                    && entry.size[0] > 0.0
+                    && entry.size[1] > 0.0
+                {
+                    self.push_glyph(
+                        entry,
+                        Vector2::new(
+                            pen + entry.offset[0] + offset.x + glyph.x_offset,
+                            baseline + entry.offset[1] + offset.y + glyph.y_offset,
+                        ),
+                        color,
+                        rotation,
+                        pivot,
+                        gradient,
+                        element,
+                    )?;
+                }
+                pen += glyph.advance;
+            }
+            return Ok(());
+        }
         let mut pen = run.position.x;
         for character in run.text.chars() {
             let advance = self.glyphs.advance_char(character, face, size);
@@ -679,29 +736,52 @@ impl<'a> Builder<'a> {
                 && entry.size[0] > 0.0
                 && entry.size[1] > 0.0
             {
-                let top_left = Vector2::new(
-                    pen + entry.offset[0] + offset.x,
-                    baseline + entry.offset[1] + offset.y,
-                );
-                let half = Vector2::new(entry.size[0] * 0.5, entry.size[1] * 0.5);
-                let center = rotate_about(top_left + half, pivot, rotation.to_degrees());
-                let mut spec = InstanceSpec::new(OverlayRotatedRect {
-                    center,
-                    half_size: half,
-                    rotation: rotation.to_degrees(),
-                });
-                spec.uv = entry.uv;
-                spec.color = color;
-                spec.flags |= FLAG_TEXT;
-                if let Some(gradient) = gradient {
-                    spec.flags |= FLAG_GRADIENT;
-                    self.apply_gradient(&mut spec, gradient);
-                }
-                self.push_spec(TextureKey::Atlas, spec)?;
+                self.push_glyph(
+                    entry,
+                    Vector2::new(
+                        pen + entry.offset[0] + offset.x,
+                        baseline + entry.offset[1] + offset.y,
+                    ),
+                    color,
+                    rotation,
+                    pivot,
+                    gradient,
+                    element,
+                )?;
             }
             pen += advance;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_glyph(
+        &mut self,
+        entry: crate::text::AtlasEntry,
+        top_left: Vector2,
+        color: [f32; 4],
+        rotation: f32,
+        pivot: Vector2,
+        gradient: Option<GradientSpec>,
+        element: (OverlayRotatedRect, OverlayCornerRadii),
+    ) -> Result<(), OverlayError> {
+        let half = Vector2::new(entry.size[0] * 0.5, entry.size[1] * 0.5);
+        let center = rotate_about(top_left + half, pivot, rotation.to_degrees());
+        let mut spec = InstanceSpec::new(OverlayRotatedRect {
+            center,
+            half_size: half,
+            rotation: rotation.to_degrees(),
+        });
+        spec.uv = entry.uv;
+        spec.color = color;
+        spec.flags |= FLAG_TEXT | FLAG_ELEMENT_CLIP;
+        spec.element = Some(element);
+        spec.element_rotation = element.0.rotation.to_radians();
+        if let Some(gradient) = gradient {
+            spec.flags |= FLAG_GRADIENT;
+            self.apply_gradient(&mut spec, gradient);
+        }
+        self.push_spec(TextureKey::Atlas, spec)
     }
 
     fn gradient_spec(
@@ -964,11 +1044,13 @@ mod tests {
     use crate::gpu::overlay::OverlayError;
     use crate::gpu::overlay::draw_list::{
         OverlayClip, OverlayClipCommand, OverlayClipId, OverlayClipShape, OverlayCommand,
-        OverlayDrawList, OverlayGradient, OverlayGradientKind, OverlayGradientPaint, OverlayRect,
-        OverlayRotatedRect, OverlayText, OverlayTextRun, OverlayTextStyle, OverlayTileMode,
+        OverlayCornerRadii, OverlayDrawList, OverlayGradient, OverlayGradientKind,
+        OverlayGradientPaint, OverlayImage, OverlayRect, OverlayResample, OverlayRotatedRect,
+        OverlayText, OverlayTextRun, OverlayTextStyle, OverlayTileMode,
     };
     use crate::text::{
-        FontFace, FontSizeKey, GlyphAtlas, GlyphCache, GlyphProvider, RasterGlyph, TextError,
+        FontFace, FontSizeKey, GlyphAtlas, GlyphCache, GlyphProvider, RasterGlyph, ShapedGlyph,
+        TextError,
     };
 
     #[derive(Debug)]
@@ -1132,6 +1214,8 @@ mod tests {
                 stroke: None,
                 rotation: 0.0,
                 pivot: Vector2::ZERO,
+                clip: OverlayRotatedRect::axis_aligned(Rect::from_corners(0.0, 0.0, 100.0, 100.0)),
+                corner: OverlayCornerRadii::default(),
                 z_index: 0,
             })],
             clips: Vec::new(),
@@ -1151,6 +1235,162 @@ mod tests {
             frame.geometry.instances[0].clip_index[2] & super::FLAG_TEXT,
             0
         );
+    }
+
+    #[derive(Debug)]
+    struct LigatureGlyphs;
+
+    impl GlyphProvider for LigatureGlyphs {
+        fn advance_char(&self, _character: char, _face: &FontFace, _size: FontSizeKey) -> f32 {
+            10.0
+        }
+
+        fn ascent(&self, _face: &FontFace, size: FontSizeKey) -> f32 {
+            size.to_px() * 0.8
+        }
+
+        fn rasterize(
+            &self,
+            _face: &FontFace,
+            _size: FontSizeKey,
+            _character: char,
+        ) -> Result<Option<RasterGlyph>, TextError> {
+            Ok(Some(RasterGlyph {
+                width: 4,
+                height: 5,
+                left: 0,
+                top: -5,
+                advance: 10.0,
+                coverage: vec![255; 20],
+            }))
+        }
+
+        fn shape(
+            &self,
+            _face: &FontFace,
+            _size: FontSizeKey,
+            text: &str,
+        ) -> Option<Vec<ShapedGlyph>> {
+            (text == "AB").then(|| {
+                vec![ShapedGlyph {
+                    glyph_id: 42,
+                    advance: 20.0,
+                    x_offset: 0.0,
+                    y_offset: 0.0,
+                    cluster: 0,
+                }]
+            })
+        }
+
+        fn rasterize_glyph(
+            &self,
+            _face: &FontFace,
+            _size: FontSizeKey,
+            glyph_id: u32,
+        ) -> Result<Option<RasterGlyph>, TextError> {
+            Ok((glyph_id == 42).then(|| RasterGlyph {
+                width: 6,
+                height: 7,
+                left: 0,
+                top: -7,
+                advance: 20.0,
+                coverage: vec![255; 42],
+            }))
+        }
+    }
+
+    #[test]
+    fn shaped_runs_draw_one_ligature_glyph_inside_the_text_clip() {
+        let style = OverlayTextStyle {
+            size: Some(20.0),
+            ..Default::default()
+        };
+        let clip = OverlayRotatedRect::axis_aligned(Rect::from_corners(0.0, 0.0, 100.0, 100.0));
+        let list = OverlayDrawList {
+            commands: vec![OverlayCommand::Text(OverlayText {
+                runs: vec![OverlayTextRun {
+                    text: "AB".to_owned(),
+                    style,
+                    position: Vector2::new(10.0, 10.0),
+                    width: 20.0,
+                }],
+                gradient: None,
+                stroke: None,
+                rotation: 0.0,
+                pivot: Vector2::ZERO,
+                clip,
+                corner: OverlayCornerRadii::default(),
+                z_index: 0,
+            })],
+            clips: Vec::new(),
+        };
+        let mut glyphs = GlyphCache::new(
+            Box::new(LigatureGlyphs),
+            GlyphAtlas::new(64, 64, 1).expect("atlas is valid"),
+        );
+        let mut frame = OverlayFrame::new();
+        frame
+            .prepare(&list, &mut glyphs, Vector2::new(100.0, 100.0))
+            .expect("frame prepares");
+        assert_eq!(
+            frame.instance_count(),
+            1,
+            "the ligature replaces both characters with one glyph"
+        );
+        let instance = &frame.geometry.instances[0];
+        assert_ne!(
+            instance.clip_index[2] & super::FLAG_ELEMENT_CLIP,
+            0,
+            "text is clipped to its content rectangle"
+        );
+        assert_eq!(instance.element, [50.0, 50.0, 50.0, 50.0]);
+    }
+
+    #[test]
+    fn pixelated_images_do_not_batch_with_smooth_images() {
+        let image = |pixelated: bool| {
+            OverlayCommand::Image(OverlayImage {
+                rect: rect(0.0, 0.0, 10.0, 10.0),
+                clip: rect(0.0, 0.0, 10.0, 10.0),
+                source: Rect::from_corners(0.0, 0.0, 10.0, 10.0),
+                texture_size: Vector2::new(10.0, 10.0),
+                texture: super::ImageHandle(1),
+                color: white(),
+                transparency: 0.0,
+                corner: OverlayCornerRadii::default(),
+                resample: if pixelated {
+                    OverlayResample::Pixelated
+                } else {
+                    OverlayResample::Default
+                },
+                gradient: None,
+                z_index: 0,
+            })
+        };
+        let list = OverlayDrawList {
+            commands: vec![image(false), image(true)],
+            clips: Vec::new(),
+        };
+        let mut glyphs = glyphs();
+        let mut frame = OverlayFrame::new();
+        frame
+            .prepare(&list, &mut glyphs, Vector2::new(100.0, 100.0))
+            .expect("frame prepares");
+        assert_eq!(frame.batch_count(), 2);
+        assert!(matches!(
+            frame.geometry.batches[0].texture,
+            super::TextureKey::Image {
+                pixelated: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            frame.geometry.batches[1].texture,
+            super::TextureKey::Image {
+                pixelated: true,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1207,6 +1447,8 @@ mod tests {
                 stroke: None,
                 rotation: 90.0,
                 pivot: Vector2::new(0.0, 0.0),
+                clip: OverlayRotatedRect::axis_aligned(Rect::from_corners(0.0, 0.0, 100.0, 100.0)),
+                corner: OverlayCornerRadii::default(),
                 z_index: 0,
             })],
             clips: Vec::new(),

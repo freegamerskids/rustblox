@@ -1585,6 +1585,10 @@ mod tests {
                     stroke: None,
                     rotation: 0.0,
                     pivot: Vector2::ZERO,
+                    clip: OverlayRotatedRect::axis_aligned(Rect::from_corners(
+                        0.0, 0.0, 100.0, 100.0,
+                    )),
+                    corner: OverlayCornerRadii::default(),
                     z_index: 1,
                 }),
                 OverlayCommand::Image(OverlayImage {
@@ -1596,6 +1600,7 @@ mod tests {
                     color: Color3::new(1.0, 1.0, 1.0),
                     transparency: 0.0,
                     corner: OverlayCornerRadii::default(),
+                    resample: crate::gpu::overlay::OverlayResample::Default,
                     gradient: None,
                     z_index: 2,
                 }),

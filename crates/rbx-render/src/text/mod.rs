@@ -17,11 +17,11 @@ mod atlas;
 mod cache;
 mod fonts;
 
-pub use atlas::{AtlasEntry, FontSizeKey, GlyphAtlas, GlyphKey, RasterGlyph};
+pub use atlas::{AtlasEntry, FontSizeKey, GlyphAtlas, GlyphKey, GlyphKeyKind, RasterGlyph};
 pub use cache::GlyphCache;
 pub use fonts::{
     DEFAULT_FAMILY_CHAIN, DEFAULT_TEXT_SIZE, FontFace, FontFamily, FontWeight, GlyphProvider,
-    SystemFonts, TextMetrics, TextStyle,
+    ShapedGlyph, SystemFonts, TextMetrics, TextStyle,
 };
 
 /// Why a font query, atlas insertion or glyph rasterisation failed.

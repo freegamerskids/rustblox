@@ -24,7 +24,8 @@ In scope:
   `ExtraContent/LuaPackages`;
 - font-family JSON, `Font`/`FontFace` family resolution, Builder Sans and
   Builder Icons, weight and italic selection and fallback chains;
-- the shared metrics used by `TextBounds` and by glyph rasterisation;
+- the shared metrics used by `TextBounds` and by glyph rasterisation,
+  including run shaping with OpenType GSUB ligatures;
 - the player flags and their defaults.
 
 Out of scope:
@@ -33,9 +34,9 @@ Out of scope:
   setup endpoints named in section 3;
 - asset delivery for `rbxassetid://` (that is `docs/spec/assets.md` section
   5.5);
-- complex text shaping: bidirectional reordering, ligatures, grapheme
-  cluster shaping across fallback faces and font-variant substitution are
-  not implemented in this release (open question 4);
+- complex text shaping beyond ligatures: bidirectional reordering, grapheme
+  cluster shaping across fallback faces and font-variant substitution are not
+  implemented in this release (open question 4);
 - the GPU glyph atlas and overlay equations (`docs/spec/rendering.md`);
 - the CoreScripts/LuaApp boot protocol itself; this document only supplies
   the content roots and fonts it consumes.
@@ -338,6 +339,12 @@ whole font set.
   URI (percent-decoded) and use its faces. The descriptor is read; it is not
   just a spelling of the stem. This supersedes the older behaviour in
   `docs/spec/assets.md` section 8.6.
+- Any other `rbxasset://...json` reference: read and parse that file as a
+  family descriptor. Builder Icons names
+  `rbxasset://LuaPackages/Packages/_Index/BuilderIcons/BuilderIcons/BuilderIcons.json`,
+  which is not under `fonts/families`, so a `FontFace` naming the package file
+  must resolve its family. A reference that is not a readable descriptor is
+  unresolved.
 - A plain family name, tried in this order:
   1. the name as a stem (`<name>.json`);
   2. the name with whitespace removed;
@@ -345,8 +352,8 @@ whole font set.
   4. the descriptor display names and stems listed by the source, matched
      case-insensitively.
 - A comma-separated list of alternatives. Each alternative is tried in order;
-  an empty alternative is skipped. An alternative containing `://` that is
-  not the family URI above is unresolved and skipped.
+  an empty alternative is skipped. An alternative containing `://` is read
+  when it names a family descriptor and is otherwise unresolved.
 - When no alternative resolves, the default chain is used.
 
 The default chain is `BuilderSans`, `SourceSansPro`, `LegacyArial`, `Arimo`,
@@ -429,6 +436,22 @@ The same `FontRegistry` answers both metric and glyph queries:
 - **Advance:** for each character, take the selected face's horizontal
   advance at the requested pixel size; when two consecutive characters use
   the same face, add that face's pair kerning. The cluster advance is the sum.
+  This is the fallback used when a run cannot be shaped.
+- **Shaping:** when the selected face maps every character of a run, the run
+  is shaped as one run using the font's GSUB `liga`/`rlig` features. The result is the substituted glyph-id sequence, its
+  per-glyph pixel advances and the byte cluster of each glyph. `FontMetrics`
+  gets the run advance through `shaped_advance`, so `TextBounds`, line width,
+  alignment and the `TextScaled` fit test all use the shaped extent.
+  Builder Icons' icon names are single long ligatures: a 20-character name is
+  one glyph whose advance is the icon's em width.
+- **Shaped rasterisation:** the renderer draws the glyph ids from shaping
+  through `rasterize_glyph`, which consults only the face that shaped the run.
+  Glyph ids are face-local; substituting a glyph of the same id from another
+  face would draw a different outline.
+- A run whose characters do not all resolve in the selected face is not
+  shaped; layout sums per-character advances and the renderer places each
+  character through the fallback chain. This is the only path where a run may
+  mix faces.
 - **Vertical metrics:** ascent, descent (negative) and line gap of the
   selected face.
 - **Rasterisation:** the first face in the chain with an outline for the
@@ -439,11 +462,12 @@ The same `FontRegistry` answers both metric and glyph queries:
   and never a fabricated advance.
 
 The player quantises every size to `FontSizeKey` (one sixteenth of a pixel)
-before asking the registry. `PackageFonts::advance` (used by layout and
-`TextBounds`) and `PackageFonts::rasterize` (used by the glyph cache) both
-quantise the same way and use the same registry instance. This is the metric
-consistency guarantee: a label's measured width is the sum of the advances of
-the glyphs the atlas receives.
+before asking the registry. `PackageFonts::advance`/`shaped_advance` (used by
+layout and `TextBounds`) and `PackageFonts::rasterize`/`rasterize_glyph` (used
+by the glyph cache) both quantise the same way and use the same registry
+instance and the same shape cache. This is the metric consistency guarantee: a
+label's measured width is the sum of the advances of the glyphs the atlas
+receives, including a substituted ligature.
 
 A platform font set, when present, is the fallback provider for a face the
 packages do not resolve and for a cluster with no package coverage. It is
@@ -577,10 +601,13 @@ cargo test -p player --test font_live -- --ignored --nocapture
    byte-identical, so the order is not observable today; if a future package
    set ships different copies, the official client's order needs an
    observation.
-4. **Complex shaping.** Only per-character advances and pair kerning are
-   implemented. Ligatures, bidirectional runs, combining-mark positioning and
-   shaped-cluster fallback are future work. `TextBounds` and the drawn glyphs
-   remain consistent because both use the same simplified shaping.
+4. **Remaining shaping limits.** OpenType ligatures and GPOS kerning are
+   applied for a run the selected face covers completely.
+   Bidirectional reordering, combining-mark positioning across fallback faces
+   and per-cluster fallback inside a shaped run are still future work; such a
+   run falls back to per-character placement. `TextBounds` and the drawn
+   glyphs stay consistent because both use the same shaped extent, or both
+   use the per-character sum.
 5. **Platform package maps on macOS, Android and Linux.** The cache uses the
    Windows map (`PlatformContent/pc/`). The pinned client is WindowsPlayer;
    another platform would need its own package map and platform root name.

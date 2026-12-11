@@ -22,8 +22,8 @@ use rbx_gui::{
 };
 use rbx_render::text::{
     FontFace as RenderFontFace, FontFamily as RenderFontFamily, FontSizeKey,
-    FontWeight as RenderFontWeight, GlyphProvider, RasterGlyph, TextError, TextMetrics,
-    TextStyle as RenderTextStyle,
+    FontWeight as RenderFontWeight, GlyphProvider, RasterGlyph, ShapedGlyph as RenderShapedGlyph,
+    TextError, TextMetrics, TextStyle as RenderTextStyle,
 };
 
 use super::SharedContentHost;
@@ -153,6 +153,14 @@ impl FontMetrics for PackageFonts {
         }
         cluster.chars().count() as f32 * size * 0.5
     }
+
+    fn shaped_advance(&self, text: &str, style: &GuiTextStyle) -> Option<f32> {
+        let size = quantise(style.size.unwrap_or(rbx_gui::font::DEFAULT_FONT_SIZE));
+        // The platform font set is not shaped run-by-run; only the packaged
+        // registry answers, so both measurement and drawing fall back to the
+        // per-character path for system faces.
+        self.registry.shaped_advance(text, &style.font, size)
+    }
 }
 
 impl GlyphProvider for PackageFonts {
@@ -230,6 +238,49 @@ impl GlyphProvider for PackageFonts {
             return GlyphProvider::rasterize(system.fonts().as_ref(), face, size, character);
         }
         Ok(None)
+    }
+
+    fn shape(
+        &self,
+        face: &RenderFontFace,
+        size: FontSizeKey,
+        text: &str,
+    ) -> Option<Vec<RenderShapedGlyph>> {
+        let gui_face = gui_face(face);
+        self.registry
+            .shape(text, &gui_face, size.to_px())
+            .map(|glyphs| {
+                glyphs
+                    .into_iter()
+                    .map(|glyph| RenderShapedGlyph {
+                        glyph_id: glyph.glyph_id,
+                        advance: glyph.advance,
+                        x_offset: glyph.x_offset,
+                        y_offset: glyph.y_offset,
+                        cluster: glyph.cluster,
+                    })
+                    .collect()
+            })
+    }
+
+    fn rasterize_glyph(
+        &self,
+        face: &RenderFontFace,
+        size: FontSizeKey,
+        glyph_id: u32,
+    ) -> Result<Option<RasterGlyph>, TextError> {
+        let gui_face = gui_face(face);
+        Ok(self
+            .registry
+            .rasterize_glyph(glyph_id, &gui_face, size.to_px())
+            .map(|glyph| RasterGlyph {
+                width: glyph.width,
+                height: glyph.height,
+                left: glyph.left,
+                top: glyph.top,
+                advance: glyph.advance,
+                coverage: glyph.coverage,
+            }))
     }
 }
 

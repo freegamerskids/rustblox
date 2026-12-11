@@ -14,6 +14,17 @@ use crate::rich_text::{StyledCluster, TextStyle, parse};
 pub trait FontMetrics {
     /// The advance width of `cluster` in `style`.
     fn advance(&self, cluster: &str, style: &TextStyle) -> f32;
+
+    /// The advance of one shaped run, after ligature substitution and
+    /// kerning.
+    ///
+    /// `None` means the provider has no run shaping and the caller sums the
+    /// per-cluster advances. A provider that shapes must return the same
+    /// value the renderer's shaper produces, so `TextBounds` and the drawn
+    /// glyphs stay consistent.
+    fn shaped_advance(&self, _text: &str, _style: &TextStyle) -> Option<f32> {
+        None
+    }
 }
 
 /// Where a line's glyphs start inside the content box.
@@ -322,36 +333,51 @@ impl TextLayout {
             }
         }
 
-        let text_width = retained
-            .iter()
-            .map(|(line, _, _)| line_width(line))
-            .fold(0.0, f32::max);
         let text_height = retained.iter().map(|(_, height, _)| *height).sum::<f32>();
-        let text_bounds = Vector2::new(text_width, text_height);
-        let fits = dropped_lines == 0
-            && !truncated
-            && retained
-                .iter()
-                .all(|(line, _, _)| line_width(line) <= content_size.x + EPSILON);
-
         let block_y = match props.y_alignment {
             TextYAlignment::Top => 0.0,
             TextYAlignment::Center => (content_size.y - text_height) * 0.5,
             TextYAlignment::Bottom => content_size.y - text_height,
         };
+        // Runs are built before alignment because shaped advances (ligature
+        // substitution) decide the line extent that alignment, `TextBounds`
+        // and the `TextScaled` fit test all use.
         let mut visible_budget = props.max_visible_graphemes;
+        let mut prepared = Vec::with_capacity(retained.len());
+        for (line, _, _) in &retained {
+            // Bounds cover every grapheme; `MaxVisibleGraphemes` only hides
+            // drawn runs, it does not shrink `TextBounds`.
+            let mut unlimited = -1;
+            let measured = build_runs(line, &mut unlimited, font);
+            let width = runs_extent(&measured);
+            let runs = if props.max_visible_graphemes < 0 {
+                measured
+            } else {
+                build_runs(line, &mut visible_budget, font)
+            };
+            prepared.push((width, runs));
+        }
+        let fits = dropped_lines == 0
+            && !truncated
+            && prepared
+                .iter()
+                .all(|(width, _)| *width <= content_size.x + EPSILON);
+        let text_width = prepared.iter().map(|(width, _)| *width).fold(0.0, f32::max);
+        let text_bounds = Vector2::new(text_width, text_height);
         let mut rendered_lines = Vec::with_capacity(retained.len());
         let mut caret = None;
         let mut selection = Vec::new();
         let mut content_index = 0usize;
-        for (line, height, y) in retained {
-            let width = line_width(&line);
+        for ((line, height, y), (width, mut runs)) in retained.into_iter().zip(prepared) {
             let x = match props.x_alignment {
                 TextXAlignment::Left => 0.0,
                 TextXAlignment::Center => (content_size.x - width) * 0.5,
                 TextXAlignment::Right => content_size.x - width,
             };
             let origin = TextLineOrigin { x, y: block_y + y };
+            for run in &mut runs {
+                run.position = run.position + Vector2::new(x, block_y + y);
+            }
             let line_bytes = line.iter().map(|cluster| cluster.text.len()).sum::<usize>();
             let line_start = content_index;
             let line_end = line_start + line_bytes;
@@ -394,7 +420,6 @@ impl TextLayout {
             if parsed.content_text.as_bytes().get(content_index) == Some(&b'\n') {
                 content_index += 1;
             }
-            let runs = build_runs(&line, origin, &mut visible_budget);
             rendered_lines.push(TextLine {
                 clusters: line
                     .into_iter()
@@ -622,8 +647,8 @@ fn truncate_line(
 
 fn build_runs(
     line: &[MeasuredCluster],
-    origin: TextLineOrigin,
     visible_budget: &mut i32,
+    font: &dyn FontMetrics,
 ) -> Vec<TextRun> {
     let mut runs: Vec<TextRun> = Vec::new();
     let mut x = 0.0;
@@ -635,10 +660,8 @@ fn build_runs(
         if *visible_budget > 0 {
             *visible_budget -= 1;
         }
-        let position = Vector2::new(origin.x + x, origin.y);
         if let Some(run) = runs.last_mut()
             && run.style == cluster.style
-            && run.position.y == position.y
         {
             run.text.push_str(&rendered);
             run.width += cluster.width;
@@ -648,12 +671,33 @@ fn build_runs(
         runs.push(TextRun {
             text: rendered,
             style: cluster.style.clone(),
-            position,
+            position: Vector2::new(x, 0.0),
             width: cluster.width,
         });
         x += cluster.width;
     }
+    shape_runs(&mut runs, font);
     runs
+}
+
+/// Replaces run widths with the shaped advances and repositions following
+/// runs, so a ligature substitutes its component clusters.
+fn shape_runs(runs: &mut [TextRun], font: &dyn FontMetrics) {
+    let mut x = 0.0;
+    for run in runs.iter_mut() {
+        run.position.x = x;
+        if let Some(shaped) = font.shaped_advance(&run.text, &run.style) {
+            run.width = shaped;
+        }
+        x += run.width;
+    }
+}
+
+/// The rightmost edge of the laid-out runs.
+fn runs_extent(runs: &[TextRun]) -> f32 {
+    runs.iter()
+        .map(|run| run.position.x + run.width)
+        .fold(0.0, f32::max)
 }
 
 #[cfg(test)]
@@ -683,6 +727,87 @@ mod tests {
             y_alignment: crate::enums::TextYAlignment::Top,
             ..TextProps::default()
         }
+    }
+
+    /// Every character advances by ten pixels, but "Hello" shapes to one
+    /// 25-pixel ligature.
+    #[derive(Debug, Default)]
+    struct LigatureMetrics;
+
+    impl FontMetrics for LigatureMetrics {
+        fn advance(&self, cluster: &str, _style: &Style) -> f32 {
+            cluster.chars().count() as f32 * 10.0
+        }
+
+        fn shaped_advance(&self, text: &str, _style: &Style) -> Option<f32> {
+            (text == "Hello").then_some(25.0)
+        }
+    }
+
+    #[test]
+    fn shaped_run_decides_bounds_alignment_and_fit() {
+        let mut props = props("Hello", 20.0);
+        props.x_alignment = crate::enums::TextXAlignment::Center;
+        let layout = TextLayout::compute(
+            &props,
+            Vector2::new(200.0, 50.0),
+            None,
+            false,
+            &LigatureMetrics,
+        );
+        assert_eq!(layout.text_bounds.x, 25.0);
+        assert!(layout.text_fits);
+        let line = &layout.lines[0];
+        assert_eq!(line.width, 25.0);
+        assert_eq!(line.runs.len(), 1);
+        assert_eq!(line.runs[0].width, 25.0);
+        assert!((line.runs[0].position.x - 87.5).abs() < 1e-4);
+    }
+
+    /// Per-character advance is half an em; a shaped "Hello" is one em.
+    #[derive(Debug, Default)]
+    struct ScaledLigatureMetrics;
+
+    impl FontMetrics for ScaledLigatureMetrics {
+        fn advance(&self, cluster: &str, style: &Style) -> f32 {
+            cluster.chars().count() as f32 * style.size.unwrap_or(0.0) * 0.5
+        }
+
+        fn shaped_advance(&self, text: &str, style: &Style) -> Option<f32> {
+            (text == "Hello").then(|| style.size.unwrap_or(0.0))
+        }
+    }
+
+    #[test]
+    fn text_scaled_uses_the_shaped_run_width() {
+        let mut props = props("Hello", 12.0);
+        props.text_scaled = true;
+        let layout = TextLayout::compute(
+            &props,
+            Vector2::new(100.0, 300.0),
+            None,
+            false,
+            &ScaledLigatureMetrics,
+        );
+        // Unshaped, the five half-em characters would only fit at 40 px;
+        // shaped, the one-em ligature fits at the 100 px maximum.
+        assert_eq!(layout.effective_text_size, 100.0);
+        assert!(layout.text_fits);
+    }
+
+    #[test]
+    fn a_shaped_run_that_fits_reports_text_fits() {
+        let props = props("Hello", 20.0);
+        // The five per-character advances total 50, but the shaped run is 25.
+        let layout = TextLayout::compute(
+            &props,
+            Vector2::new(40.0, 50.0),
+            None,
+            false,
+            &LigatureMetrics,
+        );
+        assert_eq!(layout.text_bounds.x, 25.0);
+        assert!(layout.text_fits, "the shaped width fits the content box");
     }
 
     #[test]

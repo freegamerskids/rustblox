@@ -6,6 +6,13 @@
 //! italic request, applies the documented fallback chain and measures or
 //! rasterises glyphs with `ab_glyph`.
 //!
+//! Runs that one face can cover completely are shaped with `rustybuzz`, which
+//! applies the font's OpenType GSUB ligatures (`liga`/`rlig`) and kerning.
+//! [`FontRegistry::shape`] returns the glyph sequence and advances the layout
+//! measures with, and [`FontRegistry::rasterize_glyph`] draws those glyph ids,
+//! so ligature text such as the Builder Icons names measures and renders as
+//! the substituted glyph.
+//!
 //! The registry is renderer-agnostic: [`FontRegistry::advance`] is the metric
 //! the layout uses, and [`FontRegistry::rasterize`] is the coverage buffer the
 //! glyph cache uploads, so both see the same face data.
@@ -16,6 +23,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont};
+use rustybuzz::ttf_parser;
 use serde::Deserialize;
 
 use crate::enums::{FontFace, FontFamily, FontWeight};
@@ -229,6 +237,21 @@ pub struct RasterizedGlyph {
     pub coverage: Vec<u8>,
 }
 
+/// One glyph of a shaped run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapedGlyph {
+    /// The font's glyph index after GSUB substitution.
+    pub glyph_id: u32,
+    /// Horizontal advance in pixels at the requested size.
+    pub advance: f32,
+    /// Horizontal placement offset in pixels.
+    pub x_offset: f32,
+    /// Vertical placement offset in pixels, positive downward.
+    pub y_offset: f32,
+    /// Byte offset of the cluster the glyph came from.
+    pub cluster: u32,
+}
+
 /// The vertical metrics of one resolved face at one size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FontVerticalMetrics {
@@ -257,7 +280,13 @@ pub struct ResolvedFaceInfo {
 
 struct LoadedFace {
     def: FontFaceDef,
-    font: Rc<FontVec>,
+    font: Rc<LoadedFont>,
+}
+
+/// One parsed face file, kept together with the bytes a shaper needs.
+struct LoadedFont {
+    font: FontVec,
+    bytes: Rc<Vec<u8>>,
 }
 
 struct LoadedFamily {
@@ -268,10 +297,11 @@ struct LoadedFamily {
 #[derive(Default)]
 struct RegistryCache {
     families: HashMap<String, Option<Rc<LoadedFamily>>>,
-    fonts: HashMap<String, Option<Rc<FontVec>>>,
+    fonts: HashMap<String, Option<Rc<LoadedFont>>>,
     display_index: Option<HashMap<String, String>>,
     defaults: Option<Vec<Rc<LoadedFamily>>>,
     chains: HashMap<FontFace, Option<Rc<Vec<Rc<LoadedFace>>>>>,
+    shapes: HashMap<(String, u16, String), Option<Vec<ShapedGlyph>>>,
 }
 
 /// A parsed font set that resolves faces and measures or rasterises glyphs.
@@ -319,13 +349,13 @@ impl FontRegistry {
         })
     }
 
-    /// The advance width of one shaped cluster, or `None` when no face has
-    /// every character.
+    /// The advance width of one cluster, or `None` when no face has every
+    /// character.
     ///
-    /// Shaping is intentionally simple and deterministic: one advance per
-    /// character plus pair kerning when consecutive characters resolve to the
-    /// same face. Combining marks and ligatures use the font's nominal
-    /// advances, which is the same contract the layout relies on.
+    /// This is the per-character fallback: one advance per character plus pair
+    /// kerning when consecutive characters resolve to the same face. Ligature
+    /// text should use [`FontRegistry::shaped_advance`], which measures the
+    /// substituted glyph sequence.
     pub fn advance(&self, cluster: &str, request: &FontFace, size: f32) -> Option<f32> {
         if cluster.is_empty() {
             return Some(0.0);
@@ -337,8 +367,8 @@ impl FontRegistry {
         for character in cluster.chars() {
             let index = chain
                 .iter()
-                .position(|face| face.font.glyph_id(character) != GlyphId(0))?;
-            let scaled = chain[index].font.as_scaled(PxScale::from(size));
+                .position(|face| face.font.font.glyph_id(character) != GlyphId(0))?;
+            let scaled = chain[index].font.font.as_scaled(PxScale::from(size));
             let glyph = scaled.glyph_id(character);
             total += scaled.h_advance(glyph);
             if let Some((previous_index, previous_glyph)) = previous
@@ -363,7 +393,7 @@ impl FontRegistry {
         let chain = self.face_chain(request)?;
         let face = chain.first()?;
         let size = sanitize_size(size);
-        let scaled = face.font.as_scaled(PxScale::from(size));
+        let scaled = face.font.font.as_scaled(PxScale::from(size));
         Some(FontVerticalMetrics {
             ascent: scaled.ascent(),
             descent: scaled.descent(),
@@ -384,38 +414,77 @@ impl FontRegistry {
         let chain = self.face_chain(request)?;
         let size = sanitize_size(size);
         for face in chain.iter() {
-            let scaled = face.font.as_scaled(PxScale::from(size));
-            let glyph = scaled.scaled_glyph(character);
+            let font = face.font.font.as_scaled(PxScale::from(size));
+            let glyph = font.scaled_glyph(character);
             if glyph.id == GlyphId(0) {
                 continue;
             }
-            let advance = scaled.h_advance(glyph.id);
-            let Some(outlined) = scaled.outline_glyph(glyph) else {
-                continue;
-            };
-            let bounds = outlined.px_bounds();
-            let width = bounds.width().max(0.0).round() as u32;
-            let height = bounds.height().max(0.0).round() as u32;
-            if width == 0 || height == 0 {
-                continue;
+            if let Some(raster) = rasterize_glyph_id(&font, glyph.id) {
+                return Some(raster);
             }
-            let mut coverage = vec![0_u8; (width as usize) * (height as usize)];
-            outlined.draw(|x, y, value| {
-                if x < width && y < height {
-                    coverage[(y as usize) * (width as usize) + (x as usize)] =
-                        (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-                }
-            });
-            return Some(RasterizedGlyph {
-                width,
-                height,
-                left: bounds.min.x as i32,
-                top: bounds.min.y as i32,
-                advance,
-                coverage,
-            });
         }
         None
+    }
+
+    /// Shapes one run with the selected face of `request`.
+    ///
+    /// The run is shaped only when the selected face maps every character to
+    /// a glyph; otherwise the caller falls back to per-character placement
+    /// across the face chain, which is what makes fallback faces work. The
+    /// result carries GSUB-substituted glyph ids (ligatures included), their
+    /// pixel advances and the byte cluster each came from.
+    pub fn shape(&self, text: &str, request: &FontFace, size: f32) -> Option<Vec<ShapedGlyph>> {
+        if text.is_empty() {
+            return Some(Vec::new());
+        }
+        let chain = self.face_chain(request)?;
+        let face = chain.first()?;
+        let size = sanitize_size(size);
+        let key = (
+            face.def.asset_id.clone(),
+            quantise_key(size),
+            text.to_owned(),
+        );
+        if let Some(cached) = self.cache.borrow().shapes.get(&key) {
+            return cached.clone();
+        }
+        let shaped = shape_with_face(&face.font, text, size);
+        let mut cache = self.cache.borrow_mut();
+        if cache.shapes.len() >= SHAPE_CACHE_LIMIT {
+            cache.shapes.clear();
+        }
+        cache.shapes.insert(key, shaped.clone());
+        shaped
+    }
+
+    /// The summed advance of one shaped run.
+    ///
+    /// `None` means the selected face cannot shape the whole run, so the
+    /// caller measures it per character instead.
+    pub fn shaped_advance(&self, text: &str, request: &FontFace, size: f32) -> Option<f32> {
+        let shaped = self.shape(text, request, size)?;
+        Some(shaped.iter().map(|glyph| glyph.advance).sum())
+    }
+
+    /// Rasterises a glyph id produced by [`FontRegistry::shape`].
+    ///
+    /// Only the face that shaped the run is consulted: glyph ids are
+    /// face-local, so falling through to another face would draw a different
+    /// outline. `None` when the face has no drawable outline for the id.
+    pub fn rasterize_glyph(
+        &self,
+        glyph_id: u32,
+        request: &FontFace,
+        size: f32,
+    ) -> Option<RasterizedGlyph> {
+        if glyph_id > u32::from(u16::MAX) {
+            return None;
+        }
+        let chain = self.face_chain(request)?;
+        let face = chain.first()?;
+        let size = sanitize_size(size);
+        let font = face.font.font.as_scaled(PxScale::from(size));
+        rasterize_glyph_id(&font, GlyphId(glyph_id as u16))
     }
 
     /// Whether the default chain resolves at least one usable family.
@@ -498,6 +567,9 @@ impl FontRegistry {
                         continue;
                     }
                     if alternative.contains("://") {
+                        if let Some(family) = self.family_by_reference(alternative) {
+                            return Some(family);
+                        }
                         continue;
                     }
                     if let Some(family) = self.family_for_name(alternative) {
@@ -553,6 +625,29 @@ impl FontRegistry {
         index
     }
 
+    /// Loads a family descriptor at an arbitrary `rbxasset://` reference.
+    ///
+    /// Builder Icons ships its descriptor beside the face at
+    /// `rbxasset://LuaPackages/.../BuilderIcons.json`, not under
+    /// `fonts/families/`, so a `FontFace` names that exact reference.
+    fn family_by_reference(&self, reference: &str) -> Option<Rc<LoadedFamily>> {
+        let key = format!("uri:{}", reference.to_ascii_lowercase());
+        if let Some(cached) = self.cache.borrow().families.get(&key) {
+            return cached.clone();
+        }
+        let lowered = reference.to_ascii_lowercase();
+        let loaded = if lowered.ends_with(".json") {
+            self.source
+                .read(reference)
+                .and_then(|bytes| FontFamilyDef::parse(&bytes).ok())
+                .and_then(|def| self.load_family(def))
+        } else {
+            None
+        };
+        self.cache.borrow_mut().families.insert(key, loaded.clone());
+        loaded
+    }
+
     fn family_by_stem(&self, stem: &str) -> Option<Rc<LoadedFamily>> {
         let key = stem.to_ascii_lowercase();
         if let Some(cached) = self.cache.borrow().families.get(&key) {
@@ -593,8 +688,9 @@ impl FontRegistry {
     ///
     /// Several face descriptors may share one file with different declared
     /// weights (the family format allows it), so the cache holds the parsed
-    /// outlines and each descriptor keeps its own metadata.
-    fn load_font(&self, asset_id: &str) -> Option<Rc<FontVec>> {
+    /// outlines and each descriptor keeps its own metadata. The bytes stay
+    /// alive because the shaper parses them on demand.
+    fn load_font(&self, asset_id: &str) -> Option<Rc<LoadedFont>> {
         if let Some(cached) = self.cache.borrow().fonts.get(asset_id) {
             return cached.clone();
         }
@@ -602,14 +698,98 @@ impl FontRegistry {
             .source
             .read(asset_id)
             .filter(|bytes| bytes.len() <= MAX_FACE_BYTES)
-            .and_then(|bytes| FontVec::try_from_vec(bytes).ok())
-            .map(Rc::new);
+            .and_then(|bytes| {
+                let parsed = FontVec::try_from_vec(bytes.clone()).ok()?;
+                Some(Rc::new(LoadedFont {
+                    font: parsed,
+                    bytes: Rc::new(bytes),
+                }))
+            });
         self.cache
             .borrow_mut()
             .fonts
             .insert(asset_id.to_owned(), loaded.clone());
         loaded
     }
+}
+
+/// The largest number of shaped runs kept per registry.
+const SHAPE_CACHE_LIMIT: usize = 512;
+
+/// Quantises a pixel size to sixteenths for the shape cache key.
+fn quantise_key(size: f32) -> u16 {
+    if !size.is_finite() || size <= 1.0 {
+        return 16;
+    }
+    (size * 16.0).round().clamp(16.0, f32::from(u16::MAX)) as u16
+}
+
+/// Shapes `text` with one face, or returns `None` when the face cannot cover
+/// every character.
+fn shape_with_face(face: &LoadedFont, text: &str, size: f32) -> Option<Vec<ShapedGlyph>> {
+    for character in text.chars() {
+        if face.font.glyph_id(character) == GlyphId(0) {
+            return None;
+        }
+    }
+    let shaper = rustybuzz::Face::from_slice(&face.bytes, 0)?;
+    let units_per_em = shaper.units_per_em();
+    if units_per_em <= 0 {
+        return None;
+    }
+    let mut buffer = rustybuzz::UnicodeBuffer::new();
+    buffer.push_str(text);
+    buffer.set_direction(rustybuzz::Direction::LeftToRight);
+    let features = [
+        rustybuzz::Feature::new(ttf_parser::Tag::from_bytes(b"liga"), 1, ..),
+        rustybuzz::Feature::new(ttf_parser::Tag::from_bytes(b"rlig"), 1, ..),
+    ];
+    let shaped = rustybuzz::shape(&shaper, &features, buffer);
+    let infos = shaped.glyph_infos();
+    let positions = shaped.glyph_positions();
+    let scale = size / units_per_em as f32;
+    let mut glyphs = Vec::with_capacity(infos.len());
+    for (info, position) in infos.iter().zip(positions.iter()) {
+        glyphs.push(ShapedGlyph {
+            glyph_id: info.glyph_id,
+            advance: position.x_advance as f32 * scale,
+            x_offset: position.x_offset as f32 * scale,
+            y_offset: -(position.y_offset as f32) * scale,
+            cluster: info.cluster,
+        });
+    }
+    Some(glyphs)
+}
+
+/// Rasterises one glyph id of one scaled face.
+fn rasterize_glyph_id(
+    font: &ab_glyph::PxScaleFont<&FontVec>,
+    id: GlyphId,
+) -> Option<RasterizedGlyph> {
+    let glyph = id.with_scale(font.scale());
+    let advance = font.h_advance(id);
+    let outlined = font.outline_glyph(glyph)?;
+    let bounds = outlined.px_bounds();
+    let width = bounds.width().max(0.0).round() as u32;
+    let height = bounds.height().max(0.0).round() as u32;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut coverage = vec![0_u8; (width as usize) * (height as usize)];
+    outlined.draw(|x, y, value| {
+        if x < width && y < height {
+            coverage[(y as usize) * (width as usize) + (x as usize)] =
+                (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    });
+    Some(RasterizedGlyph {
+        width,
+        height,
+        left: bounds.min.x as i32,
+        top: bounds.min.y as i32,
+        advance,
+        coverage,
+    })
 }
 
 fn ordered_faces<'a>(family: &'a LoadedFamily, request: &FontFace) -> Vec<&'a Rc<LoadedFace>> {
@@ -677,6 +857,33 @@ mod tests {
 
     const REGULAR: &[u8] = include_bytes!("../testdata/OpenTestSans-Regular.ttf");
     const BOLD: &[u8] = include_bytes!("../testdata/OpenTestSans-Bold.ttf");
+    const LIGATURE: &[u8] = include_bytes!("../testdata/OpenTestSans-Ligature.ttf");
+    const LIGATURE_FAMILY: &str = r#"{
+        "name": "Open Test Ligature",
+        "loadStrategy": "sameFamilyOnly",
+        "faces": [
+            {"name": "Regular", "weight": 400, "style": "normal",
+             "assetId": "rbxasset://fonts/OpenTestSans-Ligature.ttf"}
+        ]
+    }"#;
+    /// A full `rbxasset://` descriptor reference, like Builder Icons names.
+    const LIGATURE_REFERENCE: &str =
+        "rbxasset://LuaPackages/OpenTestLigature/OpenTestLigature.json";
+
+    #[derive(Debug)]
+    struct LigatureSource;
+
+    impl FontSource for LigatureSource {
+        fn read(&self, reference: &str) -> Option<Vec<u8>> {
+            if reference.eq_ignore_ascii_case(LIGATURE_REFERENCE) {
+                return Some(LIGATURE_FAMILY.as_bytes().to_vec());
+            }
+            if reference.ends_with("OpenTestSans-Ligature.ttf") {
+                return Some(LIGATURE.to_vec());
+            }
+            None
+        }
+    }
     const FAMILY: &str = r#"{
         "name": "Open Test Sans",
         "faces": [
@@ -936,6 +1143,47 @@ mod tests {
         assert!(metrics.ascent > 0.0);
         assert!(metrics.descent < 0.0);
         assert_eq!(registry.rasterize(' ', &face, 32.0), None);
+    }
+
+    #[test]
+    fn shaping_substitutes_a_gsub_ligature() {
+        let registry = FontRegistry::new(Box::new(LigatureSource));
+        let face = FontFace {
+            family: FontFamily::Named(LIGATURE_REFERENCE.to_owned()),
+            weight: FontWeight::REGULAR,
+            italic: false,
+        };
+        let resolved = registry
+            .resolve(&face)
+            .expect("a family descriptor at an arbitrary rbxasset URI resolves");
+        assert_eq!(resolved.family_name, "Open Test Ligature");
+
+        let per_char = registry.advance("Hello", &face, 100.0).expect("advance");
+        let shaped = registry.shape("Hello", &face, 100.0).expect("shape");
+        assert_eq!(shaped.len(), 1, "H e l l o is one ligature glyph");
+        assert!(
+            (shaped[0].advance - 90.0).abs() < 1e-4,
+            "ligature advance is 900/1000 em at 100 px"
+        );
+        assert_eq!(shaped[0].cluster, 0);
+        assert!(
+            registry
+                .shaped_advance("Hello", &face, 100.0)
+                .expect("shaped advance")
+                < per_char,
+            "the substituted glyph is narrower than the five letters"
+        );
+
+        let glyph = registry
+            .rasterize_glyph(shaped[0].glyph_id, &face, 100.0)
+            .expect("the ligature glyph has an outline");
+        assert!(glyph.width > 0 && glyph.height > 0);
+        assert_eq!(glyph.coverage.len(), (glyph.width * glyph.height) as usize);
+
+        assert!(
+            registry.shape("Hello!", &face, 100.0).is_none(),
+            "a character the face does not cover falls back to per-character placement"
+        );
     }
 
     #[test]

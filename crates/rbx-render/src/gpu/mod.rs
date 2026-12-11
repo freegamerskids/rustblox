@@ -29,9 +29,9 @@ pub use overlay::{
     ImageHandle, OverlayBorderStrokePosition, OverlayClip, OverlayClipCommand, OverlayClipId,
     OverlayClipShape, OverlayCommand, OverlayCornerRadii, OverlayDrawList, OverlayError,
     OverlayFrame, OverlayGradient, OverlayGradientKind, OverlayGradientPaint, OverlayImage,
-    OverlayLineJoin, OverlayMark, OverlayPass, OverlayRect, OverlayRotatedRect, OverlayStroke,
-    OverlayStrokeSizing, OverlaySubmission, OverlayText, OverlayTextDirection, OverlayTextRun,
-    OverlayTextStroke, OverlayTextStyle, OverlayTextures, OverlayTileMode,
+    OverlayLineJoin, OverlayMark, OverlayPass, OverlayRect, OverlayResample, OverlayRotatedRect,
+    OverlayStroke, OverlayStrokeSizing, OverlaySubmission, OverlayText, OverlayTextDirection,
+    OverlayTextRun, OverlayTextStroke, OverlayTextStyle, OverlayTextures, OverlayTileMode,
 };
 pub use renderer::GpuRenderer;
 

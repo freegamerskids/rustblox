@@ -1,6 +1,8 @@
 The Open Test Sans fonts in this directory were generated for rustblox's
 tests with fontTools. They contain simple geometric outlines for a handful of
-Latin characters and no third-party font data.
+Latin characters and no third-party font data. OpenTestSans-Ligature.ttf also
+adds one generated glyph and a GSUB `liga` rule substituting it for "Hello",
+so shaping can be tested without a shipped font.
 
 To the extent possible under law, the rustblox contributors have waived all
 copyright and related or neighboring rights to these font files. They are

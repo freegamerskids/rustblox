@@ -263,6 +263,16 @@ pub struct OverlayGradient {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ImageHandle(pub u64);
 
+/// Texture sampling for one image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum OverlayResample {
+    /// Smooth magnification and minification.
+    #[default]
+    Default,
+    /// Nearest-neighbour sampling for pixel art.
+    Pixelated,
+}
+
 /// One image placement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlayImage {
@@ -283,6 +293,8 @@ pub struct OverlayImage {
     pub transparency: f32,
     /// Rounded corners applied to the image.
     pub corner: OverlayCornerRadii,
+    /// Texture sampling for this image.
+    pub resample: OverlayResample,
     /// An optional gradient multiplied over the image.
     pub gradient: Option<OverlayGradientPaint>,
     /// The owning object's `ZIndex`, kept for diagnostics.
@@ -388,6 +400,10 @@ pub struct OverlayText {
     pub rotation: f32,
     /// The pivot the line rotates about, in layer pixels.
     pub pivot: Vector2,
+    /// The text's content rectangle in layer coordinates.
+    pub clip: OverlayRotatedRect,
+    /// Rounded corners of the clip rectangle.
+    pub corner: OverlayCornerRadii,
     /// The owning object's `ZIndex`, kept for diagnostics.
     pub z_index: i32,
 }

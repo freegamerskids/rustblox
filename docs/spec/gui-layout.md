@@ -1009,7 +1009,10 @@ concerns.
 Text is shaped into **lines** of **grapheme clusters**. The font provides the
 advance width of each cluster and the em size; the exact advances, kerning,
 ligatures and fallback glyphs are font-metric dependent and are not pinned by
-this spec.
+this spec. A provider may shape a whole run, in which case OpenType GSUB
+ligature substitution can replace several clusters with one glyph; the run
+advance then comes from the shaped glyph sequence instead of the cluster sum
+(`docs/spec/client-content.md` section 6.6).
 
 For a text object with content rectangle `C` (its `AbsoluteSize` inset by
 `UIPadding`) and effective font size `S`:
@@ -1017,9 +1020,13 @@ For a text object with content rectangle `C` (its `AbsoluteSize` inset by
 - The line height is `L = S * clamp(LineHeight, 1, 3)`.
 - Explicit newlines split lines. `RichText` `<br/>` is equivalent to a
   newline; rich-text comments produce no glyphs.
-- Without wrapping, each explicit line is kept; its width is the sum of the
-  advances of its clusters.
-- `TextBounds = (max line width, lineCount * L)` for unwrapped text.
+- Without wrapping, each explicit line is kept; its width is the extent of its
+  shaped runs: the sum of the run advances, where a run is a maximal span of
+  clusters with one style. Without run shaping the run advance is the sum of
+  its cluster advances.
+- `TextBounds = (max line width, lineCount * L)` for unwrapped text. The width
+  is the shaped extent, so a ligature measured and drawn as one glyph reports
+  the glyph's advance rather than the component letters' nominal sum.
 - With wrapping, lines are filled greedily to `C.width` (section 7.4); the
   number of rendered lines is limited by `C.height`; lines that would exceed
   it are not rendered.
@@ -1149,6 +1156,8 @@ Parsing rules:
 `TextBounds` for rich text is the union of the styled runs' advances; a run's
 font face/size/weight changes its advance and line height as if the whole text
 used that run's style. The font-metric dependency is the same as plain text.
+A ligature cannot span a style boundary: a run break splits its component
+clusters and each side shapes independently.
 
 ### 7.7 `TextBox`
 
@@ -1189,6 +1198,7 @@ used that run's style. The font-metric dependency is the same as plain text.
 | `SliceCenter` | `Rect` in source-image pixels; the nine-slice centre region. |
 | `SliceScale` | Multiplier on the slice edge sizes; default `1`. |
 | `TileSize` | `UDim2` tile size, active only for `ScaleType.Tile`; default `UDim2.fromScale(1, 1)`. |
+| `ResampleMode` | `Default` (smooth) or `Pixelated` (nearest-neighbour); default `Default`. |
 
 The source rectangle is
 
@@ -1220,6 +1230,12 @@ Let the element rectangle be `E = (0, 0, W, H)` and the source sub-rectangle be
 The rendered image is multiplied by `ImageColor3` and blended at
 `ImageTransparency`. The background rectangle and border are separate
 `GuiObject` fills.
+
+`ResampleMode` selects the texture filter. `Default` uses linear
+magnification and minification; `Pixelated` uses nearest-neighbour on both so
+pixel art stays sharp. It does not change the source rectangle, placement
+geometry or colour. Two images that are otherwise identical but differ in
+`ResampleMode` cannot share one texture-sampling batch.
 
 ### 8.3 Nine-slice (`ScaleType.Slice`)
 
@@ -1782,7 +1798,8 @@ observable rules; section 11 remains the acceptance contract.
    always honours the declared alignment; `Left`/`Top` would place the block
    at the content origin.
 
-7. **Text measurement.** Glyph advances come from a `FontMetrics` provider;
+7. **Text measurement.** Glyph advances come from a `FontMetrics` provider
+   (including its optional run-shaping hook);
    the crate ships no font tables. The acceptance tests use a deterministic
    monospace provider whose advance is `cluster_count * size * 0.5`. Heights,
    line counts, clipping and alignment are exact; widths in the text vectors are
@@ -1822,11 +1839,13 @@ observable rules; section 11 remains the acceptance contract.
     - `Gradient(GradientDraw)` replaces the solid fill of the same node when a
       `UIGradient` is present;
     - `Image(ImageDraw)` carries the destination quad, the element clip quad,
-      the source rectangle, colour, transparency and corner radii; tile and
-      nine-slice layouts emit one command per piece;
+      the source rectangle, colour, transparency, corner radii and
+      `ResampleMode`; tile and nine-slice layouts emit one command per piece;
     - `Text(TextDraw)` carries positioned styled runs for one line, the
-      node-relative rotation and pivot, and an optional glyph gradient or
-      contextual stroke;
+      node-relative rotation and pivot, the content clip quad with its rounded
+      corners, and an optional glyph gradient or contextual stroke. Glyphs
+      outside the content clip are not drawn, which is how `TextTruncate = None`
+      clips an overflowing line;
     - `Stroke(StrokeDraw)` carries the outer and inner rotated edges of a band,
       its join, position and optional gradient.
     Renderers composite commands in order. Text run positions are layer-space
@@ -1842,7 +1861,8 @@ observable rules; section 11 remains the acceptance contract.
     not depend on it. `crates/rbx-render/src/gpu/overlay` therefore repeats the
     draw list as `OverlayDrawList` with the same paint order, clip-region
     indices and per-command fields (rect, gradient paint, source rectangle,
-    placed runs, stroke band, rotation, pivot and `ZIndex`). Image commands add
+    resample mode, placed runs, text content clip, stroke band, rotation, pivot
+    and `ZIndex`). Image commands add
     a caller `ImageHandle` and the full texture size, which the integration
     supplies from its asset table. Clip commands replace the active region; a
     region with no shapes clears it. Because `rbx-gui` already emits one region
