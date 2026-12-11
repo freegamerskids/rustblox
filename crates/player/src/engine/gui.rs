@@ -53,16 +53,21 @@ use super::scene::{
 ///
 /// The search prefers a `PlayerGui` anywhere below the root and falls back to
 /// the `StarterGui` service. Both are containers: their direct `ScreenGui`
-/// children become layers. A tree with neither returns an empty list.
+/// children become layers. The client-only `CoreGui` service is appended last;
+/// its layers receive a reserved display-order band so the core UI paints above
+/// place layers. A tree with none of the three returns an empty list.
 pub fn player_gui_roots(dom: &Dom) -> Vec<Instance> {
     let root = dom.root();
+    let mut roots = Vec::new();
     if let Some(player_gui) = root.find_first_child_which_is_a("PlayerGui", true) {
-        return vec![player_gui];
+        roots.push(player_gui);
+    } else if let Some(starter_gui) = root.find_first_child_which_is_a("StarterGui", true) {
+        roots.push(starter_gui);
     }
-    if let Some(starter_gui) = root.find_first_child_which_is_a("StarterGui", true) {
-        return vec![starter_gui];
+    if let Some(core_gui) = rbx_coregui::core_gui_root(dom) {
+        roots.push(core_gui);
     }
-    Vec::new()
+    roots
 }
 
 /// Expands a root list into its `ScreenGui` layers.
@@ -153,11 +158,17 @@ impl GuiScene {
                 &mut scene.instances,
                 &mut scene.targets,
             );
+            let declared_order = i32_property(&layer, "DisplayOrder").unwrap_or(0);
+            let display_order = if rbx_coregui::is_core_gui_layer(&layer) {
+                rbx_coregui::CORE_GUI_DISPLAY_ORDER_BASE.saturating_add(declared_order)
+            } else {
+                declared_order
+            };
             let screen = ScreenGui {
                 id,
                 enabled: bool_property(&layer, "Enabled").unwrap_or(true),
                 ignore_gui_inset: bool_property(&layer, "IgnoreGuiInset").unwrap_or(false),
-                display_order: i32_property(&layer, "DisplayOrder").unwrap_or(0),
+                display_order,
                 z_index_behavior: enum_property(&layer, "ZIndexBehavior")
                     .map(z_index_behavior)
                     .unwrap_or_default(),

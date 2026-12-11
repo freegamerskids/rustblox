@@ -26,6 +26,7 @@ rbx-raknet.workspace = true
 rbx-audio.workspace = true
 rbx-input.workspace = true
 rbx-gui.workspace = true
+rbx-coregui.workspace = true
 rbx-anim.workspace = true
 rbx-assets.workspace = true
 rbx-services.workspace = true

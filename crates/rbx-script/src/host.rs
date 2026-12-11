@@ -338,6 +338,12 @@ pub(crate) struct HostState {
     pub(crate) gui: Option<Rc<dyn crate::gui_api::GuiInteraction>>,
     /// The `GuiService.SelectedObject` referent, when a script selected one.
     pub(crate) selected_object: Option<Ref>,
+    /// The client core UI registry, when the host installed one.
+    pub(crate) core_gui: Option<Rc<dyn crate::CoreGuiService>>,
+    /// Scripts that belong to the protected core UI set.
+    pub(crate) core_scripts: HashSet<Ref>,
+    /// Instances only core scripts may delete or reparent.
+    pub(crate) protected_instances: HashSet<Ref>,
 }
 
 impl HostState {
@@ -417,6 +423,9 @@ impl HostState {
             input_dispatching: false,
             gui: None,
             selected_object: None,
+            core_gui: None,
+            core_scripts: HashSet::new(),
+            protected_instances: HashSet::new(),
         })
     }
 
@@ -445,6 +454,27 @@ impl HostState {
             .last()
             .and_then(|thread| self.threads.get(thread))
             .and_then(|thread| thread.script)
+    }
+
+    /// Whether the currently running chunk belongs to a core UI script.
+    pub(crate) fn is_core_script_current(&self) -> bool {
+        self.current_script()
+            .is_some_and(|script| self.core_scripts.contains(&script))
+    }
+
+    /// Whether `instance` or any ancestor is protected from place scripts.
+    pub(crate) fn is_protected(&self, instance: &rbx_dom::Instance) -> bool {
+        if self.protected_instances.is_empty() {
+            return false;
+        }
+        let mut current = Some(instance.clone());
+        while let Some(node) = current {
+            if self.protected_instances.contains(&node.referent()) {
+                return true;
+            }
+            current = node.parent();
+        }
+        false
     }
 
     /// Reads the effective `SignalBehavior` value of the workspace.
@@ -829,6 +859,64 @@ impl ScriptContext {
         self.state.borrow_mut().gui = Some(provider);
     }
 
+    /// Installs the client core UI registry behind `GuiService` and
+    /// `StarterGui`'s core members.
+    pub fn set_core_gui_service(&mut self, provider: Rc<dyn crate::CoreGuiService>) {
+        self.state.borrow_mut().core_gui = Some(provider);
+    }
+
+    /// Removes the core UI registry, so the core members raise the
+    /// wrong-context error again.
+    pub fn clear_core_gui_service(&mut self) {
+        self.state.borrow_mut().core_gui = None;
+    }
+
+    /// The installed core UI registry, when any.
+    pub fn core_gui_service(&self) -> Option<Rc<dyn crate::CoreGuiService>> {
+        self.state.borrow().core_gui.clone()
+    }
+
+    /// Marks a script as part of the protected core UI set.
+    ///
+    /// Core scripts start before place scripts, bind `ContextActionService`
+    /// actions above the public priority band, may delete or reparent protected
+    /// instances, and may call `GuiService:SetTopbarInset`.
+    pub fn mark_core_script(&mut self, script: &Instance) {
+        self.state
+            .borrow_mut()
+            .core_scripts
+            .insert(script.referent());
+    }
+
+    /// Protects an instance and its descendants from place-script deletion
+    /// and reparenting.
+    pub fn protect_subtree(&mut self, root: &Instance) {
+        let mut referents = vec![root.referent()];
+        referents.extend(root.descendants().iter().map(Instance::referent));
+        self.state
+            .borrow_mut()
+            .protected_instances
+            .extend(referents);
+    }
+
+    /// Whether the currently running chunk is a marked core script.
+    pub fn is_core_script_current(&self) -> bool {
+        self.state.borrow().is_core_script_current()
+    }
+
+    /// Compiles `source` in this context's Luau VM without running it.
+    ///
+    /// The core UI loader uses this to reject an external file before any
+    /// script starts, so a broken file cannot partially install a set.
+    pub fn compile_source(&self, name: &str, source: &str) -> Result<(), ScriptError> {
+        self.lua
+            .load(source)
+            .set_name(name)
+            .into_function()
+            .map(|_| ())
+            .map_err(|error| ScriptError::Lua(error.to_string()))
+    }
+
     /// Delivers the GUI-object signals translated for one input batch.
     ///
     /// The signals fire through the normal named-event path, so the
@@ -892,7 +980,10 @@ impl ScriptContext {
                 return;
             }
             host.booted = true;
-            let scripts = initial_scripts(&host);
+            let mut scripts = initial_scripts(&host);
+            // Core UI modules start before every place script. The sort is
+            // stable, so each group keeps its tree order.
+            scripts.sort_by_key(|(script, _)| !host.core_scripts.contains(script));
             for (script, epoch) in scripts {
                 host.deferred
                     .push_back(DeferredJob::StartScript { script, epoch });
@@ -1015,6 +1106,9 @@ pub(crate) fn is_eligible(host: &HostState, instance: &Instance) -> bool {
         while let Some(node) = current {
             let node_class = node.class_name();
             if is_a(host.metadata.as_ref(), &node_class, "ReplicatedFirst") {
+                return true;
+            }
+            if is_a(host.metadata.as_ref(), &node_class, "CoreGui") || node_class == "CoreGui" {
                 return true;
             }
             let node_name = node.name();

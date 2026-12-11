@@ -3235,3 +3235,19 @@ are descriptive, not additional behaviour.
   simple `DrawCommand::Stroke` band for the selected object, clipped to its
   layer; `Engine::selected_gui_object` exposes the referent to the overlay.
   See `docs/spec/gui-layout.md` section 13.18.
+- **Core UI bindings.** The core UI modules are ordinary `LocalScript`s under
+  the protected `CoreGui` service. `crates/rbx-script` marks their referents
+  when the host installs them. When a marked script calls
+  `ContextActionService:BindActionAtPriority`, the script host calls
+  `rbx_input::ContextActionService::bind_core_action`, which installs the
+  binding at the reserved `i32::MAX` priority regardless of the number the
+  script passed. Core bindings take part in the ordinary traversal, are omitted
+  from `GetBoundActionInfo`/`GetAllBoundActionInfo` and their stack ordering,
+  survive `UnbindAction`/`UnbindAllActions`, and cannot be created by a place
+  script. Place-script priorities are clamped to
+  `ContextActionPriority.High` (3000), so a core binding always runs first on a
+  shared input. The player input runtime's built-in tester lays the GUI out
+  with the top-left inset stored by `Engine::set_gui_inset` and gives
+  `PlayerGuiHitTest` the same inset; a core layer that sets `IgnoreGuiInset`
+  therefore hit-tests in window coordinates. `docs/spec/coregui.md` is
+  canonical for the core surface itself.

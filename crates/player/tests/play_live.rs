@@ -443,6 +443,7 @@ fn a_windowed_live_play_presents_frames() {
         fetch_assets: false,
         asset_cache_dir: "rbx-assets-cache".into(),
         mute: true,
+        corescripts_dir: None,
         max_frames: Some(2),
     };
     let event_loop = match test_event_loop() {

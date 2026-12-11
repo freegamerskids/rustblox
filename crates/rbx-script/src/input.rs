@@ -437,8 +437,21 @@ pub trait InputProvider {
     fn gamepad_enabled(&self) -> bool;
     /// Sets the gamepad capability flag.
     fn set_gamepads_enabled(&self, enabled: bool);
-    /// Binds or replaces a context action.
+    /// Binds or replaces a place-script context action.
     fn bind_action(
+        &self,
+        name: &str,
+        handler: InputActionHandler,
+        create_touch_button: bool,
+        priority: i32,
+        inputs: Vec<ActionInputView>,
+    ) -> Result<(), InputProviderError>;
+    /// Binds a protected core UI action.
+    ///
+    /// Core bindings use the ordinary priority traversal but are hidden from
+    /// `GetBoundActionInfo`/`GetAllBoundActionInfo` and survive
+    /// `UnbindAction`/`UnbindAllActions` from place scripts.
+    fn bind_core_action(
         &self,
         name: &str,
         handler: InputActionHandler,
@@ -470,6 +483,8 @@ pub(crate) enum PendingInputOp {
         priority: i32,
         /// The bound input set.
         inputs: Vec<ActionInputView>,
+        /// Whether this is a protected core UI binding.
+        core: bool,
     },
     /// Remove one binding.
     Unbind {
@@ -502,6 +517,19 @@ const UIS_METHODS: [&str; 19] = [
     "SetNavigationGamepad",
     "GetPropertyChangedSignal",
 ];
+
+/// The priority every core UI binding receives.
+///
+/// Core scripts bind Escape, Tab and the chat openers through
+/// `ContextActionService` with this reserved priority so a place script cannot
+/// outbid them. The priority argument a core script passes is ignored.
+pub const CORE_ACTION_PRIORITY: i32 = i32::MAX;
+
+/// The highest priority a place script may bind.
+///
+/// This is `ContextActionPriority.High`. Clamping the public band keeps the
+/// core UI's reserved priority above every place binding.
+pub const PLACE_ACTION_PRIORITY_LIMIT: i32 = 3000;
 
 /// The CAS method names answered by the provider.
 const CAS_METHODS: [&str; 7] = [
@@ -823,6 +851,12 @@ fn bind_action_common(lua: &Lua, args: Variadic<Value>, kind: BindKind) -> mlua:
             )
         }
     };
+    let core = host.borrow().is_core_script_current();
+    let priority = if core {
+        CORE_ACTION_PRIORITY
+    } else {
+        priority.min(PLACE_ACTION_PRIORITY_LIMIT)
+    };
     let inputs = action_inputs(&args[first_input.min(args.len())..], "BindAction")?;
 
     let handler_lua = lua.clone();
@@ -838,6 +872,7 @@ fn bind_action_common(lua: &Lua, args: Variadic<Value>, kind: BindKind) -> mlua:
             create_touch_button,
             priority,
             inputs,
+            core,
         },
     )
 }
@@ -879,9 +914,15 @@ fn apply_ops(host: &Rc<RefCell<HostState>>, ops: Vec<PendingInputOp>) -> Result<
                 create_touch_button,
                 priority,
                 inputs,
-            } => provider
-                .bind_action(&name, handler, create_touch_button, priority, inputs)
-                .map_err(|error| ScriptError::Lua(error.to_string()))?,
+                core,
+            } => {
+                if core {
+                    provider.bind_core_action(&name, handler, create_touch_button, priority, inputs)
+                } else {
+                    provider.bind_action(&name, handler, create_touch_button, priority, inputs)
+                }
+                .map_err(|error| ScriptError::Lua(error.to_string()))?;
+            }
             PendingInputOp::Unbind { name } => provider.unbind_action(&name),
             PendingInputOp::UnbindAll => provider.unbind_all_actions(),
         }

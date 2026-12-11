@@ -1,1 +1,426 @@
-//! Native core UI: topbar, player list, backpack/hotbar, chat, escape menu and notifications, built from original designs over rbx-gui (dom-independent).
+//! Host support for the rustblox core user interface.
+//!
+//! The core UI is Luau, not native drawing. This crate installs the
+//! client-only `CoreGui` service, creates the protected core scripts and runs
+//! them before place scripts, and owns the registry behind
+//! `StarterGui:SetCore`, `StarterGui:SetCoreGuiEnabled`,
+//! `GuiService.TopbarInset` and `GuiService:GetGuiInset`.
+//!
+//! # Script sets
+//!
+//! By default the embedded original modules from `rbx-corescripts` are used.
+//! [`CoreScriptConfig::directory`] replaces the whole set with user-supplied
+//! `*.luau` files. A directory may contain a `corescripts.manifest` file: each
+//! non-empty, non-`#` line names one file in boot order. Without a manifest,
+//! the direct `*.luau` children are loaded in file-name order. A file that
+//! fails to compile is reported once and skipped; if no external file
+//! compiles, the embedded set is used with a warning.
+//!
+//! The loader never downloads or vendors Roblox's CoreScripts. A user-supplied
+//! directory is an explicit override and runs only as far as rustblox's
+//! script-visible API matches the scripts it contains.
+//!
+//! # Draw order
+//!
+//! `CoreGui`'s `ScreenGui` children are ordinary layers. The player maps them
+//! with [`CORE_GUI_DISPLAY_ORDER_BASE`] added to their `DisplayOrder`, so they
+//! paint above `PlayerGui` layers while keeping their relative order.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use rbx_dom::{DomError, Instance};
+use rbx_math::{Rect, Vector2};
+use rbx_script::{CoreGuiService, CoreGuiType, CoreNotification, ScriptContext, ScriptContextKind};
+use rbx_variant::{ProtectedString, Variant};
+
+/// The `DisplayOrder` offset applied to every `ScreenGui` under `CoreGui`.
+///
+/// Place layers normally use small display orders. This reserved band keeps the
+/// core UI above them while preserving each core layer's relative order.
+pub const CORE_GUI_DISPLAY_ORDER_BASE: i32 = 1_000_000_000;
+
+/// The topbar height before the topbar module reports its own inset.
+///
+/// The embedded topbar uses the same value. A place `ScreenGui` that does not
+/// set `IgnoreGuiInset` is pushed down by this many logical pixels from boot.
+pub const DEFAULT_TOPBAR_HEIGHT: f32 = 40.0;
+
+/// The file name a directory may use to state its boot order.
+pub const MANIFEST_FILE: &str = "corescripts.manifest";
+
+/// The folder inside `CoreGui` holding the running core scripts.
+pub const CORE_SCRIPTS_FOLDER: &str = "CoreScripts";
+
+/// The maximum number of queued `SendNotification` payloads.
+const MAX_QUEUED_NOTIFICATIONS: usize = 32;
+
+/// How the core script set is chosen.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoreScriptConfig {
+    /// A user-supplied directory that replaces the embedded modules.
+    ///
+    /// `None` uses the embedded original modules.
+    pub directory: Option<PathBuf>,
+}
+
+impl CoreScriptConfig {
+    /// Builds the embedded configuration.
+    pub fn embedded() -> Self {
+        Self::default()
+    }
+
+    /// Builds a configuration that loads `directory` instead of the embedded
+    /// modules.
+    pub fn from_directory(directory: impl Into<PathBuf>) -> Self {
+        Self {
+            directory: Some(directory.into()),
+        }
+    }
+}
+
+/// A failure to install the core UI.
+#[derive(Debug)]
+pub enum CoreGuiError {
+    /// Core UI is only available in a client script context.
+    NotClient,
+    /// This context already owns an installed core UI set.
+    AlreadyInstalled,
+    /// The instance tree did not expose a `CoreGui` service.
+    Unavailable,
+    /// Creating the service, folder or script instances failed.
+    Dom(DomError),
+}
+
+impl fmt::Display for CoreGuiError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotClient => formatter.write_str("CoreGui is only available on the client"),
+            Self::AlreadyInstalled => formatter.write_str("CoreGui is already installed"),
+            Self::Unavailable => formatter.write_str("the CoreGui service is unavailable"),
+            Self::Dom(error) => write!(formatter, "CoreGui instance error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for CoreGuiError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Dom(error) => Some(error),
+            Self::NotClient | Self::AlreadyInstalled | Self::Unavailable => None,
+        }
+    }
+}
+
+impl From<DomError> for CoreGuiError {
+    fn from(error: DomError) -> Self {
+        Self::Dom(error)
+    }
+}
+
+/// One installed core UI runtime.
+#[derive(Debug, Clone)]
+pub struct CoreGui {
+    root: Instance,
+    state: Rc<CoreGuiState>,
+    warnings: Vec<String>,
+}
+
+impl CoreGui {
+    /// The `CoreGui` service instance.
+    pub fn root(&self) -> &Instance {
+        &self.root
+    }
+
+    /// The warnings produced while loading the script set.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// The top-left GUI inset the topbar currently reserves.
+    pub fn gui_inset(&self) -> Vector2 {
+        self.state.gui_inset()
+    }
+
+    /// The current `GuiService.TopbarInset` rectangle.
+    pub fn topbar_inset(&self) -> Rect {
+        self.state.topbar_inset()
+    }
+
+    /// The value of one `CoreGui` attribute.
+    pub fn attribute(&self, name: &str) -> Option<Variant> {
+        self.root.get_attribute(name)
+    }
+}
+
+/// The `CoreGui` service in `dom`, if it has been created.
+pub fn core_gui_root(dom: &rbx_dom::Dom) -> Option<Instance> {
+    dom.root().find_service("CoreGui").ok().flatten()
+}
+
+/// Whether the core UI is installed in `dom`.
+pub fn is_installed(dom: &rbx_dom::Dom) -> bool {
+    core_gui_root(dom)
+        .and_then(|root| root.find_first_child(CORE_SCRIPTS_FOLDER, false))
+        .is_some()
+}
+
+/// Whether `layer` is a `ScreenGui` below the `CoreGui` service.
+pub fn is_core_gui_layer(layer: &Instance) -> bool {
+    let mut current = Some(layer.clone());
+    while let Some(node) = current {
+        if node.class_name() == "CoreGui" {
+            return true;
+        }
+        current = node.parent();
+    }
+    false
+}
+
+/// Installs the protected `CoreGui` service and its script set on a client
+/// context.
+///
+/// The scripts are created but not started; the caller's subsequent
+/// [`ScriptContext::boot`] starts them before place scripts. Compile failures
+/// and fallbacks are returned in [`CoreGui::warnings`].
+pub fn install(
+    context: &mut ScriptContext,
+    config: &CoreScriptConfig,
+) -> Result<CoreGui, CoreGuiError> {
+    if context.kind() != ScriptContextKind::Client {
+        return Err(CoreGuiError::NotClient);
+    }
+    let dom = context.dom();
+    let data_model = dom.root();
+    let root = data_model
+        .get_service("CoreGui")?
+        .ok_or(CoreGuiError::Unavailable)?;
+    if root.find_first_child(CORE_SCRIPTS_FOLDER, false).is_some() {
+        return Err(CoreGuiError::AlreadyInstalled);
+    }
+
+    let (scripts, warnings) = resolve_scripts(context, config);
+    let folder = dom.new_instance_with_parent("Folder", Some(&root))?;
+    folder.set_name(CORE_SCRIPTS_FOLDER)?;
+
+    for script in scripts {
+        let instance = dom.new_instance_with_parent("LocalScript", Some(&folder))?;
+        instance.set_name(&script.name)?;
+        instance.load_property(
+            "Source",
+            Variant::ProtectedString(ProtectedString(script.source)),
+        )?;
+        instance.load_property("Disabled", Variant::Bool(false))?;
+        instance.load_property("Archivable", Variant::Bool(false))?;
+        context.mark_core_script(&instance);
+    }
+
+    let state = Rc::new(CoreGuiState::new());
+    context.set_core_gui_service(state.clone());
+    context.protect_subtree(&root);
+    Ok(CoreGui {
+        root,
+        state,
+        warnings,
+    })
+}
+
+struct LoadedScript {
+    name: String,
+    source: String,
+}
+
+struct ExternalFile {
+    file_name: String,
+    stem: String,
+    source: String,
+}
+
+fn resolve_scripts(
+    context: &ScriptContext,
+    config: &CoreScriptConfig,
+) -> (Vec<LoadedScript>, Vec<String>) {
+    let mut warnings = Vec::new();
+    if let Some(directory) = &config.directory {
+        let (files, mut read_warnings) = load_external(directory);
+        warnings.append(&mut read_warnings);
+        let mut compiled = Vec::new();
+        for file in files {
+            match context.compile_source(&file.file_name, &file.source) {
+                Ok(()) => compiled.push(LoadedScript {
+                    name: file.stem,
+                    source: file.source,
+                }),
+                Err(error) => warnings.push(format!("core scripts: {}: {error}", file.file_name)),
+            }
+        }
+        if !compiled.is_empty() {
+            return (compiled, warnings);
+        }
+        warnings.push(format!(
+            "core scripts: {directory:?} produced no compilable script; using the embedded set"
+        ));
+    }
+    (embedded(), warnings)
+}
+
+fn embedded() -> Vec<LoadedScript> {
+    rbx_corescripts::scripts()
+        .iter()
+        .map(|script| LoadedScript {
+            name: script.name.to_owned(),
+            source: script.source.to_owned(),
+        })
+        .collect()
+}
+
+/// Reads every external module in the documented order.
+fn load_external(directory: &Path) -> (Vec<ExternalFile>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            warnings.push(format!("core scripts: {}: {error}", directory.display()));
+            return (Vec::new(), warnings);
+        }
+    };
+
+    let manifest = directory.join(MANIFEST_FILE);
+    let names: Vec<String> = if manifest.is_file() {
+        match std::fs::read_to_string(&manifest) {
+            Ok(text) => text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(str::to_owned)
+                .collect(),
+            Err(error) => {
+                warnings.push(format!("core scripts: {}: {error}", manifest.display()));
+                Vec::new()
+            }
+        }
+    } else {
+        let mut names = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "luau")
+            {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        names.sort();
+        names
+    };
+
+    let mut files = Vec::new();
+    for name in names {
+        let relative = Path::new(&name);
+        if relative.is_absolute() || relative.components().count() != 1 {
+            warnings.push(format!("core scripts: {name}: expected a direct file name"));
+            continue;
+        }
+        if relative
+            .extension()
+            .is_none_or(|extension| extension != "luau")
+        {
+            warnings.push(format!("core scripts: {name}: expected a .luau file"));
+            continue;
+        }
+        let path = directory.join(&name);
+        if !path.is_file() {
+            warnings.push(format!("core scripts: {name}: file not found"));
+            continue;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(source) => files.push(ExternalFile {
+                stem: path
+                    .file_stem()
+                    .map_or_else(|| name.clone(), |stem| stem.to_string_lossy().into_owned()),
+                file_name: name,
+                source,
+            }),
+            Err(error) => warnings.push(format!("core scripts: {name}: {error}")),
+        }
+    }
+    (files, warnings)
+}
+
+/// The registry behind `StarterGui` and `GuiService`'s core members.
+#[derive(Debug)]
+struct CoreGuiState {
+    enabled: RefCell<[bool; 10]>,
+    topbar: Cell<Rect>,
+    menu_open: Cell<bool>,
+    notifications: RefCell<VecDeque<CoreNotification>>,
+}
+
+impl CoreGuiState {
+    fn new() -> Self {
+        Self {
+            enabled: RefCell::new([true; 10]),
+            topbar: Cell::new(Rect::new(
+                Vector2::ZERO,
+                Vector2::new(0.0, DEFAULT_TOPBAR_HEIGHT),
+            )),
+            menu_open: Cell::new(false),
+            notifications: RefCell::new(VecDeque::new()),
+        }
+    }
+
+    fn gui_inset(&self) -> Vector2 {
+        Vector2::new(0.0, self.topbar.get().height().max(0.0))
+    }
+}
+
+impl CoreGuiService for CoreGuiState {
+    fn set_enabled(&self, kind: CoreGuiType, enabled: bool) {
+        let mut settings = self.enabled.borrow_mut();
+        if kind == CoreGuiType::All {
+            settings.fill(enabled);
+        } else {
+            settings[kind.value() as usize] = enabled;
+        }
+    }
+
+    fn enabled(&self, kind: CoreGuiType) -> bool {
+        self.enabled.borrow()[kind.value() as usize]
+    }
+
+    fn topbar_inset(&self) -> Rect {
+        self.topbar.get()
+    }
+
+    fn set_topbar_inset(&self, inset: Rect) {
+        self.topbar.set(inset);
+    }
+
+    fn menu_is_open(&self) -> bool {
+        self.menu_open.get()
+    }
+
+    fn set_menu_is_open(&self, open: bool, _menu: Option<String>) {
+        self.menu_open.set(open);
+    }
+
+    fn send_notification(&self, notification: CoreNotification) {
+        let mut queue = self.notifications.borrow_mut();
+        if queue.len() >= MAX_QUEUED_NOTIFICATIONS {
+            queue.pop_front();
+        }
+        queue.push_back(notification);
+    }
+
+    fn take_notification(&self) -> Option<CoreNotification> {
+        self.notifications.borrow_mut().pop_front()
+    }
+
+    fn core_version(&self) -> String {
+        format!("rustblox {}", env!("CARGO_PKG_VERSION"))
+    }
+}

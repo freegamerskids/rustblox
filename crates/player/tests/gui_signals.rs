@@ -112,7 +112,12 @@ end)
 "#,
     );
 
-    engine.push_input(vec![move_to(10.0, 10.0)]);
+    // The top bar now owns the first 40 logical pixels. Use the same inset as
+    // the windowed frame driver and aim below it; the GUI-space position the
+    // button reports is still (10, 10).
+    let inset = engine.gui_inset();
+    engine.set_gui_inset(inset);
+    engine.push_input(vec![move_to(10.0, 10.0 + inset.y)]);
     engine.advance(DT);
     let _ = lines(&mut engine);
 

@@ -1,0 +1,482 @@
+# Core UI: native host and original Luau modules
+
+Behavioural specification for rustblox's implementation of Roblox's public
+core user-interface surface. The core UI is **our own Luau**, shipped as
+readable original source in `crates/rbx-corescripts`, running in the client
+script context over the same `Instance`, GUI, input and service APIs a place
+script uses. A small Rust host in `crates/rbx-coregui` owns the client-only
+`CoreGui` service, boots the modules before place scripts, keeps them protected,
+and exposes the registry behind `GuiService` and `StarterGui`.
+
+This document contains no Roblox CoreScript source, no decompiled or
+disassembled output, and no Roblox art. The visual design, palette, sizes and
+module structure are rustblox choices, called out below.
+
+## 1. Scope
+
+This spec covers:
+
+- the client-only `CoreGui` service: creation, boot order, protection from
+  place scripts and placement above `PlayerGui` in the draw order;
+- the **public** core UI API surface implemented by rustblox:
+  `GuiService:GetGuiInset()`, `GuiService.TopbarInset`,
+  `GuiService.MenuIsOpen`, `GuiService:SetMenuIsOpen`,
+  `GuiService:SetTopbarInset` (core-script only),
+  `StarterGui:SetCoreGuiEnabled`, `StarterGui:GetCoreGuiEnabled`,
+  `StarterGui:SetCore` and `StarterGui:GetCore`;
+- the `CoreGuiType` values rustblox implements and the stored-but-unused
+  values it accepts;
+- the standard GUI/input mechanisms the modules use: `ScreenGui` layers,
+  `TextButton.Activated`, `TextBox` focus and text entry, `UserInputService`
+  and `ContextActionService` bindings and the reserved core binding priority;
+- the topbar inset and its effect on `ScreenGui` layout and input coordinates;
+- user-supplied core script directories (`--corescripts-dir` and the library
+  configuration), their manifest/order rules, compile failure handling and
+  fallback;
+- the embedded modules: topbar, player list, backpack/hotbar, chat, escape
+  menu, notifications and health display.
+
+Out of scope:
+
+- chat channels, whispers, filtering, moderation, localization and the
+  TextChatService data model;
+- the complete Roblox settings menu (graphics, input, account, privacy),
+  `StarterGui:SetCore("ResetButtonCallback")` and the rest of the `SetCore`
+  key set;
+- team switching, spectator mode, the emotes/avatar-switcher/captures menus
+  and experience shop;
+- tool activation, equipping and unequipping; the hotbar records a selection
+  but does not equip a `Tool` because the host has no tool system yet;
+- mobile core touch controls, gamepad navigation of the core UI, VR core UI
+  and touch-button creation for core actions;
+- Roblox's own CoreScript implementation, its assets, its exact measurements
+  and its private `CoreGui` instances.
+
+## 2. Sources
+
+Public documentation was read at the 2026-12-10 snapshot used by the other
+specs in this directory. No decompiled or disassembled output, no tracker
+assets and no Roblox CoreScript source were used.
+
+| Key | Source | Used for |
+|:---:|:-------|:---------|
+| S1 | Roblox Creator Hub, `StarterGui`: <https://create.roblox.com/docs/reference/engine/classes/StarterGui> | `SetCoreGuiEnabled`, `GetCoreGuiEnabled`, `SetCore`, `GetCore` |
+| S2 | Roblox Creator Hub, `CoreGuiType` enum: <https://create.roblox.com/docs/reference/engine/enums/CoreGuiType> | Item names and order |
+| S3 | Roblox Creator Hub, `GuiService`: <https://create.roblox.com/docs/reference/engine/classes/GuiService> | `GetGuiInset`, `TopbarInset`, `MenuIsOpen`, `SetMenuIsOpen` |
+| S4 | Roblox Creator Hub, `ScreenGui`, `LayerCollector` and `GuiObject`: <https://create.roblox.com/docs/reference/engine/classes/ScreenGui> | `Enabled`, `DisplayOrder`, `IgnoreGuiInset`, `AbsoluteSize`, `Activated`, `Visible` |
+| S5 | Roblox Creator Hub, `UserInputService` and `ContextActionService`: <https://create.roblox.com/docs/reference/engine/classes/UserInputService>, <https://create.roblox.com/docs/reference/engine/classes/ContextActionService> | `InputBegan`, `GetFocusedTextBox`, `BindActionAtPriority`, `GetAllBoundActionInfo` |
+| S6 | Roblox Creator Hub, `TextBox`: <https://create.roblox.com/docs/reference/engine/classes/TextBox> | `CaptureFocus`, `ReleaseFocus`, `FocusLost`, `ClearTextOnFocus`, `PlaceholderText` |
+| S7 | Roblox Creator Hub, `Players` and `Player`: <https://create.roblox.com/docs/reference/engine/classes/Players> | `LocalPlayer`, `GetChildren`, `DisplayName`, `Team`, `Backpack`, `Character` |
+| S8 | Roblox Creator Hub, *In-experience UI containers*: <https://create.roblox.com/docs/ui/in-experience-containers> | Layer behaviour and core UI above place layers |
+| T1 | `MaximumADHD/Roblox-Client-Tracker`, `Full-API-Dump.json`, commit `4b5c98b994505976bace94f57b458306d223e7f2`, client `0.750.0.7502041` | Member signatures, security tags and the pinned `CoreGuiType` numeric values |
+
+Only the allowed tracker file was consulted. The tracker dump is not vendored.
+
+## 3. Terms and decisions
+
+- **Core UI host**: the Rust side in `rbx-coregui` that creates `CoreGui`,
+  installs the module `LocalScript`s, protects the tree and owns the core
+  registry.
+- **Core module**: one original Luau `LocalScript` from `rbx-corescripts` or a
+  user-supplied directory. Modules communicate through `CoreGui` attributes,
+  never through shared Lua state.
+- **Core binding**: a `ContextActionService` binding created by a core module.
+  Core bindings use a reserved priority, are hidden from inspection and are
+  not removed by place-script unbinds.
+- **Topbar inset**: the top-left GUI inset `(0, topbar height)` derived from
+  `GuiService.TopbarInset`.
+- Where this document says **Decision**, the public sources do not define the
+  behaviour or define it only for the proprietary implementation. The decision
+  is the canonical rustblox contract. **rustblox choice** marks a visual or
+  measurement choice with no public contract.
+
+## 4. The `CoreGui` service
+
+### 4.1 Creation and boot order
+
+`CoreGui` is created in a **client** script context, lazily, by the core UI
+host. The host installs one `CoreScripts` folder containing one `LocalScript`
+per module. The embedded boot order is fixed:
+
+1. `Topbar`
+2. `PlayerList`
+3. `Backpack`
+4. `Chat`
+5. `Health`
+6. `Notifications`
+7. `EscapeMenu`
+
+`ScriptContext::boot` starts marked core scripts before every place script,
+then drains the normal deferred/resumption work. A core module created later
+never runs ahead of the boot set. A server context has no `CoreGui` and
+`GET`ting the service from a server script fails normally.
+
+**Decision:** modules see the ordinary client tree. `game:GetService("CoreGui")`
+is allowed only while a marked core script is running; a place script gets a
+runtime error from `GetService` and `nil` from `FindService`. This mirrors the
+publicly documented restricted access without exposing the protected tree.
+
+### 4.2 Protection
+
+The whole `CoreGui` subtree is protected from place scripts:
+
+- `Instance:Destroy` on a protected instance raises an error and changes
+  nothing.
+- Writing `Parent` on a protected instance, or moving any instance under the
+  protected tree, raises an error.
+- Core scripts may create, delete and reparent their own objects.
+
+The `CoreGui` service itself is a `Service`-locked instance, so it cannot be
+destroyed through the tree even without the protection list.
+
+### 4.3 Draw order
+
+`CoreGui`'s direct `ScreenGui` children are ordinary GUI layers. The player
+maps them with
+
+```text
+display_order = 1_000_000_000 + ScreenGui.DisplayOrder
+```
+
+so they paint above `PlayerGui`/`StarterGui` layers while keeping their
+relative order. The reserved band is a Decision: the public API does not assign
+core layers a numeric `DisplayOrder`, only the guarantee that core UI is in
+front of place layers. Core layers do not appear as children of `PlayerGui`, so
+a place script can neither enumerate nor reorder them.
+
+The embedded modules use these display orders (rustblox choice):
+
+| Module | `ScreenGui` name | `DisplayOrder` |
+|:-------|:-----------------|---------------:|
+| Topbar | `CoreTopbar` | 10 |
+| Player list | `CorePlayerList` | 20 |
+| Chat | `CoreChat` | 30 |
+| Backpack/hotbar | `CoreBackpack` | 40 |
+| Escape menu | `CoreEscapeMenu` | 50 |
+| Notifications | `CoreNotifications` | 60 |
+| Health | `CoreHealth` | 70 |
+
+All embedded layers set `IgnoreGuiInset = true`, so they position against the
+full client area; the topbar occupies the top `TOPBAR_HEIGHT` pixels and the
+other modules place themselves around it.
+
+## 5. Public API surface
+
+### 5.1 `GuiService:GetGuiInset()`
+
+Returns two `Vector2` values:
+
+```text
+topLeft     = (0, GuiService.TopbarInset.Height)
+bottomRight = (0, 0)
+```
+
+The value is evaluated when the method runs, from the current registry. It is
+the same inset the player passes to `ScreenGui` layout and to input coordinate
+conversion. A context without an installed core UI returns zero vectors.
+
+The default topbar height before a module reports is
+`DEFAULT_TOPBAR_HEIGHT = 40` logical pixels. The embedded topbar reports its own
+laid-out height, which is also 40.
+
+### 5.2 `GuiService.TopbarInset`
+
+A read-only `Rect`. It describes the topbar area:
+
+```text
+Rect(0, 0, viewport width, topbar height)
+```
+
+The initial value is `Rect(0, 0, 0, 40)`: the height is reserved from boot, and
+the width is reported once the topbar has laid out. The embedded topbar calls
+`GuiService:SetTopbarInset` at the start of its body using the camera viewport
+width (or 1920 when there is no camera) and again whenever its `AbsoluteSize`
+changes.
+
+`GuiService:SetTopbarInset(rect)` is implemented but restricted to marked core
+scripts, matching the reference member's `RobloxScriptSecurity`. A place script
+raises an error. Writing `TopbarInset` directly is a read-only error.
+
+### 5.3 `GuiService.MenuIsOpen` and `GuiService:SetMenuIsOpen(open, menuName?)`
+
+`MenuIsOpen` is a read-only boolean maintained by `SetMenuIsOpen`. The embedded
+escape menu calls `SetMenuIsOpen(true, "EscapeMenu")` when it opens and
+`SetMenuIsOpen(false, "EscapeMenu")` when it closes or when Leave is chosen.
+`SetMenuIsOpen` accepts the optional menu name but rustblox only records the
+boolean; the name is not otherwise observable. The reference declares the
+method `RobloxScriptSecurity`; rustblox exposes it to scripts as requested by
+the owner. A context without a core UI raises the usual client-only error.
+
+### 5.4 `StarterGui:SetCoreGuiEnabled` and `GetCoreGuiEnabled`
+
+Signatures:
+
+```lua
+StarterGui:SetCoreGuiEnabled(coreGuiType: Enum.CoreGuiType, enabled: boolean)
+local enabled = StarterGui:GetCoreGuiEnabled(coreGuiType: Enum.CoreGuiType)
+```
+
+The registry stores one boolean per `CoreGuiType` item, defaulting to `true`.
+Writing `All` fills every item with the same value. Writing a single item
+leaves the `All` slot untouched, so `GetCoreGuiEnabled(All)` reports the last
+`All` write (default `true`) rather than recomputing the conjunction of the
+other items. **Decision:** this keeps `GetCoreGuiEnabled` a plain registry read
+and avoids making a script write to `Chat` silently change the `All` answer. The
+embedded modules never depend on the aggregate value.
+
+Implemented items:
+
+| Item | Effect |
+|:-----|:-------|
+| `PlayerList` | Hides the topbar Players toggle; Tab does nothing; the panel closes. |
+| `Health` | Hides the health bar. |
+| `Backpack` | Hides the topbar Bag toggle and the hotbar; the selected slot is kept. |
+| `Chat` | Hides the topbar Chat toggle; Slash/Return do not open chat; an open panel closes. |
+| `All` | Writes all ten stored items. |
+
+The remaining pinned items (`EmotesMenu`, `SelfView`, `Captures`,
+`AvatarSwitcher`, `ExperienceShop`) are accepted and stored, but no rustblox
+panel consumes them.
+
+Core modules observe the setting by polling `GetCoreGuiEnabled` on short
+`task.wait` intervals and by reacting to their own `CoreGui` attributes. A
+change therefore reaches the visible tree within the next polling slice
+(0.2 s at the current design). The modules themselves are not destroyed.
+
+### 5.5 `StarterGui:SetCore` and `GetCore`
+
+The implemented minimal key set is:
+
+| Method | Key | Value |
+|:-------|:----|:------|
+| `SetCore` | `SendNotification` | Table with string `Title`, string `Text`, optional string `Icon` and optional number `Duration` (clamped to 1–10 seconds, default 5). |
+| `GetCore` | `Version` | The rustblox implementation version string. |
+| `GetCore` | `Notification` | The oldest queued notification as a table, or `nil` when the queue is empty. **rustblox extension** used by the notifications module. |
+
+Any other key raises `SetCore: <key> is not a supported core feature` or
+`GetCore: <key> is not a supported core feature`. Malformed notification tables
+raise an argument error. The queue holds at most 32 payloads; the oldest is
+dropped when it overflows. `SetCore` and `GetCore` require the client core UI
+registry and raise the client-only error on a server or a context without one.
+
+**Decision:** `GetCore("Notification")` is a rustblox-only key. It exists so the
+notifications module can drain the public `SendNotification` queue without
+inventing a second event surface. It is documented here and is not presented as
+a Roblox key.
+
+## 6. Input
+
+### 6.1 Core GUI is a normal GUI layer
+
+The core `ScreenGui`s are mapped into the same `GuiScene` as place layers. A
+pointer press over a core button is hit-tested first because the core layer's
+display order band is above `PlayerGui`. The normal GUI sink rules apply:
+`TextButton` defaults to `InputSink.Activate`, a full-screen scrim uses
+`Active = true` to block clicks behind it, and `gameProcessedEvent` is true for
+a press the GUI layer consumed. Keyboard input goes to the focused core
+`TextBox` exactly like a place `TextBox`.
+
+### 6.2 Core `ContextActionService` bindings
+
+Core modules bind their keys through
+`ContextActionService:BindActionAtPriority` with priority 3000. The script host
+recognises the calling script as a marked core script and installs the binding
+at `CORE_ACTION_PRIORITY = i32::MAX`, ignoring the supplied number. Place
+scripts are clamped to `ContextActionPriority.High = 3000`, so a core binding
+runs first on a shared input.
+
+Core bindings are **protected**:
+
+- `GetBoundActionInfo` and `GetAllBoundActionInfo` omit them, and stack-order
+  numbers count only place bindings;
+- `UnbindAction` on a core name is a no-op;
+- `UnbindAllActions` removes only place bindings and preserves core bindings
+  and their in-progress claims.
+
+This is the smallest mechanism that gives the core UI deterministic priority
+without changing the priority values a place script can use. The public
+inspection API therefore keeps its documented shape for place scripts.
+
+The embedded bindings are:
+
+| Action | Inputs | Behaviour |
+|:-------|:-------|:----------|
+| `RustbloxCoreEscape` | `Escape` (Begin) | Toggles the escape menu; sinks the input. |
+| `RustbloxCorePlayerList` | `Tab` (Begin) | Toggles the player list when `CoreGuiType.PlayerList` is enabled; sinks. |
+| `RustbloxCoreChat` | `Slash`, `Return` (Begin) | Opens and focuses chat when `CoreGuiType.Chat` is enabled and no other `TextBox` is focused; sinks. |
+
+Number keys `One`–`Zero` select hotbar slots through a
+`UserInputService.InputBegan` connection, not a core binding, so the event
+still reaches place scripts with the normal processed flag. The handler ignores
+a processed event and any focused `TextBox`.
+
+### 6.3 Inset and pointer space
+
+`InputObject.Position` is GUI space: full-window coordinates minus the top-left
+GUI inset (`docs/spec/input.md` section 3.5). The core layers ignore the inset
+for layout, so the player's hit tester adds the inset back before the core layer
+hit test. The same rule makes a core button at the top of the window reachable
+with a negative GUI-space Y.
+
+## 7. Embedded modules and visuals
+
+All measurements and colours in this section are **rustblox choices**. The
+palette is a flat translucent dark theme with one blue accent and one red alert
+colour:
+
+| Role | RGB |
+|:-----|:----|
+| Topbar/panel base | `(24, 27, 34)` |
+| Raised panel | `(33, 37, 48)` |
+| Border | `(62, 70, 90)` |
+| Text | `(235, 238, 245)` |
+| Muted text | `(150, 160, 180)` |
+| Accent | `(86, 156, 255)` |
+| Alert | `(235, 92, 92)` |
+
+Text uses the engine's default system font at 10–22 px. Rounded corners use
+`UICorner` radii 6–12, borders use one-pixel `UIStroke` bands.
+
+### 7.1 `Topbar`
+
+A 40-pixel strip with a vertical `UIGradient`. A left `UIListLayout` holds
+four 74×28 text buttons in order: `Menu`, `Chat`, `Players`, `Bag`. The buttons
+flip `CoreGui` attributes (`RustbloxMenu`, `RustbloxChat`,
+`RustbloxPlayerList`, `RustbloxBackpack`); they do not open panels directly.
+The right edge has a small "rustblox" label and an 18-pixel round badge that
+shows the active notification count from `RustbloxNotifications`. The script
+reports `TopbarInset` and hides the three panel toggles (and closes their
+panels) when the matching `CoreGuiType` is disabled.
+
+### 7.2 `PlayerList`
+
+A 300×380 panel at the top-right, below the topbar, with one text row per
+`Player` child of `Players`. A row shows the display name, `@name`, the team
+name when `Player.Team` is set, and the literal ping placeholder `ping --`
+(the participant/ping API is not implemented). The ping column is an explicit
+placeholder, not a measurement. Rows are rebuilt every 0.25 s while open.
+
+### 7.3 `Backpack`
+
+Ten 52×52 slots in a bottom-centred horizontal `UIListLayout`. The selected
+slot uses an accent stroke and a lighter fill. Each slot shows its number and
+the name of the corresponding `Tool` child of `LocalPlayer.Backpack`, in child
+order. Clicking a slot or pressing its number key records the selection. **Tool
+activation is not implemented**: no `Tool` is equipped or unequipped.
+
+### 7.4 `Chat`
+
+A 420×220 panel at the bottom-left above the hotbar. It has an eight-line log
+with `UIListLayout` and a single-line `TextBox`. Opening the panel captures
+focus; Enter sends the current text as `You: <text>`, clears the box and keeps
+focus; Escape (a `FocusLost` without Enter) closes the panel. The log is local
+to this module. There are no channels, whispers, filtering or moderation hooks.
+
+### 7.5 `EscapeMenu`
+
+A centred 360×340 panel over a dimming full-screen scrim (`Active = true`). The
+main page has `Resume`, `Settings` and `Leave`. Settings is a documented stub:
+it shows a `Sound: On/Off` toggle writing `RustbloxMuted` (the player zeroes
+the audio mix while true) and a note that the remaining settings are not
+implemented. `Resume` closes the panel. `Leave` sets `RustbloxLeave`, which the
+window host turns into a close of the session; the headless engine exposes the
+request through `Engine::core_gui_leave_requested`.
+
+### 7.6 `Notifications`
+
+A top-right stack of 320×72 toasts. The module polls
+`StarterGui:GetCore("Notification")`; a received payload becomes a toast with
+its title and body, and a `task.delay` destroys it after its duration. The
+module maintains the active-toast count in `RustbloxNotifications`; the topbar
+badge reads that attribute. `Icon` is accepted by the registry but not drawn:
+the embedded UI uses no external art.
+
+### 7.7 `Health`
+
+A bottom-left 180×32 bar above the hotbar. It finds the local player's
+`Humanoid` through `LocalPlayer.Character:FindFirstChildOfClass("Humanoid")`
+and sets the label to `Health <n> / <max>` and the fill width to
+`health / maxHealth` within 0–1. It hides when there is no local humanoid or
+`CoreGuiType.Health` is disabled.
+
+## 8. User-supplied core scripts
+
+### 8.1 Configuration
+
+- Library: `Engine::set_core_scripts_dir(Option<PathBuf>)` before
+  `Engine::boot()`, or `rbx_coregui::CoreScriptConfig::from_directory`.
+- Command line: `--corescripts-dir <DIR>` on the headless `run`, `session` and
+  windowed `play` commands. The flag is rejected with `play --join`.
+- Unset: the embedded original modules in `rbx-corescripts`.
+
+**Clean-room rule.** rustblox never downloads, bundles or vendors Roblox's
+CoreScripts. The directory is supplied by the user. A user-supplied set runs
+only as far as rustblox's script-visible API matches the files it contains;
+unsupported APIs fail as ordinary script errors.
+
+### 8.2 Order
+
+1. If `<DIR>/corescripts.manifest` exists, each non-empty, non-`#` line names
+   one file, relative to `<DIR>`, in boot order. A listed file that is absent or
+   unreadable is reported and skipped.
+2. Otherwise every direct `<DIR>/*.luau` child is loaded in ascending file-name
+   order.
+
+The script instance name is the file stem. Only the set in the directory is
+used; embedded modules are not merged in.
+
+### 8.3 Compile failures and fallback
+
+Every external file is compiled with `ScriptContext::compile_source` before any
+script is installed:
+
+- a file that fails to compile is reported **once** with its file name and
+  skipped; the remaining files still install;
+- if no external file compiles (including an empty or unreadable directory),
+  the whole set falls back to the embedded modules with a warning naming the
+  directory and stating that the embedded set is used.
+
+Warnings are collected on `CoreGui::warnings` and surfaced as
+`Engine::core_gui_warnings`; the windowed and headless runners print them as
+`warning: ...` lines. A failed install (for example a non-client context) is a
+typed `CoreGuiError` and leaves place scripts running without core UI.
+
+## 9. Acceptance and tests
+
+Default tests (no GPU/display/network):
+
+- `crates/rbx-coregui/tests/loader.rs` covers the embedded install, script
+  order, registry defaults, `All` semantics, topbar inset, menu state,
+  notification FIFO/bound, manifest order, missing-file warnings, compile
+  failure fallback, double install and server refusal.
+- `crates/player/tests/coregui.rs` covers boot creating `CoreGui` and the
+  topbar, Tab toggling the player list, Escape opening the menu, typing in chat
+  producing a message, `SetCoreGuiEnabled(Chat,false)` hiding the toggle and
+  panel, `TopbarInset`/`GetGuiInset` pushing a place `ScreenGui` down,
+  `SendNotification` reaching the notification module, external marker
+  scripts, broken-file warnings and the embedded fallback.
+- `crates/player/tests/gui_signals.rs` exercises a place button below the
+  topbar with the real core inset.
+
+The ignored `gpu_screenshots_the_topbar_and_escape_menu` test renders the
+topbar and open escape menu through the window overlay pass and writes
+`<temp>/rustblox-coregui.png`; it requires a GPU adapter.
+
+## 10. What remains
+
+- Chat channels, whispers, `TextChatService`, message filtering, moderation,
+  localization and rich text.
+- The complete settings menu: volume slider, graphics quality, input and
+  account pages. Only the mute toggle is wired.
+- Team switching, spectator mode and the team column's interactions.
+- Tool activation/equip/unequip and the backpack's relationship with the
+  character. The slot state is kept.
+- Notification icons, click actions and `SetCore` keys such as
+  `ResetButtonCallback`, `TopbarEnabled`, `ChatEnabled` and
+  `PlayerListButtonVisible`.
+- Mobile core touch controls, gamepad navigation of core panels, core touch
+  buttons and VR core UI.
+- The `EmotesMenu`, `SelfView`, `Captures`, `AvatarSwitcher` and
+  `ExperienceShop` panels; their toggles are stored only.
+- `CoreGui` replication to other clients; the service is intentionally
+  client-local and not replicated.

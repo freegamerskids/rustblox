@@ -11,5 +11,11 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-rbx-gui.workspace = true
+rbx-dom.workspace = true
 rbx-math.workspace = true
+rbx-script.workspace = true
+rbx-corescripts.workspace = true
+rbx-variant.workspace = true
+
+[dev-dependencies]
+rbx-reflection.workspace = true

@@ -2028,6 +2028,7 @@ dependencies = [
  "rbx-anim",
  "rbx-assets",
  "rbx-audio",
+ "rbx-coregui",
  "rbx-dom",
  "rbx-effects",
  "rbx-formats",
@@ -2241,9 +2242,17 @@ dependencies = [
 name = "rbx-coregui"
 version = "0.1.0"
 dependencies = [
- "rbx-gui",
+ "rbx-corescripts",
+ "rbx-dom",
  "rbx-math",
+ "rbx-reflection",
+ "rbx-script",
+ "rbx-variant",
 ]
+
+[[package]]
+name = "rbx-corescripts"
+version = "0.1.0"
 
 [[package]]
 name = "rbx-dom"

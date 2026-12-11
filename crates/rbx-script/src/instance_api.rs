@@ -100,6 +100,11 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
         return Ok(Value::Function(function));
     }
     if let Some(function) =
+        crate::coregui_script::member_function(lua, &this.host, &this.instance, key)
+    {
+        return Ok(Value::Function(function));
+    }
+    if let Some(function) =
         crate::world_api::member_function(&this.host, &this.instance.class_name(), key)
     {
         return Ok(Value::Function(function));
@@ -173,6 +178,11 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
     {
         return Ok(Some(value));
     }
+    if let Some(value) = crate::coregui_script::special_property(lua, host, instance, key)
+        .map_err(mlua::Error::from)?
+    {
+        return Ok(Some(value));
+    }
     if let Some(value) = crate::world_api::derived_property(lua, host, instance, &class, key)
         .map_err(mlua::Error::from)?
     {
@@ -222,11 +232,7 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
         "Archivable" => {
             return Ok(Some(Value::Boolean(instance.archivable())));
         }
-        "Enabled" | "Disabled" => {
-            let metadata = host.borrow().metadata.clone();
-            if !is_a(metadata.as_ref(), &class, "BaseScript") {
-                return Err(unknown_member(&class, key));
-            }
+        "Enabled" | "Disabled" if is_a(host.borrow().metadata.as_ref(), &class, "BaseScript") => {
             let enabled = host.borrow().script_enabled(instance.referent());
             let value = if key == "Enabled" { enabled } else { !enabled };
             return Ok(Some(Value::Boolean(value)));
@@ -376,6 +382,9 @@ pub(crate) fn write_property(
     if crate::gui_api::write_member(lua, host, instance, name, &value)? {
         return Ok(());
     }
+    if crate::coregui_script::write_member(instance, name)? {
+        return Ok(());
+    }
     if crate::character_api::write_member(lua, host, instance, name, &value)? {
         return Ok(());
     }
@@ -400,6 +409,19 @@ pub(crate) fn write_property(
                     });
                 }
             };
+            {
+                let state = host.borrow();
+                if !state.is_core_script_current()
+                    && (state.is_protected(instance)
+                        || parent
+                            .as_ref()
+                            .is_some_and(|parent| state.is_protected(parent)))
+                {
+                    return Err(ScriptError::Lua(
+                        "CoreGui is protected from place scripts".to_owned(),
+                    ));
+                }
+            }
             instance.set_parent(parent.as_ref())?;
             flush(lua, host)?;
             Ok(())
@@ -420,14 +442,7 @@ pub(crate) fn write_property(
             flush(lua, host)?;
             Ok(())
         }
-        "Enabled" | "Disabled" => {
-            let metadata = host.borrow().metadata.clone();
-            if !is_a(metadata.as_ref(), &class, "BaseScript") {
-                return Err(ScriptError::UnknownMember {
-                    class,
-                    member: name.to_owned(),
-                });
-            }
+        "Enabled" | "Disabled" if is_a(host.borrow().metadata.as_ref(), &class, "BaseScript") => {
             let written = match &value {
                 Value::Boolean(value) => *value,
                 _ => {
@@ -445,7 +460,8 @@ pub(crate) fn write_property(
             let expected = property_expected(host, instance, &class, name);
             let metadata = host.borrow().metadata.clone();
             let known = instance.get_property(name).is_some()
-                || metadata.default_property(&class, name).is_some();
+                || metadata.default_property(&class, name).is_some()
+                || metadata.property_type(&class, name).is_some();
             if !known {
                 return Err(ScriptError::UnknownMember {
                     class,
@@ -830,6 +846,14 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     });
     method!(state, "Destroy", |lua, this: AnyUserData| {
         let (instance, host) = instance_self(&this)?;
+        {
+            let state = host.borrow();
+            if state.is_protected(&instance) && !state.is_core_script_current() {
+                return Err(mlua::Error::RuntimeError(
+                    "CoreGui is protected from place scripts".to_owned(),
+                ));
+            }
+        }
         instance.destroy().lua()?;
         flush(lua, &host)?;
         Ok(())
@@ -925,6 +949,11 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
                 "GetService expects a DataModel".to_owned(),
             ));
         }
+        if class == "CoreGui" && !host.borrow().is_core_script_current() {
+            return Err(mlua::Error::RuntimeError(
+                "CoreGui is not accessible from place scripts".to_owned(),
+            ));
+        }
         let service = instance.get_service(&class).lua()?;
         flush(lua, &host)?;
         match service {
@@ -944,6 +973,9 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
             return Err(mlua::Error::RuntimeError(
                 "FindService expects a DataModel".to_owned(),
             ));
+        }
+        if class == "CoreGui" && !host.borrow().is_core_script_current() {
+            return Ok(Value::Nil);
         }
         let service = instance.find_service(&class).lua()?;
         Ok(match service {

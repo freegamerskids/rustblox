@@ -231,6 +231,8 @@ pub enum EngineError {
     Content(ContentError),
     /// A local service backend could not be opened.
     Service(rbx_services::ServiceError),
+    /// The native core UI could not be installed.
+    CoreGui(rbx_coregui::CoreGuiError),
 }
 
 impl fmt::Display for EngineError {
@@ -248,6 +250,7 @@ impl fmt::Display for EngineError {
             Self::Session(error) => write!(formatter, "session error: {error}"),
             Self::Content(error) => write!(formatter, "{error}"),
             Self::Service(error) => write!(formatter, "service backend error: {error}"),
+            Self::CoreGui(error) => write!(formatter, "core UI error: {error}"),
         }
     }
 }
@@ -264,6 +267,7 @@ impl std::error::Error for EngineError {
             Self::Session(error) => Some(error.as_ref()),
             Self::Content(error) => Some(error),
             Self::Service(error) => Some(error),
+            Self::CoreGui(error) => Some(error),
             Self::UnrecognizedFormat => None,
         }
     }
@@ -320,6 +324,12 @@ impl From<ContentError> for EngineError {
 impl From<rbx_services::ServiceError> for EngineError {
     fn from(error: rbx_services::ServiceError) -> Self {
         Self::Service(error)
+    }
+}
+
+impl From<rbx_coregui::CoreGuiError> for EngineError {
+    fn from(error: rbx_coregui::CoreGuiError) -> Self {
+        Self::CoreGui(error)
     }
 }
 
@@ -499,6 +509,9 @@ pub struct Engine {
     output_seen: usize,
     error_seen: usize,
     gui_events: gui_events::GuiEventState,
+    core_gui: Option<rbx_coregui::CoreGui>,
+    core_gui_error: Option<rbx_coregui::CoreGuiError>,
+    core_scripts_dir: Option<std::path::PathBuf>,
 }
 
 impl fmt::Debug for Engine {
@@ -649,6 +662,9 @@ impl Engine {
             output_seen: 0,
             error_seen: 0,
             gui_events: gui_events::GuiEventState::default(),
+            core_gui: None,
+            core_gui_error: None,
+            core_scripts_dir: None,
         })
     }
 
@@ -762,7 +778,70 @@ impl Engine {
     /// Runs the initial resumption point: one start job per eligible script in
     /// preorder, then the deferred and runnable work that follows.
     pub fn boot(&mut self) {
+        if self.context.kind() == ScriptContextKind::Client
+            && self.core_gui.is_none()
+            && self.core_gui_error.is_none()
+        {
+            let config = match &self.core_scripts_dir {
+                Some(directory) => rbx_coregui::CoreScriptConfig::from_directory(directory.clone()),
+                None => rbx_coregui::CoreScriptConfig::embedded(),
+            };
+            match rbx_coregui::install(&mut self.context, &config) {
+                Ok(core) => self.core_gui = Some(core),
+                Err(error) => self.core_gui_error = Some(error),
+            }
+        }
         self.context.boot();
+    }
+
+    /// Replaces the core script set for the next boot.
+    ///
+    /// `None` restores the embedded original modules. The directory is read
+    /// when [`Self::boot`] installs the core UI; a client that has already
+    /// booted keeps the set it started with.
+    pub fn set_core_scripts_dir(&mut self, directory: Option<std::path::PathBuf>) {
+        self.core_scripts_dir = directory;
+    }
+
+    /// The installed core UI, when this client booted it.
+    pub fn core_gui(&self) -> Option<&rbx_coregui::CoreGui> {
+        self.core_gui.as_ref()
+    }
+
+    /// The installation error, when the client could not boot its core UI.
+    pub fn core_gui_error(&self) -> Option<&rbx_coregui::CoreGuiError> {
+        self.core_gui_error.as_ref()
+    }
+
+    /// Warnings produced while loading the core script set.
+    pub fn core_gui_warnings(&self) -> &[String] {
+        self.core_gui.as_ref().map_or(&[], |core| core.warnings())
+    }
+
+    /// The top-left GUI inset reported by the running topbar.
+    ///
+    /// A context without an installed core UI reports zero.
+    pub fn gui_inset(&self) -> rbx_math::Vector2 {
+        self.core_gui
+            .as_ref()
+            .map_or(rbx_math::Vector2::ZERO, |core| core.gui_inset())
+    }
+
+    /// Whether the escape menu asked the host to leave.
+    pub fn core_gui_leave_requested(&self) -> bool {
+        self.core_attribute_is_true("RustbloxLeave")
+    }
+
+    /// Whether the escape menu's settings page muted the engine.
+    pub fn core_gui_muted(&self) -> bool {
+        self.core_attribute_is_true("RustbloxMuted")
+    }
+
+    fn core_attribute_is_true(&self, name: &str) -> bool {
+        self.core_gui
+            .as_ref()
+            .and_then(|core| core.attribute(name))
+            .is_some_and(|value| matches!(value, Variant::Bool(true)))
     }
 
     /// Advances simulated time by `seconds` and runs one scheduler frame.

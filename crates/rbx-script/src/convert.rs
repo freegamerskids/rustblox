@@ -34,12 +34,15 @@ pub(crate) fn variant_to_lua(
         Variant::ProtectedString(value) => Ok(Value::String(lua.create_string(&value.0)?)),
         Variant::ContentId(value) => Ok(Value::String(lua.create_string(&value.0)?)),
         Variant::Ref(referent) => match referent {
-            Some(referent) => match host.borrow().instance(*referent) {
-                Some(instance) => Ok(Value::UserData(instance_api::instance_value(
-                    lua, host, &instance,
-                )?)),
-                None => Ok(Value::Nil),
-            },
+            Some(referent) => {
+                let instance = host.borrow().instance(*referent);
+                match instance {
+                    Some(instance) => Ok(Value::UserData(instance_api::instance_value(
+                        lua, host, &instance,
+                    )?)),
+                    None => Ok(Value::Nil),
+                }
+            }
             None => Ok(Value::Nil),
         },
         Variant::Enum(EnumValue(value)) => enum_api::item_by_value(lua, host, *value),

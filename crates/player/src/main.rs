@@ -51,6 +51,7 @@ Run options:
   --content-dir <DIR>  Local content directory (default <place-directory>/content)
   --fetch-assets <on|off>  Fetch public assets from Roblox (default on for play, off otherwise)
   --asset-cache-dir <DIR>  Asset cache directory (default ./rbx-assets-cache)
+  --corescripts-dir <DIR>  Load *.luau core scripts from DIR instead of the embedded set
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
   --test-mode        Deterministic service clock and seeded randomness
@@ -88,6 +89,7 @@ Session options:
   --content-dir <DIR>  Local content directory (default <place-directory>/content)
   --fetch-assets <on|off>  Fetch public assets from Roblox (default on for play, off otherwise)
   --asset-cache-dir <DIR>  Asset cache directory (default ./rbx-assets-cache)
+  --corescripts-dir <DIR>  Load *.luau core scripts from DIR instead of the embedded set
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
   --test-mode        Deterministic service clock and seeded randomness
@@ -118,6 +120,7 @@ Play options:
   --content-dir <DIR>  Local content directory (default <place-directory>/content)
   --fetch-assets <on|off>  Fetch public assets from Roblox (default on for play, off otherwise)
   --asset-cache-dir <DIR>  Asset cache directory (default ./rbx-assets-cache)
+  --corescripts-dir <DIR>  Load *.luau core scripts from DIR instead of the embedded set
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
   --test-mode        Deterministic service clock and seeded randomness
@@ -254,6 +257,7 @@ struct RunOptions {
     content_dir: Option<PathBuf>,
     fetch_assets: bool,
     asset_cache_dir: PathBuf,
+    corescripts_dir: Option<PathBuf>,
     services: ServiceOptions,
     strict: bool,
     verbose: bool,
@@ -322,6 +326,7 @@ struct SessionOptions {
     content_dir: Option<PathBuf>,
     fetch_assets: bool,
     asset_cache_dir: PathBuf,
+    corescripts_dir: Option<PathBuf>,
     services: ServiceOptions,
     strict: bool,
     verbose: bool,
@@ -481,7 +486,9 @@ fn execute(
         .map_err(EngineError::from)
         .map_err(CliError::Engine)?;
     engine.install_services(services);
+    engine.set_core_scripts_dir(options.corescripts_dir.clone());
     engine.boot();
+    emit_core_warnings(&engine, stderr)?;
     let mut uncaught = emit(&mut engine, stdout, stderr)?;
     for _ in 0..options.frames {
         engine.advance(options.dt);
@@ -584,15 +591,22 @@ fn execute_session(
     let services = ServicesHost::new(service_config)
         .map_err(EngineError::from)
         .map_err(CliError::Engine)?;
-    let mut session = Session::with_content_and_setup(
+    let corescripts_dir = options.corescripts_dir.clone();
+    let mut session = Session::with_content_and_setups(
         loaded.dom,
         options.clients,
         options.dt,
         Some(content),
         |server| server.install_services(services),
+        |client| client.set_core_scripts_dir(corescripts_dir.clone()),
     )
     .map_err(EngineError::from)
     .map_err(CliError::Engine)?;
+    for index in 0..session.client_count() {
+        if let Some(client) = session.client(index) {
+            emit_core_warnings(client, stderr)?;
+        }
+    }
     let mut uncaught = emit_session(&mut session, stdout, stderr)?;
     for _ in 0..options.frames {
         session.advance();
@@ -606,6 +620,17 @@ fn execute_session(
         return Ok(ExitCode::from(3));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Writes the core UI loader warnings once, with the engine's other warnings.
+fn emit_core_warnings(engine: &Engine, stderr: &mut impl Write) -> Result<(), CliError> {
+    for warning in engine.core_gui_warnings() {
+        writeln!(stderr, "warning: {warning}").map_err(CliError::Output)?;
+    }
+    if let Some(error) = engine.core_gui_error() {
+        writeln!(stderr, "warning: core UI: {error}").map_err(CliError::Output)?;
+    }
+    Ok(())
 }
 
 /// Writes the session's fresh output, tagged with its context.
@@ -791,6 +816,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut content_dir: Option<PathBuf> = None;
     let mut fetch_assets: Option<bool> = None;
     let mut asset_cache_dir: Option<PathBuf> = None;
+    let mut corescripts_dir: Option<PathBuf> = None;
     let mut services = ServiceOptions::default();
     let mut place_id = None;
     let mut credential_file = None;
@@ -967,6 +993,10 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                             },
                         };
                         content_dir = Some(PathBuf::from(value));
+                    }
+                    "corescripts-dir" => {
+                        corescripts_dir =
+                            Some(path_option(&mut args, inline, "--corescripts-dir")?);
                     }
                     "fetch-assets" => {
                         let value = option_value(&mut args, inline, "--fetch-assets")?;
@@ -1152,6 +1182,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             if session_clients != DEFAULT_SESSION_CLIENTS {
                 return Err("--session-clients is not valid with --join".to_owned());
             }
+            if corescripts_dir.is_some() {
+                return Err("--corescripts-dir is not valid with --join".to_owned());
+            }
             let play = PlayOptions {
                 place: PathBuf::new(),
                 width,
@@ -1163,6 +1196,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 asset_cache_dir: asset_cache_dir
                     .unwrap_or_else(|| PathBuf::from("rbx-assets-cache")),
                 mute,
+                corescripts_dir: None,
                 max_frames: frames,
             };
             return Ok(Invocation::PlayJoin(LivePlayOptions { ticket, play }));
@@ -1215,6 +1249,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             content_dir,
             fetch_assets,
             asset_cache_dir,
+            corescripts_dir,
             services,
             strict,
             verbose,
@@ -1227,6 +1262,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             content_dir,
             fetch_assets,
             asset_cache_dir,
+            corescripts_dir,
             services,
             strict,
             verbose,
@@ -1242,6 +1278,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 fetch_assets,
                 asset_cache_dir,
                 mute,
+                corescripts_dir,
                 max_frames: None,
             },
             services,
@@ -1320,6 +1357,27 @@ mod tests {
 
     fn parse_args(args: &[&str]) -> Result<Invocation, String> {
         parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn corescripts_directory_option_is_recorded() {
+        let Invocation::Run(options) =
+            parse_args(&["run", "--corescripts-dir", "my-core", "place.rbxl"]).expect("parse")
+        else {
+            panic!("expected a run");
+        };
+        assert_eq!(options.corescripts_dir, Some(PathBuf::from("my-core")));
+
+        let Invocation::Play(options, _) =
+            parse_args(&["play", "--corescripts-dir=my-core", "place.rbxl"]).expect("parse")
+        else {
+            panic!("expected a play");
+        };
+        assert_eq!(options.corescripts_dir, Some(PathBuf::from("my-core")));
+
+        let error = parse_args(&["play", "--join", "123", "--corescripts-dir", "my-core"])
+            .expect_err("--join refuses a core script directory");
+        assert!(error.contains("--corescripts-dir"), "{error}");
     }
 
     #[test]

@@ -84,6 +84,10 @@ pub struct PlayOptions {
     pub asset_cache_dir: PathBuf,
     /// Mute the system audio output instead of opening a device.
     pub mute: bool,
+    /// A user-supplied directory that replaces the embedded core scripts.
+    ///
+    /// `None` uses the original modules in `rbx-corescripts`.
+    pub corescripts_dir: Option<PathBuf>,
     /// Stop after this many presented frames; `None` runs until the window
     /// closes.
     ///
@@ -263,7 +267,8 @@ pub fn run_play_with_services(
     );
     let content = std::rc::Rc::new(std::cell::RefCell::new(ContentHost::new(&config)?));
     let services = services.map(ServicesHost::new).transpose()?;
-    let session = Session::with_content_and_setup(
+    let corescripts_dir = options.corescripts_dir.clone();
+    let session = Session::with_content_and_setups(
         loaded.dom,
         options.session_clients,
         SESSION_DELTA,
@@ -273,6 +278,7 @@ pub fn run_play_with_services(
                 server.install_services(services);
             }
         },
+        |client| client.set_core_scripts_dir(corescripts_dir.clone()),
     )?;
     let resolver: Box<dyn ImageAssetResolver> = Box::new(StoreImageResolver::new(content));
     run_host(
@@ -302,8 +308,15 @@ pub fn run_play_with_image_resolver(
         }
         None => None,
     };
-    let session =
-        Session::with_content(loaded.dom, options.session_clients, SESSION_DELTA, content)?;
+    let corescripts_dir = options.corescripts_dir.clone();
+    let session = Session::with_content_and_setups(
+        loaded.dom,
+        options.session_clients,
+        SESSION_DELTA,
+        content,
+        |_| {},
+        |client| client.set_core_scripts_dir(corescripts_dir.clone()),
+    )?;
     run_host(
         options,
         Box::new(SessionClientView::new(session)),
@@ -372,6 +385,11 @@ fn validate_live_options(options: &PlayOptions) -> Result<(), PlayError> {
             "a live window has exactly one client".to_owned(),
         ));
     }
+    if options.corescripts_dir.is_some() {
+        return Err(PlayError::Config(
+            "--corescripts-dir is not supported for a live join".to_owned(),
+        ));
+    }
     Ok(())
 }
 
@@ -409,6 +427,7 @@ struct WindowApp<'a> {
     state: Option<WindowState>,
     image_resolver: Option<Box<dyn ImageAssetResolver>>,
     audio: AudioOutput,
+    core_muted: bool,
     stdout: &'a mut dyn Write,
     stderr: &'a mut dyn Write,
     error: Option<PlayError>,
@@ -435,6 +454,7 @@ impl<'a> WindowApp<'a> {
             state: None,
             image_resolver,
             audio,
+            core_muted: false,
             stdout,
             stderr,
             error: None,
@@ -619,9 +639,16 @@ impl<'a> WindowApp<'a> {
             self.fail(event_loop, error);
             return;
         }
+        self.core_muted = driven.core_muted;
+        let muted = self.core_muted;
         let host = self.host.as_mut();
-        self.audio
-            .pump(|frames| host.engine_mut().render_audio_stereo(frames));
+        self.audio.pump(|frames| {
+            let mut mix = host.engine_mut().render_audio_stereo(frames);
+            if muted {
+                mix.fill(0.0);
+            }
+            mix
+        });
         if let Err(error) = self.flush_audio_warnings() {
             self.fail(event_loop, error);
             return;
@@ -670,6 +697,10 @@ impl<'a> WindowApp<'a> {
 
         if let Err(error) = self.drain_output() {
             self.fail(event_loop, error);
+            return;
+        }
+        if driven.core_left {
+            event_loop.exit();
             return;
         }
         if let Some(limit) = self.options.max_frames
@@ -822,6 +853,9 @@ fn run_host(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), PlayError> {
+    for warning in host.engine().core_gui_warnings() {
+        writeln!(stderr, "warning: {warning}").map_err(PlayError::Output)?;
+    }
     let mut app = WindowApp::new(options, host, image_resolver, stdout, stderr);
     // Boot output predates the first frame; stream it before the window loop
     // so an immediate close or a display failure loses nothing.
@@ -840,6 +874,9 @@ fn run_host_on(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), PlayError> {
+    for warning in host.engine().core_gui_warnings() {
+        writeln!(stderr, "warning: {warning}").map_err(PlayError::Output)?;
+    }
     let mut app = WindowApp::new(options, host, image_resolver, stdout, stderr);
     app.drain_output()?;
     app.flush_audio_warnings()?;
@@ -925,6 +962,7 @@ mod tests {
             fetch_assets: false,
             asset_cache_dir: "rbx-assets-cache".into(),
             mute: true,
+            corescripts_dir: None,
             max_frames: Some(1),
         };
         let session = Session::new(camera_place(), 1, 1.0 / 60.0).expect("session");
@@ -972,6 +1010,7 @@ mod tests {
             fetch_assets: false,
             asset_cache_dir: "rbx-assets-cache".into(),
             mute: true,
+            corescripts_dir: None,
             max_frames: None,
         };
         assert!(base.validate().is_ok());

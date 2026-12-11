@@ -2658,3 +2658,40 @@ still empties `PlayerGui` as part of its container reset, then repopulates it
 from `StarterGui` with fresh clones for the new spawn. `PlayerGui` remains the
 preferred GUI scene root (`player::engine::gui::player_gui_roots`), with
 `StarterGui` as the headless fallback.
+
+### 14.9 The native core UI host
+
+The client core UI is original Luau, not Rust drawing. The host support lives
+in `crates/rbx-coregui` and the sources in `crates/rbx-corescripts`.
+
+**Install and boot order.** `Engine::boot` on a client installs the core UI
+before calling `ScriptContext::boot`. The host creates the `CoreGui` service
+when it is absent, creates a `CoreScripts` folder and one `LocalScript` per
+module, sets each `Source` from the embedded modules or a user-supplied
+`--corescripts-dir`, and marks every script with
+`ScriptContext::mark_core_script`. `ScriptContext::boot` starts marked core
+scripts before place scripts, keeping the tree order inside each group.
+`ScriptContext::protect_subtree(&CoreGui)` protects the service and every
+descendant from place-script `Destroy` and reparenting; a core script may still
+edit its own tree. `GetService("CoreGui")` is allowed only while a marked core
+script runs; `FindService` returns `nil` to place scripts.
+
+**Registry.** The host installs one `CoreGuiService` registry on the client
+context. `StarterGui:SetCoreGuiEnabled`/`GetCoreGuiEnabled`,
+`StarterGui:SetCore`/`GetCore`, `GuiService:GetGuiInset`,
+`GuiService.TopbarInset`, `GuiService.MenuIsOpen` and
+`GuiService:SetMenuIsOpen` read and write it. `GuiService:SetTopbarInset` is
+available only to marked core scripts. The default topbar height is 40 logical
+pixels; the topbar module reports the laid-out rectangle. The public order and
+remaining gaps are specified by `docs/spec/coregui.md`.
+
+**Draw order and input.** Core `ScreenGui`s are ordinary layers mapped by the
+player's `GuiScene`. Their `DisplayOrder` receives the reserved
+`1_000_000_000` offset so they paint and hit-test above `PlayerGui`; they
+remain children of `CoreGui`, not of `PlayerGui`. Core `ScreenGui`s set
+`IgnoreGuiInset = true` and position against the full client area. Place
+scripts see the topbar inset through `GuiService:GetGuiInset` and the
+`ScreenGui` layout origin, and pointer input keeps the GUI-space conversion of
+`docs/spec/input.md` section 3.5. The core modules bind Escape, Tab and the
+chat openers through the reserved `ContextActionService` priority described in
+that spec's implementation notes.

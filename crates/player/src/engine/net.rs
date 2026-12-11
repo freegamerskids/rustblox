@@ -283,6 +283,22 @@ impl Session {
         content: Option<super::SharedContentHost>,
         setup: impl FnOnce(&mut Engine),
     ) -> Result<Self, SessionError> {
+        Self::with_content_and_setups(dom, clients, dt, content, setup, |_| {})
+    }
+
+    /// Builds a session and configures both sides before they boot.
+    ///
+    /// `setup_server` runs before server scripts start and `setup_client` runs
+    /// before each client script starts. An embedding host uses the client
+    /// hook to select a core script directory or install a provider.
+    pub fn with_content_and_setups(
+        dom: Dom,
+        clients: usize,
+        dt: f64,
+        content: Option<super::SharedContentHost>,
+        setup_server: impl FnOnce(&mut Engine),
+        setup_client: impl Fn(&mut Engine),
+    ) -> Result<Self, SessionError> {
         if !dt.is_finite() || dt < 0.0 {
             return Err(SessionError::InvalidConfig(
                 "the frame delta must be finite and non-negative",
@@ -296,7 +312,7 @@ impl Session {
             content.clone(),
         )
         .map_err(SessionError::Engine)?;
-        setup(&mut server);
+        setup_server(&mut server);
         let server_dom = server.context().dom();
         let players =
             server
@@ -469,6 +485,7 @@ impl Session {
             for _ in 0..4 {
                 client_network.borrow_mut().receive()?;
             }
+            setup_client(&mut engine);
             engine.boot();
             handles.push(ClientHandle { engine });
         }

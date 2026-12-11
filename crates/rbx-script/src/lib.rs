@@ -18,6 +18,8 @@ mod character;
 mod character_api;
 mod content;
 mod convert;
+mod coregui_api;
+mod coregui_script;
 mod datatypes;
 mod effects;
 mod enum_api;
@@ -50,13 +52,15 @@ pub use audio::{
 };
 pub use character::{CharacterError, CharacterService, PropertyOutcome, PropertyWrite};
 pub use content::{ContentEvent, ContentKind, ContentService, ContentStatus};
+pub use coregui_api::{CoreGuiService, CoreGuiType, CoreNotification};
 pub use effects::{EffectApiError, EffectService};
 pub use error::{ErrorRecord, OutputKind, OutputRecord, ScriptError};
 pub use gui_api::{GuiInputEvent, GuiInteraction, GuiMouseEvent, GuiSignal, GuiSignalSink};
 pub use host::{ScriptContext, ScriptContextKind};
 pub use input::{
-    ActionCallView, ActionInputView, BoundActionInfoView, InputActionHandler, InputEventSink,
-    InputEventView, InputObjectView, InputProperty, InputProvider, InputProviderError,
+    ActionCallView, ActionInputView, BoundActionInfoView, CORE_ACTION_PRIORITY, InputActionHandler,
+    InputEventSink, InputEventView, InputObjectView, InputProperty, InputProvider,
+    InputProviderError, PLACE_ACTION_PRIORITY_LIMIT,
 };
 pub use metadata::ScriptMetadata;
 pub use net::{

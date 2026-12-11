@@ -132,6 +132,8 @@ struct Binding {
     handler: Option<ActionHandler>,
     create_touch_button: bool,
     touch_button: Option<TouchButtonId>,
+    /// A core UI binding: hidden from inspection and immune to unbinding.
+    core: bool,
 }
 
 /// One in-progress discrete input and the actions that saw its `Begin`.
@@ -225,7 +227,7 @@ impl ContextActionService {
         priority: i32,
         inputs: impl IntoIterator<Item = ActionInput>,
     ) {
-        self.remove_binding(action_name);
+        self.remove_binding(action_name, false);
         let sequence = self.next_sequence;
         self.next_sequence += 1;
         let touch_button = if create_touch_button && self.touch_buttons.len() < 7 {
@@ -252,34 +254,98 @@ impl ContextActionService {
             handler: Some(handler),
             create_touch_button,
             touch_button,
+            core: false,
         });
         self.apply_steal(index);
     }
 
-    /// Removes a binding and its touch button. Unbinding an unused name is a
-    /// no-op.
+    /// Binds a protected core UI action.
+    ///
+    /// Core bindings participate in the ordinary priority traversal, so a
+    /// higher-priority binding runs first. They are hidden from
+    /// `GetBoundActionInfo`/`GetAllBoundActionInfo`, are not listed in the
+    /// action stack seen by place scripts, and survive
+    /// `UnbindAction`/`UnbindAllActions`. The core UI uses this for Escape, Tab
+    /// and the chat openers.
+    pub fn bind_core_action(
+        &mut self,
+        action_name: &str,
+        handler: ActionHandler,
+        create_touch_button: bool,
+        priority: i32,
+        inputs: impl IntoIterator<Item = ActionInput>,
+    ) {
+        self.remove_binding(action_name, true);
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
+        let touch_button = if create_touch_button && self.touch_buttons.len() < 7 {
+            let id = TouchButtonId(self.next_touch_button);
+            self.next_touch_button += 1;
+            self.touch_buttons.push(TouchButtonInfo {
+                id,
+                action_name: action_name.to_owned(),
+                title: String::new(),
+                description: String::new(),
+                image: String::new(),
+                position: Vector2::ZERO,
+            });
+            Some(id)
+        } else {
+            None
+        };
+        let index = self.bindings.len();
+        self.bindings.push(Binding {
+            name: action_name.to_owned(),
+            priority,
+            sequence,
+            inputs: inputs.into_iter().collect(),
+            handler: Some(handler),
+            create_touch_button,
+            touch_button,
+            core: true,
+        });
+        self.apply_steal(index);
+    }
+
+    /// Removes a non-core binding and its touch button. Unbinding an unused or
+    /// core name is a no-op.
     pub fn unbind_action(&mut self, action_name: &str) {
-        self.remove_binding(action_name);
+        self.remove_binding(action_name, false);
     }
 
     /// Cancels every owned in-progress input in creation order, then removes
-    /// every binding and touch button.
+    /// every non-core binding and touch button. Core UI bindings survive.
     pub fn unbind_all_actions(&mut self) {
         let mut order: Vec<usize> = (0..self.claims.len()).collect();
         order.sort_by_key(|&index| self.claims[index].order);
         for index in order {
-            self.cancel_owner(index);
+            let core_owner = self.claims[index].owner.as_deref().is_some_and(|owner| {
+                self.bindings
+                    .iter()
+                    .any(|binding| binding.core && binding.name == owner)
+            });
+            if !core_owner {
+                self.cancel_owner(index);
+            }
         }
-        self.claims.clear();
-        self.bindings.clear();
-        self.touch_buttons.clear();
+        let names: Vec<String> = self
+            .bindings
+            .iter()
+            .filter(|binding| !binding.core)
+            .map(|binding| binding.name.clone())
+            .collect();
+        for name in names {
+            self.remove_binding(&name, false);
+        }
+        self.claims
+            .retain(|claim| claim.owner.is_some() || !claim.participants.is_empty());
     }
 
     /// Returns the binding named `action_name`.
     pub fn get_bound_action_info(&self, action_name: &str) -> Option<BoundActionInfo<'_>> {
         self.bindings
             .iter()
-            .find(|binding| binding.name == action_name)
+            .find(|binding| !binding.core && binding.name == action_name)
             .map(|binding| BoundActionInfo {
                 name: &binding.name,
                 priority: binding.priority,
@@ -292,7 +358,9 @@ impl ContextActionService {
     /// Returns every binding in stack order, highest priority and newest
     /// first.
     pub fn get_all_bound_action_info(&self) -> Vec<BoundActionInfo<'_>> {
-        let mut order: Vec<usize> = (0..self.bindings.len()).collect();
+        let mut order: Vec<usize> = (0..self.bindings.len())
+            .filter(|&index| !self.bindings[index].core)
+            .collect();
         order.sort_by_key(|&index| self.sort_key(index));
         order
             .into_iter()
@@ -313,7 +381,7 @@ impl ContextActionService {
     pub fn get_button(&self, action_name: &str) -> Option<TouchButtonId> {
         self.bindings
             .iter()
-            .find(|binding| binding.name == action_name)
+            .find(|binding| !binding.core && binding.name == action_name)
             .and_then(|binding| binding.touch_button)
     }
 
@@ -520,7 +588,14 @@ impl ContextActionService {
         self.claims[claim_index].participants.clear();
     }
 
-    fn remove_binding(&mut self, action_name: &str) {
+    fn remove_binding(&mut self, action_name: &str, core: bool) {
+        let Some(position) = self
+            .bindings
+            .iter()
+            .position(|binding| binding.name == action_name && binding.core == core)
+        else {
+            return;
+        };
         let mut index = 0;
         while index < self.claims.len() {
             let owned = self.claims[index]
@@ -535,16 +610,10 @@ impl ContextActionService {
                 .retain(|participant| participant != action_name);
             index += 1;
         }
-        if let Some(position) = self
-            .bindings
-            .iter()
-            .position(|binding| binding.name == action_name)
-        {
-            if let Some(button) = self.bindings[position].touch_button {
-                self.touch_buttons.retain(|entry| entry.id != button);
-            }
-            self.bindings.remove(position);
+        if let Some(button) = self.bindings[position].touch_button {
+            self.touch_buttons.retain(|entry| entry.id != button);
         }
+        self.bindings.remove(position);
     }
 
     /// Cancels an owner that a new higher binding stole from.

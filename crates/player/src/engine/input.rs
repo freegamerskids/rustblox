@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use rbx_dom::Dom;
-use rbx_gui::{Insets, NodeId, Viewport};
+use rbx_gui::{NodeId, Viewport};
 use rbx_input::{
     ActionCall, ActionHandler, ActionInput, ContextActionResult, DeviceCapabilities, GuiHitTest,
     GuiTarget, HostEvent, InputEvent, InputObject, InputObjectProperty, InputSink, KeyCode,
@@ -327,9 +327,10 @@ impl InputRuntime {
             return;
         }
         let scene = GuiScene::from_dom(&self.shared.dom);
-        // `rbx-input` hands the hit tester GUI-space points, so the layout
-        // viewport has no inset of its own.
-        let viewport = Viewport::new(self.shared.client_size.get(), Insets::default());
+        // `rbx-input` hands the hit tester GUI-space points; the tester adds
+        // the top-left inset back, so the layout uses the same inset.
+        let inset = self.gui_inset.get();
+        let viewport = Viewport::desktop(self.shared.client_size.get(), inset);
         let layout = scene.layout(&viewport, &MonospaceFontMetrics::default());
         // The scene mapper reads stored enum values only. A `GuiButton` that
         // never assigned `InputSink` therefore maps as `None`, while the
@@ -365,7 +366,7 @@ impl InputRuntime {
                 layout,
                 targets,
                 Rc::clone(&self.shared.gui_deliveries),
-                Vector2::ZERO,
+                inset,
             )));
     }
 
@@ -562,6 +563,78 @@ impl InputRuntime {
             }
             Err(_) => self.pending_mutations.borrow_mut().push(mutation),
         }
+    }
+}
+
+impl InputRuntime {
+    /// Maps and installs one binding, optionally as a protected core action.
+    fn bind_mapped(
+        &self,
+        name: &str,
+        handler: InputActionHandler,
+        create_touch_button: bool,
+        priority: i32,
+        inputs: Vec<ActionInputView>,
+        core: bool,
+    ) -> Result<(), InputProviderError> {
+        let mut mapped = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            match input {
+                ActionInputView::Key(value) => {
+                    let code =
+                        KeyCode::from_value(value).ok_or(InputProviderError::InvalidValue {
+                            kind: "KeyCode",
+                            value,
+                        })?;
+                    mapped.push(ActionInput::Key(code));
+                }
+                ActionInputView::UserInput(value) => {
+                    let input_type = user_input_type_from_value(value).ok_or(
+                        InputProviderError::InvalidValue {
+                            kind: "UserInputType",
+                            value,
+                        },
+                    )?;
+                    mapped.push(ActionInput::UserInput(input_type));
+                }
+            }
+        }
+        let objects = Rc::clone(&self.shared.objects);
+        let mut handler = handler;
+        let action_handler: ActionHandler = Box::new(move |call: &ActionCall<'_>| {
+            let object = object_rc(&objects, call.input_object);
+            let view = ActionCallView {
+                action_name: call.action_name.to_owned(),
+                input_state: call.input_state.value(),
+                input_object: object,
+            };
+            if handler(&view) {
+                ContextActionResult::Pass
+            } else {
+                ContextActionResult::Sink
+            }
+        });
+        let mut service = self.service.borrow_mut();
+        if core {
+            service.context_action().bind_core_action(
+                name,
+                action_handler,
+                create_touch_button,
+                priority,
+                mapped,
+            );
+        } else {
+            service.context_action().bind_action_at_priority(
+                name,
+                action_handler,
+                create_touch_button,
+                priority,
+                mapped,
+            );
+        }
+        drop(service);
+        self.refresh();
+        Ok(())
     }
 }
 
@@ -889,49 +962,18 @@ impl InputProvider for InputRuntime {
         priority: i32,
         inputs: Vec<ActionInputView>,
     ) -> Result<(), InputProviderError> {
-        let mut mapped = Vec::with_capacity(inputs.len());
-        for input in inputs {
-            match input {
-                ActionInputView::Key(value) => {
-                    let code =
-                        KeyCode::from_value(value).ok_or(InputProviderError::InvalidValue {
-                            kind: "KeyCode",
-                            value,
-                        })?;
-                    mapped.push(ActionInput::Key(code));
-                }
-                ActionInputView::UserInput(value) => {
-                    let input_type = user_input_type_from_value(value).ok_or(
-                        InputProviderError::InvalidValue {
-                            kind: "UserInputType",
-                            value,
-                        },
-                    )?;
-                    mapped.push(ActionInput::UserInput(input_type));
-                }
-            }
-        }
-        let objects = Rc::clone(&self.shared.objects);
-        let mut handler = handler;
-        let action_handler: ActionHandler = Box::new(move |call: &ActionCall<'_>| {
-            let object = object_rc(&objects, call.input_object);
-            let view = ActionCallView {
-                action_name: call.action_name.to_owned(),
-                input_state: call.input_state.value(),
-                input_object: object,
-            };
-            if handler(&view) {
-                ContextActionResult::Pass
-            } else {
-                ContextActionResult::Sink
-            }
-        });
-        self.service
-            .borrow_mut()
-            .context_action()
-            .bind_action_at_priority(name, action_handler, create_touch_button, priority, mapped);
-        self.refresh();
-        Ok(())
+        self.bind_mapped(name, handler, create_touch_button, priority, inputs, false)
+    }
+
+    fn bind_core_action(
+        &self,
+        name: &str,
+        handler: InputActionHandler,
+        create_touch_button: bool,
+        priority: i32,
+        inputs: Vec<ActionInputView>,
+    ) -> Result<(), InputProviderError> {
+        self.bind_mapped(name, handler, create_touch_button, priority, inputs, true)
     }
 
     fn unbind_action(&self, name: &str) {
