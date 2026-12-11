@@ -3,7 +3,9 @@
 //! [`read()`] parses a binary file into the crate's plain [`Tree`](crate::Tree);
 //! [`write()`] serializes a tree back into the container. The container only
 //! carries class names, serialized property names and values, so no
-//! reflection database is needed here.
+//! reflection database is required; [`BinaryReader::with_property_types`]
+//! additionally uses one to pick the right carrier for values whose wire
+//! encodings are shared.
 //!
 //! The reader is defensive: lengths and counts are untrusted, every access is
 //! bounds-checked, and malformed input produces a [`BinaryError`] instead of
@@ -28,7 +30,7 @@ mod value;
 mod writer;
 
 pub use error::{BinaryError, DecompressionError};
-pub use reader::read;
+pub use reader::{BinaryReader, read};
 pub use writer::write;
 
 /// The largest compressed or uncompressed chunk this reader accepts.

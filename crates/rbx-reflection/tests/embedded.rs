@@ -161,6 +161,24 @@ fn unsupported_property_types_are_marked() {
 }
 
 #[test]
+fn asset_map_and_net_asset_ref_have_variant_mappings() {
+    let map = database()
+        .property("Terrain", "VoxelGridAssetContentMap")
+        .expect("Terrain.VoxelGridAssetContentMap exists");
+    assert!(matches!(
+        &map.value_type,
+        PropertyValueType::Variant(VariantType::AssetContentMap)
+    ));
+    let reference = database()
+        .property("ProjectService", "ContentMap")
+        .expect("ProjectService.ContentMap exists");
+    assert!(matches!(
+        &reference.value_type,
+        PropertyValueType::Variant(VariantType::NetAssetRef)
+    ));
+}
+
+#[test]
 fn signatures_carry_parameter_optionality() {
     let function = database()
         .function("Instance", "FindFirstChild")

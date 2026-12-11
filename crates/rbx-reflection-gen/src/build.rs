@@ -441,6 +441,7 @@ fn map_property_type(dump_type: &DumpType) -> (PropertyValueType, Option<String>
         }
         "DataType" => {
             let variant = match dump_type.name.as_str() {
+                "AssetContentMap" => Some(VariantType::AssetContentMap),
                 "Axes" => Some(VariantType::Axes),
                 "BinaryString" => Some(VariantType::BinaryString),
                 "BrickColor" => Some(VariantType::BrickColor),
@@ -453,6 +454,7 @@ fn map_property_type(dump_type: &DumpType) -> (PropertyValueType, Option<String>
                 "Faces" => Some(VariantType::Faces),
                 "Font" => Some(VariantType::Font),
                 "InstanceRef" => Some(VariantType::Ref),
+                "NetAssetRef" => Some(VariantType::NetAssetRef),
                 "NumberRange" => Some(VariantType::NumberRange),
                 "NumberSequence" => Some(VariantType::NumberSequence),
                 "OptionalCoordinateFrame" => Some(VariantType::OptionalCFrame),

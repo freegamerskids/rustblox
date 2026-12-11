@@ -202,6 +202,9 @@ fn register_physical_properties(lua: &Lua) -> mlua::Result<()> {
                     elasticity,
                     friction_weight,
                     elasticity_weight,
+                    // The acoustic field is not part of the public datatype;
+                    // file-loaded values still carry whatever the file stores.
+                    acoustic_absorption: 1.0,
                 },
             )
         })?,

@@ -9,10 +9,10 @@ use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::reader::Reader;
 use rbx_math::{ColorSequenceKeypoint, NumberSequenceKeypoint};
 use rbx_variant::{
-    Axes, BrickColor, CFrame, Color3, Color3uint8, ColorSequence, Content, ContentId,
-    CustomPhysicalProperties, EnumValue, Faces, Font, FontStyle, NumberRange, NumberSequence,
-    ProtectedString, Ray, Rect, SecurityCapabilities, SharedString, UDim, UDim2, UniqueId, Variant,
-    Vector2, Vector2int16, Vector3, Vector3int16,
+    AssetContentMap, AssetContentMapEntry, Axes, BrickColor, CFrame, Color3, Color3uint8,
+    ColorSequence, Content, ContentId, CustomPhysicalProperties, EnumValue, Faces, Font, FontStyle,
+    NetAssetRef, NumberRange, NumberSequence, ProtectedString, Ray, Rect, SecurityCapabilities,
+    SharedString, UDim, UDim2, UniqueId, Variant, Vector2, Vector2int16, Vector3, Vector3int16,
 };
 
 use super::{
@@ -50,6 +50,7 @@ struct PendingShared {
     property: String,
     key: String,
     offset: usize,
+    net_asset_ref: bool,
 }
 
 /// Parses one document; the public entry point.
@@ -1031,8 +1032,13 @@ impl<'input, 'types> Parser<'input, 'types> {
                     property: property.to_owned(),
                     key,
                     offset: element.offset,
+                    net_asset_ref: property_type == PropertyType::NetAssetRef,
                 });
-                Ok(Variant::SharedString(SharedString::new(Vec::new())))
+                Ok(if property_type == PropertyType::NetAssetRef {
+                    Variant::NetAssetRef(NetAssetRef::default())
+                } else {
+                    Variant::SharedString(SharedString::new(Vec::new()))
+                })
             }
             PropertyType::ContentId => {
                 if fallback_content {
@@ -1376,6 +1382,7 @@ impl<'input, 'types> Parser<'input, 'types> {
         let mut elasticity = None;
         let mut friction_weight = None;
         let mut elasticity_weight = None;
+        let mut acoustic_absorption = None;
         for child in &element.children {
             match child.name.as_str() {
                 "CustomPhysics" => {}
@@ -1384,11 +1391,7 @@ impl<'input, 'types> Parser<'input, 'types> {
                 "Elasticity" => set_float(&mut elasticity, child)?,
                 "FrictionWeight" => set_float(&mut friction_weight, child)?,
                 "ElasticityWeight" => set_float(&mut elasticity_weight, child)?,
-                "AcousticAbsorption" => {
-                    // Parsed for validation; the shared value type has no slot for it.
-                    leaf(child)?;
-                    let _ = parse_f32(&child.text)?;
-                }
+                "AcousticAbsorption" => set_float(&mut acoustic_absorption, child)?,
                 other => self.diagnose(
                     child.offset,
                     format!("skipping unknown <PhysicalProperties> child <{other}>"),
@@ -1404,6 +1407,8 @@ impl<'input, 'types> Parser<'input, 'types> {
                     .ok_or_else(|| "missing <FrictionWeight> child".to_owned())?,
                 elasticity_weight: elasticity_weight
                     .ok_or_else(|| "missing <ElasticityWeight> child".to_owned())?,
+                // The field is optional and absent means the 1.0 default.
+                acoustic_absorption: acoustic_absorption.unwrap_or(1.0),
             },
         )))
     }
@@ -1415,7 +1420,8 @@ impl<'input, 'types> Parser<'input, 'types> {
         let serde_json::Value::Array(entries) = value else {
             return Err("AssetContentMap must be a JSON array".to_owned());
         };
-        let mut map = BTreeMap::new();
+        let mut map = AssetContentMap::default();
+        let mut seen = HashSet::new();
         for entry in entries {
             let serde_json::Value::Object(members) = entry else {
                 return Err("AssetContentMap entry must be a JSON object".to_owned());
@@ -1431,14 +1437,12 @@ impl<'input, 'types> Parser<'input, 'types> {
             let bytes = self
                 .decode_base64(data)
                 .map_err(|message| format!("AssetContentMap data for key {key:?}: {message}"))?;
-            if map
-                .insert(key.clone(), Variant::BinaryString(bytes))
-                .is_some()
-            {
+            if !seen.insert(key.clone()) {
                 return Err(format!("duplicate AssetContentMap key {key:?}"));
             }
+            map.entries.push(AssetContentMapEntry { key, data: bytes });
         }
-        Ok(Variant::Attributes(map))
+        Ok(Variant::AssetContentMap(map))
     }
 
     fn decode_base64(&self, text: &str) -> Result<Vec<u8>, String> {
@@ -1673,8 +1677,12 @@ impl<'input, 'types> Parser<'input, 'types> {
                 .ok_or_else(|| XmlError::InvalidTree {
                     message: "item vanished while resolving shared strings".to_owned(),
                 })?;
-            item.properties
-                .insert(pending.property, Variant::SharedString(value));
+            let value = if pending.net_asset_ref {
+                Variant::NetAssetRef(NetAssetRef(value))
+            } else {
+                Variant::SharedString(value)
+            };
+            item.properties.insert(pending.property, value);
         }
         Ok(())
     }

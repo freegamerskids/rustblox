@@ -180,6 +180,11 @@ only produce `Number` from Luau numbers. Likewise `BinaryString`,
 `SecurityCapabilities`, `OptionalCFrame`, `PhysicalProperties` and `Font` are
 property-only values.
 
+The `PhysicalProperties` body carries the five documented physical values.
+Acoustic absorption is not part of this value model: a decoder sets it to the
+`1.0` default, and a non-default value is not sent. It is a hidden,
+non-scriptable field of the storage format rather than a replicated property.
+
 ### 6.2 Datatypes
 
 The `Datatype` body starts with one of these tags:

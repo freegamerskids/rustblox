@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 
 use rbx_variant::{Ref, SharedString};
 
@@ -13,7 +14,7 @@ use super::cursor::Cursor;
 use super::error::BinaryError;
 use super::value::{DecodedValues, decode_values};
 use super::{MAX_CHUNK_SIZE, MAX_CHUNKS};
-use crate::{Item, Tree};
+use crate::{Item, NoPropertyTypes, PropertyType, PropertyTypes, Tree};
 
 /// A chunk whose payload is decoded in the second pass.
 struct PendingChunk<'a> {
@@ -32,9 +33,70 @@ impl PendingChunk<'_> {
 ///
 /// The returned tree contains every instance the file declares. Property
 /// chunks of unknown type, and known types without a `Variant` representation
-/// (`AssetContentMap`, the legacy quaternion CFrame), are skipped while the
-/// rest of the file still loads.
+/// (the legacy quaternion CFrame), are skipped while the rest of the file
+/// still loads.
+///
+/// The reader decodes by wire type alone. Use [`BinaryReader::with_property_types`]
+/// when the reflection-declared property types are available, so values whose
+/// carriers share a wire encoding (`String`/`ProtectedString`/`ContentId`/
+/// `BinaryString`, and `SharedString`/`NetAssetRef`) decode to the right one.
 pub fn read(bytes: &[u8]) -> Result<Tree, BinaryError> {
+    BinaryReader::new().read(bytes)
+}
+
+/// A binary reader configured with an optional property-type provider.
+///
+/// A provider makes the reader descriptor-first: when it knows the class, a
+/// property it cannot name is skipped, and the declared type selects the
+/// carrier for the shared wire encodings.
+#[derive(Clone)]
+pub struct BinaryReader<'types> {
+    property_types: &'types dyn PropertyTypes,
+}
+
+impl fmt::Debug for BinaryReader<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BinaryReader")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for BinaryReader<'static> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BinaryReader<'static> {
+    /// Creates a reader that decodes by wire type alone.
+    pub fn new() -> Self {
+        Self {
+            property_types: &NoPropertyTypes,
+        }
+    }
+}
+
+impl<'types> BinaryReader<'types> {
+    /// Supplies a provider that knows which classes and properties exist.
+    ///
+    /// When the provider knows a class, its answer is authoritative: a
+    /// property it does not name is skipped and a known property decodes its
+    /// shared wire encoding using the declared type.
+    pub fn with_property_types<'next>(
+        self,
+        property_types: &'next dyn PropertyTypes,
+    ) -> BinaryReader<'next> {
+        BinaryReader { property_types }
+    }
+
+    /// Parses a binary document.
+    pub fn read(&self, bytes: &[u8]) -> Result<Tree, BinaryError> {
+        read_document(bytes, self.property_types)
+    }
+}
+
+fn read_document(bytes: &[u8], property_types: &dyn PropertyTypes) -> Result<Tree, BinaryError> {
     let _header = parse_file_header(bytes)?;
     let mut cursor = Cursor::new(&bytes[FILE_HEADER_SIZE..]);
 
@@ -184,7 +246,24 @@ pub fn read(bytes: &[u8]) -> Result<Tree, BinaryError> {
         if group.referents.is_empty() {
             continue;
         }
-        match decode_values(type_id, &mut cursor, group.referents.len(), &shared_strings)? {
+        let declared: Option<PropertyType> = if property_types.knows_class(&group.class_name) {
+            match property_types.property_type(&group.class_name, &property_name) {
+                Some(property_type) => Some(property_type),
+                // The descriptor database does not name this property, so
+                // its value cannot be interpreted. Skip it as the format
+                // requires instead of inventing a property.
+                None => continue,
+            }
+        } else {
+            None
+        };
+        match decode_values(
+            type_id,
+            &mut cursor,
+            group.referents.len(),
+            &shared_strings,
+            declared,
+        )? {
             DecodedValues::Skip => continue,
             DecodedValues::Values(values) => {
                 if !cursor.is_empty() {

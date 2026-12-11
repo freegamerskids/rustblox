@@ -30,7 +30,7 @@ impl Ref {
 }
 
 /// An immutable, cheaply cloned byte blob deduplicated across instances.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct SharedString(Arc<[u8]>);
 
 impl SharedString {
@@ -91,7 +91,7 @@ pub struct Font {
 }
 
 /// Custom physical material properties.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CustomPhysicalProperties {
     /// Mass per unit volume.
     pub density: f32,
@@ -103,6 +103,58 @@ pub struct CustomPhysicalProperties {
     pub friction_weight: f32,
     /// Elasticity blending weight.
     pub elasticity_weight: f32,
+    /// Acoustic absorption, `0.0..=1.0`. A file that omits the field reads `1.0`.
+    pub acoustic_absorption: f32,
+}
+
+impl Default for CustomPhysicalProperties {
+    fn default() -> Self {
+        Self {
+            density: 0.0,
+            friction: 0.0,
+            elasticity: 0.0,
+            friction_weight: 0.0,
+            elasticity_weight: 0.0,
+            acoustic_absorption: 1.0,
+        }
+    }
+}
+
+/// One key and opaque byte payload of an [`AssetContentMap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetContentMapEntry {
+    /// Map key, unique within its map.
+    pub key: String,
+    /// Opaque payload bytes.
+    pub data: Vec<u8>,
+}
+
+/// A map of asset keys to opaque payloads, optionally backed by a bundle asset.
+///
+/// The XML format can only carry the inline entries. The binary format can also
+/// carry a bundle asset id, whose string is preserved as written.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AssetContentMap {
+    /// Bundle asset id, as the decimal digits stored in the file.
+    pub bundle_asset_id: Option<String>,
+    /// Inline entries in wire order. Keys are unique; a reader keeps the first
+    /// entry for a repeated key.
+    pub entries: Vec<AssetContentMapEntry>,
+}
+
+impl AssetContentMap {
+    /// Whether the map has neither a bundle id nor any inline entry.
+    pub fn is_empty(&self) -> bool {
+        self.bundle_asset_id.is_none() && self.entries.is_empty()
+    }
+
+    /// The payload for `key`, if present.
+    pub fn get(&self, key: &str) -> Option<&[u8]> {
+        self.entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.data.as_slice())
+    }
 }
 
 /// A content reference: nothing, a URI, or an in-memory object.
@@ -212,6 +264,10 @@ variants! {
     Region3int16(Region3int16),
     /// Deduplicated blob.
     SharedString(SharedString),
+    /// Deduplicated blob referenced by the network asset cache.
+    NetAssetRef(NetAssetRef),
+    /// Key-to-bytes asset map.
+    AssetContentMap(AssetContentMap),
     /// UI dimension.
     UDim(UDim),
     /// 2D UI dimension.
@@ -247,6 +303,8 @@ newtypes! {
     ProtectedString(String);
     /// A legacy content URI.
     ContentId(String);
+    /// Deduplicated blob referenced by the network asset cache.
+    NetAssetRef(SharedString);
     /// The numeric value of an enum item.
     EnumValue(u32);
     /// A script capability bitset.
@@ -272,5 +330,39 @@ mod tests {
             Variant::from(ProtectedString("a".into())).ty(),
             VariantType::ProtectedString
         );
+        assert_eq!(
+            Variant::from(NetAssetRef(SharedString::new(b"a".to_vec()))).ty(),
+            VariantType::NetAssetRef
+        );
+    }
+
+    #[test]
+    fn asset_content_map_models_bundle_and_ordered_entries() {
+        let map = AssetContentMap {
+            bundle_asset_id: Some("123".to_owned()),
+            entries: vec![
+                AssetContentMapEntry {
+                    key: "a".to_owned(),
+                    data: vec![0, 1, 2],
+                },
+                AssetContentMapEntry {
+                    key: "b".to_owned(),
+                    data: Vec::new(),
+                },
+            ],
+        };
+        assert!(!map.is_empty());
+        assert_eq!(map.get("a"), Some(&[0, 1, 2][..]));
+        assert_eq!(map.get("missing"), None);
+        assert_eq!(
+            Variant::AssetContentMap(map).ty(),
+            VariantType::AssetContentMap
+        );
+        assert!(AssetContentMap::default().is_empty());
+    }
+
+    #[test]
+    fn custom_physical_properties_default_acoustic_absorption_is_one() {
+        assert_eq!(CustomPhysicalProperties::default().acoustic_absorption, 1.0);
     }
 }

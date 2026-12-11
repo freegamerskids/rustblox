@@ -326,9 +326,10 @@ fn collect_shared_strings(
             let string = match slot {
                 None => &empty,
                 Some(Variant::SharedString(string)) => string,
+                Some(Variant::NetAssetRef(string)) => &string.0,
                 Some(_) => {
                     return Err(BinaryError::InvalidProperty(
-                        "expected a SharedString value",
+                        "expected a SharedString or NetAssetRef value",
                     ));
                 }
             };

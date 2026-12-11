@@ -1208,19 +1208,24 @@ our implementation until the shared contract grows.
   input, so raw control characters are fatal even in skipped elements.
   Character references are checked when resolved.
 
-### Shared value mapping limitations
+### Shared value mapping
 
-`rbx-variant` has no `NetAssetRef` and no `AssetContentMap` variant.
+`Variant::NetAssetRef` and `Variant::AssetContentMap` carry the two engine
+types that share a wire shape with another value:
 
-- `NetAssetRef` decodes to `Variant::SharedString`; the writer emits a
-  `SharedString` element for every `Variant::SharedString`. The definition
-  table and bytes are identical, so only the wire tag is lost.
-- `AssetContentMap` decodes to `Variant::Attributes`, with each entry stored
-  as `Variant::BinaryString`. The writer emits a `Variant::Attributes`
-  property as an `AssetContentMap` and requires every value to be a binary
-  string. An engine `Attributes` property (the binary blob encoding used by
-  the binary format) therefore has no XML encoding through this layer, and
-  the tag-fallback reader cannot distinguish the two.
+- `NetAssetRef` decodes to `Variant::NetAssetRef` and uses the same
+  `SharedStrings` definition table as `SharedString`. The writer emits the
+  `NetAssetRef` element for that variant and `SharedString` for a
+  `SharedString`, interning both into one table.
+- `AssetContentMap` decodes to `Variant::AssetContentMap`, preserving entry
+  order and exact payload bytes. The writer emits its JSON array and refuses
+  a map with a bundle asset id, which the XML form cannot represent.
+  `Variant::Attributes` is an engine attribute map, not an asset map, and has
+  no XML encoding: the writer returns `XmlError::UnsupportedValue` for it.
+- `PhysicalProperties.AcousticAbsorption` is an optional float. The reader
+  stores it, defaulting to `1.0` when the child is absent; the writer emits
+  the child only when the value differs from `1.0`. A file with a non-default
+  value round-trips it.
 
 The shared value types validate on construction, so the reader rejects wire
 values the contract cannot hold instead of silently changing them:
@@ -1239,11 +1244,6 @@ values the contract cannot hold instead of silently changing them:
   fit `u16`; `Font.Style` must be exactly `Normal` or `Italic`. Values
   outside those sets are fatal.
 
-`PhysicalProperties.AcousticAbsorption` is parsed and validated when present
-and then dropped, because `CustomPhysicalProperties` has no field for it.
-The writer omits the child, so a file that contains a non-default value does
-not round-trip it.
-
 ### `UniqueId` field mapping
 
 The XML byte order is random (8 bytes), time (4 bytes), index (4 bytes). We
@@ -1253,9 +1253,10 @@ described for the binary format is not applied in the XML layer.
 
 ### Unsupported value types
 
-`Region3`, `Region3int16` and `Tags` have no documented XML property
-encoding. The tag-fallback reader skips them as unknown tags; the writer
-returns `XmlError::UnsupportedValue` rather than inventing an encoding.
+`Region3`, `Region3int16`, `Tags` and `Attributes` have no documented XML
+property encoding. The tag-fallback reader skips the first three as unknown
+tags; the writer returns `XmlError::UnsupportedValue` rather than inventing an
+encoding.
 
 ### Writer specifics
 

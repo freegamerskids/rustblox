@@ -65,6 +65,7 @@ fn inelastic(part: &Instance) {
             elasticity: 0.0,
             friction_weight: 1.0,
             elasticity_weight: 1.0,
+            acoustic_absorption: 1.0,
         })),
     );
 }

@@ -4,15 +4,16 @@ use std::collections::HashMap;
 
 use rbx_math::{ColorSequenceKeypoint, NumberSequenceKeypoint};
 use rbx_variant::{
-    Axes, BrickColor, CFrame, Color3, Color3uint8, ColorSequence, Content,
-    CustomPhysicalProperties, EnumValue, Faces, Font, FontStyle, NumberRange, NumberSequence, Ray,
-    Rect, SecurityCapabilities, SharedString, UDim, UDim2, UniqueId, Variant, Vector2,
-    Vector2int16, Vector3, Vector3int16,
+    AssetContentMap, AssetContentMapEntry, Axes, BrickColor, CFrame, Color3, Color3uint8,
+    ColorSequence, Content, CustomPhysicalProperties, EnumValue, Faces, Font, FontStyle,
+    NetAssetRef, NumberRange, NumberSequence, Ray, Rect, SecurityCapabilities, SharedString, UDim,
+    UDim2, UniqueId, Variant, Vector2, Vector2int16, Vector3, Vector3int16,
 };
 
 use super::super::cursor::Cursor;
 use super::super::error::BinaryError;
 use super::{DecodedValues, decode_asset_content_map, decode_values, encode_values, types};
+use crate::PropertyType;
 
 fn hex(text: &str) -> Vec<u8> {
     text.split_whitespace()
@@ -25,8 +26,18 @@ fn empty_pool() -> Vec<SharedString> {
 }
 
 fn decode(type_id: u8, bytes: &[u8], count: usize, pool: &[SharedString]) -> DecodedValues {
+    decode_with_declared(type_id, bytes, count, pool, None)
+}
+
+fn decode_with_declared(
+    type_id: u8,
+    bytes: &[u8],
+    count: usize,
+    pool: &[SharedString],
+    declared: Option<PropertyType>,
+) -> DecodedValues {
     let mut cursor = Cursor::new(bytes);
-    let decoded = decode_values(type_id, &mut cursor, count, pool).expect("decode");
+    let decoded = decode_values(type_id, &mut cursor, count, pool, declared).expect("decode");
     if let DecodedValues::Values(_) = decoded {
         assert!(cursor.is_empty(), "decoder left bytes behind");
     }
@@ -519,18 +530,24 @@ fn vector_7_3_23_physical_properties() {
         elasticity: 0.3,
         friction_weight: 1.0,
         elasticity_weight: 1.0,
+        acoustic_absorption: 1.0,
     };
     assert_vector(
         types::PHYSICAL_PROPERTIES,
         &[Variant::PhysicalProperties(Some(custom))],
         "01 00 00 00 3F CD CC 4C 3E 9A 99 99 3E 00 00 80 3F 00 00 80 3F",
     );
-    // A custom acoustic absorption is present on the wire but the variant
-    // has no field for it; decoding keeps the other five values.
-    let with_acoustic =
-        hex("03 00 00 00 3F CD CC 4C 3E 9A 99 99 3E 00 00 80 3F 00 00 80 3F 00 00 80 3E");
+    let mut with_acoustic_value = custom;
+    with_acoustic_value.acoustic_absorption = 0.25;
+    assert_vector(
+        types::PHYSICAL_PROPERTIES,
+        &[Variant::PhysicalProperties(Some(with_acoustic_value))],
+        "03 00 00 00 3F CD CC 4C 3E 9A 99 99 3E 00 00 80 3F 00 00 80 3F 00 00 80 3E",
+    );
+    // A clear acoustic bit with a custom block means the 1.0 default.
+    let without_acoustic = hex("01 00 00 00 3F CD CC 4C 3E 9A 99 99 3E 00 00 80 3F 00 00 80 3F");
     assert_eq!(
-        decoded_values(types::PHYSICAL_PROPERTIES, &with_acoustic, 1, &[]),
+        decoded_values(types::PHYSICAL_PROPERTIES, &without_acoustic, 1, &[]),
         [Variant::PhysicalProperties(Some(custom))]
     );
     // Flag 02 has the acoustic bit set but no custom block; it is readable
@@ -678,33 +695,92 @@ fn vector_7_3_32_content() {
 
 #[test]
 fn vector_7_3_33_asset_content_map() {
-    let empty = hex("02 00 00 00 00 00 00 00 00");
-    let mut cursor = Cursor::new(&empty);
-    let map = decode_asset_content_map(&mut cursor).expect("empty map");
-    assert!(cursor.is_empty());
-    assert!(map.bundle_asset_id.is_none());
-    assert!(map.entries.is_empty());
+    let empty = Variant::AssetContentMap(AssetContentMap::default());
+    assert_vector(
+        types::ASSET_CONTENT_MAP,
+        std::slice::from_ref(&empty),
+        "02 00 00 00 00 00 00 00 00",
+    );
+    assert_eq!(
+        decoded_values(
+            types::ASSET_CONTENT_MAP,
+            &hex("02 00 00 00 00 00 00 00 00"),
+            1,
+            &[]
+        ),
+        [empty]
+    );
 
-    let one = hex("02 01 00 00 00 00 00 00 00 01 00 00 00 6B 01 00 00 00 76");
-    let mut cursor = Cursor::new(&one);
-    let map = decode_asset_content_map(&mut cursor).expect("one entry");
-    assert!(cursor.is_empty());
-    assert_eq!(map.entries.get("k").map(String::as_str), Some("v"));
+    let one = AssetContentMap {
+        bundle_asset_id: None,
+        entries: vec![AssetContentMapEntry {
+            key: String::from("k"),
+            data: b"v".to_vec(),
+        }],
+    };
+    assert_vector(
+        types::ASSET_CONTENT_MAP,
+        &[Variant::AssetContentMap(one.clone())],
+        "02 01 00 00 00 00 00 00 00 01 00 00 00 6B 01 00 00 00 76",
+    );
+    assert_eq!(one.get("k"), Some(b"v".as_slice()));
+    assert_eq!(
+        decoded_values(
+            types::ASSET_CONTENT_MAP,
+            &hex("02 01 00 00 00 00 00 00 00 01 00 00 00 6B 01 00 00 00 76"),
+            1,
+            &[]
+        ),
+        [Variant::AssetContentMap(one)]
+    );
 
-    let bundle = hex("01 03 00 00 00 31 32 33");
-    let mut cursor = Cursor::new(&bundle);
-    let map = decode_asset_content_map(&mut cursor).expect("bundle");
-    assert!(cursor.is_empty());
-    assert_eq!(map.bundle_asset_id.as_deref(), Some("123"));
+    let bundle = AssetContentMap {
+        bundle_asset_id: Some(String::from("123")),
+        entries: Vec::new(),
+    };
+    assert_vector(
+        types::ASSET_CONTENT_MAP,
+        &[Variant::AssetContentMap(bundle.clone())],
+        "01 03 00 00 00 31 32 33",
+    );
+    assert_eq!(
+        decoded_values(
+            types::ASSET_CONTENT_MAP,
+            &hex("01 03 00 00 00 31 32 33"),
+            1,
+            &[]
+        ),
+        [Variant::AssetContentMap(bundle)]
+    );
 
-    // Through the property dispatcher the type is validated and skipped.
-    let records = hex("02 00 00 00 00 00 00 00 00 \
-         02 01 00 00 00 00 00 00 00 01 00 00 00 6B 01 00 00 00 76 \
-         01 03 00 00 00 31 32 33");
-    assert!(matches!(
-        decode(types::ASSET_CONTENT_MAP, &records, 3, &[]),
-        DecodedValues::Skip
-    ));
+    // Duplicate keys keep the first value.
+    let duplicate = hex("02 02 00 00 00 00 00 00 00 \
+         01 00 00 00 6B 01 00 00 00 61 \
+         01 00 00 00 6B 01 00 00 00 62");
+    assert_eq!(
+        decoded_values(types::ASSET_CONTENT_MAP, &duplicate, 1, &[]),
+        [Variant::AssetContentMap(AssetContentMap {
+            bundle_asset_id: None,
+            entries: vec![AssetContentMapEntry {
+                key: String::from("k"),
+                data: b"a".to_vec(),
+            }],
+        })]
+    );
+
+    // Flags `02` alone is the empty map; flag `03` carries both forms.
+    let both = hex("03 03 00 00 00 32 34 36 01 00 00 00 00 00 00 00 \
+         01 00 00 00 6B 01 00 00 00 76");
+    assert_eq!(
+        decoded_values(types::ASSET_CONTENT_MAP, &both, 1, &[]),
+        [Variant::AssetContentMap(AssetContentMap {
+            bundle_asset_id: Some(String::from("246")),
+            entries: vec![AssetContentMapEntry {
+                key: String::from("k"),
+                data: b"v".to_vec(),
+            }],
+        })]
+    );
 
     let negative = hex("02 FF FF FF FF FF FF FF FF");
     let mut cursor = Cursor::new(&negative);
@@ -713,6 +789,40 @@ fn vector_7_3_33_asset_content_map() {
         Err(BinaryError::InvalidProperty(
             "AssetContentMap has a negative entry count"
         ))
+    ));
+}
+
+#[test]
+fn vector_7_3_26_net_asset_ref_uses_the_shared_string_pool() {
+    let pool = [SharedString::new(b"key".to_vec())];
+    let value = Variant::NetAssetRef(NetAssetRef(pool[0].clone()));
+    let bytes = encode(types::SHARED_STRING, std::slice::from_ref(&value), &pool);
+    assert_eq!(bytes, hex("00 00 00 00"));
+    assert_eq!(
+        decoded_values(types::SHARED_STRING, &bytes, 1, &pool),
+        [Variant::SharedString(pool[0].clone())]
+    );
+    assert_eq!(
+        match decode_with_declared(
+            types::SHARED_STRING,
+            &bytes,
+            1,
+            &pool,
+            Some(PropertyType::NetAssetRef),
+        ) {
+            DecodedValues::Values(values) => values,
+            DecodedValues::Skip => panic!("expected values"),
+        },
+        [value]
+    );
+    assert!(matches!(
+        encode_values(
+            types::SHARED_STRING,
+            &[Some(&Variant::Int32(1))],
+            &HashMap::new(),
+            &mut Vec::new(),
+        ),
+        Err(BinaryError::InvalidProperty(_))
     ));
 }
 
@@ -749,7 +859,7 @@ fn malformed_values_are_typed_errors() {
     // Unknown CFrame selector.
     let mut cursor = Cursor::new(&[0x01]);
     assert!(matches!(
-        decode_values(types::CFRAME, &mut cursor, 1, &[]),
+        decode_values(types::CFRAME, &mut cursor, 1, &[], None),
         Err(BinaryError::InvalidProperty(
             "CFrame has an unknown rotation selector"
         ))
@@ -760,7 +870,7 @@ fn malformed_values_are_typed_errors() {
     let bytes = hex("10 02 7F 00 00 00 00 00 00 00 00 00 00 00 01");
     let mut cursor = Cursor::new(&bytes);
     assert!(matches!(
-        decode_values(types::OPTIONAL, &mut cursor, 1, &[]),
+        decode_values(types::OPTIONAL, &mut cursor, 1, &[], None),
         Err(BinaryError::InvalidProperty(
             "optional value does not use a Bool presence array"
         ))
@@ -769,14 +879,14 @@ fn malformed_values_are_typed_errors() {
     // Truncated Int32 stream.
     let mut cursor = Cursor::new(&[0u8; 3]);
     assert!(matches!(
-        decode_values(types::INT32, &mut cursor, 1, &[]),
+        decode_values(types::INT32, &mut cursor, 1, &[], None),
         Err(BinaryError::UnexpectedEof)
     ));
 
     // BrickColor numbers are stored in more bits than the variant keeps.
     let mut cursor = Cursor::new(&[0x00, 0x01, 0x00, 0x00]);
     assert!(matches!(
-        decode_values(types::BRICK_COLOR, &mut cursor, 1, &[]),
+        decode_values(types::BRICK_COLOR, &mut cursor, 1, &[], None),
         Err(BinaryError::InvalidProperty(
             "BrickColor number is out of range"
         ))
@@ -786,7 +896,7 @@ fn malformed_values_are_typed_errors() {
     let count = 21u32.to_le_bytes();
     let mut cursor = Cursor::new(&count);
     assert!(matches!(
-        decode_values(types::NUMBER_SEQUENCE, &mut cursor, 1, &[]),
+        decode_values(types::NUMBER_SEQUENCE, &mut cursor, 1, &[], None),
         Err(BinaryError::InvalidProperty(
             "NumberSequence has too many keypoints"
         ))
@@ -795,7 +905,7 @@ fn malformed_values_are_typed_errors() {
     // Shared string index without an SSTR pool.
     let mut cursor = Cursor::new(&[0x00, 0x00, 0x00, 0x00]);
     assert!(matches!(
-        decode_values(types::SHARED_STRING, &mut cursor, 1, &[]),
+        decode_values(types::SHARED_STRING, &mut cursor, 1, &[], None),
         Err(BinaryError::InvalidProperty(
             "shared string index is out of range"
         ))

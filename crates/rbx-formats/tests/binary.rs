@@ -3,14 +3,15 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use rbx_formats::binary::{BinaryError, read, write};
-use rbx_formats::{Item, Tree};
+use rbx_formats::binary::{BinaryError, BinaryReader, read, write};
+use rbx_formats::{Item, PropertyType, PropertyTypes, Tree};
 use rbx_math::{ColorSequenceKeypoint, NumberSequenceKeypoint};
 use rbx_variant::{
-    Axes, BrickColor, CFrame, Color3, Color3uint8, ColorSequence, Content, ContentId,
-    CustomPhysicalProperties, EnumValue, Faces, Font, FontStyle, NumberRange, NumberSequence,
-    ProtectedString, Ray, Rect, Ref, SecurityCapabilities, SharedString, Tags, UDim, UDim2,
-    UniqueId, Variant, Vector2, Vector2int16, Vector3, Vector3int16,
+    AssetContentMap, AssetContentMapEntry, Axes, BrickColor, CFrame, Color3, Color3uint8,
+    ColorSequence, Content, ContentId, CustomPhysicalProperties, EnumValue, Faces, Font, FontStyle,
+    NetAssetRef, NumberRange, NumberSequence, ProtectedString, Ray, Rect, Ref,
+    SecurityCapabilities, SharedString, Tags, UDim, UDim2, UniqueId, Variant, Vector2,
+    Vector2int16, Vector3, Vector3int16,
 };
 
 fn item(referent: Ref, class: &str, parent: Option<Ref>, children: Vec<Ref>) -> Item {
@@ -141,6 +142,7 @@ fn every_variant_tree() -> Tree {
             elasticity: 0.3,
             friction_weight: 1.0,
             elasticity_weight: 2.0,
+            acoustic_absorption: 1.0,
         })),
     );
     properties.insert(
@@ -208,6 +210,22 @@ fn every_variant_tree() -> Tree {
         String::from("P35"),
         Variant::SecurityCapabilities(SecurityCapabilities(u64::MAX)),
     );
+    properties.insert(
+        String::from("P36"),
+        Variant::AssetContentMap(AssetContentMap {
+            bundle_asset_id: None,
+            entries: vec![
+                AssetContentMapEntry {
+                    key: String::from("k"),
+                    data: b"v".to_vec(),
+                },
+                AssetContentMapEntry {
+                    key: String::from("empty"),
+                    data: Vec::new(),
+                },
+            ],
+        }),
+    );
 
     Tree {
         roots: vec![folder],
@@ -273,6 +291,118 @@ fn string_family_types_are_canonicalized_to_plain_strings() {
     assert_eq!(
         properties.get("Uri"),
         Some(&Variant::String(String::from("rbxassetid://1")))
+    );
+}
+
+struct ProbeTypes;
+
+impl PropertyTypes for ProbeTypes {
+    fn knows_class(&self, class: &str) -> bool {
+        class == "Probe"
+    }
+
+    fn property_type(&self, _class: &str, property: &str) -> Option<PropertyType> {
+        Some(match property {
+            "Name" => PropertyType::String,
+            "Protected" => PropertyType::ProtectedString,
+            "Content" => PropertyType::ContentId,
+            "Utf8Blob" => PropertyType::BinaryString,
+            "Shared" => PropertyType::SharedString,
+            "Net" => PropertyType::NetAssetRef,
+            "Map" => PropertyType::AssetContentMap,
+            _ => return None,
+        })
+    }
+}
+
+#[test]
+fn descriptor_aware_reading_recovers_declared_carriers() {
+    let referent = Ref::new(1).expect("ref");
+    let mut probe = item(referent, "Probe", None, Vec::new());
+    probe
+        .properties
+        .insert(String::from("Name"), Variant::String(String::from("P")));
+    probe.properties.insert(
+        String::from("Protected"),
+        Variant::ProtectedString(ProtectedString(String::from("print('hi')"))),
+    );
+    probe.properties.insert(
+        String::from("Content"),
+        Variant::ContentId(ContentId(String::from("rbxassetid://1"))),
+    );
+    probe.properties.insert(
+        String::from("Utf8Blob"),
+        Variant::String(String::from("text")),
+    );
+    probe.properties.insert(
+        String::from("Shared"),
+        Variant::SharedString(SharedString::new(b"shared".to_vec())),
+    );
+    probe.properties.insert(
+        String::from("Net"),
+        Variant::NetAssetRef(NetAssetRef(SharedString::new(b"net".to_vec()))),
+    );
+    probe.properties.insert(
+        String::from("Map"),
+        Variant::AssetContentMap(AssetContentMap {
+            bundle_asset_id: Some(String::from("99")),
+            entries: vec![AssetContentMapEntry {
+                key: String::from("k"),
+                data: vec![0, 1, 2],
+            }],
+        }),
+    );
+    probe
+        .properties
+        .insert(String::from("Unknown"), Variant::String(String::from("x")));
+    let tree = Tree {
+        roots: vec![referent],
+        items: HashMap::from([(referent, probe.clone())]),
+        metadata: BTreeMap::new(),
+    };
+    let mut bytes = Vec::new();
+    write(&tree, &mut bytes).expect("write");
+    let decoded = BinaryReader::new()
+        .with_property_types(&ProbeTypes)
+        .read(&bytes)
+        .expect("read");
+    let properties = &decoded.items[&referent].properties;
+    assert_eq!(
+        properties.get("Protected"),
+        Some(&Variant::ProtectedString(ProtectedString(String::from(
+            "print('hi')"
+        ))))
+    );
+    assert_eq!(
+        properties.get("Content"),
+        Some(&Variant::ContentId(ContentId(String::from(
+            "rbxassetid://1"
+        ))))
+    );
+    assert_eq!(
+        properties.get("Utf8Blob"),
+        Some(&Variant::BinaryString(b"text".to_vec()))
+    );
+    assert_eq!(
+        properties.get("Shared"),
+        Some(&Variant::SharedString(SharedString::new(
+            b"shared".to_vec()
+        )))
+    );
+    assert_eq!(
+        properties.get("Net"),
+        Some(&Variant::NetAssetRef(NetAssetRef(SharedString::new(
+            b"net".to_vec()
+        ))))
+    );
+    assert_eq!(
+        properties.get("Map"),
+        probe.properties.get("Map"),
+        "the declared map type decodes to the same value"
+    );
+    assert!(
+        !properties.contains_key("Unknown"),
+        "a class the provider knows drops properties it cannot name"
     );
 }
 

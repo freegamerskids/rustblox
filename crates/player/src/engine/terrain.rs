@@ -2,10 +2,11 @@
 //!
 //! This module owns the live [`rbx_terrain::Terrain`] value for one instance
 //! tree. It imports the serialised `SmoothGrid`, `PhysicsGrid`,
-//! `MaterialColors` and water properties from the `Terrain` instance, exposes
-//! the script API through [`rbx_script::TerrainProvider`], writes edits back
-//! into the instance tree so `.rbxl`/`.rbxlx` saves round-trip, and derives
-//! the physics collider and the render chunk meshes.
+//! `MaterialColors`, `VoxelGridAssetContentMap` and water properties from the
+//! `Terrain` instance, exposes the script API through
+//! [`rbx_script::TerrainProvider`], writes edits back into the instance tree so
+//! `.rbxl`/`.rbxlx` saves round-trip, and derives the physics collider and the
+//! render chunk meshes.
 //!
 //! The value model, fills, region rules, meshing and water field live in
 //! `rbx-terrain`. `rbx-script` owns the Luau 3-D array conversion. This module
@@ -28,7 +29,7 @@ use rbx_terrain::{
     ChannelData, ChannelWrite, CollisionShape, MaterialColors, Terrain, TerrainError,
     TerrainSerialized, VoxelChannel, VoxelData,
 };
-use rbx_variant::Variant;
+use rbx_variant::{AssetContentMap, Variant};
 
 use super::EngineError;
 
@@ -41,6 +42,14 @@ const RENDER_CHUNK_STUDS: f32 = 64.0;
 /// render with their ordinary part base colour. rustblox has no part-material
 /// colour table, so it uses the documented `Plastic` grey until one exists.
 const FALLBACK_MATERIAL_COLOR: Color3 = Color3::new(0.639, 0.635, 0.647);
+
+/// Placeholder bytes handed to `rbx-terrain` to mark a non-empty opaque
+/// Expanded-Terrain map.
+///
+/// The live map stays on the `Terrain` instance and is never replaced with
+/// these bytes; `rbx-terrain` only needs a non-empty blob to make the terrain
+/// opaque, preserve its storage and refuse edits.
+const EXPANDED_TERRAIN_MARKER: &[u8] = b"expanded-terrain";
 
 /// The query eligibility values the physics provider reads each frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +93,13 @@ fn binary_property(instance: &Instance, name: &str) -> Vec<u8> {
     match instance.get_property_for_load(name) {
         Some(Variant::BinaryString(bytes)) => bytes,
         _ => Vec::new(),
+    }
+}
+
+fn asset_content_map_property(instance: &Instance, name: &str) -> Option<AssetContentMap> {
+    match instance.get_property_for_load(name) {
+        Some(Variant::AssetContentMap(map)) => Some(map),
+        _ => None,
     }
 }
 
@@ -141,11 +157,22 @@ impl TerrainEngine {
                 (instance, true)
             }
         };
+        // A non-empty Expanded-Terrain map makes the terrain opaque. Its
+        // entries stay on the instance untouched, so a save re-emits them.
+        let voxel_grid_asset_content_map =
+            asset_content_map_property(&instance, "VoxelGridAssetContentMap");
+        let has_expanded_terrain = voxel_grid_asset_content_map
+            .as_ref()
+            .is_some_and(|map| !map.is_empty());
         let serialized = TerrainSerialized {
             smooth_grid: binary_property(&instance, "SmoothGrid"),
             physics_grid: binary_property(&instance, "PhysicsGrid"),
             material_colors: binary_property(&instance, "MaterialColors"),
-            voxel_grid_asset_content_map: Vec::new(),
+            voxel_grid_asset_content_map: if has_expanded_terrain {
+                EXPANDED_TERRAIN_MARKER.to_vec()
+            } else {
+                Vec::new()
+            },
         };
         let terrain = Terrain::from_serialized(&serialized);
         let mut engine = Self {
@@ -325,6 +352,9 @@ impl TerrainEngine {
 
     fn write_blobs(&mut self) -> Result<(), TerrainApiError> {
         let serialized = self.terrain.to_serialized();
+        // `VoxelGridAssetContentMap` is deliberately not rewritten: the live
+        // instance value is the authoritative copy, and an opaque terrain
+        // never reaches here with edits to persist.
         self.set_binary("SmoothGrid", serialized.smooth_grid)?;
         self.set_binary("PhysicsGrid", serialized.physics_grid)?;
         self.set_binary("MaterialColors", serialized.material_colors)?;

@@ -4,6 +4,7 @@
 //! instance tree in `rbx-dom`. The [`dom`] module converts between the two.
 
 pub mod binary;
+mod property_types;
 pub mod xml;
 
 use std::collections::{BTreeMap, HashMap};
@@ -11,6 +12,8 @@ use std::collections::{BTreeMap, HashMap};
 use rbx_variant::{Ref, Variant};
 
 pub mod dom;
+
+pub use property_types::{NoPropertyTypes, PropertyType, PropertyTypes};
 
 /// One serialized instance.
 #[derive(Debug, Clone, PartialEq)]

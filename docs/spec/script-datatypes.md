@@ -173,7 +173,9 @@ Constructor decisions that the public docs do not state explicitly:
   `Italic`; the constructor also accepts the numeric enum values 0 and 1.
 - `PhysicalProperties` enforces the documented ranges: density `0.01..100`,
   friction `0..2`, elasticity `0..1`, and both weights `0..100`. NaN and
-  out-of-range values raise.
+  out-of-range values raise. The storage value's hidden `AcousticAbsorption`
+  field is not part of the public datatype: the constructor leaves it at the
+  documented `1.0` default, and a file-loaded value keeps whatever it stored.
 
 ## Fields and methods
 

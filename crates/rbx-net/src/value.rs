@@ -1003,6 +1003,9 @@ impl<'r, 'b> Decoder<'r, 'b> {
                         elasticity: self.reader.f32()?,
                         friction_weight: self.reader.f32()?,
                         elasticity_weight: self.reader.f32()?,
+                        // The acoustic field is not part of this protocol's
+                        // value model; its default matches an absent file field.
+                        acoustic_absorption: 1.0,
                     }))
                 } else {
                     NetValue::PhysicalProperties(None)

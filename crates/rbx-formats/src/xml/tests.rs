@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 
 use rbx_variant::{
-    BrickColor, Color3, Color3uint8, Content, ContentId, EnumValue, FontStyle, ProtectedString,
-    SharedString, Variant, Vector2, Vector2int16, Vector3, Vector3int16,
+    AssetContentMap, AssetContentMapEntry, BrickColor, Color3, Color3uint8, Content, ContentId,
+    CustomPhysicalProperties, EnumValue, FontStyle, NetAssetRef, ProtectedString, SharedString,
+    Variant, Vector2, Vector2int16, Vector3, Vector3int16,
 };
 
 use super::{
@@ -460,7 +461,7 @@ fn v4_references_content_shared_strings_and_binary() {
     );
     assert_eq!(
         property(probe, "Net"),
-        &Variant::SharedString(SharedString::new(b"hello".to_vec()))
+        &Variant::NetAssetRef(NetAssetRef(SharedString::new(b"hello".to_vec())))
     );
     assert_eq!(
         property(hello, "Source"),
@@ -516,6 +517,7 @@ fn v5_sequences_font_physics_unique_id_capabilities_and_asset_map() {
     assert_eq!(physics.elasticity, 0.5);
     assert_eq!(physics.friction_weight, 0.25);
     assert_eq!(physics.elasticity_weight, 1.5);
+    assert_eq!(physics.acoustic_absorption, 1.0);
     let Variant::UniqueId(unique_id) = property(probe, "Uid") else {
         panic!("expected UniqueId");
     };
@@ -532,12 +534,13 @@ fn v5_sequences_font_physics_unique_id_capabilities_and_asset_map() {
         property(probe, "Caps"),
         &Variant::SecurityCapabilities(rbx_variant::SecurityCapabilities(0))
     );
-    let Variant::Attributes(map) = property(probe, "AssetMap") else {
-        panic!("expected Attributes for AssetContentMap");
+    let Variant::AssetContentMap(map) = property(probe, "AssetMap") else {
+        panic!("expected AssetContentMap");
     };
-    assert_eq!(map.len(), 2);
-    assert_eq!(map.get("a"), Some(&Variant::BinaryString(vec![0, 1, 2])));
-    assert_eq!(map.get("b"), Some(&Variant::BinaryString(Vec::new())));
+    assert!(map.bundle_asset_id.is_none());
+    assert_eq!(map.entries.len(), 2);
+    assert_eq!(map.get("a"), Some(&[0, 1, 2][..]));
+    assert_eq!(map.get("b"), Some(&[][..]));
 }
 
 #[test]
@@ -1100,6 +1103,91 @@ fn carriage_returns_and_cdata_terminators_round_trip() {
     assert_eq!(
         property(item, "Source"),
         &Variant::ProtectedString(ProtectedString("x]]>y\r\nz".to_owned()))
+    );
+}
+
+#[test]
+fn acoustic_absorption_round_trips_when_it_differs_from_the_default() {
+    let reference = rbx_variant::Ref::new(1).unwrap();
+    let mut properties = BTreeMap::new();
+    properties.insert("Name".to_owned(), Variant::String("Probe".to_owned()));
+    properties.insert(
+        "Physics".to_owned(),
+        Variant::PhysicalProperties(Some(CustomPhysicalProperties {
+            density: 1.0,
+            friction: 2.0,
+            elasticity: 0.5,
+            friction_weight: 0.25,
+            elasticity_weight: 1.5,
+            acoustic_absorption: 0.25,
+        })),
+    );
+    let mut tree = Tree::default();
+    tree.items.insert(
+        reference,
+        Item {
+            referent: reference,
+            class: "FormatProbe".to_owned(),
+            properties,
+            children: Vec::new(),
+            parent: None,
+        },
+    );
+    tree.roots.push(reference);
+    let mut bytes = Vec::new();
+    write(&tree, &mut bytes).unwrap();
+    let written = String::from_utf8(bytes).unwrap();
+    assert!(written.contains("<AcousticAbsorption>0.25</AcousticAbsorption>"));
+    let reread = read(&written).unwrap();
+    assert_eq!(
+        property(reread.items.values().next().unwrap(), "Physics"),
+        tree.items[&reference].properties.get("Physics").unwrap()
+    );
+}
+
+#[test]
+fn writer_refuses_values_the_xml_form_cannot_carry() {
+    let reference = rbx_variant::Ref::new(1).unwrap();
+    let mut bundle = AssetContentMap {
+        bundle_asset_id: Some("123".to_owned()),
+        entries: vec![AssetContentMapEntry {
+            key: "a".to_owned(),
+            data: vec![0],
+        }],
+    };
+    let mut properties = BTreeMap::new();
+    properties.insert("Name".to_owned(), Variant::String("Probe".to_owned()));
+    properties.insert("Map".to_owned(), Variant::AssetContentMap(bundle.clone()));
+    let mut tree = Tree::default();
+    tree.items.insert(
+        reference,
+        Item {
+            referent: reference,
+            class: "FormatProbe".to_owned(),
+            properties,
+            children: Vec::new(),
+            parent: None,
+        },
+    );
+    tree.roots.push(reference);
+    let mut bytes = Vec::new();
+    assert!(matches!(
+        write(&tree, &mut bytes),
+        Err(crate::xml::XmlError::UnsupportedValue { .. })
+    ));
+
+    bundle.bundle_asset_id = None;
+    tree.items
+        .get_mut(&reference)
+        .unwrap()
+        .properties
+        .insert("Map".to_owned(), Variant::AssetContentMap(bundle));
+    bytes.clear();
+    write(&tree, &mut bytes).unwrap();
+    let reread = read(&bytes).unwrap();
+    assert_eq!(
+        property(reread.items.values().next().unwrap(), "Map"),
+        tree.items[&reference].properties.get("Map").unwrap()
     );
 }
 

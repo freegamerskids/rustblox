@@ -911,7 +911,7 @@ Property type mapping:
 | Dump spelling | Database value type |
 |---|---|
 | `Primitive`: `bool`, `int`, `int64`, `float`, `double`, `string` | `VariantType::{Bool, Int32, Int64, Float32, Float64, String}` |
-| `DataType`: `Axes`, `BinaryString`, `BrickColor`, `CFrame`, `Color3`, `Color3uint8`, `ColorSequence`, `Content`, `ContentId`, `Faces`, `Font`, `NumberRange`, `NumberSequence`, `OptionalCoordinateFrame`, `PhysicalProperties`, `ProtectedString`, `Ray`, `Rect`, `Region3int16`, `SecurityCapabilities`, `SharedString`, `UDim`, `UDim2`, `UniqueId`, `Vector2`, `Vector3`, `Vector3int16`, `InstanceRef` | the same-named `VariantType`, with `InstanceRef` becoming `Ref` |
+| `DataType`: `AssetContentMap`, `Axes`, `BinaryString`, `BrickColor`, `CFrame`, `Color3`, `Color3uint8`, `ColorSequence`, `Content`, `ContentId`, `Faces`, `Font`, `NetAssetRef`, `NumberRange`, `NumberSequence`, `OptionalCoordinateFrame`, `PhysicalProperties`, `ProtectedString`, `Ray`, `Rect`, `Region3int16`, `SecurityCapabilities`, `SharedString`, `UDim`, `UDim2`, `UniqueId`, `Vector2`, `Vector3`, `Vector3int16`, `InstanceRef` | the same-named `VariantType`, with `InstanceRef` becoming `Ref` |
 | `Enum` | `VariantType::Enum`, with the enum name kept separately |
 | `Class` | `VariantType::Ref`, with the class name kept separately |
 | any other category or name | `PropertyValueType::Unsupported { category, name }` |

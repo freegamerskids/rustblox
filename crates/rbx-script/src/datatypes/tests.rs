@@ -655,6 +655,7 @@ fn variants_round_trip_through_lua() {
                 elasticity: 0.5,
                 friction_weight: 1.0,
                 elasticity_weight: 1.0,
+                acoustic_absorption: 1.0,
             })),
             VariantType::PhysicalProperties,
         ),

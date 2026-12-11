@@ -1970,26 +1970,34 @@ part of the specification, not notes about a particular build.
 ### 9.2 Value mapping and canonicalization
 
 The container carries some information that a `Variant` cannot distinguish.
-The reader picks the least surprising `Variant`; the writer selects the type
+Without descriptors the reader picks the least surprising `Variant`; with a
+property-type provider (the same `PropertyTypes` interface as the XML reader)
+it uses the declared type to select the carrier. The writer selects the type
 listed in section 2.8.
 
 | Binary type | Reader produces | Writer accepts |
 |:------------|:----------------|:---------------|
-| `0x01` String | `String` when the bytes are UTF-8, otherwise `BinaryString` | `String`, `ProtectedString`, `ContentId`, and `BinaryString` in a mixed string-family property |
+| `0x01` String | `String` when the bytes are UTF-8, otherwise `BinaryString`; with a declared type, `ProtectedString`, `ContentId` or `BinaryString` instead | `String`, `ProtectedString`, `ContentId`, and `BinaryString` in a mixed string-family property |
+| `0x1C` SharedString | `SharedString`; `NetAssetRef` when the property's declared type is `NetAssetRef` | `SharedString` and `NetAssetRef` |
 | `0x1D` Bytecode | `BinaryString` | `BinaryString` |
 | `0x0F` Vector2int16 | `Vector2int16` | `Vector2int16` |
 | `0x11` CFrameQuat | skipped | not writable |
-| `0x23` AssetContentMap | parsed for validation, then skipped | not writable |
+| `0x23` AssetContentMap | `AssetContentMap`, with the bundle id and entries preserved | `AssetContentMap` |
 
 Consequences:
 
 - The difference between `String`, `ProtectedString` and `ContentId` is not
-  present in the container. A file read back after writing any of the three
-  yields `String`. Reflection metadata is what distinguishes them for a live
-  engine.
-- Valid-UTF-8 binary blobs written with type `0x01` also return as `String`;
-  the bytes are preserved, but the variant kind is not. Blobs whose bytes are
-  not valid UTF-8 return as `BinaryString` with their exact bytes.
+  present in the container. A plain reader (no descriptor provider) therefore
+  yields `String` for text read back after writing any of the three. A
+  descriptor-aware reader (`BinaryReader::with_property_types`, the same
+  interface the XML reader uses) applies the reflection-declared type and
+  produces the matching carrier. The dom bridge's import re-wrap is therefore
+  only needed for callers that read without descriptors.
+- Valid-UTF-8 binary blobs written with type `0x01` also return as `String`
+  when no descriptor is available; the bytes are preserved, but the variant
+  kind is not. A declared `BinaryString` property returns `BinaryString` for
+  those bytes. Blobs whose bytes are not valid UTF-8 always return as
+  `BinaryString` with their exact bytes.
 - An invalid-UTF-8 value read from a `0x01` chunk becomes `BinaryString`.
   If every value of that property is a `BinaryString`, a rewrite uses
   `0x1D`; the bytes survive, but the original `0x01`/`0x1D` distinction is
@@ -2007,10 +2015,12 @@ Consequences:
 - `0x0F` is read and written because `Variant` has an exact representation
   for it. A tree that explicitly carries a `Vector2int16` is treated as the
   explicit request section 3.34 requires for a legacy encoding.
-- `AssetContentMap` is validated against section 3.33 (flags `00`, `01`,
-  `02`, `03`; non-negative entry count; reserved flag bits ignored) and then
-  skipped, since there is no `Variant` for it. An unknown future type is
-  skipped without being decoded.
+- `AssetContentMap` follows section 3.33: flags `00`, `01`, `02` and `03` are
+  accepted, a negative entry count is malformed, reserved flag bits are
+  ignored, and a repeated key keeps the first entry. It decodes to
+  `Variant::AssetContentMap`, whose bundle id, entry keys and opaque payload
+  bytes are preserved. An unknown future type is skipped without being
+  decoded.
 - An `Optional` value whose inner type is not CFrame is skipped; only
   `OptionalCFrame` has a `Variant`. For CFrame, the presence type byte must
   be `0x02`, and a mismatch is a malformed property.
@@ -2019,10 +2029,11 @@ Consequences:
 - `Font.cached_face_id` is `None` when the cached-face string is empty, and
   the writer emits an empty string for `None`. A `Some("")` value therefore
   reads back as `None`; the two are indistinguishable on the wire.
-- `PhysicalProperties` has no acoustic-absorption field in the `Variant`.
-  Readers accept and discard the field when flag bit 1 is set. Writers emit
-  flag `0x01` followed by the five custom floats for `Some`, and `0x00` for
-  `None`; they never write the acoustic field.
+- `PhysicalProperties` has an `acoustic_absorption` field. Readers set it
+  from the optional float when flag bit 1 is set and otherwise to `1.0`;
+  flags `01`, `02` and `03` are all accepted. Writers emit flag `0x01`
+  followed by the five custom floats for `Some` with the default `1.0`, flag
+  `0x03` and a sixth float when the value differs, and `0x00` for `None`.
 - `Content` source type `3` (opaque) becomes `Content::None`, as does an
   object entry whose referent is `-1`. Writers emit types `0`, `1` and `2`
   only, pool URIs and object referents in source-type order, and write an
@@ -2062,8 +2073,9 @@ Consequences:
   present in the tree. The writer rejects a dangling property reference with
   `BinaryError::InvalidTree`; readers still load such files, so a malformed
   file can be inspected even though it cannot be rewritten unchanged.
-- Shared strings are deduplicated by bytes in first-use order. `SSTR` hashes
-  are sixteen zero bytes.
+- Shared strings are deduplicated by bytes in first-use order, and
+  `NetAssetRef` values use the same pool and index stream. `SSTR` hashes are
+  sixteen zero bytes.
 - Properties are written in sorted serialized-name order within each class.
 - `META` is written only when the tree's metadata is non-empty.
 - Chunk payloads of at least 256 bytes are LZ4-block compressed when the

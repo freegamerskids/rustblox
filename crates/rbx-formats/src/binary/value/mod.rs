@@ -60,8 +60,9 @@ pub(crate) mod types {
 ///
 /// Several `Variant`s share the `String` encoding because the container does
 /// not distinguish plain text, `ProtectedString` source and legacy
-/// `ContentId` URIs. The distinction is restored by reflection metadata, not
-/// by this layer.
+/// `ContentId` URIs. A descriptor-aware reader restores the distinction;
+/// without descriptors it falls back to valid UTF-8 as `String`. Likewise
+/// `NetAssetRef` shares the `SharedString` type and table.
 pub(crate) fn binary_type_id(value: &Variant) -> Result<u8, BinaryError> {
     match value {
         Variant::String(_) | Variant::ProtectedString(_) | Variant::ContentId(_) => {
@@ -93,7 +94,8 @@ pub(crate) fn binary_type_id(value: &Variant) -> Result<u8, BinaryError> {
         Variant::Rect(_) => Ok(types::RECT),
         Variant::PhysicalProperties(_) => Ok(types::PHYSICAL_PROPERTIES),
         Variant::Color3uint8(_) => Ok(types::COLOR3UINT8),
-        Variant::SharedString(_) => Ok(types::SHARED_STRING),
+        Variant::SharedString(_) | Variant::NetAssetRef(_) => Ok(types::SHARED_STRING),
+        Variant::AssetContentMap(_) => Ok(types::ASSET_CONTENT_MAP),
         Variant::OptionalCFrame(_) => Ok(types::OPTIONAL),
         Variant::UniqueId(_) => Ok(types::UNIQUE_ID),
         Variant::Font(_) => Ok(types::FONT),

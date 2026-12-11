@@ -1262,15 +1262,17 @@ question.
 
 Places with **Expanded Terrain** store the voxels in
 `Terrain.VoxelGridAssetContentMap`, an `AssetContentMap`, and keep only a
-header in `SmoothGrid` [C3]. The `VoxelGridAssetContentMap` is a
-`BinaryString` map of keys to binary entries; its internal voxel encoding is
-not publicly specified at the level this spec needs. `Materials` is a
-`SharedString` used by the same feature [T1].
+header in `SmoothGrid` [C3]. The map's values are opaque byte entries; its
+internal voxel encoding is not publicly specified at the level this spec
+needs. `Materials` is a `SharedString` used by the same feature [T1].
 
-This spec does **not** implement Expanded Terrain storage. A loaded place with
-a non-empty `VoxelGridAssetContentMap` is treated as opaque terrain:
+The formats layer now carries the map as `Variant::AssetContentMap`, preserving
+its bundle id, entry keys, entry order and opaque payload bytes. This spec does
+**not** implement Expanded Terrain voxel storage. A loaded place with a
+non-empty `VoxelGridAssetContentMap` is treated as opaque terrain:
 
-- the map is preserved on save;
+- the live instance property is never rewritten, so the map is preserved on
+  save;
 - the runtime exposes the terrain as empty unless a later spec implements the
   decoder;
 - editing is refused with a diagnostic;
@@ -1422,10 +1424,10 @@ from terrain towards the part.
 This section names the data the surrounding subsystems consume. It is written
 as a contract, not as an implementation.
 
-- **`rbx-formats`** carries `SmoothGrid`, `PhysicsGrid`, `MaterialColors` and
-  `VoxelGridAssetContentMap` as opaque `BinaryString`/`AssetContentMap` values
-  (3.10.1). It does not parse voxels. The terrain subsystem is responsible for
-  the blob codecs.
+- **`rbx-formats`** carries `SmoothGrid`, `PhysicsGrid` and `MaterialColors` as
+  opaque `BinaryString` values and `VoxelGridAssetContentMap` as
+  `Variant::AssetContentMap` (3.10.1). It does not parse voxels. The terrain
+  subsystem is responsible for the blob codecs.
 - **`rbx-physics`** receives a terrain snapshot with:
   - solid triangle meshes per 8³-voxel physics chunk, each triangle carrying a
     solid material;
@@ -1814,7 +1816,7 @@ fixed.
 | S6 | Default `MaterialColors` in XML | Base64 of M12; round-trips to the 69 default bytes |
 | S7 | `MaterialColors` with a 68-byte blob; load and save | preserved byte-for-byte; `GetMaterialColor(Grass)` returns the default |
 | S8 | `PhysicsGrid` missing or empty; load | terrain loads and `SmoothGrid` is authoritative; no error |
-| S9 | A place with a non-empty `VoxelGridAssetContentMap`; load and save | the map is preserved; terrain reads as empty; editing is refused |
+| S9 | A place with a non-empty `VoxelGridAssetContentMap`; load and save | the map's bundle id, keys, entry order and payload bytes are preserved; terrain reads as empty; editing is refused |
 | S10 | `CopyRegion` of a 2×1×1 area, `Clear`, `PasteRegion` at `(4,0,0)` | P2's two cells are restored |
 
 S2/S3/S10 depend on the SmoothGrid codec; if the reader implements the v1
@@ -1921,10 +1923,10 @@ when implementation starts, is:
 - the sparse grid and the API semantics of 3.2–3.9 live in a dedicated
   terrain module owned by the engine wiring (`player`) or by `rbx-physics`,
   whichever the integration owner chooses;
-- `rbx-formats` keeps `SmoothGrid`, `PhysicsGrid`, `MaterialColors` and the
-  Expanded-Terrain map as opaque `BinaryString`/`AssetContentMap` values
-  (3.10.1); the codec sits with the terrain module in a lower crate so it does
-  not depend on the DOM;
+- `rbx-formats` keeps `SmoothGrid`, `PhysicsGrid` and `MaterialColors` as
+  opaque `BinaryString` values and the Expanded-Terrain map as
+  `Variant::AssetContentMap` (3.10.1); the codec sits with the terrain module
+  in a lower crate so it does not depend on the DOM;
 - `rbx-physics` receives plain triangle arrays, 8³ physics chunks and the
   water queries of 3.8; it must not depend on `rbx-dom` for terrain;
 - `rbx-render` receives the meshes of 3.11 and the palette; it must not depend

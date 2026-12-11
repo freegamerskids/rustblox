@@ -174,6 +174,8 @@ fn xml_property_type(value_type: &PropertyValueType) -> Option<PropertyType> {
         VariantType::Rect => PropertyType::Rect,
         VariantType::Ref => PropertyType::Ref,
         VariantType::SharedString => PropertyType::SharedString,
+        VariantType::NetAssetRef => PropertyType::NetAssetRef,
+        VariantType::AssetContentMap => PropertyType::AssetContentMap,
         VariantType::UDim => PropertyType::UDim,
         VariantType::UDim2 => PropertyType::UDim2,
         VariantType::UniqueId => PropertyType::UniqueId,

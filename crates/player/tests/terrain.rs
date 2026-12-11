@@ -1,15 +1,18 @@
 //! End-to-end terrain tests through `player::engine`.
 //!
-//! The fixtures exercise the Luau `Terrain` API, the physics queries and
-//! contacts, water buoyancy, the Humanoid swimming sensor and a binary place
-//! round trip. Every assertion observes the live instance tree or the script
-//! output, never a terrain internal.
+//! fixtures exercise the Luau `Terrain` API, the physics queries and
+//! contacts, water buoyancy, the Humanoid swimming sensor, a binary place
+//! round trip and opaque Expanded-Terrain storage. Every assertion observes
+//! the live instance tree or the script output, never a terrain internal.
+
+use std::collections::{BTreeMap, HashMap};
 
 use player::engine::{self, Engine};
 use rbx_dom::Dom;
+use rbx_formats::{Item, Tree};
 use rbx_math::{CFrame, Vector3};
 use rbx_script::{OutputKind, ScriptContextKind, TerrainProvider};
-use rbx_variant::{ProtectedString, Variant};
+use rbx_variant::{AssetContentMap, AssetContentMapEntry, ProtectedString, Ref, Variant};
 
 const DT: f64 = 1.0 / 60.0;
 
@@ -261,6 +264,7 @@ fn dropped_part_rests_on_filled_terrain() {
             elasticity: 0.0,
             friction_weight: 1.0,
             elasticity_weight: 1.0,
+            acoustic_absorption: 1.0,
         })),
     )
     .unwrap();
@@ -315,6 +319,7 @@ fn part_floats_in_water() {
         elasticity: 0.0,
         friction_weight: 1.0,
         elasticity_weight: 1.0,
+        acoustic_absorption: 1.0,
     };
     part.set_property("Size", Variant::Vector3(Vector3::new(4.0, 4.0, 4.0)))
         .unwrap();
@@ -532,5 +537,109 @@ part.Parent = workspace
     assert!(
         position.y < 8.0,
         "a CanCollide=false part should pass through, got {position:?}"
+    );
+}
+
+#[test]
+fn expanded_terrain_asset_map_round_trips_and_refuses_edits() {
+    let workspace_ref = Ref::new(1).expect("referent");
+    let terrain_ref = Ref::new(2).expect("referent");
+    let map = AssetContentMap {
+        bundle_asset_id: None,
+        entries: vec![
+            AssetContentMapEntry {
+                key: "chunk".to_owned(),
+                data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            },
+            AssetContentMapEntry {
+                key: "empty".to_owned(),
+                data: Vec::new(),
+            },
+        ],
+    };
+
+    let workspace = Item {
+        referent: workspace_ref,
+        class: "Workspace".to_owned(),
+        properties: BTreeMap::from([("Name".to_owned(), Variant::String("Workspace".to_owned()))]),
+        children: vec![terrain_ref],
+        parent: None,
+    };
+    let terrain = Item {
+        referent: terrain_ref,
+        class: "Terrain".to_owned(),
+        properties: BTreeMap::from([
+            ("Name".to_owned(), Variant::String("Terrain".to_owned())),
+            (
+                "SmoothGrid".to_owned(),
+                Variant::BinaryString(b"expanded-header".to_vec()),
+            ),
+            (
+                "VoxelGridAssetContentMap".to_owned(),
+                Variant::AssetContentMap(map.clone()),
+            ),
+        ]),
+        children: Vec::new(),
+        parent: Some(workspace_ref),
+    };
+    let tree = Tree {
+        roots: vec![workspace_ref],
+        items: HashMap::from([(workspace_ref, workspace), (terrain_ref, terrain)]),
+        metadata: BTreeMap::new(),
+    };
+
+    let mut bytes = Vec::new();
+    rbx_formats::binary::write(&tree, &mut bytes).expect("write the expanded-terrain place");
+    let loaded = engine::load_place(&bytes).expect("load the expanded-terrain place");
+    let mut engine = Engine::new(loaded.dom, ScriptContextKind::Server).expect("script host");
+    engine.boot();
+
+    let terrain_engine = engine.terrain();
+    {
+        let mut terrain = terrain_engine.borrow_mut();
+        assert_eq!(terrain.count_cells(), 0, "expanded terrain reads as empty");
+        assert!(
+            terrain.clear().is_err(),
+            "editing opaque expanded terrain must be refused"
+        );
+        assert!(
+            terrain
+                .diagnostics()
+                .iter()
+                .any(|line| line.to_ascii_lowercase().contains("expanded")),
+            "expected an Expanded-Terrain diagnostic, got {:?}",
+            terrain.diagnostics()
+        );
+    }
+
+    let saved = encode(&engine.context().dom());
+    let reread = rbx_formats::binary::read(&saved).expect("read the saved place");
+    let saved_terrain = reread
+        .items
+        .values()
+        .find(|item| item.class == "Terrain")
+        .expect("the saved place keeps Terrain");
+    assert_eq!(
+        saved_terrain.properties.get("VoxelGridAssetContentMap"),
+        Some(&Variant::AssetContentMap(map.clone())),
+        "the opaque map survives a save unchanged"
+    );
+
+    let mut xml = Vec::new();
+    rbx_formats::xml::write(&tree, &mut xml).expect("write the expanded-terrain XML place");
+    let loaded = engine::load_place(&xml).expect("load the XML expanded-terrain place");
+    let workspace = loaded
+        .dom
+        .root()
+        .get_service("Workspace")
+        .expect("workspace lookup")
+        .expect("the XML place keeps Workspace");
+    let terrain_instance = workspace
+        .find_first_child_of_class("Terrain")
+        .expect("the XML place keeps Terrain");
+    assert_eq!(
+        terrain_instance.get_property_for_load("VoxelGridAssetContentMap"),
+        Some(Variant::AssetContentMap(map)),
+        "the XML form carries the inline map"
     );
 }

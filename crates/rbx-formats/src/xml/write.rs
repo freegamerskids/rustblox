@@ -8,8 +8,8 @@ use base64::engine::general_purpose::STANDARD;
 use quick_xml::Writer;
 use quick_xml::events::{BytesCData, BytesEnd, BytesStart, BytesText, Event};
 use rbx_variant::{
-    CFrame, ColorSequence, Content, ContentId, FontStyle, NumberRange, NumberSequence, UDim, UDim2,
-    UniqueId, Vector2, Vector3,
+    AssetContentMap, CFrame, ColorSequence, Content, ContentId, FontStyle, NumberRange,
+    NumberSequence, UDim, UDim2, UniqueId, Vector2, Vector3,
 };
 
 use super::{XmlError, is_xml_character};
@@ -156,6 +156,12 @@ fn write_property<'tree, W: Write>(
             let key = shared_key(index);
             write_leaf(writer, "SharedString", name, &key)
         }
+        Variant::NetAssetRef(value) => {
+            let index = shared.intern(value.0.as_bytes());
+            let key = shared_key(index);
+            write_leaf(writer, "NetAssetRef", name, &key)
+        }
+        Variant::AssetContentMap(value) => write_asset_content_map(writer, name, value),
         Variant::Ref(target) => {
             let referent = match target {
                 Some(target) if exported.contains(target) => referent_for(*target),
@@ -266,7 +272,10 @@ fn write_property<'tree, W: Write>(
             property: name.to_owned(),
             detail: "collection-service tags are a binary string blob in XML".to_owned(),
         }),
-        Variant::Attributes(values) => write_asset_content_map(writer, name, values),
+        Variant::Attributes(_) => Err(XmlError::UnsupportedValue {
+            property: name.to_owned(),
+            detail: "attributes are an opaque binary blob in XML".to_owned(),
+        }),
         _ => Err(XmlError::UnsupportedValue {
             property: name.to_owned(),
             detail: "this value type has no XML encoding".to_owned(),
@@ -375,6 +384,15 @@ fn write_physical_properties<W: Write>(
                 "ElasticityWeight",
                 &format_f32(value.elasticity_weight),
             )?;
+            // The field is optional; an omitted value reads as 1.0, so only
+            // a non-default value needs a child.
+            if value.acoustic_absorption != 1.0 {
+                write_leaf_component(
+                    writer,
+                    "AcousticAbsorption",
+                    &format_f32(value.acoustic_absorption),
+                )?;
+            }
         }
     }
     end(writer, "PhysicalProperties")
@@ -449,24 +467,26 @@ fn write_color_sequence<W: Write>(
 fn write_asset_content_map<W: Write>(
     writer: &mut Writer<W>,
     name: &str,
-    values: &rbx_variant::Attributes,
+    map: &AssetContentMap,
 ) -> Result<(), XmlError> {
-    use rbx_variant::Variant;
-    let mut entries = Vec::with_capacity(values.len());
-    for (key, value) in values {
-        let Variant::BinaryString(bytes) = value else {
-            return Err(XmlError::UnsupportedValue {
-                property: name.to_owned(),
-                detail: "AssetContentMap values must be binary strings".to_owned(),
-            });
-        };
-        let mut entry = serde_json::Map::new();
-        entry.insert("key".to_owned(), serde_json::Value::String(key.clone()));
-        entry.insert(
-            "data".to_owned(),
-            serde_json::Value::String(STANDARD.encode(bytes)),
+    if map.bundle_asset_id.is_some() {
+        return Err(XmlError::UnsupportedValue {
+            property: name.to_owned(),
+            detail: "the XML form cannot represent a bundle asset id".to_owned(),
+        });
+    }
+    let mut entries = Vec::with_capacity(map.entries.len());
+    for entry in &map.entries {
+        let mut object = serde_json::Map::new();
+        object.insert(
+            "key".to_owned(),
+            serde_json::Value::String(entry.key.clone()),
         );
-        entries.push(serde_json::Value::Object(entry));
+        object.insert(
+            "data".to_owned(),
+            serde_json::Value::String(STANDARD.encode(&entry.data)),
+        );
+        entries.push(serde_json::Value::Object(object));
     }
     let text = serde_json::to_string(&serde_json::Value::Array(entries)).map_err(|error| {
         XmlError::UnsupportedValue {

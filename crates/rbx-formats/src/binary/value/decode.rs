@@ -1,14 +1,16 @@
 //! Decoding of a `PROP` chunk's value section.
 
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 
 use rbx_math::{ColorSequenceKeypoint, NumberSequenceKeypoint};
 use rbx_variant::{
-    Axes, BrickColor, CFrame, Color3, Color3uint8, ColorSequence, Content,
-    CustomPhysicalProperties, EnumValue, Faces, Font, FontStyle, NumberRange, NumberSequence, Ray,
-    Rect, SecurityCapabilities, SharedString, UDim, UDim2, UniqueId, Variant, Vector2,
-    Vector2int16, Vector3, Vector3int16,
+    AssetContentMap, AssetContentMapEntry, Axes, BrickColor, CFrame, Color3, Color3uint8,
+    ColorSequence, Content, CustomPhysicalProperties, EnumValue, Faces, Font, FontStyle,
+    NetAssetRef, NumberRange, NumberSequence, ProtectedString, Ray, Rect, SecurityCapabilities,
+    SharedString, UDim, UDim2, UniqueId, Variant, Vector2, Vector2int16, Vector3, Vector3int16,
 };
+
+use crate::PropertyType;
 
 use super::super::cframe::special_rotation;
 use super::super::cursor::Cursor;
@@ -34,17 +36,24 @@ pub(crate) enum DecodedValues {
 
 /// Decodes `count` values of type `type_id`.
 ///
-/// Unknown types and known types that this build cannot represent return
-/// [`DecodedValues::Skip`] without consuming bytes; the caller ignores the
-/// rest of the chunk. A known type with malformed bytes returns an error.
+/// `declared` is the reflection-declared property type when the caller
+/// supplied a descriptor provider. It only disambiguates carriers whose wire
+/// encoding is otherwise shared: the `String` type can hold plain text,
+/// `ProtectedString`, `ContentId` or `BinaryString`, and the `SharedString`
+/// type can hold a `SharedString` or a `NetAssetRef`.
+///
+/// Unknown types return [`DecodedValues::Skip`] without consuming bytes; the
+/// caller ignores the rest of the chunk. A known type with malformed bytes
+/// returns an error.
 pub(crate) fn decode_values(
     type_id: u8,
     cursor: &mut Cursor<'_>,
     count: usize,
     shared_strings: &[SharedString],
+    declared: Option<PropertyType>,
 ) -> Result<DecodedValues, BinaryError> {
     let values = match type_id {
-        types::STRING => decode_strings(cursor, count)?,
+        types::STRING => decode_strings(cursor, count, declared)?,
         types::BOOL => decode_bools(cursor, count)?,
         types::INT32 => decode_int32(cursor, count)?,
         types::FLOAT32 => decode_f32(cursor, count)?,
@@ -70,7 +79,7 @@ pub(crate) fn decode_values(
         types::PHYSICAL_PROPERTIES => decode_physical_properties(cursor, count)?,
         types::COLOR3UINT8 => decode_color3uint8(cursor, count)?,
         types::INT64 => decode_int64(cursor, count)?,
-        types::SHARED_STRING => decode_shared_strings(cursor, count, shared_strings)?,
+        types::SHARED_STRING => decode_shared_strings(cursor, count, shared_strings, declared)?,
         types::BYTECODE => decode_bytecode(cursor, count)?,
         types::OPTIONAL => return decode_optional(cursor, count),
         types::UNIQUE_ID => decode_unique_ids(cursor, count)?,
@@ -78,10 +87,11 @@ pub(crate) fn decode_values(
         types::SECURITY_CAPABILITIES => decode_security_capabilities(cursor, count)?,
         types::CONTENT => return decode_content(cursor, count),
         types::ASSET_CONTENT_MAP => {
+            let mut values = Vec::new();
             for _ in 0..count {
-                let _map = decode_asset_content_map(cursor)?;
+                values.push(Variant::AssetContentMap(decode_asset_content_map(cursor)?));
             }
-            return Ok(DecodedValues::Skip);
+            values
         }
         // The quaternion CFrame variant is not produced by any current
         // writer and has no tree representation.
@@ -92,17 +102,35 @@ pub(crate) fn decode_values(
     Ok(DecodedValues::Values(values))
 }
 
-fn decode_strings(cursor: &mut Cursor<'_>, count: usize) -> Result<Vec<Variant>, BinaryError> {
+fn decode_strings(
+    cursor: &mut Cursor<'_>,
+    count: usize,
+    declared: Option<PropertyType>,
+) -> Result<Vec<Variant>, BinaryError> {
     let mut values = Vec::new();
     for _ in 0..count {
         let bytes = cursor.read_len_prefixed()?;
-        // The container does not say whether a string property is text or a
-        // binary blob. Valid UTF-8 becomes a String; everything else keeps
-        // its exact bytes as a BinaryString.
-        values.push(match std::str::from_utf8(bytes) {
-            Ok(text) => Variant::String(text.to_owned()),
-            Err(_) => Variant::BinaryString(bytes.to_vec()),
-        });
+        // Without a descriptor the container does not say whether a string
+        // property is text or a binary blob. Valid UTF-8 becomes a String;
+        // everything else keeps its exact bytes as a BinaryString. A declared
+        // text carrier narrows the result, and a BinaryString property keeps
+        // its bytes even when they are valid UTF-8.
+        let value = match declared {
+            Some(PropertyType::BinaryString) => Variant::BinaryString(bytes.to_vec()),
+            Some(PropertyType::ProtectedString) => match std::str::from_utf8(bytes) {
+                Ok(text) => Variant::ProtectedString(ProtectedString(text.to_owned())),
+                Err(_) => Variant::BinaryString(bytes.to_vec()),
+            },
+            Some(PropertyType::ContentId) => match std::str::from_utf8(bytes) {
+                Ok(text) => Variant::ContentId(rbx_variant::ContentId(text.to_owned())),
+                Err(_) => Variant::BinaryString(bytes.to_vec()),
+            },
+            _ => match std::str::from_utf8(bytes) {
+                Ok(text) => Variant::String(text.to_owned()),
+                Err(_) => Variant::BinaryString(bytes.to_vec()),
+            },
+        };
+        values.push(value);
     }
     Ok(values)
 }
@@ -472,10 +500,12 @@ fn decode_physical_properties(
             elasticity: cursor.read_f32_le()?,
             friction_weight: cursor.read_f32_le()?,
             elasticity_weight: cursor.read_f32_le()?,
+            acoustic_absorption: if flags & 0x02 != 0 {
+                cursor.read_f32_le()?
+            } else {
+                1.0
+            },
         };
-        if flags & 0x02 != 0 {
-            let _acoustic_absorption = cursor.read_f32_le()?;
-        }
         values.push(Variant::PhysicalProperties(Some(properties)));
     }
     Ok(values)
@@ -500,8 +530,10 @@ fn decode_shared_strings(
     cursor: &mut Cursor<'_>,
     count: usize,
     shared_strings: &[SharedString],
+    declared: Option<PropertyType>,
 ) -> Result<Vec<Variant>, BinaryError> {
     let raw = read_u32_stream(cursor, count)?;
+    let net_asset_ref = declared == Some(PropertyType::NetAssetRef);
     let mut values = Vec::with_capacity(raw.len());
     for index in raw {
         let string = shared_strings
@@ -509,7 +541,11 @@ fn decode_shared_strings(
             .ok_or(BinaryError::InvalidProperty(
                 "shared string index is out of range",
             ))?;
-        values.push(Variant::SharedString(string.clone()));
+        values.push(if net_asset_ref {
+            Variant::NetAssetRef(NetAssetRef(string.clone()))
+        } else {
+            Variant::SharedString(string.clone())
+        });
     }
     Ok(values)
 }
@@ -644,21 +680,11 @@ fn decode_content(cursor: &mut Cursor<'_>, count: usize) -> Result<DecodedValues
     Ok(DecodedValues::Values(values))
 }
 
-/// A parsed `AssetContentMap` record.
-///
-/// The tree has no variant for this type, so the reader validates the record
-/// and then skips the property. The fields are read by the unit tests that
-/// cover the specification vectors.
-#[allow(dead_code)]
-#[derive(Debug, Default)]
-pub(crate) struct AssetContentMap {
-    /// Bundle asset id, expressed as decimal digits.
-    pub(crate) bundle_asset_id: Option<String>,
-    /// Inline entries, keeping the first value for a duplicated key.
-    pub(crate) entries: BTreeMap<String, String>,
-}
-
 /// Parses one `AssetContentMap` record.
+///
+/// Bundle ids and entry keys are decoded as UTF-8 with replacement, because
+/// the value model stores them as Rust strings; payload bytes are kept exact.
+/// A duplicated key keeps its first entry, as the format requires.
 pub(crate) fn decode_asset_content_map(
     cursor: &mut Cursor<'_>,
 ) -> Result<AssetContentMap, BinaryError> {
@@ -674,10 +700,13 @@ pub(crate) fn decode_asset_content_map(
                 "AssetContentMap has a negative entry count",
             ));
         }
+        let mut seen: HashSet<String> = HashSet::new();
         for _ in 0..entry_count {
             let key = cursor.read_string_lossy()?;
-            let value = cursor.read_string_lossy()?;
-            map.entries.entry(key).or_insert(value);
+            let data = cursor.read_len_prefixed()?.to_vec();
+            if seen.insert(key.clone()) {
+                map.entries.push(AssetContentMapEntry { key, data });
+            }
         }
     }
     Ok(map)

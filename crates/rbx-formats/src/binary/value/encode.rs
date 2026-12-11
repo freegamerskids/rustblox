@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 
 use rbx_variant::{
-    Axes, BrickColor, CFrame, Color3, Color3uint8, ColorSequence, Content, EnumValue, Faces, Font,
-    FontStyle, NumberRange, NumberSequence, Ray, Rect, SecurityCapabilities, SharedString, UDim,
-    UDim2, UniqueId, Variant, Vector2, Vector2int16, Vector3, Vector3int16,
+    AssetContentMap, Axes, BrickColor, CFrame, Color3, Color3uint8, ColorSequence, Content,
+    EnumValue, Faces, Font, FontStyle, NumberRange, NumberSequence, Ray, Rect,
+    SecurityCapabilities, SharedString, UDim, UDim2, UniqueId, Variant, Vector2, Vector2int16,
+    Vector3, Vector3int16,
 };
 
 use super::super::error::BinaryError;
@@ -268,7 +269,11 @@ pub(crate) fn encode_values(
                 match slot {
                     None | Some(Variant::PhysicalProperties(None)) => out.push(0),
                     Some(Variant::PhysicalProperties(Some(properties))) => {
-                        out.push(0x01);
+                        // Bit 1 marks the optional acoustic absorption. It is
+                        // only present when the value differs from the 1.0
+                        // default that a clear bit means.
+                        let has_acoustic = properties.acoustic_absorption != 1.0;
+                        out.push(if has_acoustic { 0x03 } else { 0x01 });
                         for component in [
                             properties.density,
                             properties.friction,
@@ -277,6 +282,9 @@ pub(crate) fn encode_values(
                             properties.elasticity_weight,
                         ] {
                             out.extend_from_slice(&component.to_le_bytes());
+                        }
+                        if has_acoustic {
+                            out.extend_from_slice(&properties.acoustic_absorption.to_le_bytes());
                         }
                     }
                     Some(_) => {
@@ -311,9 +319,10 @@ pub(crate) fn encode_values(
                     let string = match slot {
                         None => &empty,
                         Some(Variant::SharedString(string)) => string,
+                        Some(Variant::NetAssetRef(string)) => &string.0,
                         Some(_) => {
                             return Err(BinaryError::InvalidProperty(
-                                "expected a SharedString value",
+                                "expected a SharedString or NetAssetRef value",
                             ));
                         }
                     };
@@ -427,7 +436,22 @@ pub(crate) fn encode_values(
             write_referents(out, &object_referents);
             out.extend_from_slice(&0u32.to_le_bytes());
         }
-        types::ASSET_CONTENT_MAP | types::CFRAME_QUAT => {
+        types::ASSET_CONTENT_MAP => {
+            let default = AssetContentMap::default();
+            for slot in slots {
+                let map = match slot {
+                    None => &default,
+                    Some(Variant::AssetContentMap(map)) => map,
+                    Some(_) => {
+                        return Err(BinaryError::InvalidProperty(
+                            "expected an AssetContentMap value",
+                        ));
+                    }
+                };
+                encode_asset_content_map(out, map)?;
+            }
+        }
+        types::CFRAME_QUAT => {
             return Err(BinaryError::InvalidProperty(
                 "this property type has no tree representation",
             ));
@@ -436,6 +460,35 @@ pub(crate) fn encode_values(
             return Err(BinaryError::InvalidProperty(
                 "unknown property type cannot be written",
             ));
+        }
+    }
+    Ok(())
+}
+
+fn encode_asset_content_map(out: &mut Vec<u8>, map: &AssetContentMap) -> Result<(), BinaryError> {
+    let has_bundle = map.bundle_asset_id.is_some();
+    // An empty map is flags `02` followed by a zero count. A bundle id is
+    // written alone when there are no inline entries; both flags are legal
+    // when the value carries both forms of content.
+    let has_entries = !map.entries.is_empty() || !has_bundle;
+    let mut flags = 0u8;
+    if has_bundle {
+        flags |= 0x01;
+    }
+    if has_entries {
+        flags |= 0x02;
+    }
+    out.push(flags);
+    if let Some(bundle) = &map.bundle_asset_id {
+        write_len_prefixed(out, bundle.as_bytes());
+    }
+    if has_entries {
+        let count = i64::try_from(map.entries.len())
+            .map_err(|_| BinaryError::InvalidProperty("too many AssetContentMap entries"))?;
+        out.extend_from_slice(&count.to_le_bytes());
+        for entry in &map.entries {
+            write_len_prefixed(out, entry.key.as_bytes());
+            write_len_prefixed(out, &entry.data);
         }
     }
     Ok(())
