@@ -69,6 +69,10 @@ impl ScriptMetadata for FixtureMetadata {
             }
             ("Part", "Size") => Some(Variant::Vector3(Vector3::ZERO)),
             ("Part", "CFrame") => Some(Variant::CFrame(CFrame::IDENTITY)),
+            ("StyleRule", "Selector") => Some(Variant::String(String::new())),
+            ("StyleRule", "Priority") => Some(Variant::Int32(0)),
+            ("StyleLink" | "StyleDerive", "StyleSheet") => Some(Variant::Ref(None)),
+            ("StyleDerive", "Priority") => Some(Variant::Int32(0)),
             _ => None,
         }
     }
@@ -105,6 +109,31 @@ impl ScriptMetadata for FixtureMetadata {
                 .map(|(name, value)| ((*name).to_owned(), *value))
                 .collect(),
         )
+    }
+
+    fn property_spec(&self, class: &str, property: &str) -> Option<rbx_script::PropertySpec> {
+        let spec = |ty| rbx_script::PropertySpec {
+            readable: true,
+            writable: true,
+            not_scriptable: false,
+            value_type: Some(ty),
+        };
+        match (class, property) {
+            ("StyleRule", "Selector") => Some(spec(rbx_variant::VariantType::String)),
+            ("StyleRule", "Priority") => Some(spec(rbx_variant::VariantType::Int32)),
+            ("StyleLink" | "StyleDerive", "StyleSheet") => {
+                Some(spec(rbx_variant::VariantType::Ref))
+            }
+            ("StyleDerive", "Priority") => Some(spec(rbx_variant::VariantType::Int32)),
+            _ => self
+                .default_property(class, property)
+                .map(|value| rbx_script::PropertySpec {
+                    readable: true,
+                    writable: true,
+                    not_scriptable: false,
+                    value_type: Some(value.ty()),
+                }),
+        }
     }
 
     fn property_enum(&self, class: &str, property: &str) -> Option<String> {

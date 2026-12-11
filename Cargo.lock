@@ -2329,6 +2329,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "rbx-math",
+ "rbx-variant",
  "rustybuzz",
  "serde",
  "serde_json",

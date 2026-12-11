@@ -30,6 +30,7 @@ mod player_module;
 mod procedural_anim;
 mod scene;
 mod services;
+mod style;
 mod terrain;
 
 pub use assets::{

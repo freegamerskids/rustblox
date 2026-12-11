@@ -42,8 +42,10 @@ Out of scope:
   texture filtering, font rasterisation and glyph rasterisation;
 - gamepad/selection navigation algorithms (`GuiService.SelectedObject`,
   `NextSelection*`, `SelectionOrder`), except where a layout changes them;
-- `ViewportFrame`, `Path2D`, `VideoFrame`, `CanvasGroup`, `UIShadow`,
-  `UIStyle`/`StyleRule` and the new UI-capability rollout;
+- `ViewportFrame`, `Path2D`, `VideoFrame`, `CanvasGroup`, `UIShadow` and the
+  new UI-capability rollout; UI styling is specified in
+  `docs/spec/gui-styles.md` and enters this spec only as effective property
+  values;
 - `StarterGui` cloning semantics beyond `ResetOnSpawn`;
 - Studio-only property-window behaviour and the 9-Slice editor;
 - localization and `PreferredTextSize` scaling.

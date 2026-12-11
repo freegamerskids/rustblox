@@ -43,11 +43,7 @@ use rbx_math::{Color3, Rect, Vector2};
 use rbx_script::ScriptMetadata;
 use rbx_variant::{EnumValue, FontStyle, Variant};
 
-use super::scene::{
-    bool_property, color_sequence_property, color3_property, enum_property, f32_property,
-    font_property, i32_property, number_sequence_property, rect_property, ref_property,
-    string_property, udim_property, udim2_property, vector2_property,
-};
+use super::style::{EffectiveProperties, StyleResolver};
 
 /// The GUI layer roots that exist in a tree.
 ///
@@ -155,6 +151,7 @@ impl fmt::Debug for GuiScene {
 impl GuiScene {
     /// Maps the `ScreenGui` layers found under `roots`.
     pub fn from_roots(roots: &[Instance]) -> Self {
+        let style = StyleResolver::from_roots(roots);
         let mut scene = Self {
             gui: Gui::new(),
             instances: HashMap::new(),
@@ -163,15 +160,17 @@ impl GuiScene {
         };
         for layer in collect_screen_guis(roots) {
             let id = node_id(&layer);
+            let props = EffectiveProperties::new(&layer, &style);
             scene.layers.push(layer.clone());
             let children = map_children(
                 &layer,
                 id.0,
                 &SelectionContext::default(),
+                &style,
                 &mut scene.instances,
                 &mut scene.targets,
             );
-            let declared_order = i32_property(&layer, "DisplayOrder").unwrap_or(0);
+            let declared_order = props.i32("DisplayOrder").unwrap_or(0);
             let display_order = if rbx_coregui::is_core_gui_layer(&layer) {
                 rbx_coregui::CORE_GUI_DISPLAY_ORDER_BASE.saturating_add(declared_order)
             } else {
@@ -179,13 +178,15 @@ impl GuiScene {
             };
             let screen = ScreenGui {
                 id,
-                enabled: bool_property(&layer, "Enabled").unwrap_or(true),
-                ignore_gui_inset: bool_property(&layer, "IgnoreGuiInset").unwrap_or(false),
+                enabled: props.bool("Enabled").unwrap_or(true),
+                ignore_gui_inset: props.bool("IgnoreGuiInset").unwrap_or(false),
                 display_order,
-                z_index_behavior: enum_property(&layer, "ZIndexBehavior")
+                z_index_behavior: props
+                    .enum_value("ZIndexBehavior")
                     .map(z_index_behavior)
                     .unwrap_or_default(),
-                screen_insets: enum_property(&layer, "ScreenInsets")
+                screen_insets: props
+                    .enum_value("ScreenInsets")
                     .map(screen_insets)
                     .unwrap_or_default(),
                 children,
@@ -848,6 +849,7 @@ fn map_children(
     instance: &Instance,
     screen_gui: u64,
     selection: &SelectionContext<'_>,
+    style: &StyleResolver,
     instances: &mut HashMap<NodeId, Instance>,
     targets: &mut HashMap<NodeId, GuiTarget>,
 ) -> Vec<Node> {
@@ -856,9 +858,15 @@ fn map_children(
         let class = child.class_name();
         if let Some(kind) = gui_kind(&class) {
             children.push(Node::Object(map_object(
-                &child, kind, screen_gui, selection, instances, targets,
+                &child, kind, screen_gui, selection, style, instances, targets,
             )));
-        } else if let Some(node) = map_modifier(&child, &class) {
+        } else if let Some(node) = map_modifier(
+            Some(&child),
+            node_id(&child),
+            &class,
+            &EffectiveProperties::new(&child, style),
+            style,
+        ) {
             children.push(node);
         }
     }
@@ -866,16 +874,19 @@ fn map_children(
 }
 
 /// Maps one `GuiObject` and its subtree.
+#[allow(clippy::too_many_arguments)]
 fn map_object(
     instance: &Instance,
     kind: GuiKind,
     screen_gui: u64,
     selection: &SelectionContext<'_>,
+    style: &StyleResolver,
     instances: &mut HashMap<NodeId, Instance>,
     targets: &mut HashMap<NodeId, GuiTarget>,
 ) -> ObjectNode {
     let id = node_id(instance);
-    let selection_group = bool_property(instance, "SelectionGroup").unwrap_or(false);
+    let props = EffectiveProperties::new(instance, style);
+    let selection_group = props.bool("SelectionGroup").unwrap_or(false);
     let mut groups = Vec::with_capacity(selection.groups.len() + usize::from(selection_group));
     if selection_group {
         groups.push(GuiTargetId::new(id.0));
@@ -883,16 +894,20 @@ fn map_object(
     groups.extend_from_slice(selection.groups);
     let behavior = if selection_group {
         [
-            enum_property(instance, "SelectionBehaviorUp")
+            props
+                .enum_value("SelectionBehaviorUp")
                 .map(selection_behavior)
                 .unwrap_or_default(),
-            enum_property(instance, "SelectionBehaviorDown")
+            props
+                .enum_value("SelectionBehaviorDown")
                 .map(selection_behavior)
                 .unwrap_or_default(),
-            enum_property(instance, "SelectionBehaviorLeft")
+            props
+                .enum_value("SelectionBehaviorLeft")
                 .map(selection_behavior)
                 .unwrap_or_default(),
-            enum_property(instance, "SelectionBehaviorRight")
+            props
+                .enum_value("SelectionBehaviorRight")
                 .map(selection_behavior)
                 .unwrap_or_default(),
         ]
@@ -903,59 +918,92 @@ fn map_object(
         groups: &groups,
         behavior,
     };
-    let size = udim2_property(instance, "Size")
+    let size = props
+        .udim2("Size")
         .unwrap_or_else(|| rbx_math::UDim2::from_offset(100.0, 100.0));
-    let background_transparency = f32_property(instance, "BackgroundTransparency").unwrap_or(0.0);
+    let background_transparency = props.f32("BackgroundTransparency").unwrap_or(0.0);
     let background = if kind == GuiKind::Frame || background_transparency < 1.0 {
         Some(Background {
-            color: color3_property(instance, "BackgroundColor3")
+            color: props
+                .color3("BackgroundColor3")
                 .unwrap_or(Color3::new(1.0, 1.0, 1.0)),
             transparency: background_transparency,
         })
     } else {
         None
     };
-    let border_size = i32_property(instance, "BorderSizePixel")
-        .unwrap_or(0)
-        .max(0) as f32;
+    let border_size = props.i32("BorderSizePixel").unwrap_or(0).max(0) as f32;
     let border = (border_size > 0.0).then(|| Border {
-        color: color3_property(instance, "BorderColor3").unwrap_or(Color3::new(0.0, 0.0, 0.0)),
+        color: props
+            .color3("BorderColor3")
+            .unwrap_or(Color3::new(0.0, 0.0, 0.0)),
         transparency: 0.0,
         size: border_size,
     });
     let content = match kind {
         GuiKind::Frame => Content::None,
         GuiKind::TextLabel | GuiKind::TextButton | GuiKind::TextBox => {
-            Content::Text(text_props(instance, kind))
+            Content::Text(text_props(&props, kind))
         }
-        GuiKind::ImageLabel | GuiKind::ImageButton => Content::Image(image_props(instance)),
-        GuiKind::ScrollingFrame => Content::Scrolling(scrolling_props(instance)),
+        GuiKind::ImageLabel | GuiKind::ImageButton => Content::Image(image_props(&props)),
+        GuiKind::ScrollingFrame => Content::Scrolling(scrolling_props(&props)),
     };
-    let children = map_children(instance, screen_gui, &child_selection, instances, targets);
+    let mut children = map_children(
+        instance,
+        screen_gui,
+        &child_selection,
+        style,
+        instances,
+        targets,
+    );
+    append_synthetic_modifiers(instance, style, &mut children);
 
     instances.insert(id, instance.clone());
-    targets.insert(id, gui_target(instance, kind, screen_gui, groups, behavior));
+    targets.insert(
+        id,
+        gui_target(instance, kind, screen_gui, groups, behavior, &props),
+    );
 
     ObjectNode {
         id,
         name: instance.name(),
         kind,
-        visible: bool_property(instance, "Visible").unwrap_or(true),
-        position: udim2_property(instance, "Position").unwrap_or_default(),
+        visible: props.bool("Visible").unwrap_or(true),
+        position: props.udim2("Position").unwrap_or_default(),
         size,
-        anchor_point: vector2_property(instance, "AnchorPoint").unwrap_or(Vector2::ZERO),
-        rotation: f32_property(instance, "Rotation").unwrap_or(0.0),
-        z_index: i32_property(instance, "ZIndex").unwrap_or(1),
-        layout_order: i32_property(instance, "LayoutOrder").unwrap_or(0),
-        automatic_size: enum_property(instance, "AutomaticSize")
+        anchor_point: props.vector2("AnchorPoint").unwrap_or(Vector2::ZERO),
+        rotation: props.f32("Rotation").unwrap_or(0.0),
+        z_index: props.i32("ZIndex").unwrap_or(1),
+        layout_order: props.i32("LayoutOrder").unwrap_or(0),
+        automatic_size: props
+            .enum_value("AutomaticSize")
             .map(automatic_size)
             .unwrap_or_default(),
-        clips_descendants: bool_property(instance, "ClipsDescendants").unwrap_or(false)
+        clips_descendants: props.bool("ClipsDescendants").unwrap_or(false)
             || instance.class_name() == "CanvasGroup",
         background,
         border,
         content,
         children,
+    }
+}
+
+/// Appends the modifier nodes a style created as phantom instances.
+fn append_synthetic_modifiers(
+    instance: &Instance,
+    style: &StyleResolver,
+    children: &mut Vec<Node>,
+) {
+    for pseudo in style.synthetic(instance) {
+        let id = NodeId(super::style::synthetic_node_id(
+            instance.referent().get(),
+            &pseudo.class,
+            pseudo.name.as_deref(),
+        ));
+        let props = EffectiveProperties::synthetic(&pseudo.class, &pseudo.properties);
+        if let Some(node) = map_modifier(None, id, &pseudo.class, &props, style) {
+            children.push(node);
+        }
     }
 }
 
@@ -966,40 +1014,47 @@ fn gui_target(
     screen_gui: u64,
     selection_groups: Vec<GuiTargetId>,
     behavior: [SelectionBehavior; 4],
+    props: &EffectiveProperties<'_>,
 ) -> GuiTarget {
     let scrolling = kind == GuiKind::ScrollingFrame;
-    let direction = enum_property(instance, "ScrollingDirection")
+    let direction = props
+        .enum_value("ScrollingDirection")
         .map(scrolling_direction)
         .unwrap_or(ScrollingDirection::XY);
     GuiTarget {
         id: GuiTargetId::new(instance.referent().get()),
         screen_gui,
-        input_sink: enum_property(instance, "InputSink")
+        input_sink: props
+            .enum_value("InputSink")
             .map(input_sink)
             .unwrap_or_default(),
-        active: bool_property(instance, "Active").unwrap_or(false),
-        interactable: bool_property(instance, "Interactable").unwrap_or(true),
+        active: props.bool("Active").unwrap_or(false),
+        interactable: props.bool("Interactable").unwrap_or(true),
         is_button: kind.is_button(),
         is_text_box: kind.is_text_box(),
-        multiline: kind.is_text_box() && bool_property(instance, "MultiLine").unwrap_or(false),
+        multiline: kind.is_text_box() && props.bool("MultiLine").unwrap_or(false),
         wheel_scrollable: scrolling
-            && bool_property(instance, "ScrollingEnabled").unwrap_or(true)
+            && props.bool("ScrollingEnabled").unwrap_or(true)
             && direction.has_y(),
-        modal: kind.is_button() && bool_property(instance, "Modal").unwrap_or(false),
+        modal: kind.is_button() && props.bool("Modal").unwrap_or(false),
         // The script host does not expose the touch gesture signals yet, so no
         // object can have a connected gesture handler.
         gesture_handler: false,
-        selectable: bool_property(instance, "Selectable").unwrap_or(false),
-        selection_order: i32_property(instance, "SelectionOrder").unwrap_or(0),
-        selection_group: bool_property(instance, "SelectionGroup").unwrap_or(false),
+        selectable: props.bool("Selectable").unwrap_or(false),
+        selection_order: props.i32("SelectionOrder").unwrap_or(0),
+        selection_group: props.bool("SelectionGroup").unwrap_or(false),
         selection_groups,
-        next_selection_up: ref_property(instance, "NextSelectionUp")
+        next_selection_up: props
+            .reference("NextSelectionUp")
             .map(|referent| GuiTargetId::new(referent.get())),
-        next_selection_down: ref_property(instance, "NextSelectionDown")
+        next_selection_down: props
+            .reference("NextSelectionDown")
             .map(|referent| GuiTargetId::new(referent.get())),
-        next_selection_left: ref_property(instance, "NextSelectionLeft")
+        next_selection_left: props
+            .reference("NextSelectionLeft")
             .map(|referent| GuiTargetId::new(referent.get())),
-        next_selection_right: ref_property(instance, "NextSelectionRight")
+        next_selection_right: props
+            .reference("NextSelectionRight")
             .map(|referent| GuiTargetId::new(referent.get())),
         selection_behavior_up: behavior[0],
         selection_behavior_down: behavior[1],
@@ -1017,56 +1072,61 @@ fn selection_behavior(value: u32) -> SelectionBehavior {
 }
 
 /// Builds the text properties of a label, button or box.
-fn text_props(instance: &Instance, kind: GuiKind) -> TextProps {
-    let mut props = TextProps::default();
-    props.text = string_property(instance, "Text").unwrap_or_default();
-    props.rich_text = bool_property(instance, "RichText").unwrap_or(false);
-    props.font = font_face(instance);
-    props.text_size = f32_property(instance, "TextSize").unwrap_or(props.text_size);
-    props.line_height = f32_property(instance, "LineHeight").unwrap_or(props.line_height);
-    props.text_scaled = bool_property(instance, "TextScaled").unwrap_or(false);
-    props.wrapped = bool_property(instance, "TextWrapped").unwrap_or(false);
-    props.truncate = enum_property(instance, "TextTruncate")
+fn text_props(props: &EffectiveProperties<'_>, kind: GuiKind) -> TextProps {
+    let mut text = TextProps::default();
+    text.text = props.string("Text").unwrap_or_default();
+    text.rich_text = props.bool("RichText").unwrap_or(false);
+    text.font = font_face(props);
+    text.text_size = props.f32("TextSize").unwrap_or(text.text_size);
+    text.line_height = props.f32("LineHeight").unwrap_or(text.line_height);
+    text.text_scaled = props.bool("TextScaled").unwrap_or(false);
+    text.wrapped = props.bool("TextWrapped").unwrap_or(false);
+    text.truncate = props
+        .enum_value("TextTruncate")
         .map(text_truncate)
         .unwrap_or_default();
-    props.x_alignment = enum_property(instance, "TextXAlignment")
+    text.x_alignment = props
+        .enum_value("TextXAlignment")
         .map(text_x_alignment)
         .unwrap_or_default();
-    props.y_alignment = enum_property(instance, "TextYAlignment")
+    text.y_alignment = props
+        .enum_value("TextYAlignment")
         .map(text_y_alignment)
         .unwrap_or_default();
-    props.color = color3_property(instance, "TextColor3").unwrap_or(Color3::new(0.0, 0.0, 0.0));
-    props.transparency = f32_property(instance, "TextTransparency").unwrap_or(0.0);
-    let stroke_transparency = f32_property(instance, "TextStrokeTransparency").unwrap_or(1.0);
-    props.stroke = (stroke_transparency < 1.0).then(|| TextStroke {
-        color: color3_property(instance, "TextStrokeColor3").unwrap_or(Color3::new(0.0, 0.0, 0.0)),
+    text.color = props
+        .color3("TextColor3")
+        .unwrap_or(Color3::new(0.0, 0.0, 0.0));
+    text.transparency = props.f32("TextTransparency").unwrap_or(0.0);
+    let stroke_transparency = props.f32("TextStrokeTransparency").unwrap_or(1.0);
+    text.stroke = (stroke_transparency < 1.0).then(|| TextStroke {
+        color: props
+            .color3("TextStrokeColor3")
+            .unwrap_or(Color3::new(0.0, 0.0, 0.0)),
         transparency: stroke_transparency,
         thickness: 1.0,
     });
-    props.max_visible_graphemes = i32_property(instance, "MaxVisibleGraphemes").unwrap_or(-1);
-    props.direction = enum_property(instance, "TextDirection")
+    text.max_visible_graphemes = props.i32("MaxVisibleGraphemes").unwrap_or(-1);
+    text.direction = props
+        .enum_value("TextDirection")
         .map(text_direction)
         .unwrap_or_default();
-    props.text_box = (kind == GuiKind::TextBox).then(|| TextBoxProps {
-        placeholder_text: string_property(instance, "PlaceholderText").unwrap_or_default(),
-        clear_text_on_focus: bool_property(instance, "ClearTextOnFocus").unwrap_or(true),
-        multiline: bool_property(instance, "MultiLine").unwrap_or(false),
-        editable: bool_property(instance, "TextEditable").unwrap_or(true),
-        cursor_position: i32_property(instance, "CursorPosition").unwrap_or(-1),
-        selection_start: i32_property(instance, "SelectionStart").unwrap_or(-1),
+    text.text_box = (kind == GuiKind::TextBox).then(|| TextBoxProps {
+        placeholder_text: props.string("PlaceholderText").unwrap_or_default(),
+        clear_text_on_focus: props.bool("ClearTextOnFocus").unwrap_or(true),
+        multiline: props.bool("MultiLine").unwrap_or(false),
+        editable: props.bool("TextEditable").unwrap_or(true),
+        cursor_position: props.i32("CursorPosition").unwrap_or(-1),
+        selection_start: props.i32("SelectionStart").unwrap_or(-1),
         // `HasFocus` is a `RobloxSecurity`, `NotScriptable` mirror the engine
         // owns; the script-facing read filter would hide it here.
-        focused: matches!(
-            instance.get_property_for_load("HasFocus"),
-            Some(Variant::Bool(true))
-        ),
+        focused: matches!(props.get_for_load("HasFocus"), Some(Variant::Bool(true))),
     });
-    props
+    text
 }
 
-/// Resolves the font face, preferring `FontFace` over the legacy enum.
-fn font_face(instance: &Instance) -> FontFace {
-    let Some(font) = font_property(instance, "FontFace") else {
+/// Resolves the font face from the `FontFace` property.
+fn font_face(props: &EffectiveProperties<'_>) -> FontFace {
+    let Some(font) = props.font("FontFace") else {
         return FontFace::default();
     };
     FontFace {
@@ -1081,252 +1141,318 @@ fn font_face(instance: &Instance) -> FontFace {
 }
 
 /// Builds the image content of an image label or button.
-fn image_props(instance: &Instance) -> ImageProps {
-    let rect_size = vector2_property(instance, "ImageRectSize").unwrap_or(Vector2::ZERO);
-    let image_size = vector2_property(instance, "ContentImageSize")
+fn image_props(props: &EffectiveProperties<'_>) -> ImageProps {
+    let rect_size = props.vector2("ImageRectSize").unwrap_or(Vector2::ZERO);
+    let image_size = props
+        .vector2("ContentImageSize")
         .filter(|size| size.x > 0.0 && size.y > 0.0)
         .unwrap_or(rect_size);
     ImageProps {
         image_size,
-        rect_offset: vector2_property(instance, "ImageRectOffset").unwrap_or(Vector2::ZERO),
+        rect_offset: props.vector2("ImageRectOffset").unwrap_or(Vector2::ZERO),
         rect_size,
-        scale_type: enum_property(instance, "ScaleType")
+        scale_type: props
+            .enum_value("ScaleType")
             .map(scale_type)
             .unwrap_or_default(),
-        slice_center: rect_property(instance, "SliceCenter").unwrap_or_default(),
-        slice_scale: f32_property(instance, "SliceScale").unwrap_or(1.0),
-        tile_size: udim2_property(instance, "TileSize")
+        slice_center: props.rect("SliceCenter").unwrap_or_default(),
+        slice_scale: props.f32("SliceScale").unwrap_or(1.0),
+        tile_size: props
+            .udim2("TileSize")
             .unwrap_or_else(|| rbx_math::UDim2::from_scale(1.0, 1.0)),
-        color: color3_property(instance, "ImageColor3").unwrap_or(Color3::new(1.0, 1.0, 1.0)),
-        transparency: f32_property(instance, "ImageTransparency").unwrap_or(0.0),
-        resample: enum_property(instance, "ResampleMode")
+        color: props
+            .color3("ImageColor3")
+            .unwrap_or(Color3::new(1.0, 1.0, 1.0)),
+        transparency: props.f32("ImageTransparency").unwrap_or(0.0),
+        resample: props
+            .enum_value("ResampleMode")
             .map(resample_mode)
             .unwrap_or_default(),
     }
 }
 
 /// Builds the canvas properties of a scrolling frame.
-fn scrolling_props(instance: &Instance) -> ScrollingProps {
+fn scrolling_props(props: &EffectiveProperties<'_>) -> ScrollingProps {
     ScrollingProps {
-        canvas_size: udim2_property(instance, "CanvasSize")
+        canvas_size: props
+            .udim2("CanvasSize")
             .unwrap_or_else(|| rbx_math::UDim2::new(0.0, 0.0, 2.0, 0.0)),
-        canvas_position: vector2_property(instance, "CanvasPosition").unwrap_or(Vector2::ZERO),
-        automatic_canvas_size: enum_property(instance, "AutomaticCanvasSize")
+        canvas_position: props.vector2("CanvasPosition").unwrap_or(Vector2::ZERO),
+        automatic_canvas_size: props
+            .enum_value("AutomaticCanvasSize")
             .map(automatic_size)
             .unwrap_or_default(),
-        scrolling_direction: enum_property(instance, "ScrollingDirection")
+        scrolling_direction: props
+            .enum_value("ScrollingDirection")
             .map(scrolling_direction)
             .unwrap_or_default(),
-        vertical_scroll_bar_inset: enum_property(instance, "VerticalScrollBarInset")
+        vertical_scroll_bar_inset: props
+            .enum_value("VerticalScrollBarInset")
             .map(scroll_bar_inset)
             .unwrap_or_default(),
-        horizontal_scroll_bar_inset: enum_property(instance, "HorizontalScrollBarInset")
+        horizontal_scroll_bar_inset: props
+            .enum_value("HorizontalScrollBarInset")
             .map(scroll_bar_inset)
             .unwrap_or_default(),
-        scroll_bar_thickness: i32_property(instance, "ScrollBarThickness").unwrap_or(12) as f32,
-        scrolling_enabled: bool_property(instance, "ScrollingEnabled").unwrap_or(true),
+        scroll_bar_thickness: props.i32("ScrollBarThickness").unwrap_or(12) as f32,
+        scrolling_enabled: props.bool("ScrollingEnabled").unwrap_or(true),
     }
 }
 
 /// Maps one modifier class to its GUI node.
-fn map_modifier(instance: &Instance, class: &str) -> Option<Node> {
-    let id = node_id(instance);
+fn map_modifier(
+    instance: Option<&Instance>,
+    id: NodeId,
+    class: &str,
+    props: &EffectiveProperties<'_>,
+    style: &StyleResolver,
+) -> Option<Node> {
     Some(match class {
         "UIListLayout" => {
-            let fill_direction = enum_property(instance, "FillDirection")
+            let fill_direction = props
+                .enum_value("FillDirection")
                 .map(fill_direction)
                 .unwrap_or_default();
-            let padding = udim_property(instance, "Padding").unwrap_or_else(|| {
+            let padding = props.udim("Padding").unwrap_or_else(|| {
                 let name = if fill_direction == FillDirection::Horizontal {
                     "HorizontalPadding"
                 } else {
                     "VerticalPadding"
                 };
-                udim_property(instance, name).unwrap_or_default()
+                props.udim(name).unwrap_or_default()
             });
             Node::ListLayout(ListLayout {
                 id,
                 fill_direction,
                 padding,
-                horizontal_alignment: enum_property(instance, "HorizontalAlignment")
+                horizontal_alignment: props
+                    .enum_value("HorizontalAlignment")
                     .map(horizontal_alignment)
                     .unwrap_or_default(),
-                vertical_alignment: enum_property(instance, "VerticalAlignment")
+                vertical_alignment: props
+                    .enum_value("VerticalAlignment")
                     .map(vertical_alignment)
                     .unwrap_or_default(),
-                sort_order: enum_property(instance, "SortOrder")
+                sort_order: props
+                    .enum_value("SortOrder")
                     .map(sort_order)
                     .unwrap_or_default(),
-                wraps: bool_property(instance, "Wraps").unwrap_or(false),
-                horizontal_flex: enum_property(instance, "HorizontalFlex")
+                wraps: props.bool("Wraps").unwrap_or(false),
+                horizontal_flex: props
+                    .enum_value("HorizontalFlex")
                     .map(ui_flex_alignment)
                     .unwrap_or_default(),
-                vertical_flex: enum_property(instance, "VerticalFlex")
+                vertical_flex: props
+                    .enum_value("VerticalFlex")
                     .map(ui_flex_alignment)
                     .unwrap_or_default(),
-                item_line_alignment: enum_property(instance, "ItemLineAlignment")
+                item_line_alignment: props
+                    .enum_value("ItemLineAlignment")
                     .map(item_line_alignment)
                     .unwrap_or_default(),
             })
         }
         "UIGridLayout" => Node::GridLayout(GridLayout {
             id,
-            cell_size: udim2_property(instance, "CellSize")
+            cell_size: props
+                .udim2("CellSize")
                 .unwrap_or_else(|| rbx_math::UDim2::from_offset(100.0, 100.0)),
-            cell_padding: udim2_property(instance, "CellPadding")
+            cell_padding: props
+                .udim2("CellPadding")
                 .unwrap_or_else(|| rbx_math::UDim2::from_offset(5.0, 5.0)),
-            fill_direction: enum_property(instance, "FillDirection")
+            fill_direction: props
+                .enum_value("FillDirection")
                 .map(fill_direction)
                 .unwrap_or(FillDirection::Horizontal),
-            max_cells: i32_property(instance, "FillDirectionMaxCells")
-                .unwrap_or(0)
-                .max(0) as u32,
-            start_corner: enum_property(instance, "StartCorner")
+            max_cells: props.i32("FillDirectionMaxCells").unwrap_or(0).max(0) as u32,
+            start_corner: props
+                .enum_value("StartCorner")
                 .map(start_corner)
                 .unwrap_or_default(),
-            horizontal_alignment: enum_property(instance, "HorizontalAlignment")
+            horizontal_alignment: props
+                .enum_value("HorizontalAlignment")
                 .map(horizontal_alignment)
                 .unwrap_or_default(),
-            vertical_alignment: enum_property(instance, "VerticalAlignment")
+            vertical_alignment: props
+                .enum_value("VerticalAlignment")
                 .map(vertical_alignment)
                 .unwrap_or_default(),
-            sort_order: enum_property(instance, "SortOrder")
+            sort_order: props
+                .enum_value("SortOrder")
                 .map(sort_order)
                 .unwrap_or_default(),
         }),
         "UITableLayout" => Node::TableLayout(TableLayout {
             id,
-            major_axis: enum_property(instance, "MajorAxis")
+            major_axis: props
+                .enum_value("MajorAxis")
                 .map(table_major_axis)
                 .unwrap_or_default(),
-            fill_direction: enum_property(instance, "FillDirection")
+            fill_direction: props
+                .enum_value("FillDirection")
                 .map(fill_direction)
                 .unwrap_or_default(),
-            padding: udim2_property(instance, "Padding").unwrap_or_default(),
-            fill_empty_space_columns: bool_property(instance, "FillEmptySpaceColumns")
-                .unwrap_or(false),
-            fill_empty_space_rows: bool_property(instance, "FillEmptySpaceRows").unwrap_or(false),
-            horizontal_alignment: enum_property(instance, "HorizontalAlignment")
+            padding: props.udim2("Padding").unwrap_or_default(),
+            fill_empty_space_columns: props.bool("FillEmptySpaceColumns").unwrap_or(false),
+            fill_empty_space_rows: props.bool("FillEmptySpaceRows").unwrap_or(false),
+            horizontal_alignment: props
+                .enum_value("HorizontalAlignment")
                 .map(horizontal_alignment)
                 .unwrap_or_default(),
-            vertical_alignment: enum_property(instance, "VerticalAlignment")
+            vertical_alignment: props
+                .enum_value("VerticalAlignment")
                 .map(vertical_alignment)
                 .unwrap_or_default(),
-            sort_order: enum_property(instance, "SortOrder")
+            sort_order: props
+                .enum_value("SortOrder")
                 .map(sort_order)
                 .unwrap_or_default(),
         }),
         "UIPageLayout" => Node::PageLayout(PageLayout {
             id,
-            fill_direction: enum_property(instance, "FillDirection")
+            fill_direction: props
+                .enum_value("FillDirection")
                 .map(fill_direction)
                 .unwrap_or(FillDirection::Horizontal),
-            padding: udim_property(instance, "Padding").unwrap_or_default(),
-            current_page: ref_property(instance, "CurrentPage").map(|r| NodeId(r.get())),
-            circular: bool_property(instance, "Circular").unwrap_or(false),
-            animated: bool_property(instance, "Animated").unwrap_or(true),
-            tween_time: f32_property(instance, "TweenTime").unwrap_or(1.0),
-            sort_order: enum_property(instance, "SortOrder")
+            padding: props.udim("Padding").unwrap_or_default(),
+            current_page: props.reference("CurrentPage").map(|r| NodeId(r.get())),
+            circular: props.bool("Circular").unwrap_or(false),
+            animated: props.bool("Animated").unwrap_or(true),
+            tween_time: props.f32("TweenTime").unwrap_or(1.0),
+            sort_order: props
+                .enum_value("SortOrder")
                 .map(sort_order)
                 .unwrap_or_default(),
         }),
         "UIPadding" => Node::Padding(Padding {
             id,
-            left: udim_property(instance, "PaddingLeft").unwrap_or_default(),
-            right: udim_property(instance, "PaddingRight").unwrap_or_default(),
-            top: udim_property(instance, "PaddingTop").unwrap_or_default(),
-            bottom: udim_property(instance, "PaddingBottom").unwrap_or_default(),
+            left: props.udim("PaddingLeft").unwrap_or_default(),
+            right: props.udim("PaddingRight").unwrap_or_default(),
+            top: props.udim("PaddingTop").unwrap_or_default(),
+            bottom: props.udim("PaddingBottom").unwrap_or_default(),
         }),
         "UIScale" => Node::Scale(Scale {
             id,
-            scale: f32_property(instance, "Scale").unwrap_or(1.0),
+            scale: props.f32("Scale").unwrap_or(1.0),
         }),
-        "UICorner" => Node::Corner(Corner::uniform(
-            id,
-            udim_property(instance, "CornerRadius")
-                .unwrap_or_else(|| rbx_math::UDim::new(0.0, 8.0)),
-        )),
+        "UICorner" => {
+            let uniform = props.udim("CornerRadius");
+            let fallback = || rbx_math::UDim::new(0.0, 8.0);
+            Node::Corner(Corner {
+                id,
+                top_left: props
+                    .udim("TopLeftRadius")
+                    .or(uniform)
+                    .unwrap_or_else(fallback),
+                top_right: props
+                    .udim("TopRightRadius")
+                    .or(uniform)
+                    .unwrap_or_else(fallback),
+                bottom_right: props
+                    .udim("BottomRightRadius")
+                    .or(uniform)
+                    .unwrap_or_else(fallback),
+                bottom_left: props
+                    .udim("BottomLeftRadius")
+                    .or(uniform)
+                    .unwrap_or_else(fallback),
+            })
+        }
         "UIStroke" => Node::Stroke(Stroke {
             id,
-            thickness: f32_property(instance, "Thickness").unwrap_or(1.0),
-            color: color3_property(instance, "Color").unwrap_or(Color3::new(0.0, 0.0, 0.0)),
-            transparency: f32_property(instance, "Transparency").unwrap_or(0.0),
-            apply_mode: enum_property(instance, "ApplyStrokeMode")
+            thickness: props.f32("Thickness").unwrap_or(1.0),
+            color: props.color3("Color").unwrap_or(Color3::new(0.0, 0.0, 0.0)),
+            transparency: props.f32("Transparency").unwrap_or(0.0),
+            apply_mode: props
+                .enum_value("ApplyStrokeMode")
                 .map(apply_stroke_mode)
                 .unwrap_or_default(),
-            line_join: enum_property(instance, "LineJoinMode")
+            line_join: props
+                .enum_value("LineJoinMode")
                 .map(line_join_mode)
                 .unwrap_or_default(),
-            enabled: bool_property(instance, "Enabled").unwrap_or(true),
-            border_position: enum_property(instance, "BorderStrokePosition")
+            enabled: props.bool("Enabled").unwrap_or(true),
+            border_position: props
+                .enum_value("BorderStrokePosition")
                 .map(border_stroke_position)
                 .unwrap_or_default(),
-            border_offset: udim_property(instance, "BorderOffset").unwrap_or_default(),
-            sizing_mode: enum_property(instance, "StrokeSizingMode")
+            border_offset: props.udim("BorderOffset").unwrap_or_default(),
+            sizing_mode: props
+                .enum_value("StrokeSizingMode")
                 .map(stroke_sizing_mode)
                 .unwrap_or_default(),
-            z_index: i32_property(instance, "ZIndex").unwrap_or(1),
+            z_index: props.i32("ZIndex").unwrap_or(1),
             gradient: instance
-                .find_first_child_of_class("UIGradient")
+                .and_then(|instance| instance.find_first_child_of_class("UIGradient"))
                 .as_ref()
-                .map(map_gradient),
+                .map(|gradient| {
+                    let props = EffectiveProperties::new(gradient, style);
+                    map_gradient(node_id(gradient), &props)
+                }),
         }),
-        "UIGradient" => Node::Gradient(map_gradient(instance)),
+        "UIGradient" => Node::Gradient(map_gradient(id, props)),
         "UIFlexItem" => Node::FlexItem(FlexItem {
             id,
-            flex_mode: enum_property(instance, "FlexMode")
+            flex_mode: props
+                .enum_value("FlexMode")
                 .map(ui_flex_mode)
                 .unwrap_or_default(),
-            grow_ratio: f32_property(instance, "GrowRatio").unwrap_or(0.0),
-            shrink_ratio: f32_property(instance, "ShrinkRatio").unwrap_or(0.0),
-            item_line_alignment: enum_property(instance, "ItemLineAlignment")
+            grow_ratio: props.f32("GrowRatio").unwrap_or(0.0),
+            shrink_ratio: props.f32("ShrinkRatio").unwrap_or(0.0),
+            item_line_alignment: props
+                .enum_value("ItemLineAlignment")
                 .map(item_line_alignment)
                 .unwrap_or_default(),
         }),
         "UISizeConstraint" => Node::SizeConstraint(SizeConstraint {
             id,
-            min_size: vector2_property(instance, "MinSize").unwrap_or(Vector2::ZERO),
-            max_size: vector2_property(instance, "MaxSize")
+            min_size: props.vector2("MinSize").unwrap_or(Vector2::ZERO),
+            max_size: props
+                .vector2("MaxSize")
                 .unwrap_or(Vector2::new(f32::INFINITY, f32::INFINITY)),
         }),
         "UIAspectRatioConstraint" => Node::AspectRatioConstraint(AspectRatioConstraint {
             id,
-            ratio: f32_property(instance, "AspectRatio").unwrap_or(1.0),
-            aspect_type: enum_property(instance, "AspectType")
+            ratio: props.f32("AspectRatio").unwrap_or(1.0),
+            aspect_type: props
+                .enum_value("AspectType")
                 .map(aspect_type)
                 .unwrap_or_default(),
-            dominant_axis: enum_property(instance, "DominantAxis")
+            dominant_axis: props
+                .enum_value("DominantAxis")
                 .map(dominant_axis)
                 .unwrap_or_default(),
         }),
         "UITextSizeConstraint" => Node::TextSizeConstraint(TextSizeConstraint {
             id,
-            min_text_size: f32_property(instance, "MinTextSize").unwrap_or(1.0),
-            max_text_size: f32_property(instance, "MaxTextSize").unwrap_or(100.0),
+            min_text_size: props.f32("MinTextSize").unwrap_or(1.0),
+            max_text_size: props.f32("MaxTextSize").unwrap_or(100.0),
         }),
         _ => return None,
     })
 }
 
-/// Maps a `UIGradient` instance.
-fn map_gradient(instance: &Instance) -> Gradient {
-    let id = node_id(instance);
+/// Maps a `UIGradient` instance or phantom.
+fn map_gradient(id: NodeId, props: &EffectiveProperties<'_>) -> Gradient {
     let default = Gradient::new(id);
     Gradient {
         id,
-        color: color_sequence_property(instance, "Color").unwrap_or(default.color),
-        transparency: number_sequence_property(instance, "Transparency")
+        color: props.color_sequence("Color").unwrap_or(default.color),
+        transparency: props
+            .number_sequence("Transparency")
             .unwrap_or(default.transparency),
-        kind: enum_property(instance, "Type")
+        kind: props
+            .enum_value("Type")
             .map(gradient_type)
             .unwrap_or_default(),
-        rotation: f32_property(instance, "Rotation").unwrap_or(0.0),
-        offset: vector2_property(instance, "Offset").unwrap_or(Vector2::ZERO),
-        scale: f32_property(instance, "Scale").unwrap_or(1.0),
-        tile_mode: enum_property(instance, "TileMode")
+        rotation: props.f32("Rotation").unwrap_or(0.0),
+        offset: props.vector2("Offset").unwrap_or(Vector2::ZERO),
+        scale: props.f32("Scale").unwrap_or(1.0),
+        tile_mode: props
+            .enum_value("TileMode")
             .map(tile_mode)
             .unwrap_or_default(),
-        enabled: bool_property(instance, "Enabled").unwrap_or(true),
+        enabled: props.bool("Enabled").unwrap_or(true),
     }
 }
 

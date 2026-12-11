@@ -15,6 +15,7 @@ pub mod image;
 pub mod layout;
 pub mod node;
 pub mod rich_text;
+pub mod style;
 pub mod text;
 
 pub use draw::{

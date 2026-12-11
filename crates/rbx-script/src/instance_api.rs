@@ -153,6 +153,10 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     if let Some(function) = crate::content::member_function(lua, &this.host, &this.instance, key) {
         return Ok(Value::Function(function));
     }
+    if let Some(function) = crate::style_api::member_function(lua, &this.host, &this.instance, key)
+    {
+        return Ok(Value::Function(function));
+    }
     if let Some(function) =
         crate::corescript_api::member_function(lua, &this.host, &this.instance, key)
     {
@@ -331,6 +335,9 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
             None => Value::Nil,
         }));
     }
+    if let Some(value) = crate::style_api::property(lua, host, instance, key)? {
+        return Ok(Some(value));
+    }
     if let Some(value) = crate::corescript_api::property(lua, host, instance, key)? {
         return Ok(Some(value));
     }
@@ -472,6 +479,10 @@ fn instance_signal(this: &InstanceData, key: &str) -> Option<HostSignal> {
         "AncestryChanged" => HostSignal::Dom(instance.ancestry_changed_signal()),
         "AttributeChanged" => HostSignal::Dom(instance.attribute_changed_signal()),
         "Destroying" => HostSignal::Dom(instance.destroying_signal()),
+        "PropertiesChanged" if instance.class_name() == "StyleRule" => HostSignal::Named {
+            instance: instance.referent(),
+            name: key.to_owned(),
+        },
         _ => {
             let class = instance.class_name();
             let metadata = this.host.borrow().metadata.clone();

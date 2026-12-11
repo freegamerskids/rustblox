@@ -876,27 +876,6 @@ pub(crate) fn string_property(instance: &Instance, name: &str) -> Option<String>
     }
 }
 
-pub(crate) fn udim2_property(instance: &Instance, name: &str) -> Option<rbx_math::UDim2> {
-    match instance.get_property(name)? {
-        Variant::UDim2(value) => Some(value),
-        _ => None,
-    }
-}
-
-pub(crate) fn udim_property(instance: &Instance, name: &str) -> Option<rbx_math::UDim> {
-    match instance.get_property(name)? {
-        Variant::UDim(value) => Some(value),
-        _ => None,
-    }
-}
-
-pub(crate) fn rect_property(instance: &Instance, name: &str) -> Option<rbx_math::Rect> {
-    match instance.get_property(name)? {
-        Variant::Rect(value) => Some(value),
-        _ => None,
-    }
-}
-
 pub(crate) fn color_sequence_property(
     instance: &Instance,
     name: &str,
@@ -913,13 +892,6 @@ pub(crate) fn number_sequence_property(
 ) -> Option<rbx_math::NumberSequence> {
     match instance.get_property(name)? {
         Variant::NumberSequence(value) => Some(value),
-        _ => None,
-    }
-}
-
-pub(crate) fn font_property(instance: &Instance, name: &str) -> Option<rbx_variant::Font> {
-    match instance.get_property(name)? {
-        Variant::Font(value) => Some(value),
         _ => None,
     }
 }

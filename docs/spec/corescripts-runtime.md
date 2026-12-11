@@ -861,9 +861,14 @@ sheet from opening):
   image resolver, so `rbxasset://` topbar and sprite-sheet images decode and
   upload; an unresolved reference draws nothing rather than a placeholder
   (`docs/spec/gui-images.md` 3 and 4).
-- SettingsHub's Foundation `StyleLink`/`StyleSheet` tokens are not applied, so
-  surfaces render black/opaque and some labels use the fallback font instead of
-  the package face.
+- Foundation's `StyleSheet`/`StyleRule`/`StyleLink` tokens now apply through
+  `rbx-gui`'s style engine (`docs/spec/gui-styles.md`): tagged Foundation
+  surfaces take their token colours, transparency, corner radii, strokes,
+  padding and typography. The pinned build's topbar and the legacy SettingsHub
+  page have no Foundation tags, so their appearance is unchanged; the
+  SettingsHub action bar is the visible Foundation surface. Remaining style
+  limits (UIShadow, transitions, built-in environment queries and legacy
+  `Font` declarations) are listed in that spec.
 - The profile/leaderboard PlayerList mounts visible at join. The real client
   keeps it behind Tab; the controller's initial visible state and
   `GuiService.ViewportDisplaySize`/`PreferredInput` need to match the desktop

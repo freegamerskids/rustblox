@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 rbx-math.workspace = true
+rbx-variant.workspace = true
 ab_glyph.workspace = true
 rustybuzz.workspace = true
 serde.workspace = true

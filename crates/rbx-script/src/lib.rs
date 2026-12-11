@@ -42,6 +42,7 @@ mod services;
 mod services_api;
 mod signal_api;
 mod spatial_api;
+mod style_api;
 mod task;
 mod terrain;
 mod terrain_api;
@@ -88,6 +89,7 @@ pub use services::{
     ServiceTicket, ServiceUnsupported, ServiceUpdateDecision, ServiceUpdateOutcome, ServiceValue,
     SortedTransform, TeleportAsyncOutcome, TeleportProvider,
 };
+pub use style_api::{decode_rule_properties, encode_rule_properties, rule_properties};
 pub use terrain::{
     TerrainApiError, TerrainChannel, TerrainChannelRead, TerrainChannelWrite, TerrainProvider,
     TerrainRegionCell, TerrainRegionSnapshot, TerrainVoxels,

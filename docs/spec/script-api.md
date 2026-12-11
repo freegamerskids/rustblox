@@ -430,9 +430,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | Callbacks | 21 |
 | Events | 11133 |
 | Reflected function/callback members | 44573 |
-| Members with dedicated behaviour | 26325 |
-| Members with the not-implemented placeholder | 18248 |
-| Distinct implemented member names | 2016 |
+| Members with dedicated behaviour | 26338 |
+| Members with the not-implemented placeholder | 18235 |
+| Distinct implemented member names | 2026 |
 
 
 | Class | Properties | Readable | Gated | Refused | Functions | Callbacks | Events | Implemented |
@@ -1241,9 +1241,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `StyleBase` | 23 | 8 | 15 | 0 | 45 | 0 | 11 | 25 |
 | `StyleDerive` | 26 | 10 | 16 | 0 | 42 | 0 | 10 | 25 |
 | `StyleLink` | 24 | 9 | 15 | 0 | 42 | 0 | 10 | 25 |
-| `StyleQuery` | 32 | 9 | 23 | 0 | 46 | 0 | 10 | 25 |
-| `StyleRule` | 29 | 11 | 18 | 0 | 56 | 0 | 12 | 30 |
-| `StyleSheet` | 23 | 8 | 15 | 0 | 47 | 0 | 11 | 25 |
+| `StyleQuery` | 32 | 9 | 23 | 0 | 46 | 0 | 10 | 29 |
+| `StyleRule` | 29 | 11 | 18 | 0 | 56 | 0 | 12 | 34 |
+| `StyleSheet` | 23 | 8 | 15 | 0 | 47 | 0 | 11 | 30 |
 | `StylingService` | 23 | 8 | 15 | 0 | 47 | 0 | 10 | 30 |
 | `SunRaysEffect` | 26 | 11 | 15 | 0 | 42 | 0 | 10 | 25 |
 | `SurfaceAppearance` | 40 | 19 | 21 | 0 | 42 | 0 | 10 | 25 |

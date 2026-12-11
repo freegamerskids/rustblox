@@ -256,29 +256,6 @@ pub(crate) fn member_function(
             )
             .ok()
         }
-        ("StyleRule", "SetProperties")
-        | ("StyleRule", "SetAttributes")
-        | ("StyleRule", "SetSelectors")
-        | ("StyleRule", "SetProperty")
-        | ("StyleSheet", "SetRules")
-        | ("StyleLink", "SetStyleSheet") => {
-            let host = Rc::clone(host);
-            let member = key.to_owned();
-            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
-                require_core(&host, &member)?;
-                Ok(())
-            })
-            .ok()
-        }
-        ("StyleRule", "GetProperties") | ("StyleRule", "GetAttributes") => {
-            let host = Rc::clone(host);
-            let member = key.to_owned();
-            lua.create_function(move |lua, _args: mlua::Variadic<Value>| {
-                require_core(&host, &member)?;
-                Ok(Value::Table(lua.create_table()?))
-            })
-            .ok()
-        }
         ("Teams", "GetTeams") => {
             let host = Rc::clone(host);
             lua.create_function(move |lua, _: AnyUserData| {
