@@ -129,6 +129,11 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
         return Ok(Value::Function(function));
     }
     if let Some(function) =
+        crate::spatial_api::member_function(&this.host, &this.instance.class_name(), key)
+    {
+        return Ok(Value::Function(function));
+    }
+    if let Some(function) =
         crate::anim_api::member_function(&this.host, &this.instance.class_name(), key)
     {
         return Ok(Value::Function(function));
@@ -268,6 +273,11 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
     }
     if let Some(value) = crate::world_api::derived_property(lua, host, instance, &class, key)
         .map_err(mlua::Error::from)?
+    {
+        return Ok(Some(value));
+    }
+    if let Some(value) =
+        crate::spatial_api::special_property(lua, host, instance, key).map_err(mlua::Error::from)?
     {
         return Ok(Some(value));
     }
@@ -578,6 +588,7 @@ fn notify_written_part(
     class: &str,
     name: &str,
 ) -> Result<(), ScriptError> {
+    crate::spatial_api::notify_property_written(host, instance, name);
     if name != "CFrame" {
         return Ok(());
     }

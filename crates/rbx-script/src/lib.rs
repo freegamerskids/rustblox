@@ -37,6 +37,7 @@ mod require;
 mod services;
 mod services_api;
 mod signal_api;
+mod spatial_api;
 mod task;
 mod terrain;
 mod terrain_api;
@@ -82,7 +83,7 @@ pub use terrain::{
     TerrainRegionCell, TerrainRegionSnapshot, TerrainVoxels,
 };
 pub use world::{
-    AssemblyVelocity, EventArg, OverlapQuery, PhysicsStep, PhysicsStepOutput, PhysicsWrite,
-    QueryFilter, RaycastQuery, SignalEmission, SignalTarget, TouchKind, TouchTransition,
-    WorldQueries, WorldQueryError, WorldRaycastResult,
+    AssemblyVelocity, EventArg, NetworkOwnershipCheck, OverlapQuery, PhysicsStep,
+    PhysicsStepOutput, PhysicsWrite, QueryFilter, RaycastQuery, SignalEmission, SignalTarget,
+    TouchKind, TouchTransition, WorldQueries, WorldQueryError, WorldRaycastResult,
 };

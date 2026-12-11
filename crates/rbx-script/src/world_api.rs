@@ -405,7 +405,11 @@ fn result_value(
     Ok(Value::UserData(lua.create_userdata(data)?))
 }
 
-fn parts_value(lua: &Lua, host: &Rc<RefCell<HostState>>, parts: Vec<Ref>) -> mlua::Result<Value> {
+pub(crate) fn parts_value(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    parts: Vec<Ref>,
+) -> mlua::Result<Value> {
     let table: Table = lua.create_table()?;
     for (index, referent) in parts.into_iter().enumerate() {
         let Some(instance) = host.borrow().instance(referent) else {
@@ -452,7 +456,7 @@ fn instance_self(this: &AnyUserData) -> mlua::Result<(Instance, Rc<RefCell<HostS
     Ok((data.instance.clone(), Rc::clone(&data.host)))
 }
 
-fn instance_ref(value: &Value, member: &str) -> mlua::Result<Ref> {
+pub(crate) fn instance_ref(value: &Value, member: &str) -> mlua::Result<Ref> {
     match value {
         Value::UserData(userdata) if userdata.is::<instance_api::InstanceData>() => {
             let data = userdata.borrow::<instance_api::InstanceData>()?;
@@ -497,7 +501,7 @@ fn require_world_root(
     }
 }
 
-fn vector(value: &Value, member: &str) -> mlua::Result<Vector3> {
+pub(crate) fn vector(value: &Value, member: &str) -> mlua::Result<Vector3> {
     datatypes::userdata::<Vector3>(value, "Vector3")
         .map_err(|error| mlua::Error::RuntimeError(format!("{member} expects a Vector3: {error}")))
 }
@@ -509,7 +513,7 @@ fn optional_vector(value: Option<&Value>, member: &str) -> mlua::Result<Option<V
     }
 }
 
-fn cframe_value(value: &Value, member: &str) -> mlua::Result<CFrame> {
+pub(crate) fn cframe_value(value: &Value, member: &str) -> mlua::Result<CFrame> {
     datatypes::userdata::<CFrame>(value, "CFrame")
         .map_err(|error| mlua::Error::RuntimeError(format!("{member} expects a CFrame: {error}")))
 }

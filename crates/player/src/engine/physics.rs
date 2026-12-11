@@ -23,7 +23,7 @@
 //! skips a physics write whose previous value no longer matches the tree.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -42,9 +42,9 @@ use rbx_physics::{
     VectorForce, VelocityConstraintMode, World,
 };
 use rbx_script::{
-    AssemblyVelocity, EventArg, OverlapQuery, PhysicsStep, PhysicsStepOutput, PhysicsWrite,
-    QueryFilter, RaycastQuery, ScriptMetadata, SignalEmission, SignalTarget, TouchKind,
-    TouchTransition, WorldQueries, WorldQueryError, WorldRaycastResult,
+    AssemblyVelocity, EventArg, NetworkOwnershipCheck, OverlapQuery, PhysicsStep,
+    PhysicsStepOutput, PhysicsWrite, QueryFilter, RaycastQuery, ScriptMetadata, SignalEmission,
+    SignalTarget, TouchKind, TouchTransition, WorldQueries, WorldQueryError, WorldRaycastResult,
 };
 use rbx_variant::{Content, Ref, Variant};
 
@@ -62,6 +62,11 @@ pub struct PhysicsWorldProvider {
     attachments: BTreeMap<Ref, MirroredAttachment>,
     constraints: BTreeMap<Ref, MirroredConstraint>,
     no_collisions: BTreeMap<Ref, MirroredNoCollision>,
+    /// Explicit network-owner assignments per part. An entry exists only
+    /// after `SetNetworkOwner`; every part of the assembly receives one.
+    network_owners: BTreeMap<Ref, Option<Ref>>,
+    /// Automatic-ownership flags per part. A missing entry means automatic.
+    network_auto: BTreeMap<Ref, bool>,
     terrain: Option<Rc<RefCell<TerrainEngine>>>,
     terrain_revision: Option<u64>,
     effects: Option<Rc<RefCell<super::effects::EffectsHost>>>,
@@ -236,6 +241,8 @@ impl PhysicsWorldProvider {
             attachments: BTreeMap::new(),
             constraints: BTreeMap::new(),
             no_collisions: BTreeMap::new(),
+            network_owners: BTreeMap::new(),
+            network_auto: BTreeMap::new(),
             terrain: None,
             terrain_revision: None,
             effects: None,
@@ -858,6 +865,65 @@ impl PhysicsWorldProvider {
             linear: part.assembly_linear_velocity(),
             angular: part.assembly_angular_velocity(),
         })
+    }
+
+    /// The mirrored part ids of the assembly containing `id`.
+    ///
+    /// A part with no assembly of its own answers just itself, matching the
+    /// one-part assembly the physics world would build for it.
+    fn assembly_members(&mut self, id: PartId) -> Vec<PartId> {
+        self.world
+            .assembly_of(id)
+            .map_or_else(|| vec![id], |assembly| assembly.parts().to_vec())
+    }
+
+    /// Whether the assembly containing `id` is anchored.
+    fn assembly_anchored(&mut self, id: PartId) -> bool {
+        self.world
+            .assembly_of(id)
+            .is_some_and(|assembly| assembly.anchored())
+    }
+
+    /// The network owner recorded for `id`'s assembly.
+    fn owner_of(&self, members: &[PartId]) -> Option<Ref> {
+        for member in members {
+            let Some(referent) = self.by_id.get(member) else {
+                continue;
+            };
+            if let Some(owner) = self.network_owners.get(referent) {
+                return *owner;
+            }
+        }
+        None
+    }
+
+    /// Whether any part of `members` is in automatic ownership mode.
+    fn auto_of(&self, members: &[PartId]) -> bool {
+        !members.iter().any(|member| {
+            self.by_id
+                .get(member)
+                .and_then(|referent| self.network_auto.get(referent))
+                .is_some_and(|automatic| !*automatic)
+        })
+    }
+
+    /// Records an ownership mode for every part of an assembly.
+    fn record_ownership(&mut self, members: &[PartId], owner: Option<Option<Ref>>) {
+        for member in members {
+            let Some(referent) = self.by_id.get(member).copied() else {
+                continue;
+            };
+            match owner {
+                Some(owner) => {
+                    self.network_owners.insert(referent, owner);
+                    self.network_auto.insert(referent, false);
+                }
+                None => {
+                    self.network_owners.remove(&referent);
+                    self.network_auto.insert(referent, true);
+                }
+            }
+        }
     }
 
     /// Walks `instance`'s children, collecting the mirrored instances.
@@ -1945,6 +2011,15 @@ fn backend_error(error: QueryError) -> WorldQueryError {
     }
 }
 
+/// The documented `SetNetworkOwner`/`SetNetworkOwnershipAuto` refusal for an
+/// anchored assembly.
+const NETWORK_ANCHORED_ERROR: &str =
+    "Network Ownership API cannot be called on Anchored parts or parts welded to Anchored parts";
+
+/// The documented network-ownership refusal for a part outside the world.
+const NETWORK_NOT_IN_WORLD_ERROR: &str =
+    "Network Ownership API cannot be called on parts that are not in the Workspace";
+
 impl WorldQueries for PhysicsWorldProvider {
     fn raycast(
         &mut self,
@@ -2079,6 +2154,150 @@ impl WorldQueries for PhysicsWorldProvider {
         self.sync();
         let part = self.part_id(part)?;
         self.world.part(part).map(rbx_physics::Part::mass)
+    }
+
+    fn touching_parts(&mut self, part: Ref) -> Result<Vec<Ref>, WorldQueryError> {
+        self.sync();
+        let Some(id) = self.part_id(part) else {
+            return Ok(Vec::new());
+        };
+        if !self.world.part(id).is_some_and(|part| part.can_collide()) {
+            return Ok(Vec::new());
+        }
+        let members = self.assembly_members(id);
+        let params = PhysicsOverlapParams {
+            filter: PhysicsQueryFilter {
+                respect_can_collide: true,
+                ..PhysicsQueryFilter::default()
+            },
+            max_parts: 0,
+            tolerance: 0.0,
+        };
+        let candidates = self
+            .world
+            .parts_in_part(id, &params)
+            .map_err(backend_error)?;
+        let excluded: Vec<(PartId, PartId)> = self
+            .world
+            .no_collision_constraints()
+            .filter(|constraint| constraint.enabled())
+            .filter(|constraint| constraint.part0() == id || constraint.part1() == id)
+            .map(|constraint| (constraint.part0(), constraint.part1()))
+            .collect();
+        let touching: Vec<PartId> = candidates
+            .into_iter()
+            .filter(|other| !members.contains(other))
+            .filter(|other| {
+                !excluded.iter().any(|(first, second)| {
+                    (*first == id && *second == *other) || (*second == id && *first == *other)
+                })
+            })
+            .collect();
+        Ok(self.convert_parts(touching))
+    }
+
+    fn connected_parts(&mut self, part: Ref, recursive: bool) -> Result<Vec<Ref>, WorldQueryError> {
+        self.sync();
+        let Some(id) = self.part_id(part) else {
+            return Ok(Vec::new());
+        };
+        self.world.refresh_assemblies();
+        let mut found = BTreeSet::new();
+        if recursive {
+            if let Some(assembly) = self.world.assembly_of(id) {
+                for member in assembly.parts() {
+                    if *member != id {
+                        found.insert(*member);
+                    }
+                }
+            }
+        } else {
+            let neighbours: Vec<PartId> = self
+                .world
+                .joints()
+                .filter(|joint| joint.enabled() && joint.active() && joint.kind().is_rigid())
+                .filter_map(|joint| joint.other(id))
+                .collect();
+            found.extend(neighbours);
+        }
+        Ok(self.convert_parts(found.into_iter().collect()))
+    }
+
+    fn velocity_at_position(&mut self, part: Ref, position: Vector3) -> Option<Vector3> {
+        self.sync();
+        self.assembly_velocity_at(part, position)
+    }
+
+    fn network_owner(&mut self, part: Ref) -> Option<Ref> {
+        self.sync();
+        let id = self.part_id(part)?;
+        if self.assembly_anchored(id) {
+            return None;
+        }
+        let members = self.assembly_members(id);
+        self.owner_of(&members)
+    }
+
+    fn network_ownership_auto(&mut self, part: Ref) -> bool {
+        self.sync();
+        let Some(id) = self.part_id(part) else {
+            return true;
+        };
+        if self.assembly_anchored(id) {
+            return true;
+        }
+        let members = self.assembly_members(id);
+        self.auto_of(&members)
+    }
+
+    fn can_set_network_ownership(&mut self, part: Ref) -> NetworkOwnershipCheck {
+        self.sync();
+        let Some(id) = self.part_id(part) else {
+            return NetworkOwnershipCheck::refused(NETWORK_NOT_IN_WORLD_ERROR);
+        };
+        if self.assembly_anchored(id) {
+            return NetworkOwnershipCheck::refused(NETWORK_ANCHORED_ERROR);
+        }
+        NetworkOwnershipCheck::allowed()
+    }
+
+    fn set_network_owner(&mut self, part: Ref, owner: Option<Ref>) -> Result<(), WorldQueryError> {
+        self.sync();
+        let Some(id) = self.part_id(part) else {
+            return Err(WorldQueryError::InvalidArgument(
+                NETWORK_NOT_IN_WORLD_ERROR.to_owned(),
+            ));
+        };
+        if self.assembly_anchored(id) {
+            return Err(WorldQueryError::InvalidArgument(
+                NETWORK_ANCHORED_ERROR.to_owned(),
+            ));
+        }
+        let members = self.assembly_members(id);
+        self.record_ownership(&members, Some(owner));
+        Ok(())
+    }
+
+    fn set_network_ownership_auto(&mut self, part: Ref) -> Result<(), WorldQueryError> {
+        self.sync();
+        let Some(id) = self.part_id(part) else {
+            return Err(WorldQueryError::InvalidArgument(
+                NETWORK_NOT_IN_WORLD_ERROR.to_owned(),
+            ));
+        };
+        if self.assembly_anchored(id) {
+            return Err(WorldQueryError::InvalidArgument(
+                NETWORK_ANCHORED_ERROR.to_owned(),
+            ));
+        }
+        let members = self.assembly_members(id);
+        self.record_ownership(&members, None);
+        Ok(())
+    }
+
+    fn awake_part_count(&mut self) -> usize {
+        self.sync();
+        self.world.num_awake_parts()
     }
 
     fn apply_impulse(

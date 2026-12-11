@@ -218,6 +218,7 @@ pub(crate) struct HostFunctions {
     pub(crate) connection_methods: HashMap<&'static str, Function>,
     pub(crate) enum_methods: HashMap<&'static str, Function>,
     pub(crate) world_methods: HashMap<&'static str, Function>,
+    pub(crate) spatial_methods: HashMap<&'static str, Function>,
     pub(crate) anim_methods: HashMap<&'static str, Function>,
     pub(crate) net_methods: HashMap<&'static str, Function>,
     pub(crate) input_methods: HashMap<&'static str, Function>,
@@ -353,6 +354,9 @@ pub(crate) struct HostState {
     /// created lazily by `getmetatable`), consulted after ordinary member
     /// lookup.
     pub(crate) instance_metatables: HashMap<Ref, Table>,
+    /// Models whose `WorldPivot` has been set explicitly. A model absent from
+    /// this set still tracks the centre of its bounding box.
+    pub(crate) explicit_world_pivots: HashSet<Ref>,
 }
 
 impl HostState {
@@ -438,6 +442,7 @@ impl HostState {
             callback_values: HashMap::new(),
             unimplemented_methods: HashMap::new(),
             instance_metatables: HashMap::new(),
+            explicit_world_pivots: HashSet::new(),
         })
     }
 

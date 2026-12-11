@@ -281,6 +281,35 @@ pub trait PhysicsStep {
     fn step(&mut self, sim_delta: f64, output: &mut PhysicsStepOutput);
 }
 
+/// The answer of `BasePart:CanSetNetworkOwnership()`.
+///
+/// Roblox returns `true`, or `false` followed by a human-readable reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkOwnershipCheck {
+    /// Whether ownership can be read or changed for the part's assembly.
+    pub settable: bool,
+    /// Why ownership cannot be changed, when [`Self::settable`] is false.
+    pub reason: Option<String>,
+}
+
+impl NetworkOwnershipCheck {
+    /// The answer for an assembly whose ownership can be changed.
+    pub fn allowed() -> Self {
+        Self {
+            settable: true,
+            reason: None,
+        }
+    }
+
+    /// The answer for an assembly whose ownership cannot be changed.
+    pub fn refused(reason: impl Into<String>) -> Self {
+        Self {
+            settable: false,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
 /// The physics operations `Workspace` and `BasePart` expose to scripts.
 ///
 /// Implementations are installed on a [`crate::ScriptContext`] by the engine
@@ -363,6 +392,42 @@ pub trait WorldQueries {
 
     /// `BasePart:GetMass()`: the part's own mass, not its assembly's.
     fn part_mass(&mut self, part: Ref) -> Option<f32>;
+
+    /// `BasePart:GetTouchingParts()`: the parts whose exact shapes intersect
+    /// `part`'s shape, have `CanCollide = true`, and are not joined to it by
+    /// an active `NoCollisionConstraint`.
+    ///
+    /// A part outside the provider's world contributes no results.
+    fn touching_parts(&mut self, part: Ref) -> Result<Vec<Ref>, WorldQueryError>;
+
+    /// `BasePart:GetConnectedParts(recursive)`: the parts joined to `part` by
+    /// active rigid joints, or its whole assembly when `recursive` is true.
+    fn connected_parts(&mut self, part: Ref, recursive: bool) -> Result<Vec<Ref>, WorldQueryError>;
+
+    /// `BasePart:GetVelocityAtPosition()`: the assembly's linear velocity at
+    /// a world position. `None` when `part` is not in the provider's world.
+    fn velocity_at_position(&mut self, part: Ref, position: Vector3) -> Option<Vector3>;
+
+    /// `BasePart:GetNetworkOwner()`: the owning player, or `None` when the
+    /// server owns the assembly (and for a part outside the world).
+    fn network_owner(&mut self, part: Ref) -> Option<Ref>;
+
+    /// `BasePart:GetNetworkOwnershipAuto()`.
+    fn network_ownership_auto(&mut self, part: Ref) -> bool;
+
+    /// `BasePart:CanSetNetworkOwnership()`.
+    fn can_set_network_ownership(&mut self, part: Ref) -> NetworkOwnershipCheck;
+
+    /// `BasePart:SetNetworkOwner(player?)`: assigns the part's assembly.
+    fn set_network_owner(&mut self, part: Ref, owner: Option<Ref>) -> Result<(), WorldQueryError>;
+
+    /// `BasePart:SetNetworkOwnershipAuto()`: returns the assembly to
+    /// automatic ownership.
+    fn set_network_ownership_auto(&mut self, part: Ref) -> Result<(), WorldQueryError>;
+
+    /// `Workspace:GetNumAwakeParts()`: the number of `BasePart`s in awake
+    /// assemblies.
+    fn awake_part_count(&mut self) -> usize;
 
     /// `BasePart:ApplyImpulse(impulse)`: adds an impulse at the assembly's
     /// centre of mass.

@@ -1,0 +1,902 @@
+//! Spatial and assembly members of `PVInstance`, `Model`, `BasePart` and
+//! `Workspace`.
+//!
+//! `PVInstance:GetPivot`/`PivotTo`, the `Model` bounding-box and scaling
+//! family, and `BasePart:GetRootPart`/`GetVelocityAtPosition` are computed
+//! here. The parts of a model are the `BasePart` descendants of its tree
+//! (Terrain excluded), exactly the parts the physics mirror simulates.
+//!
+//! Members that need simulation state — touching parts, rigid connections,
+//! assembly velocity, network ownership and the awake-part count — are
+//! delegated to the context's [`crate::world::WorldQueries`] provider, so a
+//! context without one raises [`crate::WorldQueryError::NoProvider`] like the
+//! other world queries.
+//!
+//! The network-ownership API is server-only. Every getter and setter raises
+//! `Network Ownership API can only be called from the Server` from a client
+//! or plugin context, and the setters refuse a part in an anchored assembly
+//! with the documented `Anchored` message.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use mlua::{AnyUserData, Function, Lua, Value};
+use rbx_dom::Instance;
+use rbx_math::{CFrame, Vector3};
+use rbx_variant::{Ref, Variant};
+
+use crate::datatypes;
+use crate::error::ScriptError;
+use crate::host::{self, HostState, ScriptContextKind};
+use crate::instance_api;
+use crate::world::{OverlapQuery, QueryFilter, WorldQueries, WorldQueryError};
+use crate::world_api;
+
+/// The members inherited from `PVInstance`.
+const PV_METHODS: [&str; 2] = ["GetPivot", "PivotTo"];
+
+/// The `Model`-only members.
+const MODEL_METHODS: [&str; 6] = [
+    "GetBoundingBox",
+    "GetExtentsSize",
+    "GetScale",
+    "MoveTo",
+    "ScaleTo",
+    "TranslateBy",
+];
+
+/// The `BasePart`-only members answered here.
+const BASE_METHODS: [&str; 9] = [
+    "CanSetNetworkOwnership",
+    "GetConnectedParts",
+    "GetNetworkOwner",
+    "GetNetworkOwnershipAuto",
+    "GetRootPart",
+    "GetTouchingParts",
+    "GetVelocityAtPosition",
+    "SetNetworkOwner",
+    "SetNetworkOwnershipAuto",
+];
+
+/// The maximum number of upward correction passes `MoveTo` performs before it
+/// gives up on finding clear space.
+const MOVE_TO_PASSES: usize = 64;
+
+/// The gap left between a moved model and an obstruction.
+const MOVE_TO_CLEARANCE: f32 = 0.001;
+
+/// Creates the spatial member functions and stores them for member lookup.
+pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
+    let mut methods: HashMap<&'static str, Function> = HashMap::new();
+
+    methods.insert(
+        "GetPivot",
+        lua.create_function(|lua, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            let cframe = match pivot_kind(&host, &instance) {
+                Some(false) => part_pivot(&host, &instance),
+                Some(true) => model_pivot(&host, &instance),
+                None => return Err(not_a_member(&instance, "GetPivot")),
+            };
+            datatypes::create_userdata(lua, cframe)
+        })?,
+    );
+
+    methods.insert(
+        "PivotTo",
+        lua.create_function(|_, (this, target): (AnyUserData, Value)| {
+            let (instance, host) = instance_self(&this)?;
+            let target = world_api::cframe_value(&target, "PivotTo")?;
+            match pivot_kind(&host, &instance) {
+                Some(false) => part_pivot_to(&host, &instance, target),
+                Some(true) => model_pivot_to(&host, &instance, target),
+                None => Err(not_a_member(&instance, "PivotTo")),
+            }
+        })?,
+    );
+
+    methods.insert(
+        "GetBoundingBox",
+        lua.create_function(|lua, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            let (cframe, size) = model_bounds(&host, &instance);
+            Ok((
+                datatypes::create_userdata(lua, cframe)?,
+                datatypes::create_userdata(lua, size)?,
+            ))
+        })?,
+    );
+
+    methods.insert(
+        "GetExtentsSize",
+        lua.create_function(|lua, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            let (_, size) = model_bounds(&host, &instance);
+            datatypes::create_userdata(lua, size)
+        })?,
+    );
+
+    methods.insert(
+        "GetScale",
+        lua.create_function(|_, this: AnyUserData| {
+            let (instance, _) = instance_self(&this)?;
+            Ok(model_scale(&instance))
+        })?,
+    );
+
+    methods.insert(
+        "ScaleTo",
+        lua.create_function(|_, (this, scale): (AnyUserData, Value)| {
+            let (instance, host) = instance_self(&this)?;
+            let scale = datatypes::number(&scale).map_err(|error| {
+                mlua::Error::RuntimeError(format!("ScaleTo expects a number: {error}"))
+            })?;
+            scale_model(&host, &instance, scale)
+        })?,
+    );
+
+    methods.insert(
+        "MoveTo",
+        lua.create_function(|_, (this, position): (AnyUserData, Value)| {
+            let (instance, host) = instance_self(&this)?;
+            let position = world_api::vector(&position, "MoveTo")?;
+            move_model_to(&host, &instance, position)
+        })?,
+    );
+
+    methods.insert(
+        "TranslateBy",
+        lua.create_function(|_, (this, delta): (AnyUserData, Value)| {
+            let (instance, host) = instance_self(&this)?;
+            let delta = world_api::vector(&delta, "TranslateBy")?;
+            translate_model(&host, &instance, delta)
+        })?,
+    );
+
+    methods.insert(
+        "GetTouchingParts",
+        lua.create_function(|lua, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            let provider = require_provider(&host)?;
+            let parts = provider
+                .borrow_mut()
+                .touching_parts(instance.referent())
+                .map_err(world_error)?;
+            world_api::parts_value(lua, &host, parts)
+        })?,
+    );
+
+    methods.insert(
+        "GetConnectedParts",
+        lua.create_function(|lua, (this, recursive): (AnyUserData, Option<bool>)| {
+            let (instance, host) = instance_self(&this)?;
+            let provider = require_provider(&host)?;
+            let parts = provider
+                .borrow_mut()
+                .connected_parts(instance.referent(), recursive.unwrap_or(false))
+                .map_err(world_error)?;
+            world_api::parts_value(lua, &host, parts)
+        })?,
+    );
+
+    methods.insert(
+        "GetVelocityAtPosition",
+        lua.create_function(|lua, (this, position): (AnyUserData, Value)| {
+            let (instance, host) = instance_self(&this)?;
+            let position = world_api::vector(&position, "GetVelocityAtPosition")?;
+            let provider = require_provider(&host)?;
+            let velocity = provider
+                .borrow_mut()
+                .velocity_at_position(instance.referent(), position)
+                .unwrap_or(Vector3::ZERO);
+            datatypes::create_userdata(lua, velocity)
+        })?,
+    );
+
+    methods.insert(
+        "GetRootPart",
+        lua.create_function(|lua, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            let provider = require_provider(&host)?;
+            let root = provider
+                .borrow_mut()
+                .assembly_root_part(instance.referent());
+            let value = match root.and_then(|referent| host.borrow().instance(referent)) {
+                Some(root) => Value::UserData(instance_api::instance_value(lua, &host, &root)?),
+                None => Value::Nil,
+            };
+            Ok(value)
+        })?,
+    );
+
+    methods.insert(
+        "CanSetNetworkOwnership",
+        lua.create_function(|_, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            require_server(&host)?;
+            let provider = require_provider(&host)?;
+            let check = provider
+                .borrow_mut()
+                .can_set_network_ownership(instance.referent());
+            Ok((check.settable, check.reason))
+        })?,
+    );
+
+    methods.insert(
+        "GetNetworkOwner",
+        lua.create_function(|lua, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            require_server(&host)?;
+            let provider = require_provider(&host)?;
+            let owner = provider.borrow_mut().network_owner(instance.referent());
+            let value = match owner.and_then(|referent| host.borrow().instance(referent)) {
+                Some(owner) => Value::UserData(instance_api::instance_value(lua, &host, &owner)?),
+                None => Value::Nil,
+            };
+            Ok(value)
+        })?,
+    );
+
+    methods.insert(
+        "GetNetworkOwnershipAuto",
+        lua.create_function(|_, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            require_server(&host)?;
+            let provider = require_provider(&host)?;
+            Ok(provider
+                .borrow_mut()
+                .network_ownership_auto(instance.referent()))
+        })?,
+    );
+
+    methods.insert(
+        "SetNetworkOwner",
+        lua.create_function(|_, (this, owner): (AnyUserData, Option<Value>)| {
+            let (instance, host) = instance_self(&this)?;
+            require_server(&host)?;
+            let owner = match owner {
+                None | Some(Value::Nil) => None,
+                Some(value) => Some(player_ref(&host, &value, "SetNetworkOwner")?),
+            };
+            let provider = require_provider(&host)?;
+            provider
+                .borrow_mut()
+                .set_network_owner(instance.referent(), owner)
+                .map_err(world_error)
+        })?,
+    );
+
+    methods.insert(
+        "SetNetworkOwnershipAuto",
+        lua.create_function(|_, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            require_server(&host)?;
+            let provider = require_provider(&host)?;
+            provider
+                .borrow_mut()
+                .set_network_ownership_auto(instance.referent())
+                .map_err(world_error)
+        })?,
+    );
+
+    methods.insert(
+        "GetNumAwakeParts",
+        lua.create_function(|_, this: AnyUserData| {
+            let (_, host) = instance_self(&this)?;
+            let provider = require_provider(&host)?;
+            Ok(provider.borrow_mut().awake_part_count() as i64)
+        })?,
+    );
+
+    let mut state = host.borrow_mut();
+    for (name, function) in methods {
+        state.functions.spatial_methods.insert(name, function);
+    }
+    Ok(())
+}
+
+/// The spatial member for `class` and `key`, when the class exposes it.
+pub(crate) fn member_function(
+    host: &Rc<RefCell<HostState>>,
+    class: &str,
+    key: &str,
+) -> Option<Function> {
+    let metadata = host.borrow().metadata.clone();
+    let allowed = if PV_METHODS.contains(&key) {
+        host::is_a(metadata.as_ref(), class, "PVInstance")
+    } else if MODEL_METHODS.contains(&key) {
+        host::is_a(metadata.as_ref(), class, "Model")
+    } else if BASE_METHODS.contains(&key) {
+        host::is_a(metadata.as_ref(), class, "BasePart")
+    } else if key == "GetNumAwakeParts" {
+        host::is_a(metadata.as_ref(), class, "Workspace")
+    } else {
+        return None;
+    };
+    if !allowed {
+        return None;
+    }
+    host.borrow().functions.spatial_methods.get(key).cloned()
+}
+
+/// Whether `instance` is a `BasePart` (false) or a `Model` (true) for pivot
+/// purposes.
+fn pivot_kind(host: &Rc<RefCell<HostState>>, instance: &Instance) -> Option<bool> {
+    let class = instance.class_name();
+    let metadata = host.borrow().metadata.clone();
+    if host::is_a(metadata.as_ref(), &class, "Model") {
+        Some(true)
+    } else if host::is_a(metadata.as_ref(), &class, "BasePart") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// A stored value, or the class declaration's default.
+fn property(host: &Rc<RefCell<HostState>>, instance: &Instance, name: &str) -> Option<Variant> {
+    instance.get_property(name).or_else(|| {
+        let class = instance.class_name();
+        host.borrow().metadata.default_property(&class, name)
+    })
+}
+
+/// A stored `CFrame` property, without consulting the declaration default.
+fn stored_cframe(instance: &Instance, name: &str) -> Option<CFrame> {
+    match instance.get_property(name) {
+        Some(Variant::CFrame(cframe)) => Some(cframe),
+        _ => None,
+    }
+}
+
+/// A part's `CFrame`.
+fn part_cframe(host: &Rc<RefCell<HostState>>, part: &Instance) -> CFrame {
+    match property(host, part, "CFrame") {
+        Some(Variant::CFrame(cframe)) => cframe,
+        _ => CFrame::IDENTITY,
+    }
+}
+
+/// A part's `Size`.
+fn part_size(host: &Rc<RefCell<HostState>>, part: &Instance) -> Vector3 {
+    match property(host, part, "Size") {
+        Some(Variant::Vector3(size)) => size,
+        _ => Vector3::ZERO,
+    }
+}
+
+/// A part's `PivotOffset`.
+fn part_pivot_offset(host: &Rc<RefCell<HostState>>, part: &Instance) -> CFrame {
+    match property(host, part, "PivotOffset") {
+        Some(Variant::CFrame(cframe)) => cframe,
+        _ => CFrame::IDENTITY,
+    }
+}
+
+/// A part's pivot: `CFrame * PivotOffset`.
+fn part_pivot(host: &Rc<RefCell<HostState>>, part: &Instance) -> CFrame {
+    part_cframe(host, part) * part_pivot_offset(host, part)
+}
+
+/// Every `BasePart` descendant of `model`, in tree order.
+fn model_parts(host: &Rc<RefCell<HostState>>, model: &Instance) -> Vec<Instance> {
+    let metadata = host.borrow().metadata.clone();
+    model
+        .descendants()
+        .into_iter()
+        .filter(|descendant| {
+            let class = descendant.class_name();
+            class != "Terrain" && host::is_a(metadata.as_ref(), &class, "BasePart")
+        })
+        .collect()
+}
+
+/// The stored `PrimaryPart`, when it resolves to a `BasePart`.
+fn primary_part(host: &Rc<RefCell<HostState>>, model: &Instance) -> Option<Instance> {
+    let Some(Variant::Ref(Some(referent))) = model.get_property("PrimaryPart") else {
+        return None;
+    };
+    let part = host.borrow().instance(referent)?;
+    let class = part.class_name();
+    let metadata = host.borrow().metadata.clone();
+    host::is_a(metadata.as_ref(), &class, "BasePart").then_some(part)
+}
+
+/// The model's pivot.
+///
+/// The primary part's pivot wins; otherwise an explicitly stored
+/// `WorldPivot`; otherwise the centre of the model's world bounding box with
+/// identity orientation, which is the documented behaviour of a model whose
+/// `WorldPivot` has never been set.
+fn model_pivot(host: &Rc<RefCell<HostState>>, model: &Instance) -> CFrame {
+    if let Some(primary) = primary_part(host, model) {
+        return part_pivot(host, &primary);
+    }
+    if world_pivot_explicit(host, model)
+        && let Some(world_pivot) = stored_cframe(model, "WorldPivot")
+    {
+        return world_pivot;
+    }
+    auto_pivot(host, model)
+}
+
+/// Whether a model's `WorldPivot` has been set since the session began.
+///
+/// `WorldPivot` is materialised with an identity default on creation, so the
+/// stored value alone cannot distinguish "never set" from "set to identity".
+/// A model that has never been set tracks the centre of its bounding box.
+fn world_pivot_explicit(host: &Rc<RefCell<HostState>>, model: &Instance) -> bool {
+    host.borrow()
+        .explicit_world_pivots
+        .contains(&model.referent())
+}
+
+/// Stores a model's `WorldPivot` and marks the pivot explicit.
+fn set_world_pivot(
+    host: &Rc<RefCell<HostState>>,
+    model: &Instance,
+    cframe: CFrame,
+) -> mlua::Result<()> {
+    model
+        .set_property("WorldPivot", Variant::CFrame(cframe))
+        .map_err(|error| mlua::Error::RuntimeError(format!("could not set WorldPivot: {error}")))?;
+    host.borrow_mut()
+        .explicit_world_pivots
+        .insert(model.referent());
+    Ok(())
+}
+
+/// Marks a model's `WorldPivot` explicit after an ordinary property write.
+pub(crate) fn notify_property_written(
+    host: &Rc<RefCell<HostState>>,
+    instance: &Instance,
+    name: &str,
+) {
+    if name != "WorldPivot" {
+        return;
+    }
+    let class = instance.class_name();
+    let metadata = host.borrow().metadata.clone();
+    if host::is_a(metadata.as_ref(), &class, "Model") {
+        host.borrow_mut()
+            .explicit_world_pivots
+            .insert(instance.referent());
+    }
+}
+
+/// Reads `Model.WorldPivot` as the live pivot when it has never been set.
+pub(crate) fn special_property(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    instance: &Instance,
+    key: &str,
+) -> Result<Option<Value>, ScriptError> {
+    if key != "WorldPivot" {
+        return Ok(None);
+    }
+    let class = instance.class_name();
+    let metadata = host.borrow().metadata.clone();
+    if !host::is_a(metadata.as_ref(), &class, "Model") {
+        return Ok(None);
+    }
+    if primary_part(host, instance).is_none() && !world_pivot_explicit(host, instance) {
+        let pivot = auto_pivot(host, instance);
+        return Ok(Some(Value::UserData(datatypes::create_userdata(
+            lua, pivot,
+        )?)));
+    }
+    Ok(None)
+}
+
+/// The centre of the model's axis-aligned world bounding box.
+fn auto_pivot(host: &Rc<RefCell<HostState>>, model: &Instance) -> CFrame {
+    let parts = model_parts(host, model);
+    match world_aabb(host, &parts) {
+        Some((minimum, maximum)) => CFrame::from_position((minimum + maximum) * 0.5),
+        None => CFrame::IDENTITY,
+    }
+}
+
+/// The eight corners of `part` in world space.
+fn part_corners(host: &Rc<RefCell<HostState>>, part: &Instance) -> [Vector3; 8] {
+    let cframe = part_cframe(host, part);
+    let half = part_size(host, part) * 0.5;
+    let mut corners = [Vector3::ZERO; 8];
+    let mut index = 0;
+    for x in [-1.0_f32, 1.0] {
+        for y in [-1.0_f32, 1.0] {
+            for z in [-1.0_f32, 1.0] {
+                corners[index] = cframe * Vector3::new(half.x * x, half.y * y, half.z * z);
+                index += 1;
+            }
+        }
+    }
+    corners
+}
+
+/// The axis-aligned world bounds of a set of parts.
+fn world_aabb(host: &Rc<RefCell<HostState>>, parts: &[Instance]) -> Option<(Vector3, Vector3)> {
+    let mut minimum: Option<Vector3> = None;
+    let mut maximum: Option<Vector3> = None;
+    for part in parts {
+        for corner in part_corners(host, part) {
+            minimum = Some(minimum.map_or(corner, |current| current.min(corner)));
+            maximum = Some(maximum.map_or(corner, |current| current.max(corner)));
+        }
+    }
+    Some((minimum?, maximum?))
+}
+
+/// The oriented bounding box of a model, in the model pivot's frame.
+fn model_bounds(host: &Rc<RefCell<HostState>>, model: &Instance) -> (CFrame, Vector3) {
+    let parts = model_parts(host, model);
+    if parts.is_empty() {
+        return (CFrame::IDENTITY, Vector3::ZERO);
+    }
+    let pivot = model_pivot(host, model);
+    let inverse = pivot.inverse();
+    let mut minimum: Option<Vector3> = None;
+    let mut maximum: Option<Vector3> = None;
+    for part in &parts {
+        let cframe = part_cframe(host, part);
+        let half = part_size(host, part) * 0.5;
+        for x in [-1.0_f32, 1.0] {
+            for y in [-1.0_f32, 1.0] {
+                for z in [-1.0_f32, 1.0] {
+                    let local =
+                        inverse * (cframe * Vector3::new(half.x * x, half.y * y, half.z * z));
+                    minimum = Some(minimum.map_or(local, |current| current.min(local)));
+                    maximum = Some(maximum.map_or(local, |current| current.max(local)));
+                }
+            }
+        }
+    }
+    let Some((minimum, maximum)) = minimum.zip(maximum) else {
+        return (CFrame::IDENTITY, Vector3::ZERO);
+    };
+    let center = (minimum + maximum) * 0.5;
+    (pivot * CFrame::from_position(center), maximum - minimum)
+}
+
+/// The canonical scale factor, defaulting to `1`.
+///
+/// `Scale` and `ScaleFactor` are `NotScriptable`, so their stored values are
+/// read through the load-mode accessor.
+fn model_scale(model: &Instance) -> f32 {
+    for name in ["Scale", "ScaleFactor"] {
+        if let Some(Variant::Float32(scale)) = model.get_property_for_load(name) {
+            return scale;
+        }
+    }
+    1.0
+}
+
+/// Writes a part's `CFrame`.
+fn set_part_cframe(part: &Instance, cframe: CFrame) -> mlua::Result<()> {
+    part.set_property("CFrame", Variant::CFrame(cframe))
+        .map_err(|error| {
+            mlua::Error::RuntimeError(format!("could not move {}: {error}", part.get_full_name()))
+        })
+}
+
+/// Writes a part's `Size`.
+fn set_part_size(part: &Instance, size: Vector3) -> mlua::Result<()> {
+    part.set_property("Size", Variant::Vector3(size))
+        .map_err(|error| {
+            mlua::Error::RuntimeError(format!(
+                "could not resize {}: {error}",
+                part.get_full_name()
+            ))
+        })
+}
+
+/// Moves every part by a world-space delta.
+fn translate_parts(
+    host: &Rc<RefCell<HostState>>,
+    parts: &[Instance],
+    delta: Vector3,
+) -> mlua::Result<()> {
+    for part in parts {
+        set_part_cframe(part, part_cframe(host, part) + delta)?;
+    }
+    Ok(())
+}
+
+/// `BasePart:PivotTo`.
+fn part_pivot_to(
+    host: &Rc<RefCell<HostState>>,
+    part: &Instance,
+    target: CFrame,
+) -> mlua::Result<()> {
+    let delta = target * part_pivot(host, part).inverse();
+    let mut parts = vec![part.clone()];
+    // A CFrame write moves the whole assembly; move every connected part
+    // through the same delta so the tree matches that rule even before the
+    // physics mirror reconciles.
+    if let Some(provider) = provider(host)
+        && let Ok(connected) = provider.borrow_mut().connected_parts(part.referent(), true)
+    {
+        for referent in connected {
+            if let Some(connected) = host.borrow().instance(referent) {
+                parts.push(connected);
+            }
+        }
+    }
+    for part in &parts {
+        set_part_cframe(part, delta * part_cframe(host, part))?;
+    }
+    Ok(())
+}
+
+/// `Model:PivotTo`.
+fn model_pivot_to(
+    host: &Rc<RefCell<HostState>>,
+    model: &Instance,
+    target: CFrame,
+) -> mlua::Result<()> {
+    let delta = target * model_pivot(host, model).inverse();
+    let parts = model_parts(host, model);
+    for part in &parts {
+        set_part_cframe(part, delta * part_cframe(host, part))?;
+    }
+    move_stored_pivots(host, model, delta)?;
+    if primary_part(host, model).is_none() {
+        set_world_pivot(host, model, target)?;
+    }
+    Ok(())
+}
+
+/// Transforms the stored `WorldPivot` of a model and its nested models.
+fn move_stored_pivots(
+    host: &Rc<RefCell<HostState>>,
+    model: &Instance,
+    delta: CFrame,
+) -> mlua::Result<()> {
+    let metadata = host.borrow().metadata.clone();
+    let mut models = vec![model.clone()];
+    models.extend(
+        model
+            .descendants()
+            .into_iter()
+            .filter(|descendant| host::is_a(metadata.as_ref(), &descendant.class_name(), "Model")),
+    );
+    for nested in models {
+        if !world_pivot_explicit(host, &nested) {
+            continue;
+        }
+        let Some(world_pivot) = stored_cframe(&nested, "WorldPivot") else {
+            continue;
+        };
+        nested
+            .set_property("WorldPivot", Variant::CFrame(delta * world_pivot))
+            .map_err(|error| {
+                mlua::Error::RuntimeError(format!("could not set WorldPivot: {error}"))
+            })?;
+    }
+    Ok(())
+}
+
+/// `Model:MoveTo`: place the reference part at `position` with identity
+/// rotation and lift the model above any obstruction.
+fn move_model_to(
+    host: &Rc<RefCell<HostState>>,
+    model: &Instance,
+    position: Vector3,
+) -> mlua::Result<()> {
+    let parts = model_parts(host, model);
+    let primary = primary_part(host, model);
+    let reference = primary.clone().or_else(|| parts.first().cloned());
+    let Some(reference) = reference else {
+        if primary.is_none() {
+            set_world_pivot(host, model, CFrame::from_position(position))?;
+        }
+        return Ok(());
+    };
+    let delta = CFrame::from_position(position) * part_pivot(host, &reference).inverse();
+    for part in &parts {
+        set_part_cframe(part, delta * part_cframe(host, part))?;
+    }
+    // `lift_above_obstructions` moves the parts itself so each pass can
+    // re-query from the corrected pose; it returns the total lift for the
+    // stored pivots.
+    let shift = lift_above_obstructions(host, model, &parts)?;
+    let total = CFrame::from_position(shift) * delta;
+    move_stored_pivots(host, model, total)?;
+    if primary.is_none() && !world_pivot_explicit(host, model) {
+        // `MoveTo` ends the automatic pivot behaviour: pin the pivot where
+        // the moved contents now are.
+        let pivot = auto_pivot(host, model);
+        set_world_pivot(host, model, pivot)?;
+    }
+    Ok(())
+}
+
+/// Lifts a moved model until its world box no longer overlaps any part
+/// outside it. Returns the total upward shift.
+fn lift_above_obstructions(
+    host: &Rc<RefCell<HostState>>,
+    model: &Instance,
+    parts: &[Instance],
+) -> mlua::Result<Vector3> {
+    if parts.is_empty() {
+        return Ok(Vector3::ZERO);
+    }
+    let Some(provider) = provider(host) else {
+        return Ok(Vector3::ZERO);
+    };
+    let query = OverlapQuery {
+        filter: QueryFilter {
+            exclude: vec![model.referent()],
+            ..QueryFilter::default()
+        },
+        max_parts: 0,
+        tolerance: 0.0,
+    };
+    let mut shift = Vector3::ZERO;
+    for _ in 0..MOVE_TO_PASSES {
+        let Some((minimum, maximum)) = world_aabb(host, parts) else {
+            break;
+        };
+        let size = maximum - minimum;
+        if size == Vector3::ZERO {
+            break;
+        }
+        let center = (minimum + maximum) * 0.5;
+        let hits = provider
+            .borrow_mut()
+            .part_bounds_in_box(CFrame::from_position(center), size, &query)
+            .map_err(world_error)?;
+        if hits.is_empty() {
+            break;
+        }
+        let mut top = minimum.y;
+        for referent in hits {
+            let Some(hit) = host.borrow().instance(referent) else {
+                continue;
+            };
+            if let Some((_, hit_maximum)) = world_aabb(host, std::slice::from_ref(&hit)) {
+                top = top.max(hit_maximum.y);
+            }
+        }
+        let lift = top - minimum.y + MOVE_TO_CLEARANCE;
+        if !lift.is_finite() || lift <= 0.0 {
+            break;
+        }
+        let step = Vector3::new(0.0, lift, 0.0);
+        translate_parts(host, parts, step)?;
+        shift = shift + step;
+    }
+    Ok(shift)
+}
+
+/// `Model:TranslateBy`: shifts every part by a world-space delta.
+fn translate_model(
+    host: &Rc<RefCell<HostState>>,
+    model: &Instance,
+    delta: Vector3,
+) -> mlua::Result<()> {
+    let parts = model_parts(host, model);
+    for part in &parts {
+        set_part_cframe(part, part_cframe(host, part) + delta)?;
+    }
+    move_stored_pivots(host, model, CFrame::from_position(delta))
+}
+
+/// `Model:ScaleTo`: scales every part about the model pivot.
+fn scale_model(host: &Rc<RefCell<HostState>>, model: &Instance, scale: f32) -> mlua::Result<()> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(mlua::Error::RuntimeError(
+            "ScaleTo requires a positive scale factor".to_owned(),
+        ));
+    }
+    let current = model_scale(model);
+    let factor = if current.is_finite() && current > 0.0 {
+        scale / current
+    } else {
+        1.0
+    };
+    let pivot = model_pivot(host, model);
+    let inverse = pivot.inverse();
+    for part in model_parts(host, model) {
+        let local = inverse * part_cframe(host, &part);
+        let scaled = CFrame::from_position(local.position() * factor) * local.rotation();
+        set_part_cframe(&part, pivot * scaled)?;
+        set_part_size(&part, part_size(host, &part) * factor)?;
+    }
+    let metadata = host.borrow().metadata.clone();
+    let mut models = vec![model.clone()];
+    models.extend(
+        model
+            .descendants()
+            .into_iter()
+            .filter(|descendant| host::is_a(metadata.as_ref(), &descendant.class_name(), "Model")),
+    );
+    for nested in models {
+        if !world_pivot_explicit(host, &nested) {
+            continue;
+        }
+        let Some(world_pivot) = stored_cframe(&nested, "WorldPivot") else {
+            continue;
+        };
+        let local = inverse * world_pivot;
+        let scaled = CFrame::from_position(local.position() * factor) * local.rotation();
+        nested
+            .set_property("WorldPivot", Variant::CFrame(pivot * scaled))
+            .map_err(|error| {
+                mlua::Error::RuntimeError(format!("could not set WorldPivot: {error}"))
+            })?;
+    }
+    // `Scale` and `ScaleFactor` are `NotScriptable`; the internal write goes
+    // through the load path, which is the only way to store them.
+    for property_name in ["Scale", "ScaleFactor"] {
+        model
+            .load_property(property_name, Variant::Float32(scale))
+            .map_err(|error| {
+                mlua::Error::RuntimeError(format!("could not set {property_name}: {error}"))
+            })?;
+    }
+    Ok(())
+}
+
+/// The context's world provider.
+fn provider(host: &Rc<RefCell<HostState>>) -> Option<Rc<RefCell<dyn WorldQueries>>> {
+    host.borrow().world.clone()
+}
+
+/// The context's world provider, or the typed missing-provider error.
+fn require_provider(host: &Rc<RefCell<HostState>>) -> mlua::Result<Rc<RefCell<dyn WorldQueries>>> {
+    provider(host)
+        .ok_or_else(|| mlua::Error::from(ScriptError::WorldQuery(WorldQueryError::NoProvider)))
+}
+
+/// Rejects a client or plugin caller of the network-ownership API.
+fn require_server(host: &Rc<RefCell<HostState>>) -> mlua::Result<()> {
+    if host.borrow().kind == ScriptContextKind::Server {
+        Ok(())
+    } else {
+        Err(mlua::Error::RuntimeError(
+            "Network Ownership API can only be called from the Server".to_owned(),
+        ))
+    }
+}
+
+/// Converts a provider failure into the script error a caller observes.
+fn world_error(error: WorldQueryError) -> mlua::Error {
+    mlua::Error::from(ScriptError::WorldQuery(error))
+}
+
+/// The standard error for a member looked up on the wrong class.
+fn not_a_member(instance: &Instance, member: &str) -> mlua::Error {
+    mlua::Error::RuntimeError(format!(
+        "{member} is not a valid member of {}",
+        instance.class_name()
+    ))
+}
+
+/// The instance and host behind a `this` userdata.
+fn instance_self(this: &AnyUserData) -> mlua::Result<(Instance, Rc<RefCell<HostState>>)> {
+    let data = this
+        .borrow::<instance_api::InstanceData>()
+        .map_err(|_| mlua::Error::RuntimeError("expected an Instance".to_owned()))?;
+    Ok((data.instance.clone(), Rc::clone(&data.host)))
+}
+
+/// Converts an argument to a `Player` reference.
+fn player_ref(host: &Rc<RefCell<HostState>>, value: &Value, member: &str) -> mlua::Result<Ref> {
+    let referent = world_api::instance_ref(value, member)?;
+    let Some(player) = host.borrow().instance(referent) else {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{member} expects a Player"
+        )));
+    };
+    let class = player.class_name();
+    let metadata = host.borrow().metadata.clone();
+    if host::is_a(metadata.as_ref(), &class, "Player") {
+        Ok(referent)
+    } else {
+        Err(mlua::Error::RuntimeError(format!(
+            "{member} expects a Player"
+        )))
+    }
+}
