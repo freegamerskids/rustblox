@@ -217,7 +217,6 @@ pub struct CharacterSystem {
     pending_character_links: Vec<(Ref, Ref)>,
     pending_breaks: Vec<Ref>,
     random: RandomSource,
-    players_materialized: bool,
 }
 
 impl std::fmt::Debug for CharacterSystem {
@@ -235,15 +234,12 @@ impl std::fmt::Debug for CharacterSystem {
 
 impl CharacterSystem {
     /// Creates the controller over a tree and its physics mirror.
-    ///
-    /// On the server it also materialises the `Players` defaults the spec
-    /// fixes when the place did not store its own values.
     pub fn new(
         dom: Rc<Dom>,
         physics: Rc<RefCell<PhysicsWorldProvider>>,
         kind: ScriptContextKind,
     ) -> Self {
-        let mut system = Self {
+        Self {
             dom,
             physics,
             kind,
@@ -257,13 +253,7 @@ impl CharacterSystem {
             pending_character_links: Vec::new(),
             pending_breaks: Vec::new(),
             random: RandomSource::new(),
-            players_materialized: false,
-        };
-        if kind == ScriptContextKind::Server && system.players_service().is_some() {
-            system.materialize_players_defaults();
-            system.players_materialized = true;
         }
-        system
     }
 
     /// The numeric configuration in use.
@@ -385,34 +375,6 @@ impl CharacterSystem {
     /// [`CharacterSystem::take_finish_actions`] pass.
     pub fn build_default_character(&self, name: &str) -> Result<Instance, CharacterError> {
         character::build_default_character(&self.dom, name)
-    }
-
-    fn materialize_players_defaults(&mut self) {
-        let Ok(Some(players)) = self.dom.root().find_service("Players") else {
-            return;
-        };
-        // The reflection database stores the type-zero dump default for these
-        // properties. The character spec fixes different values, so a value
-        // that is still the placeholder is replaced. A place that serialized
-        // the placeholder itself is indistinguishable and gets the spec
-        // default; a script can change it after construction.
-        let patch =
-            |name: &str, placeholder: Variant, default: Variant| match players.get_property(name) {
-                None => {
-                    let _ = players.load_property(name, default);
-                }
-                Some(value) if value == placeholder => {
-                    let _ = players.load_property(name, default);
-                }
-                _ => {}
-            };
-        patch(
-            "CharacterAutoLoads",
-            Variant::Bool(false),
-            Variant::Bool(true),
-        );
-        patch("RespawnTime", Variant::Float32(0.0), Variant::Float32(5.0));
-        patch("MaxPlayers", Variant::Int32(0), Variant::Int32(12));
     }
 
     fn now(&self) -> f64 {
@@ -1815,15 +1777,6 @@ impl CharacterSystem {
     }
 
     fn learn_players(&mut self, signals: &mut Vec<SignalEmission>) {
-        if self.kind == ScriptContextKind::Server && !self.players_materialized {
-            // The Players service may be created after this system (a
-            // Session creates it during its join phase), so the defaults are
-            // patched at the first evaluation instead of at construction.
-            if self.players_service().is_some() {
-                self.materialize_players_defaults();
-                self.players_materialized = true;
-            }
-        }
         let Some(players) = self.players_service() else {
             return;
         };

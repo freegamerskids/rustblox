@@ -181,7 +181,7 @@ struct Collected {
 impl PhysicsWorldProvider {
     /// Creates a provider over the same tree the script host uses.
     pub fn new(dom: Rc<Dom>, metadata: Rc<dyn ScriptMetadata>) -> Self {
-        let provider = Self {
+        Self {
             dom,
             metadata,
             world: World::new(),
@@ -191,68 +191,6 @@ impl PhysicsWorldProvider {
             attachments: HashMap::new(),
             constraints: HashMap::new(),
             no_collisions: HashMap::new(),
-        };
-        provider.materialize_workspace_defaults();
-        provider
-    }
-
-    /// Replaces a type-zero `Workspace` physical setting with the value the
-    /// physics model documents.
-    ///
-    /// The reflection database materialises a type-zero default for every
-    /// property without a curated override, so a fresh `Workspace` would
-    /// otherwise read `Gravity = 0`, `FallenPartsDestroyHeight = 0` and
-    /// `FallHeightEnabled = false`, contradicting `docs/spec/physics.md`
-    /// section 3.6. The patch runs only while the reflected default still is
-    /// that placeholder, so curated overrides take over automatically. A
-    /// place that serialises the type-zero value itself is indistinguishable
-    /// from one that omitted it; a script write after construction is always
-    /// honoured because the patch never runs again.
-    fn materialize_workspace_defaults(&self) {
-        let Ok(Some(workspace)) = self.dom.root().find_service("Workspace") else {
-            return;
-        };
-        let patch = |property: &str, placeholder: Variant, default: Variant| {
-            if self.metadata.default_property("Workspace", property) != Some(placeholder.clone()) {
-                return;
-            }
-            match workspace.get_property(property) {
-                Some(value) if value == placeholder => {
-                    let _ = workspace.set_property(property, default);
-                }
-                None => {
-                    let _ = workspace.set_property(property, default);
-                }
-                _ => {}
-            }
-        };
-        // The enabled flag is patched only when the destroy height is also the
-        // untouched placeholder: a place that disabled the plane normally
-        // carries a real height, and that value is preserved.
-        let height_untouched = matches!(
-            workspace.get_property("FallenPartsDestroyHeight"),
-            None | Some(Variant::Float32(0.0))
-        );
-        let enabled_untouched = matches!(
-            workspace.get_property("FallHeightEnabled"),
-            None | Some(Variant::Bool(false))
-        );
-        patch(
-            "Gravity",
-            Variant::Float32(0.0),
-            Variant::Float32(rbx_physics::DEFAULT_GRAVITY),
-        );
-        patch(
-            "FallenPartsDestroyHeight",
-            Variant::Float32(0.0),
-            Variant::Float32(rbx_physics::DEFAULT_FALLEN_PARTS_DESTROY_HEIGHT),
-        );
-        if height_untouched && enabled_untouched {
-            patch(
-                "FallHeightEnabled",
-                Variant::Bool(false),
-                Variant::Bool(true),
-            );
         }
     }
 
