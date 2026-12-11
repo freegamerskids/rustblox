@@ -1,5 +1,5 @@
 //! Default-kind audit for the rendering, GUI, lighting, light, sound,
-//! physics, Humanoid and Camera areas.
+//! physics, Humanoid, Camera, Players and StarterPlayer areas.
 //!
 //! The count covers properties declared on a class inside those areas, not
 //! the same inherited `Instance` boilerplate counted once per concrete class.
@@ -45,10 +45,12 @@ const AREA_CLASSES: &[&str] = &[
     "SoundGroup",
     "SoundService",
     "Workspace",
+    "Players",
+    "StarterPlayer",
 ];
 
 /// Recorded number of remaining script-visible zero fallbacks in the areas.
-const EXPECTED_ZERO_FALLBACKS: usize = 113;
+const EXPECTED_ZERO_FALLBACKS: usize = 115;
 
 fn in_area(class: &str) -> bool {
     AREA_CLASSES.contains(&class) || AREA_ROOTS.iter().any(|root| database().is_a(class, root))
@@ -203,5 +205,51 @@ fn curated_area_values_resolve() {
     assert_eq!(
         database.default_value("SoundEffect", "Enabled"),
         Some(Variant::Bool(true))
+    );
+    assert_eq!(
+        database.default_value("Players", "CharacterAutoLoads"),
+        Some(Variant::Bool(true))
+    );
+    assert_eq!(
+        database.default_value("Players", "RespawnTime"),
+        Some(Variant::Float32(5.0))
+    );
+    assert_eq!(
+        database.default_value("Players", "MaxPlayers"),
+        Some(Variant::Int32(12))
+    );
+    assert_eq!(
+        database.default_value("Players", "UseStrafingAnimations"),
+        Some(Variant::Bool(false))
+    );
+    assert_eq!(
+        database.default_kind("Players", "CharacterAutoLoads"),
+        Some(DefaultKind::Curated)
+    );
+    assert_eq!(
+        database.default_kind("Players", "MaxPlayers"),
+        Some(DefaultKind::Curated)
+    );
+    // The dump already publishes the StarterPlayer and Humanoid values the
+    // character controller consumes, so they are not curated duplicates.
+    assert_eq!(
+        database.default_kind("StarterPlayer", "CharacterWalkSpeed"),
+        Some(DefaultKind::Dump)
+    );
+    assert_eq!(
+        database.default_value("StarterPlayer", "CharacterJumpPower"),
+        Some(Variant::Float32(50.0))
+    );
+    assert_eq!(
+        database.default_kind("Humanoid", "WalkSpeed"),
+        Some(DefaultKind::Dump)
+    );
+    assert_eq!(
+        database.default_value("Humanoid", "MaxHealth"),
+        Some(Variant::Float32(100.0))
+    );
+    assert_eq!(
+        database.default_value("Humanoid", "HipHeight"),
+        Some(Variant::Float32(0.0))
     );
 }

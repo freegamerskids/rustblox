@@ -498,6 +498,30 @@
       "property": "StreamingTargetRadius",
       "value": {"Int32": 1024},
       "source": {"CreatorDocs": {"page": "Workspace#StreamingTargetRadius", "revision": "8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa"}}
+    },
+    {
+      "class": "Players",
+      "property": "CharacterAutoLoads",
+      "value": {"Bool": true},
+      "source": {"CreatorDocs": {"page": "Players#CharacterAutoLoads", "revision": "8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa"}}
+    },
+    {
+      "class": "Players",
+      "property": "RespawnTime",
+      "value": {"Float32": 5.0},
+      "source": {"CreatorDocs": {"page": "Players#RespawnTime", "revision": "8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa"}}
+    },
+    {
+      "class": "Players",
+      "property": "MaxPlayers",
+      "value": {"Int32": 12},
+      "source": {"Fixture": {"path": "places/baseplate-413/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
+    },
+    {
+      "class": "Players",
+      "property": "UseStrafingAnimations",
+      "value": {"Bool": false},
+      "source": {"CreatorDocs": {"page": "Players#UseStrafingAnimations", "revision": "8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa"}}
     }
   ]
 }
