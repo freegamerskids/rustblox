@@ -107,9 +107,9 @@ impl VisualReplica {
             return Ok(None);
         };
         let class = instance.class_name();
-        if !update.property.applies_to(&class) {
+        if !update.property.applies_to(class) {
             return Err(VisualError::WrongClass {
-                class,
+                class: class.to_owned(),
                 property: update.property.name(),
             });
         }

@@ -427,7 +427,7 @@ pub fn dom_to_tree_with_metadata<'a>(
             referent,
             Item {
                 referent,
-                class: instance.class_name(),
+                class: instance.class_name().to_owned(),
                 properties,
                 children,
                 parent,
@@ -796,7 +796,7 @@ impl<'a> Importer<'a> {
             if let Err(error) = instance.set_parent(Some(target)) {
                 self.report.skipped.push(ImportSkip::Parent {
                     referent: *referent,
-                    class: instance.class_name(),
+                    class: instance.class_name().to_owned(),
                     error,
                 });
                 let _ = instance.destroy();
@@ -996,7 +996,7 @@ fn export_properties(
 ) -> BTreeMap<String, Variant> {
     let class = instance.class_name();
     let database = rbx_reflection::database();
-    let known_class = database.class(&class).is_some();
+    let known_class = database.class(class).is_some();
     let stored = instance.properties();
     let mut properties = BTreeMap::new();
     properties.insert("Name".to_owned(), Variant::String(instance.name()));
@@ -1037,13 +1037,13 @@ fn export_properties(
             continue;
         }
         let (serialized_name, converted) = if known_class {
-            if let Some(form) = save_form(database, &class, name) {
+            if let Some(form) = save_form(database, class, name) {
                 let Some(converted) = convert_for_export(form, value) else {
                     continue;
                 };
                 (form.name.clone(), converted)
             } else {
-                match database.property(&class, name) {
+                match database.property(class, name) {
                     Some(descriptor) if descriptor.can_save => (name.clone(), value.clone()),
                     _ => continue,
                 }
