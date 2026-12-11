@@ -482,7 +482,7 @@ pub struct ColorGrading {
 /// Which tonemap curve the scene uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TonemapperPreset {
-    /// The ACES-like curve in the spec.
+    /// The per-channel reference display curve in the spec.
     #[default]
     Default,
     /// The flatter Reinhard-like retro curve with slight desaturation.
@@ -494,8 +494,23 @@ pub fn exposure_scale(compensation: f32) -> f32 {
     2.0_f32.powf(finite_or(compensation, 0.0).clamp(-5.0, 5.0))
 }
 
-fn aces_curve(x: f32) -> f32 {
-    (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)
+/// The reference display curve's coefficients (see `reference_tonemap` in
+/// `common.wgsl` and `docs/spec/render.md`).
+pub(crate) const TONEMAP_CURVE_A: f32 = 2.51;
+/// Numerator constant of the reference curve.
+pub(crate) const TONEMAP_CURVE_B: f32 = 0.03;
+/// Denominator slope of the reference curve.
+pub(crate) const TONEMAP_CURVE_C: f32 = 0.59;
+/// Denominator constant of the reference curve.
+pub(crate) const TONEMAP_CURVE_D: f32 = 0.14;
+
+/// One exposed linear channel through the reference curve, before sRGB
+/// encoding.
+pub(crate) fn reference_tonemap(x: f32) -> f32 {
+    let value = x.max(0.0);
+    let numerator = value * (TONEMAP_CURVE_A * value + TONEMAP_CURVE_B);
+    let denominator = value * (TONEMAP_CURVE_A * value + TONEMAP_CURVE_C) + TONEMAP_CURVE_D;
+    (numerator / denominator).clamp(0.0, 1.0)
 }
 
 /// The sRGB transfer function for a linear display value.
@@ -518,26 +533,25 @@ pub fn srgb_encode_color(color: Color3) -> Color3 {
 
 /// One channel of the spec's exposure and tonemap curve, then sRGB encoding.
 ///
-/// The result is display-referred `[0, 1]`. [`tonemap`] evaluates this curve
-/// on the brightest channel and scales the others by the same factor, which is
-/// what makes the transform hue preserving; this per-channel helper remains
-/// for scalar callers and tests. The `Retro` preset uses `x / (1 + x)` and
-/// leaves the `0.15` desaturation to [`tonemap`].
+/// The result is display-referred `[0, 1]`. [`tonemap`] applies this curve to
+/// every channel independently, matching the reference display pass; a bright
+/// saturated colour therefore rolls off towards white as it does in the
+/// original client. The `Retro` preset uses `x / (1 + x)` and leaves the
+/// `0.15` desaturation to [`tonemap`].
 pub fn tonemap_channel(radiance: f32, exposure_compensation: f32, preset: TonemapperPreset) -> f32 {
     let exposed = finite_or(radiance, 0.0).max(0.0) * exposure_scale(exposure_compensation);
     let toned = match preset {
-        TonemapperPreset::Default => aces_curve(exposed),
+        TonemapperPreset::Default => reference_tonemap(exposed),
         TonemapperPreset::Retro => exposed / (1.0 + exposed),
     };
     srgb_encode(toned.clamp(0.0, 1.0))
 }
 
-/// Applies exposure, the hue-preserving tonemap preset and sRGB encoding.
+/// Applies exposure, the tonemap preset and sRGB encoding.
 ///
-/// The curve is evaluated on the brightest exposed channel and all channels
-/// are scaled by the same factor, so the colour's channel ratios survive the
-/// non-linear roll-off. `Retro` uses the same mapping and then mixes 15%
-/// luminance for its documented slight desaturation.
+/// Every channel passes through the curve independently, as in the reference
+/// display pass (`ImageProcessFS`). `Retro` uses the same per-channel mapping
+/// and then mixes 15% luminance for its documented slight desaturation.
 pub fn tonemap(color: Color3, exposure_compensation: f32, preset: TonemapperPreset) -> Color3 {
     let scale = exposure_scale(exposure_compensation);
     let exposed = [
@@ -545,16 +559,10 @@ pub fn tonemap(color: Color3, exposure_compensation: f32, preset: TonemapperPres
         finite_or(color.g, 0.0).max(0.0) * scale,
         finite_or(color.b, 0.0).max(0.0) * scale,
     ];
-    let peak = exposed[0].max(exposed[1]).max(exposed[2]);
-    let mapped = if peak <= 1.0e-6 {
-        0.0
-    } else if preset == TonemapperPreset::Retro {
-        (peak / (1.0 + peak)).clamp(0.0, 1.0)
-    } else {
-        aces_curve(peak).clamp(0.0, 1.0)
+    let mut toned = match preset {
+        TonemapperPreset::Default => exposed.map(reference_tonemap),
+        TonemapperPreset::Retro => exposed.map(|channel| channel / (1.0 + channel)),
     };
-    let ratio = if peak <= 1.0e-6 { 0.0 } else { mapped / peak };
-    let mut toned = exposed.map(|channel| channel * ratio);
     if preset == TonemapperPreset::Retro {
         let grey = 0.2126 * toned[0] + 0.7152 * toned[1] + 0.0722 * toned[2];
         toned = toned.map(|channel| grey + (channel - grey) * (1.0 - 0.15));
@@ -580,23 +588,32 @@ mod tests {
     }
 
     #[test]
-    fn tonemap_preserves_chromaticity_at_every_exposure() {
+    fn tonemap_matches_the_reference_curve_per_channel() {
         let color = Color3::new(1.0, 0.2, 0.1);
         for exposure in [-3.0_f32, -1.0, 0.0, 1.0, 3.0] {
+            let scale = super::exposure_scale(exposure);
             let toned = tonemap(color, exposure, TonemapperPreset::Default);
             let linear = [
                 srgb_decode(toned.r),
                 srgb_decode(toned.g),
                 srgb_decode(toned.b),
             ];
-            assert!(
-                (linear[0] / linear[1] - color.r / color.g).abs() < 1.0e-4,
-                "exposure {exposure} changed the red/green ratio: {linear:?}"
-            );
-            assert!(
-                (linear[0] / linear[2] - color.r / color.b).abs() < 1.0e-4,
-                "exposure {exposure} changed the red/blue ratio: {linear:?}"
-            );
+            for (index, channel) in [color.r, color.g, color.b].iter().enumerate() {
+                let expected = super::reference_tonemap(channel * scale);
+                assert!(
+                    (linear[index] - expected).abs() < 1.0e-5,
+                    "exposure {exposure} channel {index} is {} not {expected}",
+                    linear[index]
+                );
+            }
+            // Independent per-channel curves desaturate an overbright colour:
+            // the darker channels approach the brightest one as exposure rises.
+            if exposure >= 1.0 {
+                assert!(
+                    linear[1] / linear[0] > color.g / color.r,
+                    "exposure {exposure} should roll the green channel towards the red one: {linear:?}"
+                );
+            }
         }
     }
 

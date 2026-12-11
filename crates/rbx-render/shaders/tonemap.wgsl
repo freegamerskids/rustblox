@@ -1,5 +1,6 @@
 // Exposure, tonemap, sRGB display encoding and the ColorCorrectionEffect
-// chain, in the spec's fixed order.
+// chain, in the spec's fixed order. The curve is the reference display pass
+// (ImageProcessFS), applied per channel as the reference does.
 
 struct Correction {
     params: vec4<f32>, // saturation, contrast, brightness, unused
@@ -7,7 +8,7 @@ struct Correction {
 };
 
 struct TonemapUniforms {
-    params: vec4<f32>, // exposure scale, preset (0 default, 1 retro), correction count, unused
+    params: vec4<f32>, // unused (exposure is in the scene radiance), preset (0 default, 1 retro), correction count, unused
     corrections: array<Correction, 32>,
 };
 
@@ -20,25 +21,6 @@ struct TonemapUniforms {
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> FullscreenVertexOutput {
     return fullscreen_vertex(fullscreen_corner(index));
-}
-
-fn aces_curve(x: f32) -> f32 {
-    return (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
-}
-
-// Applies a tone curve to the brightest channel and scales all channels by the
-// same factor. The channel ratios (the colour's chromaticity) are therefore
-// unchanged by the curve, so a saturated self-lit surface stays that colour
-// instead of rolling off towards white one channel at a time.
-fn hue_preserving(curve_max: f32, color: vec3<f32>) -> vec3<f32> {
-    let peak = max(max(color.r, color.g), color.b);
-    if peak <= 1.0e-6 {
-        return vec3<f32>(0.0);
-    }
-    // Clamp the peak before scaling so no individual channel can clip: the
-    // ratios stay exact even when the curve's asymptote exceeds one.
-    let mapped = clamp(curve_max, 0.0, 1.0);
-    return color * (mapped / peak);
 }
 
 fn apply_correction(color: vec3<f32>, correction: Correction) -> vec3<f32> {
@@ -58,14 +40,17 @@ fn fs_main(input: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let bloom = textureSampleLevel(bloom_color, color_sampler, input.uv, 0.0).rgb;
     let rays = textureSampleLevel(rays_color, color_sampler, input.uv, 0.0).rgb;
     let exposed = max(scene + bloom + rays, vec3<f32>(0.0)) * tonemap_params.params.x;
-    let peak = max(max(exposed.r, exposed.g), exposed.b);
-    var toned = vec3<f32>(0.0);
+    var toned: vec3<f32>;
     if tonemap_params.params.y >= 0.5 {
-        let curved = hue_preserving(clamp(peak / (1.0 + peak), 0.0, 1.0), exposed);
-        let grey = luminance(curved);
-        toned = mix(vec3<f32>(grey), curved, 1.0 - 0.15);
+        toned = exposed / (vec3<f32>(1.0) + exposed);
+        let grey = luminance(toned);
+        toned = mix(vec3<f32>(grey), toned, 1.0 - 0.15);
     } else {
-        toned = hue_preserving(aces_curve(peak), exposed);
+        toned = vec3<f32>(
+            reference_tonemap(exposed.r),
+            reference_tonemap(exposed.g),
+            reference_tonemap(exposed.b),
+        );
     }
     toned = clamp(toned, vec3<f32>(0.0), vec3<f32>(1.0));
     var display = vec3<f32>(

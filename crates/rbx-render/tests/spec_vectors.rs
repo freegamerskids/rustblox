@@ -381,15 +381,17 @@ fn v6_sun_and_moon_direction() {
 
 #[test]
 fn v7_fog_factor_and_composite() {
+    // The reference exponential curve: visibility 1 - 2^-4 tapers to zero
+    // across the span, so the fog amount rises faster than a straight line.
     let rows = [
         (100.0, 500.0, 0.0, 0.0),
         (100.0, 500.0, 100.0, 0.0),
-        (100.0, 500.0, 200.0, 0.25),
-        (100.0, 500.0, 300.0, 0.5),
+        (100.0, 500.0, 200.0, 0.533_333_3),
+        (100.0, 500.0, 300.0, 0.8),
         (100.0, 500.0, 500.0, 1.0),
         (100.0, 500.0, 1000.0, 1.0),
-        (0.0, 100000.0, 25000.0, 0.25),
-        (0.0, 100000.0, 50000.0, 0.5),
+        (0.0, 100000.0, 25000.0, 0.533_333_3),
+        (0.0, 100000.0, 50000.0, 0.8),
         (0.0, 100000.0, 100000.0, 1.0),
         (500.0, 100.0, 400.0, 0.0),
         (500.0, 100.0, 500.0, 1.0),
@@ -405,7 +407,7 @@ fn v7_fog_factor_and_composite() {
     }
     let fog = Fog::default();
     let shaded = fog.composite(Color3::new(0.2, 0.1, 0.05), 50000.0);
-    color_near(shaded, Color3::new(0.475, 0.425, 0.4), TOL);
+    color_near(shaded, Color3::new(0.64, 0.62, 0.61), TOL);
 }
 
 #[test]

@@ -3,7 +3,7 @@
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    camera_position: vec4<f32>,
+    camera_position: vec4<f32>,      // xyz, w exposure scale
     sun_direction: vec4<f32>,
     moon_direction: vec4<f32>,
     sun_radiance: vec4<f32>,
@@ -53,5 +53,6 @@ fn fs_main(input: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         frame.sky_params.x,
         frame.sky_params.y,
     );
-    return vec4<f32>(color, 1.0);
+    // The reference sky pass scales the skybox by the frame exposure.
+    return vec4<f32>(color * frame.camera_position.w, 1.0);
 }

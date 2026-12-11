@@ -1,8 +1,11 @@
 // Shared WGSL helpers for the rustblox GPU backend.
 //
-// These functions are authored from the formulas in docs/spec/rendering.md.
-// The file is a snippet: the backend prepends it to every pass module, and it
-// also validates as a standalone WGSL module.
+// These functions are authored for rustblox from the formulas in
+// docs/spec/rendering.md. The display transform, fog and shadow helpers follow
+// the pass structure of the pinned client's shader pack that the owner keeps
+// as a rendering reference; docs/spec/render.md records which reference pass
+// each one is modelled on. The file is a snippet: the backend prepends it to
+// every pass module, and it also validates as a standalone WGSL module.
 
 struct FullscreenVertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -52,6 +55,130 @@ fn luminance(color: vec3<f32>) -> f32 {
     return dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
+// ---------------------------------------------------------------------------
+// Display transform
+// ---------------------------------------------------------------------------
+
+// The reference display pass (ImageProcessFS) maps each exposed linear channel
+// with `x * (a*x + b) / (x * (a*x + c) + d) * scale`. The parameters below are
+// rustblox's values in that family, fitted to the ACES approximation: the
+// reference exposes them as runtime constants.
+const TONEMAP_CURVE_A: f32 = 2.51;
+const TONEMAP_CURVE_B: f32 = 0.03;
+const TONEMAP_CURVE_C: f32 = 0.59;
+const TONEMAP_CURVE_D: f32 = 0.14;
+const TONEMAP_CURVE_SCALE: f32 = 1.0;
+
+// One exposed linear channel through the reference curve, clamped to the
+// display range. Every channel is mapped independently, so an overbright
+// saturated colour rolls off towards white as it does in the reference.
+fn reference_tonemap(x: f32) -> f32 {
+    let value = max(x, 0.0);
+    let numerator = value * (TONEMAP_CURVE_A * value + TONEMAP_CURVE_B);
+    let denominator =
+        value * (TONEMAP_CURVE_A * value + TONEMAP_CURVE_C) + TONEMAP_CURVE_D;
+    return clamp(numerator / denominator * TONEMAP_CURVE_SCALE, 0.0, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// Fog
+// ---------------------------------------------------------------------------
+
+// The reference fog factor is `clamp(exp2(scale * distance + start) - tail, 0,
+// 1)`, with the colour mixed towards the fog colour by that factor. The tail
+// keeps the far end at exactly zero when the coefficients below place it
+// there; the normalisation makes the factor exactly one at FogStart.
+const FOG_TAIL: f32 = 0.0625;
+
+fn fog_visibility(distance: f32, scale: f32, start: f32) -> f32 {
+    let raw = exp2(scale * max(distance, 0.0) + start) - FOG_TAIL;
+    return clamp(raw / (1.0 - FOG_TAIL), 0.0, 1.0);
+}
+
+fn apply_fog(color: vec3<f32>, fog_color: vec3<f32>, visibility: f32) -> vec3<f32> {
+    return mix(fog_color, color, visibility);
+}
+
+// ---------------------------------------------------------------------------
+// Sun shadow moments
+// ---------------------------------------------------------------------------
+
+// The reference shadow pass stores exponential moments of the light-space
+// depth (ShadowEvsm*) and reconstructs visibility with the Chebyshev bound.
+// The backend accumulates the moments over its filter footprint and applies
+// the same bound. `EVSM_POSITIVE_EXPONENT` stands in for the reference's
+// `evsmPosExp` runtime global.
+const EVSM_POSITIVE_EXPONENT: f32 = 8.0;
+
+fn evsm_moment(depth: f32) -> f32 {
+    return exp2(EVSM_POSITIVE_EXPONENT * clamp(depth, 0.0, 1.0));
+}
+
+// `mean` is the average moment and `squared_mean` the average of squared
+// moments over the filter footprint. A receiver closer to the light than the
+// average blocker is fully lit; beyond it the variance bound fades smoothly
+// instead of stepping between discrete taps.
+fn evsm_visibility(mean: f32, squared_mean: f32, depth: f32) -> f32 {
+    let variance = max(squared_mean - mean * mean, 0.0);
+    let delta = depth - mean;
+    if delta <= 1.0e-6 {
+        return 1.0;
+    }
+    return clamp(variance / (variance + delta * delta), 0.0, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// Surface lighting
+// ---------------------------------------------------------------------------
+
+// Schlick's Fresnel term for a reflectance at normal incidence.
+fn fresnel_schlick(f0: vec3<f32>, cosine: f32) -> vec3<f32> {
+    let factor = pow(clamp(1.0 - cosine, 0.0, 1.0), 5.0);
+    return f0 + (vec3<f32>(1.0) - f0) * factor;
+}
+
+// The reference's specular response for one light (DefaultUnified*FS): a GGX
+// distribution with the mobile visibility approximation, without the 1/pi
+// that would otherwise scale the whole term. `n_dot_l` is the clamped
+// geometric term; `roughness` is the perceptual roughness.
+fn reference_specular(
+    normal: vec3<f32>,
+    view: vec3<f32>,
+    light: vec3<f32>,
+    f0: vec3<f32>,
+    roughness: f32,
+    n_dot_l: f32,
+) -> vec3<f32> {
+    if n_dot_l <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let half = normalize(view + light);
+    let n_dot_h = max(dot(normal, half), 1.0e-4);
+    let l_dot_h = clamp(dot(light, half), 0.0, 1.0);
+    let n_dot_v = max(dot(normal, view), 1.0e-4);
+    let alpha = roughness * roughness;
+    let alpha_squared = alpha * alpha;
+    let denominator = n_dot_h * n_dot_h * (alpha_squared - 1.0) + 1.0;
+    let fresnel = fresnel_schlick(f0, l_dot_h);
+    let visibility = (alpha_squared + alpha_squared * alpha_squared)
+        / ((denominator * denominator * (l_dot_h * 3.0 + 0.5)) * (n_dot_v * 0.75 + 0.25));
+    return fresnel * visibility * n_dot_l;
+}
+
+// The reference's environment BRDF: the Karis analytic fit of the split-sum
+// specular response, used by every unified material shader for the probe.
+fn environment_brdf(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
+    let coefficients = vec4<f32>(-1.0, -0.0275, -0.572, 0.022) * roughness
+        + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let response = min(
+        coefficients.x * coefficients.x,
+        exp2(-9.28 * max(n_dot_v, 1.0e-4)),
+    ) * coefficients.x + coefficients.y;
+    let scale_bias = vec2<f32>(-1.04, 1.04) * response + coefficients.zw;
+    return (f0 * scale_bias.x + vec3<f32>(scale_bias.y))
+        / vec3<f32>(scale_bias.x + scale_bias.y);
+}
+
 fn hash21(seed: vec2<f32>) -> f32 {
     return fract(sin(dot(seed, vec2<f32>(127.1, 311.7))) * 43758.5453);
 }
@@ -66,6 +193,14 @@ fn sky_gradient(direction: vec3<f32>) -> vec3<f32> {
         return mix(horizon, zenith, smoothstep(0.0, 0.5, direction.y));
     }
     return mix(horizon, ground, smoothstep(0.0, 0.25, -direction.y));
+}
+
+// The diffuse sky irradiance used by EnvironmentDiffuseScale. The reference
+// samples an ambient cube built from the skybox; the procedural fallback uses
+// its own gradient in the surface normal direction, which has the same
+// hemispheric shape.
+fn sky_irradiance(direction: vec3<f32>) -> vec3<f32> {
+    return sky_gradient(normalize(direction));
 }
 
 // A deterministic, uniformly distributed star sheet. `StarCount` is not part

@@ -488,7 +488,7 @@ screen is still drawn if any part of its bounds intersects the frustum.
 |:---------|:--------|:---------|
 | `Size` | `(4, 1, 2)` for a new `Part`; each component clamp to `0.001` for drawing | Local dimensions in studs; the primitive is centred on the part origin |
 | `CFrame` | identity | Local-to-world transform; the local axes are the primitive axes |
-| `Color` | `(0.639, 0.635, 0.647)` medium stone grey | Linear albedo tint in `[0, 1]`; `BrickColor` writes the closest palette colour to `Color` and vice versa. If both are written, the last write wins; the renderer reads `Color` |
+| `Color` | `(0.639, 0.635, 0.647)` medium stone grey | Gamma-2 encoded albedo tint in `[0, 1]` (§3.10.1); `BrickColor` writes the closest palette colour to `Color` and vice versa. If both are written, the last write wins; the renderer reads `Color` |
 | `Transparency` | `0` | `[0, 1]`; see §3.11 |
 | `LocalTransparencyModifier` | `0` | Client-only hidden property; see §3.11 |
 | `Reflectance` | `0` | `[0, 1]`; environment reflection strength, ignored when fully transparent |
@@ -542,7 +542,7 @@ and qualitative behaviour [S8][S34]; the numeric values are **rustblox
 choice**. The renderer uses these baselines unless a `SurfaceAppearance`
 overrides them on a `MeshPart`:
 
-| Category | Materials (enum value) | Roughness | Metalness | Albedo multiplier | Reflection response |
+| Category | Materials (enum value) | Roughness | Metalness | Albedo multiplier (before the gamma-2 decode) | Reflection response |
 |:---------|:-----------------------|----------:|----------:|:------------------|--------------------:|
 | Smooth plastic | `Plastic` (256) | 0.60 | 0.00 | 1.00 | 0.50 |
 | Smooth plastic | `SmoothPlastic` (272) | 0.45 | 0.00 | 1.00 | 0.50 |
@@ -576,12 +576,11 @@ value per frame.
 
 Material-specific rules:
 
-- `Neon` is unlit. Its emitted radiance is `Color * 2.0` after the material
-  table's albedo multiplier; it does not receive shadows and does not cast
-  shadows. Its emission is added before the tonemap, so it can trigger bloom.
-  The tonemap is hue preserving (§3.10.4), so the emitted channel ratios
-  survive the roll-off and a saturated Neon keeps its hue instead of washing
-  out to white. The emission model is independent of the quality tier and the
+- `Neon` is unlit. Its emitted radiance is `(Color * albedo multiplier)^2 *
+  2.0`; it does not receive shadows and does not cast shadows. Its emission is added before the tonemap, so it can trigger bloom.
+  The tonemap follows the reference curve (§3.10.4), so an overbright Neon
+  desaturates towards white exactly as the original client does instead of
+  clipping. The emission model is independent of the quality tier and the
   lighting technology.
 - `ForceField` is an additive, semi-transparent overlay with a scrolling
   pattern whose phase advances at 0.5 studs per second and whose spatial
@@ -830,9 +829,9 @@ roles [S14]. The map conventions are **rustblox choice**:
 
 | Map | Channel use | Default when empty |
 |:----|:------------|:-------------------|
-| `ColorMap`/`ColorMapContent` | RGB albedo, A opacity | Parent `Color`/material albedo, alpha `1` |
+| `ColorMap`/`ColorMapContent` | RGB gamma-2-encoded albedo, A opacity | Parent `Color`/material albedo, alpha `1` |
 | `NormalMap`/`NormalMapContent` | Tangent-space normal, `(x, y, z) * 2 - 1` | Geometric normal |
-| `RoughnessMap`/`RoughnessMapContent` | Green channel is roughness | Material roughness |
+| `RoughnessMap`/`RoughnessMapContent` | Green channel, remapped to `0.089 + 0.911 * g` as the reference SurfaceAppearance shader does | Material roughness |
 | `MetalnessMap`/`MetalnessMapContent` | Blue channel is metalness | Material metalness |
 | `EmissiveMaskContent` | Grey mask times `EmissiveTint * EmissiveStrength` | No emission |
 
@@ -896,8 +895,16 @@ outdoor_eff = max(OutdoorAmbient, Ambient)      -- component-wise
 ambient_colour = Ambient                       -- if GlobalShadows is false
 ambient_colour = lerp(outdoor_eff, Ambient, occ) -- if GlobalShadows is true
 ambient_irradiance = ambient_colour * AmbientOcclusionIntensity * ao
+ambient_irradiance += EnvironmentDiffuseScale * sky_irradiance(n)
+ambient_irradiance = min(ambient_irradiance, 1) -- per channel, the ambient maximum
 ambient_term = base_albedo * ambient_irradiance * (1 - metalness)
 ```
+
+The ceiling is the reference shading passes' ambient clamp (a runtime
+maximum in the original); rustblox fixes it at `1` so authored `Ambient` and
+`OutdoorAmbient` cannot add up to an over-bright surface. `EnvironmentDiffuseScale`
+only contributes on `Future`/`Unified`, where the quality resolution already
+zeroes it elsewhere.
 
 where `base_albedo` is the albedo after the material and texture modulation,
 `ao` is the per-fragment ambient-occlusion factor in `[0, 1]`, and the metal
@@ -1029,13 +1036,19 @@ split on or off [S4]. When it is true:
   writes to the sun/moon shadow map;
 - the shadow map is centred on `Focus.Position` and covers a 512-stud cube;
   the texel resolution is set by the quality table;
-- a fragment is shadowed when its depth is behind the stored depth plus a
-  small bias; the bias is host-defined but must avoid visible acne on flat
-  surfaces at the default quality;
-- `ShadowSoftness` widens the shadow filter. Let
+- the shadow map stores light-space depth; a fragment's visibility is
+  reconstructed from the variance of the occluder depth over the filter
+  footprint. The reference pass stores exponential moments of the depth and
+  applies the Chebyshev bound (`ShadowEvsm*`, `ShadowEvsmHBlurDFS_*`); our own
+  implementation accumulates the same moments over a fixed tap pattern and
+  applies the same bound, so an edge fades continuously instead of stepping
+  between discrete comparisons. A small constant bias plus the normal offset
+  avoids acne on flat surfaces at the default quality;
+- `ShadowSoftness` widens the filter footprint. Let
   `s = clamp(ShadowSoftness, 0, 1)`; **rustblox choice:** the filter radius in
   shadow-map texels is `radius = 1 + 7*s`, using a 12-tap Poisson disk.
-  `s = 0` is a hard edge; `s = 1` is the softest edge [S4][S5].
+  `s = 0` is a hard edge; `s = 1` is the softest edge [S4][S5]. Because the
+  moments are estimated over that footprint, the penumbra width follows it.
 - `ShadowSoftness` only works when the tier is `ShadowMap`, `Future` or
   `Unified` and the device supports shadow maps [S4]; on `Legacy`, `Voxel`
   or `Compatibility` it is ignored. The lighting guide instead ties it to
@@ -1053,27 +1066,35 @@ are deprecated and have no effect [S4].
 
 #### 3.8.6 Fog and Atmosphere
 
-Fog is a linear distance blend. Let `r` be the Euclidean distance from the
-camera position to the fragment (not the view-space depth). For
-`FogEnd > FogStart`:
+Fog follows the reference lighting shaders' exponential curve. Let `r` be the
+Euclidean distance from the camera position to the fragment (not the
+view-space depth) and `span = FogEnd - FogStart`. For `FogEnd > FogStart`:
 
 ```text
-fog = clamp((r - FogStart) / (FogEnd - FogStart), 0, 1)
+visibility = clamp((exp2(-4 * (r - FogStart) / span) - 1/16) / (1 - 1/16), 0, 1)
+fog = 1 - visibility
 shaded = lerp(shaded, FogColor, fog)
 ```
+
+The reference pass computes `clamp(exp2(scale * r + start) - tail, 0, 1)` and
+mixes towards `FogColor` by its complement; `tail = 1/16` places the curve's
+end exactly at `FogEnd`, and the normalisation keeps visibility at one up to
+`FogStart`. The curve therefore rises faster than a straight line in the
+middle of the span.
 
 For `FogEnd <= FogStart`, the transition is a step:
 `fog = 0` when `r < FogStart`, `1` when `r >= FogStart`. `FogStart < 0` is
 treated as `0`; `FogEnd` is clamped to `[FogStart, 100000]`. Fog is applied to
 all opaque and transparent surfaces and to decals, but not to the sky,
-`Highlight` overlays or UI. The fog blend happens in linear radiance before
-the tonemap.
+`Highlight` overlays or UI. Particle billboards are faded out by the same
+visibility, as the reference particle shader does, rather than tinted towards
+`FogColor`. The fog blend happens in linear radiance before the tonemap.
 
 **rustblox choice:** `FogColor` is used directly as linear radiance. The
 default fog (`0`, `100000`, `(0.75, 0.75, 0.75)`) makes a surface at 50,000
-studs exactly halfway to the fog colour.
+studs 80% of the way to the fog colour.
 
-An `Atmosphere` child of `Lighting` replaces the linear fog properties; when
+An `Atmosphere` child of `Lighting` replaces the fog properties; when
 one is present, `FogColor`, `FogStart` and `FogEnd` are ignored [S4][S32]. If
 several `Atmosphere` instances exist, the first in depth-first order is used.
 The defaults are [T1]:
@@ -1193,9 +1214,9 @@ E_local = Color * Brightness * w(d) * cone * shadow
 `E_local` is the light's radiance at the fragment. The diffuse and specular
 contributions come from the BRDF in §3.10, using `E_local` in place of
 `E_specular` and adding `albedo * diffuse_brdf * E_local * n_dot_l` to
-`E_diffuse`. The `1/pi` in the diffuse BRDF and the `n_dot_l` factor keep the
-result energy-consistent; shadows multiply the whole contribution when the
-light and tier support them.
+`E_diffuse`. The diffuse term carries no `1/pi`, matching the reference
+lighting passes; shadows multiply the whole contribution when the light and
+tier support them.
 
 #### 3.9.4 SpotLight cone
 
@@ -1240,9 +1261,10 @@ requiring a full light tree.
 
 ### 3.10 Surface shading model
 
-This section is entirely a **rustblox choice**. It defines a canonical PBR
-model so implementations and screenshots are comparable; it does not claim to
-reproduce the original shader.
+The model's structure follows the reference shader pack's unified material
+passes. `render.md` maps every reference family to the corresponding rustblox
+pass and records which formulas and constants were adopted; the numeric
+material parameters remain rustblox choices.
 
 #### 3.10.1 Inputs
 
@@ -1250,13 +1272,20 @@ For each visible fragment:
 
 | Input | Source |
 |:------|:-------|
-| `albedo` | `Color` × material albedo multiplier × texture sample; `Neon` adds its emission |
+| `albedo` | `(Color × material albedo multiplier × texture sample)²`; `Neon` adds its emission |
 | `roughness` | Material table or `RoughnessMap` green channel; clamped to `[0.02, 1]` |
 | `metalness` | Material table or `MetalnessMap` blue channel; clamped to `[0, 1]` |
 | `emission` | `Neon`, `CrackedLava`, `ForceField` or the emissive maps |
 | `n` | World-space normal, or the negated geometric normal for a back face |
 | `v` | `normalize(camera_position - p)` |
 | `p` | World-space fragment position |
+
+Authored colours and colour maps are gamma-2 encoded. The reference material
+shaders decode an instance colour with `(2 * colour)^2` and encode their output
+with the inverse `sqrt` convention; the display pass then squares it. rustblox
+applies the same curve as `albedo = encoded^2`, where `encoded` is the product
+of `Color`, the material albedo multiplier and the texture sample. Light
+colours, ambient colours and the procedural sky are linear.
 
 The material's albedo multiplier is `1` unless its table says otherwise. For a
 `MeshPart` with a `SurfaceAppearance`, the map values replace the material
@@ -1265,43 +1294,49 @@ still applied to `Color`.
 
 #### 3.10.2 BRDF
 
-Use a Lambert diffuse lobe and a GGX/Smith/Schlick specular lobe:
+The model follows the structure of the reference unified material shaders
+(`DefaultUnified*FS`, `DefaultUnifiedFlatPBROpaqueFS`): a Lambert diffuse term
+with no `1/pi` and a GGX distribution with the mobile visibility
+approximation. `F0 = lerp(0.04, albedo, metalness)`, the normal-incidence
+reflectance the reference uses.
 
 ```text
 alpha = roughness^2
 h = normalize(v + L)
 n_dot_l = max(dot(n, L), 0)
 n_dot_v = max(dot(n, v), 1e-4)
-n_dot_h = max(dot(n, h), 0)
-v_dot_h = max(dot(v, h), 0)
-
-diffuse_brdf = (1 - metalness) / pi
+n_dot_h = max(dot(n, h), 1e-4)
+l_dot_h = clamp(dot(L, h), 0, 1)
 
 F0 = lerp((0.04, 0.04, 0.04), albedo, metalness)
-F = F0 + (1 - F0) * (1 - v_dot_h)^5
+F = F0 + (1 - F0) * (1 - l_dot_h)^5
 
 D = alpha^2 / (pi * (n_dot_h^2 * (alpha^2 - 1) + 1)^2)
-k = (roughness + 1)^2 / 8
-G_l = n_dot_l / (n_dot_l * (1 - k) + k)
-G_v = n_dot_v / (n_dot_v * (1 - k) + k)
-specular_brdf = D * G_l * G_v * F / (4 * n_dot_v * n_dot_l + 1e-4)
+specular_response = F * (alpha^2 + alpha^4)
+                  / ((n_dot_h^2 * (alpha^2 - 1) + 1)^2
+                     * (l_dot_h * 3 + 0.5) * (n_dot_v * 0.75 + 0.25))
 ```
+
+The reference folds the `pi` of `D` and the visibility denominator into this
+one expression; evaluating `specular_response` per light is equivalent.
+`diffuse_brdf` is `(1 - metalness)` without the `1/pi`; the direct light
+intensities are the values the reference's lighting globals carry.
 
 The outgoing radiance is
 
 ```text
-out = albedo * diffuse_brdf * E_diffuse
-    + specular_brdf * E_specular * n_dot_l
-    + albedo * (1 - metalness) * ambient_irradiance
+out = albedo * (1 - metalness) * (E_diffuse + ambient_irradiance)
+    + specular_response * E_direct * n_dot_l * shadow
     + emission
     + environment_specular
 ```
 
 where `E_diffuse` is the sum of `sun_radiance * n_dot_l * shadow` and the
-local light diffuse contributions, and `E_specular` is the direct light
-radiance. The ambient term uses `ambient_irradiance` from §3.8.2 (which
-already includes ambient occlusion), not `diffuse_brdf`, because the ambient
-is already an irradiance.
+local light diffuse contributions, and `E_direct` is the per-light radiance
+(the sum of the sun, moon and local light specular terms). The ambient term
+uses `ambient_irradiance` from §3.8.2 (which already includes ambient
+occlusion); the reference applies its flat ambient term to every material but
+the canonical rustblox model keeps the metal part out of it.
 
 #### 3.10.3 Environment and Reflectance
 
@@ -1315,6 +1350,18 @@ reflectance = clamp(Reflectance * response, 0, 1)
 shaded = lerp(shaded, env, reflectance)
 ```
 
+`EnvironmentSpecularScale` additionally adds the probe response without the
+opaque blend, using the reference's environment BRDF (the Karis analytic fit
+of the split-sum approximation) rather than a bare Fresnel term:
+
+```text
+c = (-1, -0.0275, -0.572, 0.022) * roughness + (1, 0.0425, 1.04, -0.04)
+response = min(c.x^2, 2^(-9.28 * n_dot_v)) * c.x + c.y
+ab = (-1.04, 1.04) * response + (c.z, c.w)
+env_brdf = (F0 * ab.x + ab.y) / (ab.x + ab.y)
+environment_specular = EnvironmentSpecularScale * env * env_brdf
+```
+
 The reflection contribution is added before the tonemap and after direct
 lighting. `Reflectance = 1` makes the surface fully reflective for a material
 with response `1`; `Reflectance = 0` disables it. A fully transparent part is
@@ -1326,7 +1373,7 @@ ambient and specular only on `Future`/`Unified` [S4]:
 
 ```text
 ambient_irradiance += EnvironmentDiffuseScale * sky_irradiance * (1 - ao)
-environment_specular = EnvironmentSpecularScale * sky_radiance(r) * (F0 + F * (1 - n_dot_v)^5)
+environment_specular = EnvironmentSpecularScale * sky_radiance(r) * env_brdf(F0, roughness, n_dot_v)
 ```
 
 On lower tiers both scales behave as `0`. On `Future` they default to `0`, so
@@ -1334,31 +1381,32 @@ a place must opt in.
 
 #### 3.10.4 Tonemapping and colour output
 
-The HDR radiance is exposed and tonemapped with a **hue-preserving** ACES-like
-curve. The curve is evaluated on the brightest channel, and every channel is
-scaled by the same factor, so the exposed colour's channel ratios (its
-chromaticity) pass through the non-linear roll-off unchanged:
+Each lighting pass writes `radiance * 2^ExposureCompensation` (the reference
+shaders apply the frame exposure at that point, so bloom and sun rays see the
+exposed image). The display pass then applies the reference rational curve
+(`ImageProcessFS`) independently on every channel:
 
 ```text
-x = max(0, radiance) * 2^ExposureCompensation
-peak = max(x.r, x.g, x.b)
-mapped = clamp((peak * (2.51*peak + 0.03)) /
-               (peak * (2.43*peak + 0.59) + 0.14), 0, 1)
-out = x * (mapped / peak)                     -- 0 when peak is 0
-out = clamp(out, 0, 1)
+x = max(0, exposed_radiance)
+out = clamp(x * (2.51*x + 0.03) / (x * (2.51*x + 0.59) + 0.14), 0, 1)
 srgb = 12.92*out if out <= 0.0031308 else 1.055*out^(1/2.4) - 0.055
 ```
 
-Scaling by `mapped / peak` is a **rustblox choice** made to reproduce the
-observable behaviour of the reference renderer's self-lit materials. A
-per-channel curve saturates each channel independently, which rolls a bright
-saturated colour towards white: `Neon`'s `Color * 2.0` emission lost its hue
-and the ring of neon blocks read as pale boxes. With the shared scale the
-chromaticity is exact in linear radiance, and the luminance still follows the
-same curve. The curve result is clamped to `[0, 1]` before it is used as the
-scale, so a channel can never clip independently of its neighbours. Exposure
-only changes the scale and therefore cannot shift the hue; a neutral colour
-(`r = g = b`) is unchanged by the operator.
+The reference shader exposes the curve's four coefficients as runtime
+constants; rustblox fixes them to the values above, which stay within a few
+percent of the classic ACES approximation across the display range. Because
+each channel rolls off on its own, an overbright saturated colour desaturates
+towards white as it does in the original client; that is the visible behaviour
+of the reference pass, and rustblox matches it. The reference then applies a
+3x3 colour matrix and per-channel offsets (`ColorCorrectionEffect`); rustblox
+applies the same class of correction through the documented display-referred
+formula in §3.12.6 instead.
+
+Exposure multiplies the linear radiance before the curve. A neutral colour
+(`r = g = b`) is unchanged by the operator apart from the curve's brightness;
+the curve is monotonic and bounded on `[0, 1]`. The CPU `post::tonemap`
+helper applies the exposure itself, because it takes unexposed scene radiance;
+it is the whole-operator mirror of the GPU path.
 
 `ColorGradingEffect.TonemapperPreset = Retro` replaces the curve with
 `mapped = peak / (1 + peak)`, scales the channels the same way, and then mixes
@@ -1476,8 +1524,13 @@ order:
 2. `BlurEffect`
 3. `BloomEffect`
 4. `SunRaysEffect`
-5. exposure and tonemap (§3.10.4), including `ColorGradingEffect`
+5. tonemap (§3.10.4), including `ColorGradingEffect`
 6. `ColorCorrectionEffect`
+
+Exposure is not a separate post step: `ExposureCompensation` multiplies the
+scene radiance while the lighting passes write it, before bloom and sun rays
+accumulate, as in the reference client. The display pass therefore reads
+already-exposed radiance and only applies the curve.
 
 `Highlight` fills and outlines are a display-referred overlay rather than a
 post effect; they composite after this chain and before the 2D GUI overlay
@@ -1628,7 +1681,7 @@ sharp.
 `ColorGradingEffect.TonemapperPreset` selects the tonemap used in
 §3.10.4 [S24]:
 
-- `Default` (0): the hue-preserving ACES-like curve above;
+- `Default` (0): the per-channel reference curve above;
 - `Retro` (1): the Reinhard-like curve and slight desaturation above.
 
 The effect has no other parameters in this version. It is applied at the
@@ -1885,12 +1938,12 @@ Use §3.8.6, Euclidean distance `r` from the camera.
 |-----------:|---------:|----:|---------------:|
 | `100` | `500` | `0` | `0` |
 | `100` | `500` | `100` | `0` |
-| `100` | `500` | `200` | `0.25` |
-| `100` | `500` | `300` | `0.5` |
+| `100` | `500` | `200` | `0.533333` |
+| `100` | `500` | `300` | `0.8` |
 | `100` | `500` | `500` | `1` |
 | `100` | `500` | `1000` | `1` |
-| `0` | `100000` | `25000` | `0.25` |
-| `0` | `100000` | `50000` | `0.5` |
+| `0` | `100000` | `25000` | `0.533333` |
+| `0` | `100000` | `50000` | `0.8` |
 | `0` | `100000` | `100000` | `1` |
 | `500` | `100` | `400` | `0` |
 | `500` | `100` | `500` | `1` |
@@ -1898,7 +1951,7 @@ Use §3.8.6, Euclidean distance `r` from the camera.
 
 Fog composite: `FogStart = 0`, `FogEnd = 100000`,
 `FogColor = (0.75, 0.75, 0.75)`, surface colour `(0.2, 0.1, 0.05)` at
-`r = 50000` gives `(0.475, 0.425, 0.4)`.
+`r = 50000` gives `(0.64, 0.62, 0.61)`.
 
 ### V8. Local light falloff
 
@@ -2232,7 +2285,7 @@ transmittance is `0.673680`.
     public.
 34. **Fog versus Atmosphere.** The reference says fog properties are hidden
     when an Atmosphere is present [S4][S32]. Canonical: the Atmosphere
-    replaces the linear fog entirely. The atmospheric scattering formula and
+    replaces the fog entirely. The atmospheric scattering formula and
     the meaning of `Offset` are authored here.
 35. **Sky face orientation and stars.** The six-face mapping is conventional
     but not stated in the property pages. Canonical: the table in §3.13;
@@ -2250,8 +2303,10 @@ transmittance is `0.673680`.
     shadow resolution, light counts and post effects is not public.
     Canonical: the table in §3.8.4.
 39. **Colour space.** The public docs do not state whether `Color3` is sRGB
-    or linear. Canonical: linear albedo and linear fog/light colours, sRGB
-    display output.
+    or linear. Canonical: authored colours and colour maps are gamma-2
+    encoded (`albedo = colour^2`), matching the reference material shaders'
+    `(2 * colour)^2` decode; light and ambient colours are linear, and the
+    display output is sRGB.
 40. **What is out of scope.** Terrain, CSG, particles, beams, trails, UI and
     `ViewportFrame` are not drawn by this spec. A host that adds them must
     define their interaction with sorting, fog and shadows separately.
@@ -2435,28 +2490,36 @@ leaves implicit. They do not change the contract above.
 - **Shading.** The scene shader implements §3.10 with the sun and moon, both
   local-light falloffs, the spot cone, the 3×3 `SurfaceLight` samples at
   quality 8 and above, the colour shifts, the Legacy wrapped diffuse and the
-  snapshot's `specular`/environment flags. Ambient occlusion is not computed:
-  `occ = 0` and `ao = 1`, so the indoor/outdoor split always picks the outdoor
-  ambient (or `Ambient` when `GlobalShadows` is false) and no per-pixel
-  occlusion darkening is added. Primitive and imported meshes carry a
-  per-vertex tangent with bitangent handedness generated from the UV
-  derivatives; a `SurfaceAppearance` normal map is decoded as
-  `(rgb * 2 - 1)` in that tangent frame, and its roughness and metalness maps
-  replace the material values per §3.7.4. An emissive mask multiplies
-  `EmissiveTint * EmissiveStrength`. `SurfaceAppearance.AlphaMode` selects
-  opaque, alpha-tested, blended or tint-masking colour handling; the
+  snapshot's `specular`/environment flags. Authored colours and colour maps
+  are decoded as `encoded^2` before lighting (gamma-2, like the reference
+  `(2 * colour)^2`); light colours stay linear. The diffuse term carries no
+  `1/pi`, the direct specular uses the reference's GGX-plus-mobile-visibility
+  response, the environment probe uses the Karis environment BRDF, and the
+  roughness map is remapped as `0.089 + 0.911 * g`; `render.md` maps each of
+  these to its reference shader. Ambient occlusion is not computed: `occ = 0`
+  and `ao = 1`, so the indoor/outdoor split always picks the outdoor ambient
+  (or `Ambient` when `GlobalShadows` is false) and no per-pixel occlusion
+  darkening is added; the combined ambient is clamped to `AMBIENT_MAXIMUM`.
+  Primitive and imported meshes carry a per-vertex tangent with bitangent
+  handedness generated from the UV derivatives; a `SurfaceAppearance` normal
+  map is decoded as `(rgb * 2 - 1)` in that tangent frame, and its roughness
+  and metalness maps replace the material values per §3.7.4. An emissive mask
+  multiplies `EmissiveTint * EmissiveStrength`. `SurfaceAppearance.AlphaMode`
+  selects opaque, alpha-tested, blended or tint-masking colour handling; the
   `Transparency` blend threshold is `0.02`. `ResampleMode = Pixelated` is not
   applied: every map uses the bilinear sampler.
 - **Shadows.** The sun shadow map is a single orthographic `Depth32Float`
   target centred on `Focus.Position`, covering the 512-stud cube at the
-  quality table's resolution and filtered with a 12-tap Poisson disk scaled by
-  the snapshot's filter radius. Every caster with effective transparency below
-  `1` writes depth, including solid terrain chunks. A companion `R8Unorm`
-  transmittance target is cleared to `1` and receives each caster's
-  `1 - opacity` with a multiply blend and no depth test, so overlapping
-  transparent casters attenuate multiplicatively and a shaded shadow sample
-  keeps the stored fraction of the sun. Local-light shadow maps are not
-  implemented.
+  quality table's resolution. Shading reconstructs visibility from the
+  exponential moments of the occluder depth of a 12-tap Poisson disk scaled by
+  the snapshot's filter radius, using the Chebyshev bound the reference EVSM
+  passes use, so penumbrae fade continuously with the footprint width. Every
+  caster with effective transparency below `1` writes depth, including solid
+  terrain chunks. A companion `R8Unorm` transmittance target is cleared to `1`
+  and receives each caster's `1 - opacity` with a multiply blend and no depth
+  test, so overlapping transparent casters attenuate multiplicatively and a
+  shaded shadow sample keeps the stored fraction of the sun. Local-light
+  shadow maps are not implemented.
 - **Highlights.** For each enabled `Highlight` the backend rasterises the
   target draw items into an `R8Unorm` silhouette mask, using `Always` depth
   for `AlwaysOnTop` and `LessEqual` against the scene depth for `Occluded`.
@@ -2469,19 +2532,21 @@ leaves implicit. They do not change the contract above.
   `Rgba8Unorm` display target: `FillColor` and `OutlineColor` are
   display-referred and are written without exposure, fog, bloom or colour
   grading. The 2D GUI overlay is encoded afterwards.
-- **Tonemapping.** The display shader evaluates the ACES-like (or Reinhard
-  for `Retro`) curve on the brightest exposed channel and scales all three
-  channels by the same factor, preserving chromaticity. It then sRGB-encodes,
-  clamps and applies up to 32 `ColorCorrectionEffect` instances. `Retro`
-  additionally mixes 15% luminance after the shared scale. The CPU
-  `post::tonemap` mirror implements the same operator, and a default test
-  checks the channel ratios across exposure values.
+- **Tonemapping.** The display shader evaluates the reference rational curve
+  `x*(2.51x + 0.03)/(x*(2.51x + 0.59) + 0.14)` independently on every channel
+  (or Reinhard for `Retro`). It then sRGB-encodes, clamps and applies up to 32
+  `ColorCorrectionEffect` instances. `Retro` additionally mixes 15% luminance
+  after the shared scale. The CPU `post::tonemap` mirror implements the same
+  operator, and a default test checks every channel against the curve across
+  exposure values.
 - **Post effects.** The fixed order is depth of field plus blur (sigmas
   combined in quadrature into a separable Gaussian capped at 32 taps per
   side), bloom (bright pass, separable Gaussian, additive accumulation), sun
-  rays (32 directions by 8 depth-occluded steps), exposure, tonemap and
+  rays (32 directions by 8 depth-occluded steps), tonemap and
   `ColorGrading`, then up to 32 `ColorCorrectionEffect` instances, then the
-  display encode. `ColorLut` data is not part of the snapshot and is not
+  display encode. `ExposureCompensation` is folded into the scene, terrain,
+  sky and effects radiance as it is written, so the bloom threshold and the
+  sun-ray seed see the exposed image like the reference passes do. `ColorLut` data is not part of the snapshot and is not
   applied.
 - **Sky and assets.** The snapshot carries no `Sky`, texture or LUT payload,
   so the backend draws the procedural sky from §3.13 (gradient, deterministic
@@ -2546,11 +2611,11 @@ leaves implicit. They do not change the contract above.
   fixed-size RGBA8 coverage texture packed by a deterministic shelf allocator
   in insertion order; a full atlas is a typed error and never evicts. Tests
   use a synthetic glyph provider, so default tests need no installed font.
-- **Fidelity tests.** `gpu::tests::neon_keeps_its_hue_and_outshines_diffuse`
+- **Fidelity tests.** `gpu::tests::neon_outshines_diffuse_and_follows_the_reference_tonemap`
   renders the same saturated colour as `Neon` and as `Plastic`, decodes the
-  display pixels back to linear radiance, checks the Neon channel ratios
-  against the authored colour at three exposures and two quality/tier caps,
-  and requires its luminance to exceed the diffuse surface by 20%.
+  display pixels back to linear radiance, checks every Neon channel against
+  the reference curve at three exposures and two quality/tier caps, and
+  requires its luminance to exceed the diffuse surface by 20%.
   `highlight_fill_and_outline_respect_transparency` checks the exact opaque
   fill, the `0.8*fill + 0.2*backdrop` blend at `FillTransparency = 0.2`, the
   unchanged interior at `1.0`, and that the outline ring's pixel bounds

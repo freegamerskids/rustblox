@@ -20,7 +20,7 @@ struct LocalLight {
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    camera_position: vec4<f32>,      // xyz, w unused
+    camera_position: vec4<f32>,      // xyz, w exposure scale
     sun_direction: vec4<f32>,        // xyz, w visibility
     moon_direction: vec4<f32>,       // xyz, w visibility
     sun_radiance: vec4<f32>,         // rgb
@@ -30,15 +30,15 @@ struct FrameUniforms {
     outdoor_ambient: vec4<f32>,      // rgb, w global-shadows flag
     color_shift_top: vec4<f32>,      // rgb
     color_shift_bottom: vec4<f32>,   // rgb
-    fog_color: vec4<f32>,            // rgb, w fog start
-    fog_params: vec4<f32>,           // fog end, atmosphere present, atmosphere start, density
+    fog_color: vec4<f32>,            // rgb, w fog exp2 start term
+    fog_params: vec4<f32>,           // fog exp2 scale, atmosphere present, atmosphere start, density
     atmosphere_color: vec4<f32>,     // rgb, w offset
     atmosphere_decay: vec4<f32>,     // rgb, w glare
     atmosphere_params: vec4<f32>,    // haze, environment diffuse scale, environment specular scale, specular flag
     shadow_params: vec4<f32>,        // filter radius texels, shadow enabled, texel size, normal bias
     light_view_proj: mat4x4<f32>,
     light_count: vec4<u32>,          // x local light count
-    lighting_params: vec4<f32>,      // attenuation mode, brightness, technology, unused
+    lighting_params: vec4<f32>,      // attenuation mode, brightness, technology, ambient maximum
     sky_params: vec4<f32>,           // sun cos radius, moon cos radius, star fade, specular flag
     water_params: vec4<f32>,         // wave size, wave speed per minute, reflectance, time
 };
@@ -214,56 +214,26 @@ fn shadow_factor(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
         vec2<f32>(0.584, 0.614),
         vec2<f32>(-0.063, -0.207),
     );
-    var lit = 0.0;
+    // The reference shadow map stores exponential moments of the light-space
+    // depth and reconstructs visibility with the Chebyshev bound; the taps
+    // here stand in for its separable moment blur. Transparent casters keep
+    // working through the separate transmittance target.
+    var moment_sum = 0.0;
+    var squared_moment_sum = 0.0;
+    var transmitted_sum = 0.0;
     for (var i = 0u; i < 12u; i = i + 1u) {
         let sample_uv = uv + taps[i] * radius;
         let stored = textureSampleLevel(shadow_map, shadow_sampler, sample_uv, 0);
-        // A partially transparent caster stores its transmittance in the
-        // shadow colour target, so a shaded sample keeps that fraction of the
-        // sun instead of turning fully black.
-        let transmitted = textureSampleLevel(
-            shadow_transmittance,
-            shadow_transmittance_sampler,
-            sample_uv,
-            0,
-        ).r;
-        lit = lit + select(transmitted, 1.0, stored >= reference);
+        let moment = evsm_moment(stored);
+        moment_sum = moment_sum + moment;
+        squared_moment_sum = squared_moment_sum + moment * moment;
+        transmitted_sum = transmitted_sum
+            + textureSampleLevel(shadow_transmittance, shadow_transmittance_sampler, sample_uv, 0).r;
     }
-    return lit / 12.0;
-}
-
-fn distribution_ggx(roughness: f32, n_dot_h: f32) -> f32 {
-    let alpha = roughness * roughness;
-    let alpha_squared = alpha * alpha;
-    let denominator = n_dot_h * n_dot_h * (alpha_squared - 1.0) + 1.0;
-    return alpha_squared / (3.14159265 * denominator * denominator);
-}
-
-fn geometry_smith(roughness: f32, n_dot_l: f32, n_dot_v: f32) -> f32 {
-    let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
-    let g_l = n_dot_l / (n_dot_l * (1.0 - k) + k);
-    let g_v = n_dot_v / (n_dot_v * (1.0 - k) + k);
-    return g_l * g_v;
-}
-
-fn specular_brdf(
-    normal: vec3<f32>,
-    view: vec3<f32>,
-    light: vec3<f32>,
-    albedo: vec3<f32>,
-    roughness: f32,
-    metalness: f32,
-    n_dot_l: f32,
-    n_dot_v: f32,
-) -> vec3<f32> {
-    let h = normalize(view + light);
-    let n_dot_h = max(dot(normal, h), 0.0);
-    let v_dot_h = max(dot(view, h), 0.0);
-    let f0 = mix(vec3<f32>(0.04, 0.04, 0.04), albedo, metalness);
-    let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - v_dot_h, 5.0);
-    let d = distribution_ggx(roughness, n_dot_h);
-    let g = geometry_smith(roughness, n_dot_l, n_dot_v);
-    return d * g * fresnel / (4.0 * n_dot_v * n_dot_l + 1.0e-4);
+    let mean = moment_sum / 12.0;
+    let squared_mean = squared_moment_sum / 12.0;
+    let visibility = evsm_visibility(mean, squared_mean, evsm_moment(reference));
+    return visibility * clamp(transmitted_sum / 12.0, 0.0, 1.0);
 }
 
 fn ambient_irradiance(normal: vec3<f32>) -> vec3<f32> {
@@ -272,15 +242,25 @@ fn ambient_irradiance(normal: vec3<f32>) -> vec3<f32> {
         * (frame.color_shift_top.rgb * max(normal.y, 0.0)
             + frame.color_shift_bottom.rgb * max(-normal.y, 0.0))
         * 0.25;
+    var ambient: vec3<f32>;
     if technology == 0 || technology == 2 {
-        return frame.ambient.rgb + shift;
+        // No indoor/outdoor split: Ambient everywhere, and OutdoorAmbient has
+        // no effect.
+        ambient = frame.ambient.rgb * frame.ambient.w;
+    } else {
+        let base = select(
+            max(frame.outdoor_ambient.rgb, frame.ambient.rgb),
+            frame.ambient.rgb,
+            frame.outdoor_ambient.w < 0.5,
+        );
+        ambient = base * frame.ambient.w;
     }
-    let base = select(
-        max(frame.outdoor_ambient.rgb, frame.ambient.rgb),
-        frame.ambient.rgb,
-        frame.outdoor_ambient.w < 0.5,
-    );
-    return base * frame.ambient.w + shift;
+    // EnvironmentDiffuseScale adds the sky's diffuse irradiance, as the
+    // reference's ambient cube does for Future materials.
+    ambient = ambient + sky_irradiance(normal) * frame.atmosphere_params.y;
+    // The reference clamps the ambient sum at LightConfig0.w before it is
+    // multiplied by the albedo.
+    return min(ambient, vec3<f32>(frame.lighting_params.w)) + shift;
 }
 
 @fragment
@@ -311,7 +291,10 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
     }
     let v = normalize(frame.camera_position.xyz - input.world_position);
     let sampled = textureSample(albedo_texture, albedo_sampler, input.uv);
-    var albedo = draw.albedo.rgb * sampled.rgb;
+    // Authored colours and colour maps are gamma-2 encoded; the reference
+    // material shaders decode them with `(2 * colour)^2`.
+    let encoded = draw.albedo.rgb * sampled.rgb;
+    var albedo = encoded * encoded;
     var surface_alpha = 1.0;
     if has_surface {
         // SurfaceAppearance.AlphaMode:
@@ -335,7 +318,9 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
     var roughness = draw.material.x;
     var metalness = draw.material.y;
     if has_surface && (map_mask & 2u) != 0u {
-        roughness = textureSample(roughness_texture, surface_sampler, input.uv).g;
+        // The reference remaps the roughness map's green channel into
+        // [0.089, 1] so a black texel is not a perfect mirror.
+        roughness = 0.089 + 0.911 * textureSample(roughness_texture, surface_sampler, input.uv).g;
     }
     if has_surface && (map_mask & 4u) != 0u {
         metalness = textureSample(metalness_texture, surface_sampler, input.uv).b;
@@ -352,30 +337,33 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
     if additive {
         shaded = draw.emission.rgb;
     } else if !unlit {
+        let sun_direction = normalize(frame.sun_direction.xyz);
+        let moon_direction = normalize(frame.moon_direction.xyz);
+        let sun_shadow = shadow_factor(input.world_position, n);
+        let sun_n_dot_l = dot(n, sun_direction);
+        let moon_n_dot_l = max(dot(n, moon_direction), 0.0);
+        let specular_enabled = frame.sky_params.w >= 0.5;
+        let f0 = mix(vec3<f32>(0.04), albedo, metalness);
         var diffuse_energy = vec3<f32>(0.0);
         var specular_energy = vec3<f32>(0.0);
-        let sun_shadow = shadow_factor(input.world_position, n);
-        let sun_direction = normalize(frame.sun_direction.xyz);
-        let sun_n_dot_l = dot(n, sun_direction);
         if technology == 0 || technology == 2 {
+            // Compatibility and Legacy wrap the sun term and draw no specular.
             let wrapped = max(0.0, (sun_n_dot_l + 0.2) / 1.2);
             diffuse_energy = diffuse_energy + frame.sun_radiance.rgb * wrapped * sun_shadow;
         } else {
             let n_dot_l = max(sun_n_dot_l, 0.0);
             diffuse_energy = diffuse_energy + frame.sun_radiance.rgb * n_dot_l * sun_shadow;
-            if frame.sky_params.w >= 0.5 {
+            if specular_enabled {
                 specular_energy = specular_energy
-                    + specular_brdf(n, v, sun_direction, albedo, roughness, metalness, n_dot_l, n_dot_v)
-                        * frame.sun_radiance.rgb * n_dot_l * sun_shadow;
+                    + reference_specular(n, v, sun_direction, f0, roughness, n_dot_l)
+                        * frame.sun_radiance.rgb * sun_shadow;
             }
         }
-        let moon_direction = normalize(frame.moon_direction.xyz);
-        let moon_n_dot_l = max(dot(n, moon_direction), 0.0);
         diffuse_energy = diffuse_energy + frame.moon_radiance.rgb * moon_n_dot_l;
-        if frame.sky_params.w >= 0.5 {
+        if specular_enabled {
             specular_energy = specular_energy
-                + specular_brdf(n, v, moon_direction, albedo, roughness, metalness, moon_n_dot_l, n_dot_v)
-                    * frame.moon_radiance.rgb * moon_n_dot_l;
+                + reference_specular(n, v, moon_direction, f0, roughness, moon_n_dot_l)
+                    * frame.moon_radiance.rgb;
         }
         let mode = u32(frame.lighting_params.x + 0.5);
         let count = min(frame.light_count.x, 32u);
@@ -392,16 +380,18 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
             }
             diffuse_energy = diffuse_energy + light.color.rgb * radiance * n_dot_l;
             let local_specular = technology == 4 || technology == 5;
-            if local_specular && frame.sky_params.w >= 0.5 {
+            if local_specular && specular_enabled {
                 specular_energy = specular_energy
-                    + specular_brdf(n, v, direction, albedo, roughness, metalness, n_dot_l, n_dot_v)
-                        * light.color.rgb * radiance * n_dot_l;
+                    + reference_specular(n, v, direction, f0, roughness, n_dot_l)
+                        * light.color.rgb * radiance;
             }
         }
-        let diffuse = albedo * ((1.0 - metalness) / 3.14159265) * diffuse_energy;
-        let ambient = albedo * (1.0 - metalness) * ambient_irradiance(n);
+        // The reference multiplies albedo by the accumulated diffuse light
+        // without a 1/pi, and scales only the metal part away.
+        let diffuse = albedo * (vec3<f32>(1.0) - vec3<f32>(metalness)) * diffuse_energy;
+        let ambient = albedo * (vec3<f32>(1.0) - vec3<f32>(metalness)) * ambient_irradiance(n);
         shaded = diffuse + specular_energy + ambient + emission;
-        if frame.sky_params.w >= 0.5 {
+        if specular_enabled {
             let reflected = reflect(-v, n);
             let env = procedural_sky(
                 reflected,
@@ -413,9 +403,8 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
                 frame.sky_params.x,
                 frame.sky_params.y,
             );
-            let f0 = mix(vec3<f32>(0.04), albedo, metalness);
-            let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - n_dot_v, 5.0);
-            shaded = shaded + env * frame.atmosphere_params.z * fresnel;
+            let response = environment_brdf(f0, roughness, n_dot_v);
+            shaded = shaded + env * response * frame.atmosphere_params.z;
             let reflectance = clamp(draw.material.z * draw.material.w, 0.0, 1.0);
             shaded = mix(shaded, env, reflectance);
         }
@@ -435,12 +424,9 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         let glare = frame.atmosphere_decay.w * pow(max(cos_sun, 0.0), 8.0) * scatter;
         shaded = mix(shaded, tint, scatter) + frame.sun_color.rgb * glare * 0.25;
     } else {
-        let fog = clamp(
-            (distance - frame.fog_color.w) / max(frame.fog_params.x - frame.fog_color.w, 1.0e-6),
-            0.0,
-            1.0,
-        );
-        shaded = mix(shaded, frame.fog_color.rgb, fog);
+        let visibility = fog_visibility(distance, frame.fog_params.x, frame.fog_color.w);
+        shaded = apply_fog(shaded, frame.fog_color.rgb, visibility);
     }
-    return vec4<f32>(shaded * opacity, opacity);
+    let exposure = frame.camera_position.w;
+    return vec4<f32>(shaded * exposure * opacity, opacity);
 }

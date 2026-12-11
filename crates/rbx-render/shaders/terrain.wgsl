@@ -21,7 +21,7 @@ struct LocalLight {
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    camera_position: vec4<f32>,
+    camera_position: vec4<f32>,      // xyz, w exposure scale
     sun_direction: vec4<f32>,
     moon_direction: vec4<f32>,
     sun_radiance: vec4<f32>,
@@ -31,15 +31,15 @@ struct FrameUniforms {
     outdoor_ambient: vec4<f32>,
     color_shift_top: vec4<f32>,
     color_shift_bottom: vec4<f32>,
-    fog_color: vec4<f32>,
-    fog_params: vec4<f32>,
+    fog_color: vec4<f32>,            // rgb, w fog exp2 start term
+    fog_params: vec4<f32>,           // fog exp2 scale, atmosphere present, atmosphere start, density
     atmosphere_color: vec4<f32>,
     atmosphere_decay: vec4<f32>,
     atmosphere_params: vec4<f32>,
     shadow_params: vec4<f32>,
     light_view_proj: mat4x4<f32>,
     light_count: vec4<u32>,
-    lighting_params: vec4<f32>,
+    lighting_params: vec4<f32>,      // attenuation mode, brightness, technology, ambient maximum
     sky_params: vec4<f32>,
     water_params: vec4<f32>,  // wave size, wave speed per minute, reflectance, time
 };
@@ -133,19 +133,22 @@ fn shadow_factor(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
         vec2<f32>(0.584, 0.614),
         vec2<f32>(-0.063, -0.207),
     );
-    var lit = 0.0;
+    var moment_sum = 0.0;
+    var squared_moment_sum = 0.0;
+    var transmitted_sum = 0.0;
     for (var i = 0u; i < 12u; i = i + 1u) {
         let sample_uv = uv + taps[i] * radius;
         let stored = textureSampleLevel(shadow_map, shadow_sampler, sample_uv, 0);
-        let transmitted = textureSampleLevel(
-            shadow_transmittance,
-            shadow_transmittance_sampler,
-            sample_uv,
-            0,
-        ).r;
-        lit = lit + select(transmitted, 1.0, stored >= reference);
+        let moment = evsm_moment(stored);
+        moment_sum = moment_sum + moment;
+        squared_moment_sum = squared_moment_sum + moment * moment;
+        transmitted_sum = transmitted_sum
+            + textureSampleLevel(shadow_transmittance, shadow_transmittance_sampler, sample_uv, 0).r;
     }
-    return lit / 12.0;
+    let mean = moment_sum / 12.0;
+    let squared_mean = squared_moment_sum / 12.0;
+    let visibility = evsm_visibility(mean, squared_mean, evsm_moment(reference));
+    return visibility * clamp(transmitted_sum / 12.0, 0.0, 1.0);
 }
 
 fn ambient_irradiance(normal: vec3<f32>) -> vec3<f32> {
@@ -154,15 +157,19 @@ fn ambient_irradiance(normal: vec3<f32>) -> vec3<f32> {
         * (frame.color_shift_top.rgb * max(normal.y, 0.0)
             + frame.color_shift_bottom.rgb * max(-normal.y, 0.0))
         * 0.25;
+    var ambient: vec3<f32>;
     if technology == 0 || technology == 2 {
-        return frame.ambient.rgb + shift;
+        ambient = frame.ambient.rgb * frame.ambient.w;
+    } else {
+        let base = select(
+            max(frame.outdoor_ambient.rgb, frame.ambient.rgb),
+            frame.ambient.rgb,
+            frame.outdoor_ambient.w < 0.5,
+        );
+        ambient = base * frame.ambient.w;
     }
-    let base = select(
-        max(frame.outdoor_ambient.rgb, frame.ambient.rgb),
-        frame.ambient.rgb,
-        frame.outdoor_ambient.w < 0.5,
-    );
-    return base * frame.ambient.w + shift;
+    ambient = ambient + sky_irradiance(normal) * frame.atmosphere_params.y;
+    return min(ambient, vec3<f32>(frame.lighting_params.w)) + shift;
 }
 
 fn local_radiance(light: LocalLight, point: vec3<f32>) -> f32 {
@@ -186,8 +193,8 @@ fn local_radiance(light: LocalLight, point: vec3<f32>) -> f32 {
 fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     let n = normalize(select(input.world_normal, -input.world_normal, !front_facing));
     let v = normalize(frame.camera_position.xyz - input.world_position);
-    let albedo = input.color;
-    let n_dot_v = max(dot(n, v), 1.0e-4);
+    // Terrain palette colours are gamma-2 encoded like part colours.
+    let albedo = input.color * input.color;
     var diffuse_energy = vec3<f32>(0.0);
     let sun_shadow = shadow_factor(input.world_position, n);
     let sun_direction = normalize(frame.sun_direction.xyz);
@@ -205,10 +212,12 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         let direction = normalize(input.world_position - light.position.xyz + vec3<f32>(0.0, 0.0, 1.0e-6));
         diffuse_energy = diffuse_energy + light.color.rgb * radiance * max(dot(n, direction), 0.0);
     }
-    var shaded = albedo * ((1.0 - draw.material.y) / 3.14159265) * diffuse_energy
-        + albedo * (1.0 - draw.material.y) * ambient_irradiance(n);
+    let diffuse = albedo * (1.0 - draw.material.y) * diffuse_energy;
+    var shaded = diffuse + albedo * (1.0 - draw.material.y) * ambient_irradiance(n);
     if draw.flags.x != 0u {
-        let fresnel = 0.02 + 0.98 * pow(1.0 - n_dot_v, 5.0);
+        // The reference water Fresnel: strong reflection at grazing angles,
+        // about 0.3 looking straight down, scaled by WaterReflectance.
+        let fresnel = clamp(0.78 - 2.5 * abs(dot(n, v)), 0.0, 1.0) + 0.3;
         let reflected = procedural_sky(
             reflect(-v, n),
             sun_direction,
@@ -219,8 +228,8 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
             frame.sky_params.x,
             frame.sky_params.y,
         );
-        let reflectance = clamp(draw.material.z, 0.0, 1.0);
-        shaded = mix(shaded, reflected, reflectance * fresnel);
+        let reflectance = clamp(draw.material.z, 0.0, 1.0) * clamp(fresnel, 0.0, 1.0);
+        shaded = mix(shaded, reflected, reflectance);
     }
     let distance = length(input.world_position - frame.camera_position.xyz);
     if frame.fog_params.y >= 0.5 {
@@ -229,13 +238,10 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         let scatter = clamp((1.0 - exp(-tau)) * (1.0 - frame.atmosphere_color.w), 0.0, 1.0);
         shaded = mix(shaded, frame.atmosphere_color.rgb, scatter);
     } else {
-        let fog = clamp(
-            (distance - frame.fog_color.w) / max(frame.fog_params.x - frame.fog_color.w, 1.0e-6),
-            0.0,
-            1.0,
-        );
-        shaded = mix(shaded, frame.fog_color.rgb, fog);
+        let visibility = fog_visibility(distance, frame.fog_params.x, frame.fog_color.w);
+        shaded = apply_fog(shaded, frame.fog_color.rgb, visibility);
     }
     let opacity = draw.albedo.w;
-    return vec4<f32>(shaded * opacity, opacity);
+    let exposure = frame.camera_position.w;
+    return vec4<f32>(shaded * exposure * opacity, opacity);
 }

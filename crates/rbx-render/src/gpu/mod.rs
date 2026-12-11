@@ -639,7 +639,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GPU adapter"]
-    fn neon_keeps_its_hue_and_outshines_diffuse() {
+    fn neon_outshines_diffuse_and_follows_the_reference_tonemap() {
         let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
             eprintln!("no GPU adapter available; skipping the ignored neon test");
             return;
@@ -670,7 +670,20 @@ mod tests {
             mean_linear(&pixels, 64, 26, 26, 12)
         };
         let neon = measure(&mut renderer, lighting, QualityLevel(10));
-        assert_hue("neon", neon, color);
+
+        // Neon is unlit: the gamma-2-decoded `Color * 2` is the radiance, and
+        // the display pass maps every channel with the reference curve.
+        // `mean_linear` decodes the sRGB output, so it reads the curve's value
+        // directly.
+        let neutral_fog = 1.0 - crate::lighting::Fog::default().factor(10.0);
+        for (index, channel) in [color.r, color.g, color.b].iter().enumerate() {
+            let expected = crate::post::reference_tonemap(2.0 * channel * channel * neutral_fog);
+            assert!(
+                (neon[index] - expected).abs() < 4.0e-3,
+                "Neon channel {index} is {} not the reference tonemap {expected}",
+                neon[index]
+            );
+        }
 
         let diffuse = {
             let pixels = render_material_block(
@@ -690,8 +703,8 @@ mod tests {
             "neon luminance {neon_luminance} should exceed diffuse {diffuse_luminance} by 20%"
         );
 
-        // Exposure scales the HDR radiance before the hue-preserving curve;
-        // the chromaticity must not move with ExposureCompensation.
+        // Exposure scales the HDR radiance before the curve, so each
+        // channel's displayed value equals the curve at the scaled radiance.
         for exposure in [-1.0_f32, 1.0] {
             let exposed = measure(
                 &mut renderer,
@@ -701,7 +714,24 @@ mod tests {
                 },
                 QualityLevel(10),
             );
-            assert_hue("exposed neon", exposed, color);
+            let scale = crate::post::exposure_scale(exposure);
+            for (index, channel) in [color.r, color.g, color.b].iter().enumerate() {
+                let expected =
+                    crate::post::reference_tonemap(2.0 * channel * channel * neutral_fog * scale);
+                assert!(
+                    (exposed[index] - expected).abs() < 4.0e-3,
+                    "exposure {exposure} Neon channel {index} is {} not {expected}",
+                    exposed[index]
+                );
+            }
+            // The reference tone curve is per channel, so raising exposure
+            // desaturates an overbright self-lit colour toward white.
+            if exposure > 0.0 {
+                assert!(
+                    exposed[1] / exposed[0] > (color.g * color.g) / (color.r * color.r),
+                    "exposure {exposure} must roll the green channel up: {exposed:?}"
+                );
+            }
         }
 
         // The quality table may cap the lighting tier, but an unlit Neon
@@ -966,6 +996,80 @@ mod tests {
         let mut renderer = GpuRenderer::new(device, queue);
         let width = 1280_u32;
         let height = 720_u32;
+        let (camera, scene) = demo_scene(width, height);
+        let input = FrameInput {
+            camera: Some(camera),
+            scene,
+            lighting: Lighting::default(),
+            quality: QualityLevel::AUTOMATIC,
+            ..FrameInput::default()
+        };
+        let snapshot = input.build().expect("camera present");
+        let pixels = renderer
+            .render_to_rgba(&snapshot, width, height)
+            .expect("demo render succeeds");
+        let outline_pixels = color_bounds(&pixels, width as usize, height as usize, |pixel| {
+            pixel[0].abs_diff(255) <= 2 && pixel[1].abs_diff(220) <= 3 && pixel[2].abs_diff(80) <= 4
+        });
+        assert!(
+            outline_pixels.count > 20,
+            "the demo highlight outline is missing: {outline_pixels:?}"
+        );
+        let saturated_neon = (0..width as usize * height as usize)
+            .filter(|index| {
+                let pixel = &pixels[index * 4..index * 4 + 4];
+                // The reference tone curve desaturates an overbright Neon
+                // surface towards white; the ring stays clearly blue-dominant
+                // against both the sky and the grass.
+                pixel[0] > 120 && pixel[2] > 200 && pixel[2] > pixel[0].saturating_add(24)
+            })
+            .count();
+        assert!(
+            saturated_neon > 500,
+            "the demo Neon ring is not saturated: {saturated_neon} blue pixels"
+        );
+        let bytes = encode_png(&pixels, width, height);
+        let path = std::env::temp_dir().join("rustblox-render-fidelity.png");
+        std::fs::write(&path, bytes).expect("screenshot written");
+        println!(
+            "wrote {} (outline pixels {}, saturated neon pixels {saturated_neon})",
+            path.display(),
+            outline_pixels.count
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; writes the reference screenshot to target/"]
+    fn gpu_screenshots_render_reference() {
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored reference screenshot");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 1280_u32;
+        let height = 720_u32;
+        let (camera, scene) = demo_scene(width, height);
+        let input = FrameInput {
+            camera: Some(camera),
+            scene,
+            lighting: Lighting::default(),
+            quality: QualityLevel::AUTOMATIC,
+            ..FrameInput::default()
+        };
+        let snapshot = input.build().expect("camera present");
+        let pixels = renderer
+            .render_to_rgba(&snapshot, width, height)
+            .expect("reference render succeeds");
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        std::fs::create_dir_all(&directory).expect("target directory");
+        let path = directory.join("render-reference-after.png");
+        std::fs::write(&path, encode_png(&pixels, width, height)).expect("screenshot written");
+        println!("wrote {}", path.display());
+    }
+
+    /// The `/tmp/demo.rbxlx` world: a grass base, eight Neon blocks in a ring
+    /// and a highlight, rendered from the demo camera.
+    fn demo_scene(width: u32, height: u32) -> (Camera, Scene) {
         let camera = Camera {
             cframe: CFrame::look_at(Vector3::new(0.0, 40.0, 85.0), Vector3::new(0.0, 2.0, 0.0)),
             ..Camera::with_viewport(Vector2::new(width as f32, height as f32))
@@ -1011,65 +1115,36 @@ mod tests {
                 ..ScenePart::default()
             });
         }
-        let input = FrameInput {
-            camera: Some(camera),
-            scene: Scene {
-                parts,
-                highlights: vec![crate::Highlight {
-                    id: RenderId(9),
-                    fill_color: Color3::from_rgb(255.0, 60.0, 60.0),
-                    fill_transparency: 0.2,
-                    outline_color: Color3::from_rgb(255.0, 220.0, 80.0),
-                    outline_transparency: 0.0,
-                    ..crate::Highlight::default()
-                }],
-                highlight_targets: vec![crate::HighlightTargets {
-                    highlight: RenderId(9),
-                    targets: vec![RenderId(2)],
-                }],
-                ..Scene::default()
-            },
-            lighting: Lighting::default(),
-            quality: QualityLevel::AUTOMATIC,
-            ..FrameInput::default()
+        let scene = Scene {
+            parts,
+            highlights: vec![crate::Highlight {
+                id: RenderId(9),
+                fill_color: Color3::from_rgb(255.0, 60.0, 60.0),
+                fill_transparency: 0.2,
+                outline_color: Color3::from_rgb(255.0, 220.0, 80.0),
+                outline_transparency: 0.0,
+                ..crate::Highlight::default()
+            }],
+            highlight_targets: vec![crate::HighlightTargets {
+                highlight: RenderId(9),
+                targets: vec![RenderId(2)],
+            }],
+            ..Scene::default()
         };
-        let snapshot = input.build().expect("camera present");
-        let pixels = renderer
-            .render_to_rgba(&snapshot, width, height)
-            .expect("demo render succeeds");
-        let outline_pixels = color_bounds(&pixels, width as usize, height as usize, |pixel| {
-            pixel[0].abs_diff(255) <= 2 && pixel[1].abs_diff(220) <= 3 && pixel[2].abs_diff(80) <= 4
-        });
-        assert!(
-            outline_pixels.count > 20,
-            "the demo highlight outline is missing: {outline_pixels:?}"
-        );
-        let saturated_neon = (0..width as usize * height as usize)
-            .filter(|index| {
-                let pixel = &pixels[index * 4..index * 4 + 4];
-                pixel[0] > 120 && pixel[2] > 200 && pixel[2] > pixel[0].saturating_add(40)
-            })
-            .count();
-        assert!(
-            saturated_neon > 500,
-            "the demo Neon ring is not saturated: {saturated_neon} blue pixels"
-        );
+        (camera, scene)
+    }
+
+    fn encode_png(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
         let mut bytes = Vec::new();
         {
             let mut encoder = png::Encoder::new(Cursor::new(&mut bytes), width, height);
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
             let mut writer = encoder.write_header().expect("png header");
-            writer.write_image_data(&pixels).expect("png data");
+            writer.write_image_data(pixels).expect("png data");
             writer.finish().expect("png finish");
         }
-        let path = std::env::temp_dir().join("rustblox-render-fidelity.png");
-        std::fs::write(&path, bytes).expect("screenshot written");
-        println!(
-            "wrote {} (outline pixels {}, saturated neon pixels {saturated_neon})",
-            path.display(),
-            outline_pixels.count
-        );
+        bytes
     }
 
     fn render_material_block(
@@ -1159,18 +1234,6 @@ mod tests {
         renderer
             .render_to_rgba(&snapshot, 96, 96)
             .expect("highlight render succeeds")
-    }
-
-    fn assert_hue(label: &str, mean: [f32; 3], color: Color3) {
-        let set = [color.r, color.g, color.b];
-        for (first, second) in [(0_usize, 1_usize), (0, 2), (1, 2)] {
-            let expected = set[first] / set[second];
-            let measured = mean[first] / mean[second];
-            assert!(
-                (measured / expected - 1.0).abs() < 0.06,
-                "{label} channel {first}/{second} ratio {measured} differs from set colour ratio {expected} (mean {mean:?})"
-            );
-        }
     }
 
     fn srgb_decode_byte(value: u8) -> f32 {

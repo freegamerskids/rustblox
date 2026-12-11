@@ -273,6 +273,9 @@ pub(crate) fn frame_uniforms(
     } else {
         0.0
     };
+    // The fog factor is the reference exponential curve; packing its two
+    // coefficients keeps the shader free of the FogStart/FogEnd conversion.
+    let (fog_scale, fog_start) = fog.exponential_terms();
     let (atmosphere_color, atmosphere_decay, atmosphere_params, fog_params) =
         if let Some(atmosphere) = atmosphere {
             (
@@ -285,7 +288,7 @@ pub(crate) fn frame_uniforms(
                     if lighting.specular { 1.0 } else { 0.0 },
                 ],
                 [
-                    fog.end,
+                    fog_scale,
                     1.0,
                     atmosphere.start_distance_clamped(),
                     atmosphere.density_clamped(),
@@ -301,7 +304,7 @@ pub(crate) fn frame_uniforms(
                     lighting.environment_specular_scale,
                     if lighting.specular { 1.0 } else { 0.0 },
                 ],
-                [fog.end, 0.0, 0.0, 0.0],
+                [fog_scale, 0.0, 0.0, 0.0],
             )
         };
     let sun_cos_radius = (SUN_ANGULAR_HALF_DEGREES.to_radians()).cos();
@@ -309,7 +312,12 @@ pub(crate) fn frame_uniforms(
     FrameUniforms {
         view_proj: view_proj.columns,
         inv_view_proj: inv_view_proj.columns,
-        camera_position: [camera_position.x, camera_position.y, camera_position.z, 0.0],
+        camera_position: [
+            camera_position.x,
+            camera_position.y,
+            camera_position.z,
+            lighting.exposure_scale(),
+        ],
         sun_direction: [
             celestial.sun_direction.x,
             celestial.sun_direction.y,
@@ -332,7 +340,7 @@ pub(crate) fn frame_uniforms(
         ),
         color_shift_top: color4(lighting.color_shift_top),
         color_shift_bottom: color4(lighting.color_shift_bottom),
-        fog_color: color4_with(fog.color, fog.start),
+        fog_color: color4_with(fog.color, fog_start),
         fog_params,
         atmosphere_color,
         atmosphere_decay,
@@ -349,7 +357,7 @@ pub(crate) fn frame_uniforms(
             lighting.attenuation.enum_value() as f32,
             finite_or(lighting.brightness, 0.0).max(0.0),
             lighting.technology.enum_value() as f32,
-            0.0,
+            crate::lighting::AMBIENT_MAXIMUM,
         ],
         sky_params: [
             sun_cos_radius,
@@ -406,6 +414,14 @@ pub(crate) fn draw_uniforms(item: &DrawItem) -> DrawUniforms {
         tint.g * material.albedo_multiplier,
         tint.b * material.albedo_multiplier,
     );
+    // Authored colours are gamma-2 encoded, as the reference material
+    // shaders' `(2 * colour)^2` decode shows; emission is radiance, so it is
+    // derived from the decoded colour.
+    let decoded = Color3::new(
+        albedo.r * albedo.r,
+        albedo.g * albedo.g,
+        albedo.b * albedo.b,
+    );
     let mut emission = Color3::new(0.0, 0.0, 0.0);
     let mut unlit = false;
     let mut additive = false;
@@ -413,17 +429,17 @@ pub(crate) fn draw_uniforms(item: &DrawItem) -> DrawUniforms {
         match appearance.material.category() {
             MaterialCategory::Emissive => match appearance.material {
                 crate::material::Material::Neon => {
-                    emission = Color3::new(albedo.r * 2.0, albedo.g * 2.0, albedo.b * 2.0);
+                    emission = Color3::new(decoded.r * 2.0, decoded.g * 2.0, decoded.b * 2.0);
                     unlit = true;
                 }
                 crate::material::Material::ForceField => {
-                    emission = albedo;
+                    emission = decoded;
                     additive = true;
                 }
                 _ => {}
             },
             MaterialCategory::Lava => {
-                emission = Color3::new(albedo.r * 0.15, albedo.g * 0.15, albedo.b * 0.15);
+                emission = Color3::new(decoded.r * 0.15, decoded.g * 0.15, decoded.b * 0.15);
             }
             _ => {}
         }
@@ -661,7 +677,10 @@ pub(crate) fn tonemap_uniforms(snapshot: &RenderSnapshot) -> TonemapUniforms {
     }
     TonemapUniforms {
         params: [
-            snapshot.lighting.exposure_scale(),
+            // Exposure already multiplies the scene radiance in the shading
+            // passes, as it does in the reference client; the display pass
+            // must not apply it a second time.
+            1.0,
             if preset == TonemapperPreset::Retro {
                 1.0
             } else {

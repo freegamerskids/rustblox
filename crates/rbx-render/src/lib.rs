@@ -45,8 +45,8 @@ pub use decal::{
 };
 pub use effects::{EffectDraw, EffectLayers, EffectVertex};
 pub use lighting::{
-    Atmosphere, Celestial, Fog, LightAttenuationMode, Lighting, LightingSnapshot, ambient_colour,
-    ambient_irradiance, colour_shift, moon_direction, sun_direction, sun_moon,
+    AMBIENT_MAXIMUM, Atmosphere, Celestial, Fog, LightAttenuationMode, Lighting, LightingSnapshot,
+    ambient_colour, ambient_irradiance, colour_shift, moon_direction, sun_direction, sun_moon,
 };
 pub use local_light::{
     LightContribution, LocalLight, LocalLightKind, clamp_light_angle, clamp_light_range,

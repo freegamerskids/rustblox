@@ -15,6 +15,14 @@ pub const SOLAR_DECLINATION_DEGREES: f32 = 23.5;
 /// The lowest elevation the sun or moon is drawn at, in `y`, about -6°.
 const HORIZON_VISIBILITY: f32 = -0.104_5;
 
+/// The ceiling on combined ambient and sky irradiance.
+///
+/// The reference shading passes clamp the ambient sum with a runtime
+/// `LightConfig0.w` maximum before multiplying by the albedo. rustblox uses a
+/// fixed `1.0` so an authored `Ambient` and `OutdoorAmbient` cannot add up to
+/// an over-bright surface.
+pub const AMBIENT_MAXIMUM: f32 = 1.0;
+
 /// How a local light's radiance falls off with distance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LightAttenuationMode {
@@ -128,10 +136,14 @@ pub fn sun_moon(clock_time: f32, geographic_latitude: f32, brightness: f32) -> C
     }
 }
 
-/// Linear fog parameters.
+/// Fog parameters.
+///
+/// `FogStart` and `FogEnd` define the span; between them the factor follows
+/// the reference display shader's exponential curve rather than a straight
+/// line. See [`Fog::factor`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fog {
-    /// Linear fog colour.
+    /// The fog colour distant surfaces fade to.
     pub color: Color3,
     /// Distance where fog begins, in studs.
     pub start: f32,
@@ -162,17 +174,44 @@ impl Fog {
         }
     }
 
-    /// The linear fog factor at a Euclidean camera distance.
+    /// Coefficients `(scale, start)` of the exponential fog visibility curve.
+    ///
+    /// The curve is `clamp(exp2(scale * d + start) - tail, 0, 1) / (1 - tail)`
+    /// with `tail = 2^-4`, so it is exactly one at `FogStart` and exactly zero
+    /// at `FogEnd`. The backend uploads these terms instead of the two
+    /// distances, mirroring the reference shader's `FogParams` packing.
+    pub fn exponential_terms(self) -> (f32, f32) {
+        let normalized = self.normalized();
+        let span = normalized.end - normalized.start;
+        if span <= 0.0 {
+            return (0.0, 0.0);
+        }
+        // 4 = -log2(1/16), which places the tail exactly at FogEnd.
+        let scale = -4.0 / span;
+        (scale, -scale * normalized.start)
+    }
+
+    /// The fog amount at a Euclidean camera distance, in `[0, 1]`.
+    ///
+    /// The reference lighting pass computes a *visibility*
+    /// `clamp(exp2(scale * distance + start) - 2^-4, 0, 1)` and mixes towards
+    /// the fog colour by `1 - visibility`. The normalisation keeps visibility
+    /// at one up to `FogStart` instead of leaving the curve's tail there.
     pub fn factor(self, distance: f32) -> f32 {
         let normalized = self.normalized();
         let distance = finite_or(distance, 0.0).max(0.0);
-        if normalized.end > normalized.start {
-            ((distance - normalized.start) / (normalized.end - normalized.start)).clamp(0.0, 1.0)
-        } else if distance < normalized.start {
-            0.0
-        } else {
-            1.0
+        if normalized.end <= normalized.start {
+            return if distance < normalized.start {
+                0.0
+            } else {
+                1.0
+            };
         }
+        let (scale, start) = self.exponential_terms();
+        let tail = 0.0625_f32;
+        let raw = (scale * distance + start).exp2() - tail;
+        let visibility = (raw / (1.0 - tail)).clamp(0.0, 1.0);
+        1.0 - visibility
     }
 
     /// Blends a linear-radiance colour toward the fog colour.
@@ -394,6 +433,11 @@ pub fn ambient_colour(
 }
 
 /// Free helper: the ambient irradiance before the albedo multiply.
+///
+/// The result is per-channel clamped at [`AMBIENT_MAXIMUM`], the ceiling the
+/// reference shading passes apply before multiplying by the albedo. The sky
+/// term from `EnvironmentDiffuseScale` is added by the GPU pass, which owns the
+/// procedural sky; this helper covers the ambient colours only.
 pub fn ambient_irradiance(
     ambient: Color3,
     outdoor_ambient: Color3,
@@ -402,10 +446,15 @@ pub fn ambient_irradiance(
     ambient_occlusion_intensity: f32,
     ao: f32,
 ) -> Color3 {
-    color_scale(
+    let scaled = color_scale(
         ambient_colour(ambient, outdoor_ambient, global_shadows, occlusion),
         finite_or(ambient_occlusion_intensity, 1.0).clamp(0.0, 1.0)
             * finite_or(ao, 1.0).clamp(0.0, 1.0),
+    );
+    Color3::new(
+        scaled.r.min(AMBIENT_MAXIMUM),
+        scaled.g.min(AMBIENT_MAXIMUM),
+        scaled.b.min(AMBIENT_MAXIMUM),
     )
 }
 
@@ -444,10 +493,13 @@ impl Lighting {
 
     /// The ambient irradiance before the albedo multiply.
     pub fn ambient_irradiance(self, occlusion: f32, ao: f32) -> Color3 {
-        color_scale(
-            self.ambient_colour(occlusion),
-            finite_or(self.ambient_occlusion_intensity, 1.0).clamp(0.0, 1.0)
-                * finite_or(ao, 1.0).clamp(0.0, 1.0),
+        ambient_irradiance(
+            self.ambient,
+            self.outdoor_ambient,
+            self.global_shadows,
+            occlusion,
+            self.ambient_occlusion_intensity,
+            ao,
         )
     }
 

@@ -26,7 +26,7 @@ struct LocalLight {
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    camera_position: vec4<f32>,
+    camera_position: vec4<f32>,      // xyz, w exposure scale
     sun_direction: vec4<f32>,
     moon_direction: vec4<f32>,
     sun_radiance: vec4<f32>,
@@ -134,12 +134,16 @@ fn ambient_irradiance(normal: vec3<f32>) -> vec3<f32> {
         * (frame.color_shift_top.rgb * max(normal.y, 0.0)
             + frame.color_shift_bottom.rgb * max(-normal.y, 0.0))
         * 0.25;
+    var ambient: vec3<f32>;
     if technology == 0 || technology == 2 {
-        return frame.ambient.rgb + shift;
+        ambient = frame.ambient.rgb * frame.ambient.w;
+    } else {
+        let outdoor = max(frame.outdoor_ambient.rgb, frame.ambient.rgb);
+        ambient = select(outdoor, frame.ambient.rgb, frame.outdoor_ambient.w < 0.5) * frame.ambient.w;
     }
-    let outdoor = max(frame.outdoor_ambient.rgb, frame.ambient.rgb);
-    let base = select(outdoor, frame.ambient.rgb, frame.outdoor_ambient.w < 0.5);
-    return base * frame.ambient.w + shift;
+    // EnvironmentDiffuseScale sky ambient, and the reference ambient cap.
+    ambient = ambient + sky_irradiance(normal) * frame.atmosphere_params.y;
+    return min(ambient, vec3<f32>(frame.lighting_params.w)) + shift;
 }
 
 fn falloff(mode: u32, range: f32, distance: f32) -> f32 {
@@ -289,7 +293,18 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let raw_normal = input.normal;
     let normal = select(vec3<f32>(0.0, 1.0, 0.0), normalize(raw_normal), dot(raw_normal, raw_normal) > 1.0e-8);
     let lit = mix(vec3<f32>(1.0), scene_light(input.world_position, normal), influence) * bright;
-    let rgb = input.color.rgb * texel.rgb * lit;
+    // The reference particle shader decodes the authored colour and texture
+    // with the same gamma-2 square as the material shaders.
+    let encoded = input.color.rgb * texel.rgb;
+    let rgb = encoded * encoded * lit;
     let emission = clamp(input.params.x, 0.0, 1.0);
-    return vec4<f32>(rgb * coverage, coverage * (1.0 - emission));
+    // The reference particle pass fades both colour and coverage with the fog
+    // factor instead of tinting them towards the fog colour.
+    let distance = length(input.world_position - frame.camera_position.xyz);
+    let visibility = fog_visibility(distance, frame.fog_params.x, frame.fog_color.w);
+    let exposure = frame.camera_position.w;
+    return vec4<f32>(
+        rgb * coverage * visibility * exposure,
+        coverage * (1.0 - emission) * visibility,
+    );
 }
