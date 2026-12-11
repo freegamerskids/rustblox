@@ -430,9 +430,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | Callbacks | 21 |
 | Events | 11133 |
 | Reflected function/callback members | 44573 |
-| Members with dedicated behaviour | 27292 |
-| Members with the not-implemented placeholder | 17281 |
-| Distinct implemented member names | 2042 |
+| Members with dedicated behaviour | 27294 |
+| Members with the not-implemented placeholder | 17279 |
+| Distinct implemented member names | 2044 |
 
 
 | Class | Properties | Readable | Gated | Refused | Functions | Callbacks | Events | Implemented |
@@ -1371,7 +1371,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `VelocityMotor` | 34 | 19 | 15 | 0 | 42 | 0 | 10 | 26 |
 | `VersionControlService` | 25 | 8 | 17 | 0 | 42 | 0 | 20 | 26 |
 | `VideoCapture` | 10 | 8 | 2 | 0 | 3 | 0 | 1 | 2 |
-| `VideoCaptureService` | 25 | 8 | 17 | 0 | 45 | 0 | 14 | 27 |
+| `VideoCaptureService` | 25 | 8 | 17 | 0 | 45 | 0 | 14 | 28 |
 | `VideoDeviceInput` | 27 | 12 | 15 | 0 | 42 | 0 | 10 | 26 |
 | `VideoDisplay` | 86 | 56 | 30 | 0 | 51 | 0 | 30 | 32 |
 | `VideoFrame` | 96 | 64 | 32 | 0 | 51 | 0 | 37 | 30 |
@@ -1403,7 +1403,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `WindowProtocolService` | 23 | 8 | 15 | 0 | 58 | 0 | 11 | 42 |
 | `Wire` | 28 | 13 | 15 | 0 | 43 | 0 | 10 | 27 |
 | `WireframeHandleAdornment` | 36 | 20 | 16 | 0 | 47 | 0 | 14 | 26 |
-| `Workspace` | 120 | 40 | 80 | 0 | 119 | 0 | 13 | 64 |
+| `Workspace` | 120 | 40 | 80 | 0 | 119 | 0 | 13 | 65 |
 | `WorkspaceAnnotation` | 36 | 8 | 28 | 0 | 47 | 0 | 12 | 31 |
 | `WorldModel` | 49 | 14 | 35 | 0 | 103 | 0 | 11 | 52 |
 | `WorldRoot` | 48 | 13 | 35 | 0 | 103 | 0 | 11 | 52 |
