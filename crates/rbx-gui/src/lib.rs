@@ -8,6 +8,7 @@
 
 pub mod draw;
 pub mod enums;
+pub mod font;
 pub mod geometry;
 pub mod gradient;
 pub mod image;
@@ -27,6 +28,10 @@ pub use enums::{
     SortOrder, StartCorner, StrokeSizingMode, SurfaceGuiSizingMode, TableMajorAxis, TextDirection,
     TextTruncate, TextXAlignment, TextYAlignment, TileMode, UIFlexAlignment, UIFlexMode,
     VerticalAlignment, ZIndexBehavior,
+};
+pub use font::{
+    DEFAULT_FAMILY_STEM, FontError, FontFaceDef, FontFamilyDef, FontLoadStrategy, FontRegistry,
+    FontSource, FontVerticalMetrics, RasterizedGlyph, ResolvedFaceInfo,
 };
 pub use geometry::{ClipRegion, CornerRadii, Edges, RotatedRect, StrokeGeometry};
 pub use gradient::GradientPaint;

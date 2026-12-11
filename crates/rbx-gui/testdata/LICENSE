@@ -1,0 +1,7 @@
+The Open Test Sans fonts in this directory were generated for rustblox's
+tests with fontTools. They contain simple geometric outlines for a handful of
+Latin characters and no third-party font data.
+
+To the extent possible under law, the rustblox contributors have waived all
+copyright and related or neighboring rights to these font files. They are
+published under CC0 1.0: https://creativecommons.org/publicdomain/zero/1.0/
