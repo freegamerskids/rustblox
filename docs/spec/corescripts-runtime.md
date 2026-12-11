@@ -627,14 +627,14 @@ reviewed.
 
 | API family | Security | Used by | Current state | Priority |
 |:-----------|:---------|:--------|:--------------|:---------|
-| `ScriptContext:AddCoreScriptLocal` | RobloxScript | 74 call sites | absent (reflected fallback) | P0 |
-| `DataModel:DefineFastFlag`/`GetFastFlag`/`DefineFastInt`/`GetFastInt`/`DefineFastString`/`GetFastString`/`GetEngineFeature` | RobloxScript/LocalUser | every starter and most modules | absent | P0 |
-| `DataModel.IsSFFlagsLoaded` | RobloxScript | flag loading gate | absent | P0 |
-| `CoreGui`/`RobloxGui`/`RobloxGui.Modules` | service + patch tree | every core script | no `RobloxGui`; `rbx-coregui` installs only its own `CoreScripts` folder | P0 |
-| `CorePackages` + patch children | service | every core script | service created empty on demand; no patch children | P0 |
-| `LocalizationService` core tables | service | error UI and settings | absent | P1 |
+| `ScriptContext:AddCoreScriptLocal` | RobloxScript | 74 call sites | implemented: registry lookup, core identity, parent argument, missing-path diagnostic | P0 |
+| `DataModel:DefineFastFlag`/`GetFastFlag`/`DefineFastInt`/`GetFastInt`/`DefineFastString`/`GetFastString`/`GetEngineFeature` | RobloxScript/LocalUser | every starter and most modules | implemented: per-context store, engine overrides, features, diagnostics | P0 |
+| `DataModel.IsSFFlagsLoaded` | RobloxScript | flag loading gate | implemented; local settings mark the store loaded | P0 |
+| `CoreGui`/`RobloxGui`/`RobloxGui.Modules` | service + patch tree | every core script | implemented: Studio source tree and compiled supplement, protected subtree | P0 |
+| `CorePackages` + patch children | service | every core script | implemented: `Packages`, `_Index` and `Workspace/Packages` from source or compiled modules | P0 |
+| `LocalizationService` core tables | service | error UI and settings | partial: source package locale tables and fallback translator | P1 |
 | `RunService:SetRobloxGuiFocused`, `GetCoreScriptVersion`, `GetRobloxVersion`, `GetRobloxClientChannel`, `GetRobloxArchitecture`, `ClientGitHash` | RobloxScript | shell, connection UI | absent | P1 |
-| `GuiService.NativeClose`, `CoreGuiRenderOverflowed`, `SetMenuIsOpen` | RobloxScript/None | capture mode, connection UI | partial (fallback core UI only) | P1 |
+| `GuiService.NativeClose`, `CoreGuiRenderOverflowed`, `SetMenuIsOpen` | RobloxScript/None | capture mode, connection UI | partial: `SetMenuIsOpen`/`MenuIsOpen` and core GUI toggles; capture members missing | P1 |
 | `MessageBusService:GetMessageId`/`Publish`/`Subscribe` | RobloxScript | capture mode, patcher signals | absent | P1 |
 | `RobloxReplicatedStorage` remotes | service | server/client core scripts | service exists, no remotes created | P1 |
 | `AppStorageService` (`LocalStorageService`) | RobloxScript | core scripts, shell | absent | P1 |
@@ -766,6 +766,112 @@ These use synthetic patches and modules; no Roblox files are needed.
     `CorePackages.Workspace.Packages` and `CoreGui.RobloxGui.Modules.Common`
     exist after a successful patch; assert none of them is visible to a place
     script through a protected path.
+13. **Real source boot (ignored: needs the cache).** `player` integration test
+    `boots_roblox_core_scripts_without_errors` boots a session client from the
+    source tree, advances 120 frames and asserts `CoreGui.RobloxGui.Modules`
+    exists with no captured errors.
+14. **Real source escape (ignored).** `escape_opens_the_roblox_menu` presses
+    Escape through the normal input path and asserts the SettingsHub
+    `MenuContainer` gains a positive absolute size. The known voice-manager
+    diagnostic is excluded by message and tracked in section 13.
+15. **Real source frame (ignored: needs a GPU).**
+    `gpu_screenshots_the_roblox_topbar_and_escape_menu` renders the same
+    session through `GuiFrame`/`GuiOverlay` and writes
+    `target/roblox-coregui.png`.
+16. **Tree loader (synthetic).** A temporary root with
+    `CoreScripts/StarterScript.lua`, `CoreScripts/Modules/Common/init.lua` and
+    a `LuaPackages/Packages/Roact.lua` link asserts the folder/`init.lua`
+    mapping, the `RobloxGui.Modules` placement and the `CorePackages.Packages`
+    children without any Roblox files.
+
+## 13. Boot burn-down (0.750.0.7502041 source tree)
+
+This section records what the host now boots and what still fails, in the
+order the failures appeared. It is Observed from
+`crates/player/tests/corescripts_source.rs` and from
+`player play --headless --corescripts roblox`.
+
+The selected tree is the Studio source package under
+`rbx-corescripts-cache/<version>/source`, with two compiled supplements the
+Studio package omits: `CoreGui/RobloxGui` (bytecode for the modules Studio
+ships without source) and `CorePackages/Workspace/Packages` (the player's
+application packages). The loader also reads the compiled
+`InExperience.rbxm` from `dl/extracontent-models.zip` and translates its
+chunks with `rbx-bytecode`; that path is opt-in via
+`RUSTBLOX_COMPILED_SUPPLEMENT=1` because the current translator diverges from
+the shipped extracts on a few opcode slots and can fault the Luau VM in the
+CorePackages universe (see the last gap). The pre-extracted supplement
+directories are what the tests below use. A missing supplement is not an
+error; the source tree alone boots through the same phases below.
+`--corescripts roblox` selects this tree, `--corescripts rustblox` keeps the
+fallback chrome and `auto` uses the source tree when it is present.
+
+| Phase | Iterations | Result |
+|:--|:--|:--|
+| 0. Tree and identity | loader read `CoreScripts/Modules` as `RobloxGui.Modules`, installed `StarterScript` and the registry | `StarterScript` starts as a core ModuleScript; `AddCoreScriptLocal` starts ErrorReporter |
+| 1. Early core scripts | ErrorReporter, NotificationScript2, MainBotChatScript2, ScreenTime, PerformanceStats, ragdoll/prompt scripts | each starts, returns or parks, and captures no error |
+| 2. Default player scripts and local player | `StarterPlayer` gate, `Players.LocalPlayer`, player-module install | the starter resumes past the local-player loop; `PlayerModule` runs from `PlayerScripts` |
+| 3. TopBar and SettingsHub | topbar requires, SettingsHub construction, `Roact.mount` under `CoreGui`, action bindings | TopBar and SettingsHub mount; Escape reaches `SettingsHub:ToggleVisibility` and the sheet opens |
+| 4. PlayerList and chat | PlayerList controller, ChatSelector, ExperienceChatMain, TextChatService members | PlayerList mounts; chat core scripts start; ExpChat stays behind its engine-feature gate |
+| 5. Rendering the core UI | automatic size, `ScreenGui.AbsoluteSize`, ancestor visibility, layer order | the menu container measures 840x642 at 1280x720 and the tabs/playlist rows are laid out |
+
+Gaps found while burning down, in feedback order:
+
+1. **`HttpService:RequestInternal`.** `UserProfileStore` calls it on a client.
+   Implemented as a typed offline request object whose `Start(callback)` calls
+   back with `Success=false`, `StatusCode=0` and a message. This removed the
+   uncaught `nil`/request error pair from boot.
+2. **`SessionService`.** `SessionServiceWrapper` calls `SetSession`,
+   `GetSessionTag`, `GetRootSID`, `SessionExists`, metadata and removal
+   methods. Implemented in memory per context.
+3. **`TweenPositionInternal`.** SettingsHub animates its shield with this
+   core-only member. Implemented for `GuiObject` (immediate write plus the
+   optional callback); `TweenSizeInternal` shares the path.
+4. **`GuiService:GetHardwareSafeViewport`.** `Settings.Utility` reads it; the
+   existing implementation now returns the viewport and the core action
+   handler runs with core identity.
+5. **Core identity for spawned threads.** `task.spawn`, deferred work and
+   connection/action handlers inherit the spawning thread's core identity.
+   Without this, the scheduler's React work reached `CoreGui` as a place
+   script.
+6. **Automatic size on images and nested content.** The SettingsHub menu is
+   an `ImageButton` with `AutomaticSize.XY`; an image's automatic size now
+   includes its measured children, and nested automatic-size frames resolve in
+   one pass.
+7. **`ScreenGui.AbsoluteSize`.** Both the engine layout and the window overlay
+   now write the viewport size on each `ScreenGui` layer, which the topbar and
+   SettingsHub read for their scale calculations.
+
+Remaining gaps (all reproduced by the ignore-only tests, none blocking the
+sheet from opening):
+
+- `CoreVoiceManager:707` indexes a nil avatar-chat settings handle
+  (`GetClientFeaturesAsync`) under the pinned platform flags. The task is
+  spawned by SettingsHub but does not abort the menu. The channel needs an
+  `AvatarChatService` settings object or a matching platform flag pair.
+- BuilderIcons glyphs are ligature names (`speech-bubble-align-center`). The
+  renderer shapes one glyph per character and draws the raw name until the
+  icon family's GSUB ligatures are applied.
+- `rbxasset://textures/...` images in the core UI resolve to a placeholder in
+  the headless path (the `ImageLabel.Image` command exists, the decoded pixels
+  do not); the fallback chrome's vector icons are unaffected.
+- SettingsHub's Foundation `StyleLink`/`StyleSheet` tokens are not applied, so
+  surfaces render black/opaque and some labels use the fallback font instead of
+  the package face.
+- The profile/leaderboard PlayerList mounts visible at join. The real client
+  keeps it behind Tab; the controller's initial visible state and
+  `GuiService.ViewportDisplaySize`/`PreferredInput` need to match the desktop
+  client.
+- The topbar's grouped-pill layout is present in the source tree but the
+  pinned Windows layout in this build is the legacy bar; images and icon font
+  are the visible difference from the reference capture.
+- **Compiled-patch translation.** `rbx-bytecode` and the previous extractor
+  disagree on a small number of opcode bytes per chunk (for example `00` vs
+  `ff`, `0c` vs `a4` in `ReportPersonMenuItemsContainer`). Loading the whole
+  CorePackages universe from the `rbx-bytecode` output faults the VM
+  (SIGSEGV) during boot; the pre-extracted bytecode boots. The runtime
+  compiled path stays behind `RUSTBLOX_COMPILED_SUPPLEMENT` until that
+  translator is reconciled module-by-module.
 
 ## 12. Open questions
 
