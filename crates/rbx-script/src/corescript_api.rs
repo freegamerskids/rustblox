@@ -15,6 +15,11 @@ use crate::error::ScriptError;
 use crate::flags::FlagValue;
 use crate::host::{HostState, is_a};
 use crate::instance_api::InstanceData;
+use rbx_services::localization::{
+    FormatArgs, LocalizationEntry, Translator, contents_from_entries, entries_from_contents,
+    normalize_locale,
+};
+use rbx_variant::Variant;
 
 /// The security decision for one core-only member.
 fn require_core(host: &Rc<RefCell<HostState>>, member: &str) -> Result<(), ScriptError> {
@@ -173,9 +178,7 @@ pub(crate) fn member_function(
             lua.create_function(move |_, (this, entries): (AnyUserData, Value)| {
                 let instance = this.borrow::<InstanceData>()?.instance.clone();
                 let entries = localization_entries(&entries)?;
-                host.borrow_mut()
-                    .localization_tables
-                    .insert(instance.referent(), entries);
+                persist_entries(&host, &instance, &entries)?;
                 Ok(())
             })
             .ok()
@@ -184,53 +187,182 @@ pub(crate) fn member_function(
             let host = Rc::clone(host);
             lua.create_function(move |lua, this: AnyUserData| {
                 let instance = this.borrow::<InstanceData>()?.instance.clone();
-                let entries = host
-                    .borrow()
-                    .localization_tables
-                    .get(&instance.referent())
-                    .cloned()
-                    .unwrap_or_default();
-                let array = lua.create_table()?;
-                for (index, entry) in entries.into_iter().enumerate() {
-                    let item = lua.create_table()?;
-                    item.set("Key", entry.key)?;
-                    item.set("Source", entry.source)?;
-                    if let Some(context) = entry.context {
-                        item.set("Context", context)?;
-                    }
-                    array.raw_set(index + 1, item)?;
-                }
-                Ok(array)
+                let entries = localization_entries_for(&host, &instance);
+                entries_table(lua, &entries)
             })
+            .ok()
+        }
+        ("LocalizationTable", "GetContents") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |lua, this: AnyUserData| {
+                let instance = this.borrow::<InstanceData>()?.instance.clone();
+                let contents = contents_for(&host, &instance);
+                Ok(Value::String(lua.create_string(&contents)?))
+            })
+            .ok()
+        }
+        ("LocalizationTable", "SetContents") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, (this, contents): (AnyUserData, String)| {
+                let instance = this.borrow::<InstanceData>()?.instance.clone();
+                let entries = entries_from_contents(&contents).map_err(mlua::Error::external)?;
+                persist_entries(&host, &instance, &entries)?;
+                Ok(())
+            })
+            .ok()
+        }
+        ("LocalizationTable", "GetString") => {
+            let host = Rc::clone(host);
+            lua.create_function(
+                move |_, (this, locale, key): (AnyUserData, String, String)| {
+                    let instance = this.borrow::<InstanceData>()?.instance.clone();
+                    let entries = localization_entries_for(&host, &instance);
+                    let translator = Translator::new(locale, source_locale(&instance), entries);
+                    Ok(translator.format_by_key(&key, &FormatArgs::new()))
+                },
+            )
             .ok()
         }
         ("LocalizationTable", "GetTranslator") => {
             let host = Rc::clone(host);
             lua.create_function(move |lua, (this, locale): (AnyUserData, String)| {
                 let instance = this.borrow::<InstanceData>()?.instance.clone();
-                let entries = host
-                    .borrow()
-                    .localization_tables
-                    .get(&instance.referent())
-                    .cloned()
-                    .unwrap_or_default();
-                translator_table(lua, &locale, entries)
+                let entries = localization_entries_for(&host, &instance);
+                let translator = Translator::new(locale, source_locale(&instance), entries);
+                translator_table(lua, translator)
             })
             .ok()
         }
-        ("LocalizationService", "GetTranslatorForLocale") => {
+        ("LocalizationTable", "SetEntryValue") => {
+            let host = Rc::clone(host);
+            lua.create_function(
+                move |_,
+                      (this, key, source, context, locale, text): (
+                    AnyUserData,
+                    String,
+                    String,
+                    Option<String>,
+                    String,
+                    String,
+                )| {
+                    let instance = this.borrow::<InstanceData>()?.instance.clone();
+                    let mut entries = localization_entries_for(&host, &instance);
+                    if let Some(entry) = entries.iter_mut().find(|entry| {
+                        entry.key == key && entry.source == source && entry.context == context
+                    }) {
+                        entry.values.insert(normalize_locale(&locale), text);
+                    } else {
+                        let mut entry = LocalizationEntry {
+                            key,
+                            source,
+                            context,
+                            ..LocalizationEntry::default()
+                        };
+                        entry.values.insert(normalize_locale(&locale), text);
+                        entries.push(entry);
+                    }
+                    persist_entries(&host, &instance, &entries)?;
+                    Ok(())
+                },
+            )
+            .ok()
+        }
+        ("LocalizationTable", "SetIsExemptFromUGCAnalytics") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, (_, _value): (AnyUserData, bool)| {
+                require_core(&host, "SetIsExemptFromUGCAnalytics")?;
+                Ok(())
+            })
+            .ok()
+        }
+        ("LocalizationTable", "SetEntry") => {
+            let host = Rc::clone(host);
+            lua.create_function(
+                move |_, (this, key, locale, text): (AnyUserData, String, String, String)| {
+                    let instance = this.borrow::<InstanceData>()?.instance.clone();
+                    let mut entries = localization_entries_for(&host, &instance);
+                    match entries.iter_mut().find(|entry| entry.key == key) {
+                        Some(entry) => {
+                            entry.values.insert(normalize_locale(&locale), text);
+                        }
+                        None => {
+                            let mut entry = LocalizationEntry {
+                                key,
+                                source: text.clone(),
+                                ..LocalizationEntry::default()
+                            };
+                            entry.values.insert(normalize_locale(&locale), text);
+                            entries.push(entry);
+                        }
+                    }
+                    persist_entries(&host, &instance, &entries)?;
+                    Ok(())
+                },
+            )
+            .ok()
+        }
+        ("LocalizationService", "GetCorescriptLocalizations") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |lua, _: AnyUserData| {
+                let referents = host.borrow().core_localization_tables.clone();
+                let array = lua.create_table()?;
+                for (index, referent) in referents.into_iter().enumerate() {
+                    if let Some(instance) = host.borrow().instance(referent) {
+                        array.raw_set(
+                            index + 1,
+                            crate::instance_api::instance_value(lua, &host, &instance)?,
+                        )?;
+                    }
+                }
+                Ok(array)
+            })
+            .ok()
+        }
+        ("LocalizationService", "GetTableEntries") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |lua, (_, table): (AnyUserData, Value)| {
+                let instance = instance_argument(&table, "GetTableEntries", 1)?;
+                let entries = localization_entries_for(&host, &instance);
+                entries_table(lua, &entries)
+            })
+            .ok()
+        }
+        ("LocalizationService", "GetTranslatorForLocale")
+        | ("LocalizationService", "GetTranslatorForLocaleAsync") => {
             let host = Rc::clone(host);
             lua.create_function(move |lua, (_, locale): (AnyUserData, String)| {
-                let entries = all_localization_entries(&host);
-                translator_table(lua, &locale, entries)
+                translator_table(lua, service_translator(&host, &locale))
             })
             .ok()
         }
-        ("LocalizationService", "GetTranslatorForPlayer") => {
+        ("LocalizationService", "GetTranslatorForPlayer")
+        | ("LocalizationService", "GetTranslatorForPlayerAsync") => {
+            let host = Rc::clone(host);
+            let member = key.to_owned();
+            lua.create_function(move |lua, (_, player): (AnyUserData, Value)| {
+                let instance = instance_argument(&player, &member, 1)?;
+                let locale = player_locale(&host, &instance);
+                translator_table(lua, service_translator(&host, &locale))
+            })
+            .ok()
+        }
+        ("LocalizationService", "SetRobloxLocaleId") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, (_, locale): (AnyUserData, String)| {
+                require_core(&host, "SetRobloxLocaleId")?;
+                host.borrow_mut().locale = normalize_locale(&locale);
+                Ok(())
+            })
+            .ok()
+        }
+        ("LocalizationService", "GetIsLoadingInternalTranslations") => {
+            lua.create_function(|_, _: AnyUserData| Ok(false)).ok()
+        }
+        ("LocalizationService", "GetCountryRegionForPlayerAsync") => {
             let host = Rc::clone(host);
             lua.create_function(move |lua, (_, _player): (AnyUserData, Value)| {
-                let entries = all_localization_entries(&host);
-                translator_table(lua, "en-us", entries)
+                require_core(&host, "GetCountryRegionForPlayerAsync")?;
+                Ok(Value::String(lua.create_string("")?))
             })
             .ok()
         }
@@ -789,11 +921,123 @@ pub(crate) fn property(
             lua.create_string("https://www.roblox.com")?,
         )));
     }
-    if class == "LocalizationService" && matches!(key, "RobloxLocaleId" | "SystemLocaleId") {
-        return Ok(Some(Value::String(lua.create_string("en-us")?)));
+    if class == "LocalizationService" {
+        let state = host.borrow();
+        let value = match key {
+            "RobloxLocaleId" => Some(
+                state
+                    .forced_play_mode_locale
+                    .clone()
+                    .unwrap_or_else(|| state.locale.clone()),
+            ),
+            "SystemLocaleId" => Some(state.system_locale.clone()),
+            "RobloxForcePlayModeRobloxLocaleId"
+            | "RobloxForcePlayModeGameLocaleId"
+            | "ForcePlayModeGameLocaleId" => state.forced_play_mode_locale.clone(),
+            "GameSourceLanguageId" => Some("en-us".to_owned()),
+            _ => None,
+        };
+        if let Some(value) = value {
+            return Ok(Some(Value::String(lua.create_string(&value)?)));
+        }
     }
-    let _ = lua;
+    if class == "LocalizationTable" && key == "Contents" {
+        let contents = contents_for(host, instance);
+        return Ok(Some(Value::String(lua.create_string(&contents)?)));
+    }
+    if class == "LocalizationTable" && key == "SourceLocaleId" {
+        let locale = match instance.get_property("SourceLocaleId") {
+            Some(Variant::String(locale)) if !locale.is_empty() => locale,
+            _ => "en-us".to_owned(),
+        };
+        return Ok(Some(Value::String(lua.create_string(&locale)?)));
+    }
+    if class == "Player" && key == "LocaleId" {
+        let locale = match instance.get_property("LocaleId") {
+            Some(Variant::String(locale)) if !locale.is_empty() => locale,
+            _ => host.borrow().locale.clone(),
+        };
+        return Ok(Some(Value::String(lua.create_string(&locale)?)));
+    }
     Ok(None)
+}
+
+/// Writes a localization member the reflected property path cannot express.
+///
+/// Returns whether the write was handled.
+pub(crate) fn write_property(
+    host: &Rc<RefCell<HostState>>,
+    instance: &Instance,
+    name: &str,
+    value: &Value,
+) -> Result<bool, ScriptError> {
+    let class = instance.class_name();
+    match (class.as_str(), name) {
+        (
+            "LocalizationService",
+            "RobloxForcePlayModeRobloxLocaleId"
+            | "RobloxForcePlayModeGameLocaleId"
+            | "ForcePlayModeGameLocaleId",
+        ) => {
+            if !host.borrow().is_core_script_current() {
+                return Err(ScriptError::NotPermitted {
+                    class,
+                    member: name.to_owned(),
+                });
+            }
+            let forced = match value {
+                Value::String(text) => Some(normalize_locale(
+                    &text
+                        .to_str()
+                        .map_err(|error| ScriptError::Lua(error.to_string()))?,
+                )),
+                Value::Nil => None,
+                _ => {
+                    return Err(ScriptError::InvalidPropertyType {
+                        property: name.to_owned(),
+                        expected: "string or nil",
+                    });
+                }
+            };
+            host.borrow_mut().forced_play_mode_locale = forced;
+            Ok(true)
+        }
+        ("LocalizationTable", "SourceLocaleId") => {
+            let locale = match value {
+                Value::String(text) => normalize_locale(
+                    &text
+                        .to_str()
+                        .map_err(|error| ScriptError::Lua(error.to_string()))?,
+                ),
+                _ => {
+                    return Err(ScriptError::InvalidPropertyType {
+                        property: name.to_owned(),
+                        expected: "string",
+                    });
+                }
+            };
+            instance
+                .load_property("SourceLocaleId", Variant::String(locale))
+                .map_err(|error| ScriptError::Lua(error.to_string()))?;
+            Ok(true)
+        }
+        ("LocalizationTable", "Contents") => {
+            if let Value::String(text) = value {
+                let text = text
+                    .to_str()
+                    .map_err(|error| ScriptError::Lua(error.to_string()))?;
+                let entries = entries_from_contents(&text).map_err(|error| {
+                    ScriptError::Lua(format!("LocalizationTable.Contents: {error}"))
+                })?;
+                host.borrow_mut()
+                    .localization_tables
+                    .insert(instance.referent(), std::rc::Rc::new(entries));
+            }
+            // The reflected write below still stores the string on the instance.
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
 }
 
 fn measure_text(
@@ -830,20 +1074,95 @@ fn measure_text(
     )
 }
 
-fn all_localization_entries(host: &Rc<RefCell<HostState>>) -> Vec<LocalizationEntry> {
-    host.borrow()
+/// The entries of one table, parsing `Contents` on first use.
+fn localization_entries_for(
+    host: &Rc<RefCell<HostState>>,
+    instance: &Instance,
+) -> Vec<LocalizationEntry> {
+    let referent = instance.referent();
+    if let Some(entries) = host.borrow().localization_tables.get(&referent) {
+        return entries.as_ref().clone();
+    }
+    let entries = instance
+        .get_property("Contents")
+        .and_then(|value| match value {
+            Variant::String(contents) => Some(contents),
+            _ => None,
+        })
+        .and_then(|contents| entries_from_contents(&contents).ok())
+        .unwrap_or_default();
+    host.borrow_mut()
         .localization_tables
-        .values()
-        .flatten()
-        .cloned()
+        .insert(referent, std::rc::Rc::new(entries.clone()));
+    entries
+}
+
+/// Stores entries and mirrors them into the instance's `Contents` property.
+fn persist_entries(
+    host: &Rc<RefCell<HostState>>,
+    instance: &Instance,
+    entries: &[LocalizationEntry],
+) -> mlua::Result<()> {
+    let contents = contents_from_entries(entries);
+    instance
+        .load_property("Contents", Variant::String(contents))
+        .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
+    host.borrow_mut()
+        .localization_tables
+        .insert(instance.referent(), std::rc::Rc::new(entries.to_vec()));
+    Ok(())
+}
+
+/// The serialized contents of one table.
+fn contents_for(host: &Rc<RefCell<HostState>>, instance: &Instance) -> String {
+    if let Some(entries) = host.borrow().localization_tables.get(&instance.referent()) {
+        return contents_from_entries(entries);
+    }
+    match instance.get_property("Contents") {
+        Some(Variant::String(contents)) => contents,
+        _ => String::new(),
+    }
+}
+
+/// The source locale of one table.
+fn source_locale(instance: &Instance) -> String {
+    match instance.get_property("SourceLocaleId") {
+        Some(Variant::String(locale)) if !locale.is_empty() => normalize_locale(&locale),
+        _ => "en-us".to_owned(),
+    }
+}
+
+/// Finds every `LocalizationTable` under the `LocalizationService`.
+fn service_localization_tables(host: &Rc<RefCell<HostState>>) -> Vec<Instance> {
+    let data_model = host.borrow().data_model.clone();
+    let Ok(Some(service)) = data_model.get_service("LocalizationService") else {
+        return Vec::new();
+    };
+    service
+        .descendants()
+        .into_iter()
+        .filter(|instance| instance.class_name() == "LocalizationTable")
         .collect()
 }
 
-fn instance_argument(
-    value: &Value,
-    member: &'static str,
-    position: usize,
-) -> mlua::Result<Instance> {
+/// A translator over every table under `LocalizationService`.
+fn service_translator(host: &Rc<RefCell<HostState>>, locale: &str) -> Translator {
+    let mut entries = Vec::new();
+    for table in service_localization_tables(host) {
+        entries.extend(localization_entries_for(host, &table));
+    }
+    Translator::new(locale, "en-us", entries)
+}
+
+/// A player's locale, falling back to the service locale.
+fn player_locale(host: &Rc<RefCell<HostState>>, player: &Instance) -> String {
+    match player.get_property("LocaleId") {
+        Some(Variant::String(locale)) if !locale.is_empty() => normalize_locale(&locale),
+        _ => host.borrow().locale.clone(),
+    }
+}
+
+fn instance_argument(value: &Value, member: &str, position: usize) -> mlua::Result<Instance> {
     match value {
         Value::UserData(userdata) if userdata.is::<InstanceData>() => {
             Ok(userdata.borrow::<InstanceData>()?.instance.clone())
@@ -906,76 +1225,97 @@ fn get_string(host: &Rc<RefCell<HostState>>, name: &str) -> Option<String> {
     }
 }
 
-/// One `LocalizationTable` entry.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct LocalizationEntry {
-    pub(crate) key: String,
-    pub(crate) source: String,
-    pub(crate) context: Option<String>,
-    pub(crate) values: std::collections::HashMap<String, String>,
-}
-
-/// A translator table's methods, backed by a snapshot of entries.
-fn translator_table(
-    lua: &Lua,
-    locale: &str,
-    entries: Vec<LocalizationEntry>,
-) -> mlua::Result<mlua::Table> {
+/// A translator object: a plain table with `LocaleId` and the documented
+/// methods, matching how the core scripts call it.
+fn translator_table(lua: &Lua, translator: Translator) -> mlua::Result<mlua::Table> {
     let table = lua.create_table()?;
-    table.set("LocaleId", locale)?;
-    let format_entries = entries.clone();
-    let format_locale = locale.to_owned();
+    table.set("LocaleId", translator.locale_id().to_owned())?;
+    let format_translator = translator.clone();
     table.set(
         "FormatByKey",
         lua.create_function(
-            move |lua, (_, key, args): (Value, String, Option<mlua::Table>)| {
-                let _ = lua;
-                let value = format_entry(&format_entries, &format_locale, &key, args.as_ref())?;
-                Ok(value)
+            move |_, (_, key, args): (Value, String, Option<mlua::Table>)| {
+                let args = format_args(args.as_ref())?;
+                Ok(format_translator.format_by_key(&key, &args))
             },
         )?,
     )?;
-    let translate_entries = entries;
+    let translate_translator = translator.clone();
     table.set(
         "Translate",
         lua.create_function(
-            move |_, (_, key, context): (Value, String, Option<String>)| {
-                let entry = translate_entries.iter().find(|entry| {
-                    entry.key == key && (context.is_none() || entry.context == context)
-                });
-                Ok(entry.map(|entry| entry.source.clone()).unwrap_or_default())
+            move |_, (_, context, text): (Value, Option<String>, String)| {
+                Ok(translate_translator.translate(context.as_deref(), &text))
+            },
+        )?,
+    )?;
+    let roblox_translator = translator;
+    table.set(
+        "RobloxOnlyTranslate",
+        lua.create_function(
+            move |_, (_, context, text): (Value, Option<String>, String)| {
+                Ok(roblox_translator.translate(context.as_deref(), &text))
             },
         )?,
     )?;
     Ok(table)
 }
 
-fn format_entry(
-    entries: &[LocalizationEntry],
-    locale: &str,
-    key: &str,
-    args: Option<&mlua::Table>,
-) -> mlua::Result<String> {
-    let Some(entry) = entries.iter().find(|entry| entry.key == key) else {
-        return Ok(key.to_owned());
+/// Converts a Lua argument table to [`FormatArgs`].
+fn format_args(args: Option<&mlua::Table>) -> mlua::Result<FormatArgs> {
+    let Some(args) = args else {
+        return Ok(FormatArgs::new());
     };
-    let mut text = entry
-        .values
-        .get(locale)
-        .or_else(|| entry.values.get("en-us"))
-        .cloned()
-        .unwrap_or_else(|| entry.source.clone());
-    if let Some(args) = args {
-        for index in 1..=16 {
-            let value: mlua::Value = args.raw_get(index)?;
-            if matches!(value, mlua::Value::Nil) {
-                continue;
+    let mut positional = std::collections::BTreeMap::new();
+    let mut format = FormatArgs::new();
+    for pair in args.clone().pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        let text = value.to_string()?;
+        match key {
+            Value::Integer(index) if index >= 1 => {
+                positional.insert(index as usize, text);
             }
-            let replacement = value.to_string()?;
-            text = text.replace(&format!("{{{index}}}"), &replacement);
+            Value::Number(number) if number >= 1.0 => {
+                positional.insert(number.round() as usize, text);
+            }
+            Value::String(name) => {
+                format.named.insert(name.to_str()?.to_owned(), text);
+            }
+            _ => {}
         }
     }
-    Ok(text)
+    if let Some(max) = positional.keys().next_back().copied() {
+        format.positional.resize(max, String::new());
+        for (index, text) in positional {
+            if (1..=max).contains(&index) {
+                format.positional[index - 1] = text;
+            }
+        }
+    }
+    Ok(format)
+}
+
+/// Builds the Lua array `LocalizationTable:GetEntries` returns.
+fn entries_table(lua: &Lua, entries: &[LocalizationEntry]) -> mlua::Result<mlua::Table> {
+    let array = lua.create_table()?;
+    for (index, entry) in entries.iter().enumerate() {
+        let item = lua.create_table()?;
+        item.set("Key", entry.key.clone())?;
+        item.set("Source", entry.source.clone())?;
+        if let Some(context) = &entry.context {
+            item.set("Context", context.clone())?;
+        }
+        if let Some(example) = &entry.example {
+            item.set("Example", example.clone())?;
+        }
+        let values = lua.create_table()?;
+        for (locale, text) in &entry.values {
+            values.set(locale.clone(), text.clone())?;
+        }
+        item.set("Values", values)?;
+        array.raw_set(index + 1, item)?;
+    }
+    Ok(array)
 }
 
 fn localization_entries(value: &Value) -> mlua::Result<Vec<LocalizationEntry>> {
@@ -991,16 +1331,17 @@ fn localization_entries(value: &Value) -> mlua::Result<Vec<LocalizationEntry>> {
             key: item.get::<Option<String>>("Key")?.unwrap_or_default(),
             source: item.get::<Option<String>>("Source")?.unwrap_or_default(),
             context: item.get::<Option<String>>("Context")?,
+            example: item.get::<Option<String>>("Example")?,
             values: match item.get::<Option<mlua::Table>>("Values")? {
                 Some(values) => {
-                    let mut map = std::collections::HashMap::new();
+                    let mut map = std::collections::BTreeMap::new();
                     for pair in values.pairs::<String, String>() {
                         let (locale, text) = pair?;
-                        map.insert(locale, text);
+                        map.insert(normalize_locale(&locale), text);
                     }
                     map
                 }
-                None => std::collections::HashMap::new(),
+                None => std::collections::BTreeMap::new(),
             },
         };
         entries.push(entry);

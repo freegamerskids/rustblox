@@ -632,7 +632,7 @@ reviewed.
 | `DataModel.IsSFFlagsLoaded` | RobloxScript | flag loading gate | implemented; local settings mark the store loaded | P0 |
 | `CoreGui`/`RobloxGui`/`RobloxGui.Modules` | service + patch tree | every core script | implemented: Studio source tree and compiled supplement, protected subtree | P0 |
 | `CorePackages` + patch children | service | every core script | implemented: `Packages`, `_Index` and `Workspace/Packages` from source or compiled modules | P0 |
-| `LocalizationService` core tables | service | error UI and settings | partial: source package locale tables and fallback translator | P1 |
+| `LocalizationService` core tables | service | error UI and settings | implemented: core CSV tables, translator API, generated locale modules (see `docs/spec/localization.md`) | P1 |
 | `RunService:SetRobloxGuiFocused`, `GetCoreScriptVersion`, `GetRobloxVersion`, `GetRobloxClientChannel`, `GetRobloxArchitecture`, `ClientGitHash` | RobloxScript | shell, connection UI | absent | P1 |
 | `GuiService.NativeClose`, `CoreGuiRenderOverflowed`, `SetMenuIsOpen` | RobloxScript/None | capture mode, connection UI | partial: `SetMenuIsOpen`/`MenuIsOpen` and core GUI toggles; capture members missing | P1 |
 | `MessageBusService:GetMessageId`/`Publish`/`Subscribe` | RobloxScript | capture mode, patcher signals | absent | P1 |

@@ -540,6 +540,9 @@ pub(crate) fn write_property(
     if crate::services_api::write_member(lua, host, instance, name, &value, from_script)? {
         return Ok(());
     }
+    if crate::corescript_api::write_property(host, instance, name, &value)? {
+        return Ok(());
+    }
     if crate::net::write_member(lua, host, instance, name, &value)? {
         return Ok(());
     }

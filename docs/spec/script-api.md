@@ -430,9 +430,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | Callbacks | 21 |
 | Events | 11133 |
 | Reflected function/callback members | 44573 |
-| Members with dedicated behaviour | 26338 |
-| Members with the not-implemented placeholder | 18235 |
-| Distinct implemented member names | 2026 |
+| Members with dedicated behaviour | 26348 |
+| Members with the not-implemented placeholder | 18225 |
+| Distinct implemented member names | 2036 |
 
 
 | Class | Properties | Readable | Gated | Refused | Functions | Callbacks | Events | Implemented |
@@ -889,8 +889,8 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `LocalDebuggerConnection` | 27 | 8 | 19 | 0 | 60 | 0 | 15 | 43 |
 | `LocalScript` | 35 | 12 | 22 | 1 | 43 | 0 | 10 | 26 |
 | `LocalStorageService` | 23 | 8 | 15 | 0 | 46 | 0 | 12 | 29 |
-| `LocalizationService` | 35 | 10 | 25 | 0 | 57 | 0 | 13 | 35 |
-| `LocalizationTable` | 28 | 11 | 17 | 0 | 59 | 0 | 10 | 29 |
+| `LocalizationService` | 35 | 10 | 25 | 0 | 57 | 0 | 13 | 40 |
+| `LocalizationTable` | 28 | 11 | 17 | 0 | 59 | 0 | 10 | 34 |
 | `LodDataEntity` | 36 | 9 | 27 | 0 | 42 | 0 | 10 | 25 |
 | `LodDataService` | 23 | 8 | 15 | 0 | 42 | 0 | 11 | 25 |
 | `LogReporterService` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 28 |

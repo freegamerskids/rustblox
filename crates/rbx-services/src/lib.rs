@@ -12,6 +12,7 @@ pub mod datastore;
 pub mod error;
 pub mod http;
 pub mod json;
+pub mod localization;
 pub mod marketplace;
 pub mod memorystore;
 pub mod messaging;
@@ -26,6 +27,11 @@ pub use datastore::{Charge, DataStoreService};
 pub use error::ServiceError;
 pub use http::{Context, HttpService, HttpTransport};
 pub use http::{url_encode, url_encode_bytes};
+pub use localization::{
+    CsvError, FormatArgs, LocalizationEntry, LocalizationTableData, Translator,
+    contents_from_entries, core_tables_from_csv, entries_from_contents, entries_from_csv,
+    normalize_locale,
+};
 pub use marketplace::{MarketplacePolicy, MarketplaceService};
 pub use memorystore::MemoryStoreService;
 pub use messaging::MessagingService;

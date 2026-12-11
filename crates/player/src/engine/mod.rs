@@ -523,6 +523,8 @@ pub struct Engine {
     core_scripts_dir: Option<std::path::PathBuf>,
     core_scripts_source: Option<std::path::PathBuf>,
     core_scripts_origin: rbx_coregui::CoreScriptOrigin,
+    locale: String,
+    core_localizations: Vec<rbx_services::localization::LocalizationTableData>,
     scripted_player_module: bool,
     player_module: Option<player_module::PlayerModuleInstall>,
     player_module_error: Option<EngineError>,
@@ -690,6 +692,8 @@ impl Engine {
             core_scripts_dir: None,
             core_scripts_source: None,
             core_scripts_origin: rbx_coregui::CoreScriptOrigin::default(),
+            locale: "en-us".to_owned(),
+            core_localizations: Vec::new(),
             scripted_player_module: false,
             player_module: None,
             player_module_error: None,
@@ -810,6 +814,13 @@ impl Engine {
     /// preorder, then the deferred and runnable work that follows.
     pub fn boot(&mut self) {
         self.install_player_module();
+        self.context.set_locale(&self.locale);
+        if !self.core_localizations.is_empty() {
+            let tables = std::mem::take(&mut self.core_localizations);
+            if let Err(error) = self.context.install_core_localizations(tables) {
+                eprintln!("warning: core localization tables: {error}");
+            }
+        }
         if self.context.kind() == ScriptContextKind::Client
             && self.core_gui.is_none()
             && self.core_gui_error.is_none()
@@ -854,6 +865,23 @@ impl Engine {
     /// compiled `InExperience` patch when the version cache has it.
     pub fn set_core_scripts_origin(&mut self, origin: rbx_coregui::CoreScriptOrigin) {
         self.core_scripts_origin = origin;
+    }
+
+    /// Sets the client locale used by `LocalizationService` and the core UI.
+    ///
+    /// The default is `en-us`. Locale identifiers are normalized to lowercase
+    /// with hyphens by the script host.
+    pub fn set_locale(&mut self, locale: impl Into<String>) {
+        self.locale = locale.into();
+    }
+
+    /// Installs the core localization tables under `LocalizationService` at
+    /// the next [`Self::boot`].
+    pub fn set_core_localizations(
+        &mut self,
+        tables: Vec<rbx_services::localization::LocalizationTableData>,
+    ) {
+        self.core_localizations = tables;
     }
 
     /// Requests the Luau default player scripts for this client boot.

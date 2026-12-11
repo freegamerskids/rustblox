@@ -69,6 +69,7 @@ Run options:
   --corescripts <MODE>  Core UI source: roblox, rustblox or auto (default auto)
   --corescripts-source <MODE>  Modules the Studio package omits: studio, compiled or auto
                      (default auto: compiled when the player patch is present)
+  --locale <ID>      Client locale for LocalizationService (default en-us)
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
   --test-mode        Deterministic service clock and seeded randomness
@@ -114,6 +115,7 @@ Session options:
   --corescripts <MODE>  Core UI source: roblox, rustblox or auto (default auto)
   --corescripts-source <MODE>  Modules the Studio package omits: studio, compiled or auto
                      (default auto: compiled when the player patch is present)
+  --locale <ID>      Client locale for LocalizationService (default en-us)
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
   --test-mode        Deterministic service clock and seeded randomness
@@ -159,6 +161,7 @@ Play options:
   --corescripts <MODE>  Core UI source: roblox, rustblox or auto (default auto)
   --corescripts-source <MODE>  Modules the Studio package omits: studio, compiled or auto
                      (default auto: compiled when the player patch is present)
+  --locale <ID>      Client locale for LocalizationService (default en-us)
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
   --test-mode        Deterministic service clock and seeded randomness
@@ -318,6 +321,7 @@ struct RunOptions {
     corescripts_dir: Option<PathBuf>,
     corescripts_source: Option<PathBuf>,
     corescripts_origin: CoreScriptOrigin,
+    locale: String,
     services: ServiceOptions,
     strict: bool,
     verbose: bool,
@@ -392,6 +396,7 @@ struct SessionOptions {
     corescripts_dir: Option<PathBuf>,
     corescripts_source: Option<PathBuf>,
     corescripts_origin: CoreScriptOrigin,
+    locale: String,
     services: ServiceOptions,
     strict: bool,
     verbose: bool,
@@ -563,8 +568,8 @@ fn execute(
             writeln!(stderr, "content: {warning}").map_err(CliError::Output)?;
         }
     }
-    let mut engine =
-        Engine::with_content(loaded.dom, options.kind, content).map_err(CliError::Engine)?;
+    let mut engine = Engine::with_content(loaded.dom, options.kind, Rc::clone(&content))
+        .map_err(CliError::Engine)?;
     let service_config = options.services.config();
     if options.services.data_reset {
         engine::reset_data_root(&service_config.data_dir)
@@ -581,6 +586,12 @@ fn execute(
         engine.set_core_scripts_dir(options.corescripts_dir.clone());
     }
     engine.set_core_scripts_origin(options.corescripts_origin);
+    engine.set_locale(options.locale.clone());
+    match content.borrow().load_core_localizations() {
+        Ok(Some(tables)) => engine.set_core_localizations(tables),
+        Ok(None) => {}
+        Err(error) => eprintln!("warning: core localization tables: {error}"),
+    }
     engine.boot();
     emit_core_warnings(&engine, stderr)?;
     let mut uncaught = emit(&mut engine, stdout, stderr)?;
@@ -696,12 +707,24 @@ fn execute_session(
     let corescripts_dir = options.corescripts_dir.clone();
     let corescripts_source = options.corescripts_source.clone();
     let corescripts_origin = options.corescripts_origin;
+    let locale = options.locale.clone();
+    let core_localizations = match content.borrow().load_core_localizations() {
+        Ok(tables) => tables.unwrap_or_default(),
+        Err(error) => {
+            eprintln!("warning: core localization tables: {error}");
+            Vec::new()
+        }
+    };
     let mut session = Session::with_content_and_setups(
         loaded.dom,
         options.clients,
         options.dt,
         Some(content),
-        |server| server.install_services(services),
+        |server| {
+            server.install_services(services);
+            server.set_locale(locale.clone());
+            server.set_core_localizations(core_localizations.clone());
+        },
         |client| {
             if let Some(source) = corescripts_source.clone() {
                 client.set_core_scripts_source(Some(source));
@@ -709,6 +732,8 @@ fn execute_session(
                 client.set_core_scripts_dir(corescripts_dir.clone());
             }
             client.set_core_scripts_origin(corescripts_origin);
+            client.set_locale(locale.clone());
+            client.set_core_localizations(core_localizations.clone());
         },
     )
     .map_err(EngineError::from)
@@ -974,6 +999,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut corescripts_dir: Option<PathBuf> = None;
     let mut corescripts_mode: Option<String> = None;
     let mut corescripts_origin: Option<CoreScriptOrigin> = None;
+    let mut locale = "en-us".to_owned();
     let mut services = ServiceOptions::default();
     let mut place_id = None;
     let mut credential_file = None;
@@ -1239,6 +1265,21 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                             }
                         });
                     }
+                    "locale" => {
+                        let value = option_value(&mut args, inline, "--locale")?;
+                        let valid = !value.is_empty()
+                            && value.chars().all(|character| {
+                                character.is_ascii_alphanumeric()
+                                    || character == '-'
+                                    || character == '_'
+                            });
+                        if !valid {
+                            return Err(format!(
+                                "--locale expects an identifier such as en-us, got `{value}`"
+                            ));
+                        }
+                        locale = value.to_ascii_lowercase().replace('_', "-");
+                    }
                     "fetch-assets" => {
                         let value = option_value(&mut args, inline, "--fetch-assets")?;
                         fetch_assets = Some(match value.to_ascii_lowercase().as_str() {
@@ -1482,6 +1523,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 content_packages: content_packages.unwrap_or(command == Command::Play),
                 content_cache_dir: content_cache_dir
                     .unwrap_or_else(|| PathBuf::from("rbx-corescripts-cache")),
+                locale: locale.clone(),
                 client_version: client_version.clone(),
                 mute,
                 corescripts_dir: None,
@@ -1576,6 +1618,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             content_cache_dir: content_cache_dir
                 .unwrap_or_else(|| PathBuf::from("rbx-corescripts-cache")),
             client_version,
+            locale: locale.clone(),
             mute,
             corescripts_dir,
             corescripts_source,
@@ -1632,6 +1675,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             corescripts_dir,
             corescripts_source: corescripts_source.clone(),
             corescripts_origin,
+            locale: locale.clone(),
             services,
             strict,
             verbose,
@@ -1650,6 +1694,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             corescripts_dir,
             corescripts_source: corescripts_source.clone(),
             corescripts_origin,
+            locale: locale.clone(),
             services,
             strict,
             verbose,
@@ -1671,6 +1716,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 corescripts_dir,
                 corescripts_source,
                 corescripts_origin,
+                locale: locale.clone(),
                 max_frames: None,
             },
             services,

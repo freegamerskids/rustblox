@@ -129,6 +129,11 @@ pub const CLIENT_PACKAGES: &[ClientPackage] = &[
         directory: "ExtraContent/LuaPackages",
     },
     ClientPackage {
+        name: "extracontent-translations.zip",
+        root: PackageRoot::ExtraContent,
+        directory: "ExtraContent/translations",
+    },
+    ClientPackage {
         name: "extracontent-models.zip",
         root: PackageRoot::ExtraContent,
         directory: "ExtraContent/models",
@@ -814,6 +819,17 @@ impl ClientPackages {
             }
             let _ = fs::remove_file(&path);
         }
+        // `player corescripts fetch-source` keeps the Studio deploy packages
+        // under `<version>/studio`. They are the same signed packages as the
+        // player deploy, so using one here is a cache fallback, still checked
+        // against the manifest MD5 and sizes.
+        let studio = self.cache.root().join("studio").join(&entry.name);
+        if let Ok(bytes) = fs::read(&studio)
+            && bytes.len() as u64 == entry.packed_size
+            && md5(&bytes) == entry.md5
+        {
+            return Ok(bytes);
+        }
         let transport = self.transport.as_deref().ok_or_else(|| {
             ClientPackageError::FetchDisabled(format!(
                 "{} is not cached and fetching is off",
@@ -940,6 +956,8 @@ pub fn candidate_packages(relative: &str) -> Vec<&'static ClientPackage> {
         &["content-models.zip", "extracontent-models.zip"]
     } else if first.eq_ignore_ascii_case("luapackages") {
         &["extracontent-luapackages.zip"]
+    } else if first.eq_ignore_ascii_case("translations") {
+        &["extracontent-translations.zip"]
     } else if first.eq_ignore_ascii_case("places") {
         &["extracontent-places.zip"]
     } else {
@@ -1405,6 +1423,10 @@ mod tests {
         assert_eq!(
             candidate_packages("LuaPackages/Packages/x.ttf")[0].name,
             "extracontent-luapackages.zip"
+        );
+        assert_eq!(
+            candidate_packages("translations/CoreScriptLocalization.csv")[0].name,
+            "extracontent-translations.zip"
         );
         assert!(candidate_packages("unknown/file").is_empty());
     }

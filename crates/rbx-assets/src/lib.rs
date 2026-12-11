@@ -40,6 +40,7 @@ mod remote;
 mod store;
 #[cfg(test)]
 mod test_support;
+mod translations;
 mod uri;
 
 pub use audio::AudioClip;
@@ -68,4 +69,8 @@ pub use remote::{
     RemoteResponse, RemoteSource, RemoteStatus,
 };
 pub use store::{AssetBytes, ContentStore, ResolvedAsset, ResolvedLocation};
+pub use translations::{
+    CORE_TRANSLATION_CSV, CORE_TRANSLATION_DIRECTORY, CORE_TRANSLATION_TRIMMED_CSV,
+    CoreTranslationCsvs, load_core_translation_csvs,
+};
 pub use uri::{ContentRef, ContentSource, InvalidReason, ThumbnailRef, ThumbnailType};

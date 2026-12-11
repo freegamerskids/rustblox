@@ -145,6 +145,7 @@ parsed but not used by this crate.
 | `extracontent-luapackages.zip` | `ExtraContent/LuaPackages/` |
 | `extracontent-models.zip` | `ExtraContent/models/` |
 | `extracontent-places.zip` | `ExtraContent/places/` |
+| `extracontent-translations.zip` | `ExtraContent/translations/` |
 | `extracontent-textures.zip` | `ExtraContent/textures/` |
 
 The archive's entries are relative to the table's directory, not to the
@@ -257,6 +258,7 @@ The first component is matched case-insensitively.
 | `models` | `content-models.zip`, `extracontent-models.zip` |
 | `LuaPackages` | `extracontent-luapackages.zip` |
 | `places` | `extracontent-places.zip` |
+| `translations` | `extracontent-translations.zip` |
 | anything else | none |
 
 Paths with no candidate package are cache lookups only. For example the first

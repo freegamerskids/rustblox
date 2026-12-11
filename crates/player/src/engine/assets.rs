@@ -742,6 +742,29 @@ impl ContentHost {
             .map(|packages| packages.extra_content_root())
     }
 
+    /// Loads the core localization tables from the client package source.
+    ///
+    /// `Ok(None)` means there is no package source or the translations
+    /// package is not cached and fetching is disabled.
+    pub fn load_core_localizations(
+        &self,
+    ) -> Result<Option<Vec<rbx_services::localization::LocalizationTableData>>, String> {
+        let Some(packages) = self.provider.store().client_packages() else {
+            return Ok(None);
+        };
+        let csvs = match rbx_assets::load_core_translation_csvs(packages) {
+            Ok(Some(csvs)) => csvs,
+            Ok(None) => return Ok(None),
+            // An offline cache without the deploy manifest is the normal
+            // no-packages case, not a broken install.
+            Err(rbx_assets::ClientPackageError::FetchDisabled(_)) => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        };
+        rbx_services::localization::core_tables_from_csv(&csvs.full, &csvs.trimmed)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+
     /// Requests and primes the content references of a freshly loaded tree.
     ///
     /// Requests made here are queued before the first frame, so the first

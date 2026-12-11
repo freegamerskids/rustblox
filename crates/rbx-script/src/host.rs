@@ -372,7 +372,16 @@ pub(crate) struct HostState {
     /// `MemStorageService` items.
     pub(crate) mem_storage: HashMap<String, String>,
     /// Localization entries by `LocalizationTable` instance.
-    pub(crate) localization_tables: HashMap<Ref, Vec<crate::corescript_api::LocalizationEntry>>,
+    pub(crate) localization_tables:
+        HashMap<Ref, std::rc::Rc<Vec<rbx_services::localization::LocalizationEntry>>>,
+    /// The core localization tables installed under `LocalizationService`.
+    pub(crate) core_localization_tables: Vec<Ref>,
+    /// The client's Roblox locale.
+    pub(crate) locale: String,
+    /// The client system's locale.
+    pub(crate) system_locale: String,
+    /// `RobloxForcePlayModeRobloxLocaleId`, when a core script set it.
+    pub(crate) forced_play_mode_locale: Option<String>,
     /// `StarterGui:RegisterGetCore` callbacks.
     pub(crate) get_core_callbacks: HashMap<String, Function>,
     /// `StarterGui:RegisterSetCore` callbacks.
@@ -497,8 +506,12 @@ impl HostState {
             },
             gui_focused: false,
             local_storage: HashMap::new(),
-            mem_storage: HashMap::new(),
             localization_tables: HashMap::new(),
+            core_localization_tables: Vec::new(),
+            locale: "en-us".to_owned(),
+            system_locale: "en-us".to_owned(),
+            forced_play_mode_locale: None,
+            mem_storage: HashMap::new(),
             get_core_callbacks: HashMap::new(),
             set_core_callbacks: HashMap::new(),
             protected_instances: HashSet::new(),
@@ -1045,6 +1058,66 @@ impl ScriptContext {
             .borrow_mut()
             .flags
             .set_engine_feature(name.to_owned(), enabled);
+    }
+
+    /// Sets the client's Roblox locale, mirrored as the system locale.
+    ///
+    /// Locale identifiers are normalized to lowercase with hyphens, so
+    /// `pt_BR` and `pt-br` select the same translations.
+    pub fn set_locale(&mut self, locale: impl AsRef<str>) {
+        let locale = rbx_services::localization::normalize_locale(locale.as_ref());
+        let mut state = self.state.borrow_mut();
+        state.system_locale = locale.clone();
+        state.locale = locale;
+    }
+
+    /// The client's current Roblox locale.
+    pub fn locale(&self) -> String {
+        self.state.borrow().locale.clone()
+    }
+
+    /// Installs the core localization tables under `LocalizationService`.
+    ///
+    /// Each table becomes a `LocalizationTable` instance with its source
+    /// locale and serialized `Contents`, exactly as the InExperience patch
+    /// attaches `CoreScriptLocalization` and `CoreScriptLocalizationTrimmed`.
+    /// Existing tables with the same name are updated in place.
+    pub fn install_core_localizations(
+        &mut self,
+        tables: Vec<rbx_services::localization::LocalizationTableData>,
+    ) -> Result<(), ScriptError> {
+        let (dom, data_model) = {
+            let state = self.state.borrow();
+            (std::rc::Rc::clone(&state.dom), state.data_model.clone())
+        };
+        let Some(service) = data_model.get_service("LocalizationService")? else {
+            return Ok(());
+        };
+        let mut referents = Vec::new();
+        for table in tables {
+            let existing = service.children().into_iter().find(|child| {
+                child.class_name() == "LocalizationTable" && child.name() == table.name
+            });
+            let instance = match existing {
+                Some(instance) => instance,
+                None => dom.new_instance_with_parent("LocalizationTable", Some(&service))?,
+            };
+            instance.set_name(&table.name)?;
+            instance.load_property("Archivable", rbx_variant::Variant::Bool(false))?;
+            instance.load_property(
+                "SourceLocaleId",
+                rbx_variant::Variant::String(table.source_locale.clone()),
+            )?;
+            let contents = rbx_services::localization::contents_from_entries(&table.entries);
+            instance.load_property("Contents", rbx_variant::Variant::String(contents))?;
+            self.state
+                .borrow_mut()
+                .localization_tables
+                .insert(instance.referent(), std::rc::Rc::new(table.entries));
+            referents.push(instance.referent());
+        }
+        self.state.borrow_mut().core_localization_tables = referents;
+        Ok(())
     }
 
     /// Marks the local client settings as applied, for `IsSFFlagsLoaded`.

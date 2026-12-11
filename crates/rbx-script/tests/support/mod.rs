@@ -21,6 +21,7 @@ const SERVICES: &[&str] = &[
     "RunService",
     "Players",
     "CollectionService",
+    "LocalizationService",
 ];
 
 impl ClassRegistry for FixtureMetadata {

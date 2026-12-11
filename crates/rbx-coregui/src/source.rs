@@ -262,15 +262,61 @@ pub fn load(root: &Path, origin: CoreScriptOrigin) -> Result<RobloxSource, Sourc
         (Vec::new(), Vec::new())
     };
 
+    // The Studio package's `CoreScripts/Modules/Common/Locales/en-us.lua` is
+    // the engine's core translation table, not the generated in-experience UI
+    // table: it has a key-for-key fallback and omits hundreds of keys the UI
+    // uses. The compiled patch (or the pre-extracted supplement) carries the
+    // generated per-locale tables, so those replace the Studio one.
+    let generated_locales = locale_tree(&compiled_gui).or_else(|| locale_tree(&extra_gui));
+    let mut gui = merge_trees(gui, compiled_gui, extra_gui);
+    if let Some(locales) = generated_locales {
+        replace_locales(&mut gui, locales);
+    }
+
     Ok(RobloxSource {
         root: root.to_path_buf(),
-        gui: merge_trees(gui, compiled_gui, extra_gui),
+        gui,
         packages: merge_trees(packages, compiled_packages, extra_packages),
         registry,
         player_scripts,
         warnings,
         compiled_modules,
     })
+}
+
+/// Finds the `Modules/Common/Locales` node of a `RobloxGui` tree.
+fn locale_tree(nodes: &[SourceNode]) -> Option<SourceNode> {
+    let modules = nodes.iter().find(|node| node.name == "Modules")?;
+    let common = modules.children.iter().find(|node| node.name == "Common")?;
+    common
+        .children
+        .iter()
+        .find(|node| node.name == "Locales")
+        .cloned()
+}
+
+/// Replaces the `Modules/Common/Locales` node with `locales`, when the tree
+/// has one. The tree is the `RobloxGui` child list.
+fn replace_locales(nodes: &mut [SourceNode], locales: SourceNode) -> bool {
+    let Some(modules) = nodes.iter_mut().find(|node| node.name == "Modules") else {
+        return false;
+    };
+    let Some(common) = modules
+        .children
+        .iter_mut()
+        .find(|node| node.name == "Common")
+    else {
+        return false;
+    };
+    match common
+        .children
+        .iter_mut()
+        .find(|node| node.name == "Locales")
+    {
+        Some(existing) => *existing = locales,
+        None => common.children.push(locales),
+    }
+    true
 }
 
 /// Merges trees in descending precedence: the first list wins.

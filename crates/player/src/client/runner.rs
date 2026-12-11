@@ -98,6 +98,9 @@ pub struct PlayOptions {
     pub corescripts_source: Option<PathBuf>,
     /// Where the modules the Studio package omits come from.
     pub corescripts_origin: rbx_coregui::CoreScriptOrigin,
+    /// The client locale for `LocalizationService`, such as `en-us` or
+    /// `pt-br`.
+    pub locale: String,
     /// Stop after this many presented frames; `None` runs until the window
     /// closes.
     ///
@@ -318,6 +321,14 @@ pub(crate) fn build_play_session(
     let corescripts_dir = options.corescripts_dir.clone();
     let corescripts_source = options.corescripts_source.clone();
     let corescripts_origin = options.corescripts_origin;
+    let locale = options.locale.clone();
+    let core_localizations = match content.borrow().load_core_localizations() {
+        Ok(tables) => tables.unwrap_or_default(),
+        Err(error) => {
+            eprintln!("warning: core localization tables: {error}");
+            Vec::new()
+        }
+    };
     let mut session = Session::with_content_and_setups(
         loaded.dom,
         options.session_clients,
@@ -327,6 +338,8 @@ pub(crate) fn build_play_session(
             if let Some(services) = services {
                 server.install_services(services);
             }
+            server.set_locale(locale.clone());
+            server.set_core_localizations(core_localizations.clone());
         },
         |client| {
             if let Some(source) = corescripts_source.clone() {
@@ -335,6 +348,8 @@ pub(crate) fn build_play_session(
                 client.set_core_scripts_dir(corescripts_dir.clone());
             }
             client.set_core_scripts_origin(corescripts_origin);
+            client.set_locale(locale.clone());
+            client.set_core_localizations(core_localizations.clone());
         },
     )?;
     if let Some(client) = session.client_mut(0) {
@@ -374,6 +389,17 @@ pub fn run_play_with_image_resolver(
     let corescripts_dir = options.corescripts_dir.clone();
     let corescripts_source = options.corescripts_source.clone();
     let corescripts_origin = options.corescripts_origin;
+    let locale = options.locale.clone();
+    let core_localizations = match content.as_ref() {
+        Some(content) => match content.borrow().load_core_localizations() {
+            Ok(tables) => tables.unwrap_or_default(),
+            Err(error) => {
+                eprintln!("warning: core localization tables: {error}");
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
     let mut session = Session::with_content_and_setups(
         loaded.dom,
         options.session_clients,
@@ -387,6 +413,8 @@ pub fn run_play_with_image_resolver(
                 client.set_core_scripts_dir(corescripts_dir.clone());
             }
             client.set_core_scripts_origin(corescripts_origin);
+            client.set_locale(locale.clone());
+            client.set_core_localizations(core_localizations.clone());
         },
     )?;
     if let Some(client) = session.client_mut(0) {
@@ -1044,6 +1072,7 @@ mod tests {
             corescripts_dir: None,
             corescripts_source: None,
             corescripts_origin: rbx_coregui::CoreScriptOrigin::default(),
+            locale: "en-us".to_owned(),
             max_frames: Some(1),
         };
         let session = Session::new(camera_place(), 1, 1.0 / 60.0).expect("session");
@@ -1097,6 +1126,7 @@ mod tests {
             corescripts_dir: None,
             corescripts_source: None,
             corescripts_origin: rbx_coregui::CoreScriptOrigin::default(),
+            locale: "en-us".to_owned(),
             max_frames: None,
         };
         assert!(base.validate().is_ok());

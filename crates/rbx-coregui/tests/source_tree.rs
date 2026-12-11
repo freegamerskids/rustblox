@@ -186,3 +186,37 @@ fn studio_origin_does_not_open_the_compiled_patch() {
     assert_eq!(loaded.compiled_modules(), 0);
     assert!(loaded.warnings().is_empty());
 }
+
+#[test]
+fn generated_locales_replace_the_studio_core_table() {
+    let root = temp_root("locales");
+    write(&root, "CoreScripts/StarterScript.lua", "return true");
+    write(
+        &root,
+        "CoreScripts/Modules/Common/Locales/en-us.lua",
+        "return { core = true }",
+    );
+    write(
+        &root,
+        "CoreGui/RobloxGui/Modules/Common/Locales/en-us.lua",
+        "return { generated = true }",
+    );
+    write(
+        &root,
+        "CoreGui/RobloxGui/Modules/Common/Locales/de-de.lua",
+        "return { generated_de = true }",
+    );
+
+    let loaded = rbx_coregui::source::load(&root, CoreScriptOrigin::Studio).expect("load");
+    let modules = child(loaded.gui(), "Modules");
+    let common = child(&modules.children, "Common");
+    let locales = child(&common.children, "Locales");
+    let english = child(&locales.children, "en-us");
+    assert!(matches!(
+        english.source,
+        Some(ModuleSource::Text(ref text)) if text.contains("generated = true")
+    ));
+    assert!(locales.children.iter().any(|node| node.name == "de-de"));
+
+    let _ = fs::remove_dir_all(&root);
+}
