@@ -2444,11 +2444,11 @@ Known gaps and choices in this implementation:
   never rotated twice. Offline, the controller still sets the root yaw
   directly; a networked client instead sends the yaw in its intent and the
   server applies it at the configured auto-rotate rate.
-- `Player.OcclusionMode` is absent from the generated reflection database. The
-  camera therefore always runs the `Zoom` rule; the `Invisicam` branch is
-  implemented but unreachable until a reflection change adds the property
-  (curation or a regenerated database). This is a reflection-owner change, not
-  a controller change.
+- The camera occlusion member is `DevCameraOcclusionMode`, not
+  `Player.OcclusionMode`: the dump has `Player.DevCameraOcclusionMode` and
+  `StarterPlayer.DevCameraOcclusionMode` (default `Zoom`). The native camera reads
+  the `Player` property and falls back to `Zoom` when it is absent, so the
+  `Invisicam` branch is reachable when a place or script sets it to `Invisicam`.
 - `CameraType` modes other than `Custom` and `Orbital` (`Fixed`, `Attach`,
   `Watch`, `Track`, `Follow`) are left to their `rendering.md` formulas by a
   later renderer; the default controller does not move the camera for them.
