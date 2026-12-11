@@ -270,9 +270,10 @@ not change the bytes returned.
 `ClientPackages::extra_content_root` returns
 `<cache>/<key>/ExtraContent`. `ContentConfig::extra_content_root` and
 `ContentHost::extra_content_root` expose the same path without requiring the
-packages to be unpacked yet. `family_stems` and any `rbxasset://LuaPackages/...`
-reference cause `extracontent-luapackages.zip` to be fetched on demand, so a
-CoreScripts host can read:
+packages to be unpacked yet. The font source's family-stem listing and any
+`rbxasset://LuaPackages/...` reference cause
+`extracontent-luapackages.zip` or `content-fonts.zip` to be fetched on
+demand, so a CoreScripts host can read:
 
 - `ExtraContent/LuaPackages/Packages/...` images and fonts through
   `rbxasset://LuaPackages/Packages/...`;
