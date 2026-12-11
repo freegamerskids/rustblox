@@ -2114,9 +2114,10 @@ different budget or attempt count uses a configured policy.
 16. **Status granularity.** A single key has one status shared by every
     consumer. Is per-consumer status or per-kind status needed when the same
     string is used as different kinds?
-17. **Fonts.** The `rbxasset://fonts/families/<Stem>.json` mapping to a system
-    family is a rustblox choice. Should the actual JSON be parsed for family
-    metadata, and should font asset IDs ever resolve from the store?
+17. **Fonts.** Family JSON is now read through the official client package
+    source (`client-content.md` section 6). Should faces whose `assetId` is an
+    `rbxassetid://` reference also resolve through public asset delivery, and
+    if so should they share the package cache or the separate asset cache?
 18. **Session sharing.** The in-process session shares one provider across
     server and clients. A later networked session may need per-client content
     state and independent queues.
