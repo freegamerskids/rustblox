@@ -8,8 +8,8 @@
 
 use rbx_dom::{ClassRegistry, PropertyRegistry, ReflectionClasses};
 use rbx_formats::xml::PropertyType;
-use rbx_reflection::{PropertyValueType, ReflectionDatabase};
-use rbx_script::ScriptMetadata;
+use rbx_reflection::{PropertyTag, PropertyValueType, ReflectionDatabase};
+use rbx_script::{PropertySpec, ScriptMetadata};
 use rbx_variant::{Variant, VariantType};
 
 /// Class and enum metadata answered from the compiled-in reflection database.
@@ -95,6 +95,27 @@ impl ScriptMetadata for ReflectionMetadata {
         }
     }
 
+    fn property_spec(&self, class: &str, property: &str) -> Option<PropertySpec> {
+        let descriptor = self.database().property(class, property)?;
+        let not_scriptable = descriptor.has_tag(PropertyTag::NotScriptable);
+        Some(PropertySpec {
+            readable: !not_scriptable && !descriptor.has_tag(PropertyTag::WriteOnly),
+            writable: !not_scriptable && !descriptor.has_tag(PropertyTag::ReadOnly),
+            not_scriptable,
+            value_type: match descriptor.value_type {
+                PropertyValueType::Variant(value_type) => Some(value_type),
+                PropertyValueType::Unsupported(_) => None,
+            },
+        })
+    }
+
+    fn property_class(&self, class: &str, property: &str) -> Option<String> {
+        self.database()
+            .property(class, property)?
+            .class_name
+            .clone()
+    }
+
     fn property_enum(&self, class: &str, property: &str) -> Option<String> {
         self.database().property(class, property)?.enum_name.clone()
     }
@@ -105,6 +126,14 @@ impl ScriptMetadata for ReflectionMetadata {
 
     fn has_function(&self, class: &str, function: &str) -> bool {
         self.database().function(class, function).is_some()
+    }
+
+    fn has_callback(&self, class: &str, callback: &str) -> bool {
+        self.database().callback(class, callback).is_some()
+    }
+
+    fn version(&self) -> Option<String> {
+        Some(self.database().provenance().client_version.clone())
     }
 }
 

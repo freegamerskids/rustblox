@@ -645,6 +645,11 @@ impl Engine {
             context.set_gui_interaction(runtime.clone());
         }
         let controller = (kind == ScriptContextKind::Client).then(PlayerController::new);
+        if kind == ScriptContextKind::Client {
+            // The default camera must exist before the first client script
+            // line runs; scripts read `workspace.CurrentCamera` immediately.
+            camera::ensure_current_camera(context.dom().as_ref()).map_err(EngineError::Dom)?;
+        }
         Ok(Self {
             context,
             content,

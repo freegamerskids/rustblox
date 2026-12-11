@@ -211,6 +211,12 @@ handler threads inherit their defining chunk's environment.
 first read of `workspace` must create it and both routes must return the same
 instance. Service creation follows `docs/spec/dom-instance.md` section 3.5.
 
+On a client, `Workspace.CurrentCamera` names a `Camera` before the first client
+chunk is compiled. A client host creates the default `Camera` (`CameraType =
+Custom`) and parents it to the `Workspace` when the place has no current camera,
+so the first line of a `LocalScript` can read `workspace.CurrentCamera` as a
+`Camera` instance. The native controller then drives that same instance.
+
 ## 4. Script lifecycle
 
 ### 4.1 Classes and properties
@@ -980,13 +986,14 @@ the Luau implementation is used with a host-provided value or override.
 | `print`, `warn` | Luau + host | `print` is Luau's; the host overrides output format; `warn` is host-added (S16) |
 | `require` | Host | section 5 |
 | `task` | Host | section 8 |
-| `tick`, `time`, `settings`, `UserSettings`, `version`, `plugin` | Host | `plugin` only in a plugin context; `settings`/`UserSettings` are returned services; `tick` is wall-clock, `time` is context uptime |
-| `assert`, `error`, `pcall`, `xpcall`, `getmetatable`, `setmetatable`, `next`, `pairs`, `ipairs`, `select`, `type`, `tostring`, `tonumber`, `rawequal`, `rawget`, `rawlen`, `rawset`, `unpack`, `newproxy`, `gcinfo` | Luau | L1 |
+| `tick`, `time`, `elapsedTime`, `ypcall`, `settings`, `UserSettings`, `version`, `plugin` | Host | `plugin` only in a plugin context; `settings`/`UserSettings` are minimal settings objects; `version` is the reflection client version. `time` and `elapsedTime` are simulated uptime, `tick` is the simulated Unix timestamp (fixed epoch plus uptime). `ypcall` is `pcall` that returns every result |
+| `assert`, `error`, `pcall`, `xpcall`, `next`, `pairs`, `ipairs`, `select`, `type`, `tostring`, `tonumber`, `rawequal`, `rawget`, `rawlen`, `rawset`, `unpack`, `newproxy`, `gcinfo` | Luau | L1 |
+| `getmetatable`, `setmetatable` | Luau + host | Luau's implementation for every value. An instance gets a per-instance metatable table whose `__index`, `__newindex` and `__tostring` are consulted after ordinary member lookup; see `docs/spec/script-api.md` |
 | `_VERSION` | Luau | `"Luau"` (S15) |
 | `getfenv`, `setfenv`, `collectgarbage` | Luau | present but deprecated/restricted; no `__gc`, no finalizers |
 | `loadstring` | Luau + host | disabled unless the server enables it; never loads bytecode (S15) |
 | `math`, `table`, `string`, `coroutine`, `bit32`, `utf8`, `buffer`, `vector` | Luau | L1; the host may sandbox individual members |
-| `os` | Luau | time/clock/date/difftime only; no process or file operations (L2) |
+| `os` | Luau + host | `time`, `date`, `clock` and `difftime` only; no process or file operations (L2). `clock` is simulated uptime; `time` and `date` use the fixed simulated epoch plus uptime |
 | `debug` | Luau | `debug.info`, `debug.traceback` and the library's sandboxed members; used by error reporting |
 | `io`, `package`, `dofile`, `loadfile` | absent | removed by Luau for sandboxing (L2) |
 | `string.dump` | absent | bytecode exposure is removed (L2) |
@@ -995,6 +1002,17 @@ the Luau implementation is used with a host-provided value or override.
 tables are ordinary fields of each chunk's environment; a script may shadow or
 overwrite them in its own environment, which does not affect other chunks. The
 host itself always uses its own references.
+
+The simulated epoch for `os.time` and `os.date` is `2026-12-11T00:00:00Z`
+(Unix `1796947200`). Two runs with the same frame schedule produce the same
+timestamps; the host never reads a wall clock.
+
+Every class member in the reflection database is present in the environment
+even when its engine behaviour is not implemented. A declared function or
+callback without a dedicated implementation is a Luau function that raises
+`<Class>.<Member> is not implemented`; a declared property with no stored value
+reads its default or declared-type fallback. The access rules, globals and
+coverage harness are specified in `docs/spec/script-api.md`.
 
 ### 9.2 `_G` and `shared`
 

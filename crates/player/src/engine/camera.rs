@@ -25,6 +25,34 @@ pub const CAMERA_TYPE_SCRIPTABLE: u32 = 6;
 /// `Workspace.CurrentCamera`'s camera type value for `Orbital`.
 pub const CAMERA_TYPE_ORBITAL: u32 = 7;
 
+/// Ensures `Workspace.CurrentCamera` names a `Camera`, creating and
+/// parenting the default camera when it does not.
+///
+/// The client calls this before any script boots, so a script reading
+/// `workspace.CurrentCamera` on its first line sees the default camera. A
+/// place without a `Workspace` is left alone.
+pub(crate) fn ensure_current_camera(dom: &Dom) -> Result<Option<Instance>, rbx_dom::DomError> {
+    let Some(workspace) = character::workspace(dom) else {
+        return Ok(None);
+    };
+    if let Some(Variant::Ref(Some(referent))) = workspace.get_property("CurrentCamera")
+        && let Some(camera) = dom.instance(referent)
+        && camera.is_a("Camera")
+    {
+        return Ok(Some(camera));
+    }
+    let camera = dom.create_for_load("Camera")?;
+    camera.set_parent(Some(&workspace))?;
+    dom.without_event_observer(|| {
+        let _ = camera.load_property(
+            "CameraType",
+            Variant::Enum(rbx_variant::EnumValue(CAMERA_TYPE_CUSTOM)),
+        );
+        let _ = workspace.load_property("CurrentCamera", Variant::Ref(Some(camera.referent())));
+    });
+    Ok(Some(camera))
+}
+
 /// The numeric constants of the default camera.
 ///
 /// They are the values fixed by `docs/spec/humanoid-character.md`; a host and
@@ -455,23 +483,8 @@ impl CameraController {
     }
 
     /// Ensures `Workspace.CurrentCamera` is a `Camera` and returns it.
-    fn ensure_camera(&self, dom: &Dom, workspace: &Instance) -> Option<Instance> {
-        if let Some(Variant::Ref(Some(referent))) = workspace.get_property("CurrentCamera")
-            && let Some(camera) = dom.instance(referent)
-            && camera.is_a("Camera")
-        {
-            return Some(camera);
-        }
-        let camera = dom.create_for_load("Camera").ok()?;
-        camera.set_parent(Some(workspace)).ok()?;
-        dom.without_event_observer(|| {
-            let _ = camera.load_property(
-                "CameraType",
-                Variant::Enum(rbx_variant::EnumValue(CAMERA_TYPE_CUSTOM)),
-            );
-            let _ = workspace.load_property("CurrentCamera", Variant::Ref(Some(camera.referent())));
-        });
-        Some(camera)
+    fn ensure_camera(&self, dom: &Dom, _workspace: &Instance) -> Option<Instance> {
+        ensure_current_camera(dom).ok().flatten()
     }
 
     /// Picks the camera subject: an explicit `CameraSubject` or the local
