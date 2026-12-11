@@ -2367,8 +2367,9 @@ consumes.
   installed yet. `ChangeState(Swimming)` therefore follows the no-water rule
   (3.6.5). Swimming speed and `ChangeState(Climbing)` speed are implemented;
   water entry and ladder entry need the later host sensor.
-- The default camera, controls and procedural animation are not part of this
-  implementation. Their seams are `CharacterSystem::state_of`,
+- The default camera, controls and procedural animation are native engine
+  wiring; section 8.5 records their modules, input seam and known gaps. The
+  seams they read remain `CharacterSystem::state_of`,
   `Humanoid:GetRelativeVelocityAtFloor`, the ordinary `Motor6D` instances and
   `Humanoid.CameraOffset`.
 - `HumanoidDescription` and the animation-track members remain later work; the
@@ -2381,3 +2382,94 @@ consumes.
 `set_part_cframe`, `set_assembly_linear_velocity` and `flush_writes`. They
 expose only existing `rbx-physics` operations and the existing private
 write-back pass; the solver and its data structures are unchanged.
+
+### 8.5 Native camera, controls and procedural animation
+
+`player::engine` now carries the native default player experience described by
+sections 3.12-3.14. It is host code, not a `PlayerModule`, `ControlModule` or
+`Animate` script. `Engine::player_controller` exposes it for a front end and
+for tests.
+
+- `engine/camera.rs` owns the `CameraType.Custom` follow camera. It writes
+  `Workspace.CurrentCamera`'s `CFrame` and `Focus` after the frame's physics
+  step, and only while the camera type is `Custom` or `Orbital`. `Scriptable`
+  leaves both properties untouched. Collision rays and the `Invisicam` and
+  `Zoom` occlusion rules use `PhysicsWorldProvider::raycast_current`; the
+  numeric choices live in `CameraConfig`. The local character's parts receive
+  `LocalTransparencyModifier` 1 in first person and 0 otherwise, except parts
+  under an equipped `Tool`'s handle.
+- `engine/controls.rs` owns the movement, jump, zoom and mouse-lock bindings
+  and the click-to-move ray. `engine/input.rs` captures one
+  `ControlSnapshot` per client frame from the `UserInputService` state and its
+  ordered `InputEvent` batch. Events whose `gameProcessedEvent` (or
+  `processed_by_ui`) is true are dropped before the key, button, stick, touch,
+  wheel or pointer state reaches the controller. Camera-relative movement is
+  resolved to a world direction in the controller and passed to
+  `Humanoid:Move(world, false)`; the root yaw is set to the camera yaw while
+  first-person or mouse-locked.
+- `engine/procedural_anim.rs` owns the numeric pose table. It writes
+  `Motor6D.Transform` on the five R6/R15 locomotion joints after the frame,
+  reads the Humanoid state from `CharacterSystem::state_of` when the host
+  simulates the character, and otherwise infers a pose from the replicated
+  `Sit` and `FloorMaterial` values. Cycle phases advance by
+  `2*pi*(speed/4)*dt`; poses cross-fade over `0.1 s`; the first observed pose
+  for a character is applied without a fade. `AnimationConfig` holds the
+  numeric values.
+- `Engine::set_local_player` installs the controller on a host that runs an
+  offline world (a server tests this path); a client resolves its local player
+  from the installed network service. `Player.DevComputerMovementMode =
+  Scriptable` suppresses the native `Move`/`Jump` writes, and
+  `StarterPlayer.CreateDefaultPlayerModule = false` suppresses the controller
+  entirely.
+
+Known gaps and choices in this implementation:
+
+- The reflection dump stores a type-zero default for
+  `Player.CameraMinZoomDistance`, `Player.CameraMaxZoomDistance` and
+  `Player.DevEnableMouseLock`. The controller treats a non-positive zoom bound
+  as the public default (`0.5`/`128`) and also accepts
+  `StarterPlayer.EnableMouseLockOption` as the mouse-lock default. A script
+  that deliberately writes `false` to `DevEnableMouseLock` in a place whose
+  starter option is true therefore keeps mouse lock enabled.
+- `Humanoid.RotationType` is hidden and `NotScriptable`; the tree's script
+  read path returns `nil` for it, so the controller cannot rely on the
+  character service observing the written value. It computes and passes the
+  world-space move direction itself and sets the root yaw directly. A later
+  character-service change that stores the rotation type internally can use
+  the same controller.
+- `Player.OcclusionMode` is absent from the reflected database. The camera
+  therefore always runs the `Zoom` rule; the `Invisicam` branch is
+  implemented but unreachable from a script until the database carries the
+  property.
+- `CameraType` modes other than `Custom` and `Orbital` (`Fixed`, `Attach`,
+  `Watch`, `Track`, `Follow`) are left to their `rendering.md` formulas by a
+  later renderer; the default controller does not move the camera for them.
+- Mouse lock toggles the controller state but does not write
+  `UserInputService.MouseBehavior` or recentre the operating-system cursor;
+  those are front-end presentation steps. Mouse-look deltas come from the
+  input batch whether or not the service reports a locked pointer.
+- Touch has no script-visible virtual stick in `rbx-input`. The native
+  controller treats a contact starting in the lower-left region as a virtual
+  movement stick, a contact starting in the lower-right region as the jump
+  button, and any other single contact drag as camera rotation; two contacts
+  pinch-zoom. These regions are rustblox choices recorded in `ControlConfig`.
+  The touch auto-jump probe uses the camera's forward direction.
+- A script `AnimationTrack` at any priority with a positive current weight
+  suppresses the native `Core` pose for that character while it plays. This is
+  the coarse reading of
+  the priority budget in `tween-animation.md` section 9.4: the native pose is
+  the lowest rank, and a higher-priority pose owns the joints. Per-joint track
+  weighting needs the animation provider to publish its blended transforms,
+  which it does not yet do.
+- Client movement intent has no wire message. `rbx-net` carries replication,
+  remote events and remote functions only; `Humanoid:Move` and `Jump` written
+  by a client live in that client's character runtime and are not sent to the
+  server. A networked game therefore needs an additive client-input message
+  (direction, magnitude, jump flag, rotation type) and server-side intake
+  before a client can drive its own authoritative character. This is a
+  contract requirement, not a behaviour change made here.
+- A client host does not run the character state machine; its replicated
+  Humanoids have no `HumanoidStateType` property. The procedural animator's
+  fallback (`Sit`, `FloorMaterial`, root position delta) therefore cannot
+  distinguish `Jumping` from `Freefall` on a remote character until state
+  replication or a state property exists.

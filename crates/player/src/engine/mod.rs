@@ -11,17 +11,22 @@
 
 mod anim;
 mod audio;
+mod camera;
 mod character;
+mod controls;
 mod gui;
 mod humanoid;
 mod input;
 mod metadata;
 mod net;
 mod physics;
+mod procedural_anim;
 mod scene;
 
 pub use audio::{AudioHost, CHANNELS as AUDIO_CHANNELS, SAMPLE_RATE as AUDIO_SAMPLE_RATE};
+pub use camera::{CameraBounds, CameraConfig, CameraController};
 pub use character::{CharacterConfig, build_default_character, build_default_character_at};
+pub use controls::{ControlConfig, PlayerController};
 pub use gui::{
     DeliveredGuiAction, GuiActionKind, GuiScene, MonospaceFontMetrics, PlayerGuiHitTest,
     collect_screen_guis, player_gui_roots,
@@ -30,6 +35,7 @@ pub use humanoid::CharacterSystem;
 pub use metadata::ReflectionMetadata;
 pub use net::{Session, SessionError, SessionErrorRecord, SessionOutput};
 pub use physics::PhysicsWorldProvider;
+pub use procedural_anim::{AnimationConfig, CharacterPose, ProceduralAnimator};
 pub use scene::{SceneSettings, build_frame_input, build_snapshot};
 
 use std::cell::RefCell;
@@ -45,10 +51,10 @@ use rbx_formats::xml::{Diagnostic, XmlReader};
 use rbx_reflection::PropertyDescriptor;
 use rbx_reflection::ReflectionDatabase;
 use rbx_script::{
-    AudioService, ErrorRecord, OutputKind, OutputRecord, PhysicsStep, ScriptContext,
+    AnimProvider, AudioService, ErrorRecord, OutputKind, OutputRecord, PhysicsStep, ScriptContext,
     ScriptContextKind, ScriptError, ScriptMetadata, SoundAssetResolver, WorldQueries,
 };
-use rbx_variant::Variant;
+use rbx_variant::{Ref, Variant};
 
 /// The leading bytes of every binary place or model file.
 const BINARY_MAGIC: &[u8] = b"<roblox!";
@@ -417,6 +423,10 @@ pub struct Engine {
     audio: Rc<RefCell<AudioHost>>,
     input: Option<Rc<input::InputRuntime>>,
     characters: Rc<RefCell<CharacterSystem>>,
+    physics: Rc<RefCell<PhysicsWorldProvider>>,
+    anim: Rc<RefCell<dyn AnimProvider>>,
+    controller: Option<PlayerController>,
+    local_player: Option<Ref>,
     output_seen: usize,
     error_seen: usize,
 }
@@ -450,7 +460,8 @@ impl Engine {
         metadata: Rc<dyn ScriptMetadata>,
     ) -> Result<Self, EngineError> {
         let mut context = ScriptContext::new(kind, dom, Rc::clone(&metadata))?;
-        context.set_anim_provider(anim::install(context.dom(), Rc::clone(&metadata)));
+        let anim = anim::install(context.dom(), Rc::clone(&metadata));
+        context.set_anim_provider(Rc::clone(&anim));
         let audio = Rc::new(RefCell::new(AudioHost::new(
             context.dom(),
             Rc::clone(&metadata),
@@ -482,18 +493,22 @@ impl Engine {
             ));
             context.set_physics_step(step);
         }
-        let input = if kind == ScriptContextKind::Client {
-            let runtime = Rc::new(input::InputRuntime::new(context.dom(), metadata));
+        // Every host keeps an input runtime so an embedding host can feed an
+        // offline local player; only a client exposes it to scripts.
+        let runtime = Rc::new(input::InputRuntime::new(context.dom(), metadata));
+        if kind == ScriptContextKind::Client {
             context.set_input_provider(runtime.clone());
-            Some(runtime)
-        } else {
-            None
-        };
+        }
+        let controller = (kind == ScriptContextKind::Client).then(PlayerController::new);
         Ok(Self {
             context,
             audio,
-            input,
+            input: Some(runtime),
             characters,
+            physics,
+            anim,
+            controller,
+            local_player: None,
             output_seen: 0,
             error_seen: 0,
         })
@@ -540,11 +555,73 @@ impl Engine {
         self.context.advance(seconds);
         let actions = self.characters.borrow_mut().take_finish_actions();
         self.apply_character_finish(actions);
+        self.update_player_controller(seconds);
+    }
+
+    /// Runs the native default camera, controls and procedural animation at
+    /// the render-step point of the frame.
+    fn update_player_controller(&mut self, seconds: f64) {
+        if self.controller.is_none() {
+            return;
+        }
+        let dom = self.context.dom();
+        let time = self.context.time();
+        let local_player = self.local_player.or_else(|| self.context.local_player());
+        let input = match &self.input {
+            Some(input) => Rc::clone(input),
+            None => return,
+        };
+        if self.context.kind() != ScriptContextKind::Client {
+            input.dispatch_controls(time as f32 * 1000.0);
+        }
+        let dt = if seconds.is_finite() && seconds > 0.0 {
+            seconds
+        } else {
+            0.0
+        };
+        let Some(controller) = self.controller.as_mut() else {
+            return;
+        };
+        let frame = controls::ControllerFrame {
+            dom: &dom,
+            physics: &self.physics,
+            characters: &self.characters,
+            anim: &self.anim,
+            input: &input,
+            local_player,
+            time,
+            dt,
+        };
+        controller.update(frame);
     }
 
     /// The character controller driving this host.
     pub fn characters(&self) -> Rc<RefCell<CharacterSystem>> {
         Rc::clone(&self.characters)
+    }
+
+    /// Nominates the host's local player and installs the native default
+    /// controller.
+    ///
+    /// A client resolves its local player from the network service
+    /// automatically; an embedding host running an offline world may nominate
+    /// one explicitly. The camera, controls and procedural animation only run
+    /// while a local player is present.
+    pub fn set_local_player(&mut self, player: Option<Ref>) {
+        self.local_player = player;
+        if player.is_some() && self.controller.is_none() {
+            self.controller = Some(PlayerController::new());
+        }
+    }
+
+    /// The native default player controller, when this host has one.
+    pub fn player_controller(&self) -> Option<&PlayerController> {
+        self.controller.as_ref()
+    }
+
+    /// Mutable access to the native default player controller.
+    pub fn player_controller_mut(&mut self) -> Option<&mut PlayerController> {
+        self.controller.as_mut()
     }
 
     fn apply_character_finish(&self, actions: humanoid::FinishActions) {

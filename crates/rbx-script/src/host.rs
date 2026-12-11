@@ -542,6 +542,16 @@ impl ScriptContext {
         self.state.borrow().kind
     }
 
+    /// The client's local player, as reported by the installed network
+    /// service. Always `None` on a server.
+    pub fn local_player(&self) -> Option<Ref> {
+        let state = self.state.borrow();
+        state
+            .network
+            .as_ref()
+            .and_then(|service| service.borrow().local_player())
+    }
+
     /// The `DataModel` root.
     pub fn data_model(&self) -> Instance {
         self.state.borrow().data_model.clone()

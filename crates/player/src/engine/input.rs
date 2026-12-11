@@ -37,6 +37,9 @@ pub(crate) struct InputRuntime {
     service: RefCell<UserInputService>,
     objects: Rc<RefCell<HashMap<InputObject, Weak<ScriptInputObject>>>>,
     mirror: RefCell<Mirror>,
+    /// The ordered events the last dispatch handed to scripts, kept for the
+    /// native player controller until it takes them.
+    last_events: RefCell<Vec<InputEvent>>,
     pending: RefCell<Vec<HostEvent>>,
     pending_mutations: RefCell<Vec<ServiceMutation>>,
     client_size: Cell<Vector2>,
@@ -124,6 +127,7 @@ impl InputRuntime {
             service: RefCell::new(service),
             objects: Rc::new(RefCell::new(HashMap::new())),
             mirror: RefCell::new(Mirror::empty()),
+            last_events: RefCell::new(Vec::new()),
             pending: RefCell::new(Vec::new()),
             pending_mutations: RefCell::new(Vec::new()),
             client_size: Cell::new(DEFAULT_CLIENT_SIZE),
@@ -151,6 +155,40 @@ impl InputRuntime {
     pub(crate) fn set_gui_inset(&self, inset: Vector2) {
         self.gui_inset.set(inset);
         self.service.borrow_mut().set_gui_inset(inset);
+    }
+
+    /// The client area size in pixels.
+    pub(crate) fn client_size(&self) -> Vector2 {
+        self.client_size.get()
+    }
+
+    /// Runs a query against the live `UserInputService` state.
+    ///
+    /// The native controller reads held keys, buttons, sticks and pointer
+    /// position through this accessor; it never holds the borrow.
+    pub(crate) fn with_service<R>(&self, query: impl FnOnce(&UserInputService) -> R) -> R {
+        query(&self.service.borrow())
+    }
+
+    /// Takes the ordered events of the last dispatched batch.
+    ///
+    /// The script-facing input row drains the service once per frame; the
+    /// native controller consumes the same batch afterwards so it can honour
+    /// `gameProcessedEvent`.
+    pub(crate) fn take_input_events(&self) -> Vec<InputEvent> {
+        std::mem::take(&mut *self.last_events.borrow_mut())
+    }
+
+    /// Dispatches pending input for a host without a client input row.
+    ///
+    /// An offline player driven by an embedding host still needs the input
+    /// snapshot; a client frame reaches the same state through its regular
+    /// input row.
+    pub(crate) fn dispatch_controls(&self, time_ms: f32) {
+        self.begin_frame();
+        let _ = self.dispatch_frame(time_ms);
+        let events = self.service.borrow_mut().drain_events();
+        *self.last_events.borrow_mut() = events;
     }
 
     /// Rebuilds the GUI hit tester from the current DOM and layout.
@@ -310,6 +348,7 @@ impl InputProvider for InputRuntime {
 
     fn drain_events(&self, sink: &mut dyn InputEventSink) -> Result<(), InputProviderError> {
         let events = self.service.borrow_mut().drain_events();
+        *self.last_events.borrow_mut() = events.clone();
         for event in events {
             let view = self.convert_event(event);
             sink.deliver(view)?;
