@@ -79,6 +79,8 @@ const SCENE_BINDINGS: &[BindingSpec] = &[
         ShaderStages::FRAGMENT,
     ),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
+    binding(2, 0, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(2, 1, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
 ];
 
 const SHADOW_BINDINGS: &[BindingSpec] = &[

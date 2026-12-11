@@ -183,15 +183,30 @@ impl Session {
     /// `StarterPlayerScripts` into its `PlayerScripts` first. The caller then
     /// advances frames with [`Session::advance`].
     pub fn new(dom: Dom, clients: usize, dt: f64) -> Result<Self, SessionError> {
+        let content = Rc::new(RefCell::new(super::ContentHost::empty(".")));
+        Self::with_content(dom, clients, dt, Some(content))
+    }
+
+    /// Builds a session whose engines share one content backend.
+    pub fn with_content(
+        dom: Dom,
+        clients: usize,
+        dt: f64,
+        content: Option<super::SharedContentHost>,
+    ) -> Result<Self, SessionError> {
         if !dt.is_finite() || dt < 0.0 {
             return Err(SessionError::InvalidConfig(
                 "the frame delta must be finite and non-negative",
             ));
         }
         let metadata: Rc<dyn ScriptMetadata> = Rc::new(ReflectionMetadata::default());
-        let mut server =
-            Engine::with_metadata(dom, ScriptContextKind::Server, Rc::clone(&metadata))
-                .map_err(SessionError::Engine)?;
+        let mut server = Engine::with_metadata_and_content(
+            dom,
+            ScriptContextKind::Server,
+            Rc::clone(&metadata),
+            content.clone(),
+        )
+        .map_err(SessionError::Engine)?;
         let server_dom = server.context().dom();
         let players =
             server
@@ -261,9 +276,13 @@ impl Session {
                 .and_then(|net_id| client.replica(net_id));
             copy_starter_player_scripts(&server_dom, &client, local_player.as_ref())?;
             let client_dom = client.dom().clone();
-            let mut engine =
-                Engine::with_metadata(client_dom, ScriptContextKind::Client, Rc::clone(&metadata))
-                    .map_err(SessionError::Engine)?;
+            let mut engine = Engine::with_metadata_and_content(
+                client_dom,
+                ScriptContextKind::Client,
+                Rc::clone(&metadata),
+                content.clone(),
+            )
+            .map_err(SessionError::Engine)?;
             let client_network = Rc::new(RefCell::new(ClientNetwork::new(
                 client,
                 engine.context().dom(),

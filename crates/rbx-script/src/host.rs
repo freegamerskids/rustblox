@@ -201,6 +201,10 @@ pub(crate) struct HostFunctions {
     pub(crate) input_methods: HashMap<&'static str, Function>,
     pub(crate) input_action_helper: Option<Function>,
     pub(crate) character_methods: HashMap<&'static str, Function>,
+    /// Lua-facing content methods, keyed by class and member name.
+    pub(crate) content_methods: HashMap<(String, String), Function>,
+    /// The `content_wait` yielding helper from the prelude.
+    pub(crate) content_wait: Option<Function>,
     pub(crate) instance_new: Option<Function>,
     pub(crate) instance_from_existing: Option<Function>,
     pub(crate) helper: Option<Function>,
@@ -268,6 +272,10 @@ pub(crate) struct HostState {
     pub(crate) network: Option<Rc<RefCell<dyn crate::NetworkService>>>,
     /// The audio service installed by the integration layer.
     pub(crate) audio: Option<Rc<RefCell<dyn crate::AudioService>>>,
+    /// The content service installed by the integration layer.
+    pub(crate) content: Option<Rc<RefCell<dyn crate::ContentService>>>,
+    /// Calls parked until their content phase snapshot is terminal.
+    pub(crate) content_waits: Vec<crate::content::ContentWait>,
     /// Remote-function callbacks assigned on the server.
     pub(crate) on_server_invoke: HashMap<Ref, Function>,
     /// Remote-function callbacks assigned on the client.
@@ -348,6 +356,8 @@ impl HostState {
             physics_output: crate::PhysicsStepOutput::default(),
             network: None,
             audio: None,
+            content: None,
+            content_waits: Vec::new(),
             on_server_invoke: HashMap::new(),
             on_client_invoke: HashMap::new(),
             remote_calls: HashMap::new(),
@@ -651,6 +661,34 @@ impl ScriptContext {
     /// Removes the audio service.
     pub fn clear_audio_service(&mut self) {
         self.state.borrow_mut().audio = None;
+    }
+
+    /// Installs or replaces the content backend used by `ContentProvider` and
+    /// `InsertService`.
+    ///
+    /// Without one, content methods and status properties are absent and
+    /// `InsertService:LoadAsset` reports that the asset could not be loaded.
+    pub fn set_content_service(&mut self, service: Rc<RefCell<dyn crate::ContentService>>) {
+        self.state.borrow_mut().content = Some(service);
+    }
+
+    /// Removes the content backend.
+    pub fn clear_content_service(&mut self) {
+        self.state.borrow_mut().content = None;
+    }
+
+    /// Runs one content phase: applies the service's status events and resumes
+    /// every content call whose snapshot is now terminal.
+    ///
+    /// The caller drives this once per frame before the scheduler frame, at
+    /// the content phase point of `docs/spec/frame-pipeline.md`.
+    pub fn run_content_phase(&mut self) {
+        let _ = crate::content::run_phase(&self.lua, &self.state);
+    }
+
+    /// The content backend, when one is installed.
+    pub fn content_service(&self) -> Option<Rc<RefCell<dyn crate::ContentService>>> {
+        self.state.borrow().content.clone()
     }
 
     /// Installs or replaces the client input provider.
@@ -1382,7 +1420,7 @@ fn handle_yield(
             });
             Ok(())
         }
-        "signal_wait" | "require" => Ok(()),
+        "signal_wait" | "require" | "content_wait" => Ok(()),
         "remote_call" => {
             crate::net::handle_remote_yield(host, id, &payload);
             Ok(())

@@ -17,9 +17,11 @@
 //! Image content is resolved through [`ImageAssetResolver`]; the default
 //! [`NullImageResolver`] draws no image pixels.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -39,9 +41,13 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use super::input::InputTranslator;
-use super::overlay::{GuiFrame, GuiOverlay, ImageAssetResolver, NullImageResolver};
+use super::overlay::{
+    GuiFrame, GuiOverlay, ImageAssetResolver, NullImageResolver, StoreImageResolver,
+};
 use super::timing::{FrameCap, FrameClock};
-use crate::engine::{self, Engine, EngineError, SceneSettings, Session, SessionError};
+use crate::engine::{
+    self, ContentConfig, ContentHost, Engine, EngineError, SceneSettings, Session, SessionError,
+};
 
 /// The simulated delta stored in the [`Session`] while it is built.
 ///
@@ -63,6 +69,9 @@ pub struct PlayOptions {
     pub fps_cap: u32,
     /// Client contexts to join at least one in-process server.
     pub session_clients: usize,
+    /// Explicit local content directory; `None` uses
+    /// `<place-directory>/content`.
+    pub content_dir: Option<PathBuf>,
 }
 
 impl PlayOptions {
@@ -107,6 +116,8 @@ pub enum PlayError {
     Dom(DomError),
     /// Writing host output failed.
     Output(io::Error),
+    /// The content directory or manifest could not be opened.
+    Content(crate::engine::ContentError),
 }
 
 impl fmt::Display for PlayError {
@@ -125,6 +136,7 @@ impl fmt::Display for PlayError {
             Self::Overlay(error) => write!(formatter, "GUI overlay failed: {error}"),
             Self::Dom(error) => write!(formatter, "instance tree error: {error}"),
             Self::Output(error) => write!(formatter, "writing host output failed: {error}"),
+            Self::Content(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -143,6 +155,7 @@ impl std::error::Error for PlayError {
             Self::Overlay(error) => Some(error),
             Self::Dom(error) => Some(error),
             Self::Output(error) => Some(error),
+            Self::Content(error) => Some(error),
         }
     }
 }
@@ -183,6 +196,12 @@ impl From<OverlayError> for PlayError {
     }
 }
 
+impl From<crate::engine::ContentError> for PlayError {
+    fn from(error: crate::engine::ContentError) -> Self {
+        Self::Content(error)
+    }
+}
+
 /// Runs `player play`: loads the place, builds the in-process session and
 /// opens the window.
 ///
@@ -192,7 +211,18 @@ pub fn run_play(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), PlayError> {
-    run_play_with_image_resolver(options, Box::new(NullImageResolver), stdout, stderr)
+    options.validate()?;
+    let loaded = engine::load_place_file(&options.place)?;
+    let config = ContentConfig::resolve(&options.place, options.content_dir.clone())?;
+    let content = Rc::new(RefCell::new(ContentHost::new(&config)?));
+    let session = Session::with_content(
+        loaded.dom,
+        options.session_clients,
+        SESSION_DELTA,
+        Some(Rc::clone(&content)),
+    )?;
+    let resolver: Box<dyn ImageAssetResolver> = Box::new(StoreImageResolver::new(content));
+    run_session(options, session, Some(resolver), stdout, stderr, None)
 }
 
 /// Runs `player play` with an installed image content resolver.
@@ -204,7 +234,15 @@ pub fn run_play_with_image_resolver(
 ) -> Result<(), PlayError> {
     options.validate()?;
     let loaded = engine::load_place_file(&options.place)?;
-    let session = Session::new(loaded.dom, options.session_clients, SESSION_DELTA)?;
+    let content = match &options.content_dir {
+        Some(directory) => {
+            let config = ContentConfig::resolve(&options.place, Some(directory.clone()))?;
+            Some(Rc::new(RefCell::new(ContentHost::new(&config)?)))
+        }
+        None => None,
+    };
+    let session =
+        Session::with_content(loaded.dom, options.session_clients, SESSION_DELTA, content)?;
     run_session(options, session, Some(resolver), stdout, stderr, None)
 }
 
@@ -493,8 +531,8 @@ impl<'a> WindowApp<'a> {
             };
             let snapshot = self
                 .session
-                .client(0)
-                .and_then(|client| engine::build_snapshot(&client.context().dom(), &settings));
+                .client_mut(0)
+                .and_then(|client| client.build_snapshot(&settings));
             match snapshot {
                 Some(snapshot) => present_scene(state, &snapshot),
                 None => Ok(()),
@@ -773,6 +811,7 @@ mod tests {
             height: 64,
             fps_cap: 0,
             session_clients: 1,
+            content_dir: None,
         };
         let session = Session::new(camera_place(), 1, 1.0 / 60.0).expect("session");
         let event_loop = match test_event_loop() {
@@ -841,6 +880,7 @@ mod tests {
             height: 720,
             fps_cap: 60,
             session_clients: 1,
+            content_dir: None,
         };
         assert!(base.validate().is_ok());
         assert!(

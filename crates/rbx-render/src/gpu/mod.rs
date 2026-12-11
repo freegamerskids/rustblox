@@ -22,6 +22,7 @@ mod pipelines;
 mod renderer;
 mod shaders;
 mod targets;
+mod texture_cache;
 mod uniforms;
 
 pub use overlay::{

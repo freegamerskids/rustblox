@@ -6,7 +6,10 @@ use std::sync::Arc;
 use bytemuck::bytes_of;
 use wgpu::util::DeviceExt;
 
-use crate::scene::{DrawItem, RenderSnapshot};
+use crate::decal::{face_corners, face_normal_direction};
+use crate::material::Material;
+use crate::mesh::MeshData;
+use crate::scene::{Appearance, DecalDraw, DrawItem, Geometry, RenderSnapshot};
 
 use super::GpuError;
 use super::math::Mat4;
@@ -14,6 +17,7 @@ use super::mesh_cache::{GpuMesh, MeshCache};
 use super::overlay::{ImageHandle, OverlayPass, OverlaySubmission, OverlayTextures};
 use super::pipelines::{FINAL_FORMAT, PassLayouts, Pipelines, ScenePipelines};
 use super::targets::{Samplers, Targets, TextureWithView, placeholder_shadow, shadow_texture};
+use super::texture_cache::{GpuTexture, TextureCache};
 use super::uniforms::{
     self, BloomUniforms, FrameUniforms, FullscreenUniforms, LightUniform, MAX_LIGHTS,
     ShadowUniforms, SunRaysUniforms,
@@ -36,10 +40,18 @@ const CLEAR_HDR: wgpu::Color = wgpu::Color {
 struct PreparedDraw {
     mesh: Arc<GpuMesh>,
     bind_group: wgpu::BindGroup,
+    texture: Arc<GpuTexture>,
     _uniform: wgpu::Buffer,
     double_sided: bool,
     additive: bool,
     casts: bool,
+    decals: Vec<PreparedDecal>,
+}
+
+/// One decal quad ready for the scene pass.
+struct PreparedDecal {
+    draw: PreparedDraw,
+    transparent: bool,
 }
 
 /// The wgpu-backed renderer for an immutable [`RenderSnapshot`].
@@ -56,6 +68,7 @@ pub struct GpuRenderer {
     pipelines: Pipelines,
     samplers: Samplers,
     meshes: MeshCache,
+    textures: TextureCache,
     frame_buffer: wgpu::Buffer,
     light_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
@@ -100,6 +113,7 @@ impl GpuRenderer {
             pipelines,
             samplers,
             meshes: MeshCache::default(),
+            textures: TextureCache::default(),
             frame_buffer,
             light_buffer,
             frame_bind_group,
@@ -406,6 +420,13 @@ impl GpuRenderer {
             return None;
         }
         let mesh = self.meshes.get(&self.device, &item.geometry)?;
+        let texture = self.textures.get(
+            &self.device,
+            &self.queue,
+            &self.layouts.texture,
+            &self.samplers.color,
+            item.texture.as_ref(),
+        );
         let uniforms = uniforms::draw_uniforms(item);
         let buffer = self
             .device
@@ -423,13 +444,99 @@ impl GpuRenderer {
             }],
         });
         let additive = item.appearance.material == crate::material::Material::ForceField;
+        let mut decals = Vec::new();
+        for decal in &item.decals {
+            if let Some(prepared) = self.prepare_decal(item, decal) {
+                decals.push(prepared);
+            }
+        }
         Some(PreparedDraw {
             mesh,
             bind_group,
+            texture,
             _uniform: buffer,
             double_sided: item.appearance.double_sided,
             additive,
             casts: item.appearance.casts_shadow() && item.effective_transparency <= 0.0,
+            decals,
+        })
+    }
+
+    fn prepare_decal(&mut self, item: &DrawItem, decal: &DecalDraw) -> Option<PreparedDecal> {
+        let texture_data = decal.texture.clone()?;
+        let size = item.geometry.size();
+        let corners = face_corners(decal.face, size);
+        let normal = face_normal_direction(decal.face);
+        let offset = normal * 0.001;
+        let positions: Vec<_> = corners.iter().map(|corner| *corner + offset).collect();
+        let normals = vec![normal; 4];
+        let uvs = decal.uvs.to_vec();
+        let indices = vec![0, 1, 2, 0, 2, 3];
+        let mesh = Arc::new(MeshData::new(positions, normals, uvs, indices).ok()?);
+        let mesh_size = mesh.bounds.size();
+        let appearance = Appearance {
+            color: decal.color,
+            material: Material::Plastic,
+            transparency: decal.effective_transparency,
+            local_transparency_modifier: 0.0,
+            reflectance: 0.0,
+            cast_shadow: false,
+            double_sided: true,
+        };
+        let fake = DrawItem {
+            id: decal.id,
+            path: decal.path.clone(),
+            creation_order: decal.creation_order,
+            cframe: item.cframe,
+            geometry: Geometry::Mesh {
+                mesh: Arc::clone(&mesh),
+                size: mesh_size,
+            },
+            texture: Some(texture_data),
+            appearance,
+            surface_visible: true,
+            effective_transparency: decal.effective_transparency,
+            bounds: item.bounds,
+            sort_depth: item.sort_depth,
+            sort_distance_squared: item.sort_distance_squared,
+            decals: Vec::new(),
+        };
+        let gpu_mesh = self.meshes.get(&self.device, &fake.geometry)?;
+        let texture = self.textures.get(
+            &self.device,
+            &self.queue,
+            &self.layouts.texture,
+            &self.samplers.color,
+            fake.texture.as_ref(),
+        );
+        let uniforms = uniforms::draw_uniforms(&fake);
+        let buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("rbx-render decal uniforms"),
+                contents: bytes_of(&uniforms),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rbx-render decal"),
+            layout: &self.layouts.draw,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        Some(PreparedDecal {
+            draw: PreparedDraw {
+                mesh: gpu_mesh,
+                bind_group,
+                texture,
+                _uniform: buffer,
+                double_sided: true,
+                additive: false,
+                casts: false,
+                decals: Vec::new(),
+            },
+            transparent: decal.alpha < 1.0,
         })
     }
 
@@ -497,12 +604,28 @@ impl GpuRenderer {
         for draw in opaque {
             pass.set_pipeline(pipeline_for(&self.pipelines.scene, draw, false));
             pass.set_bind_group(1, &draw.bind_group, &[]);
+            pass.set_bind_group(2, &draw.texture.bind_group, &[]);
             set_mesh(&mut pass, draw);
+        }
+        for draw in opaque {
+            for decal in draw.decals.iter().filter(|decal| !decal.transparent) {
+                pass.set_pipeline(pipeline_for(&self.pipelines.scene, &decal.draw, false));
+                pass.set_bind_group(1, &decal.draw.bind_group, &[]);
+                pass.set_bind_group(2, &decal.draw.texture.bind_group, &[]);
+                set_mesh(&mut pass, &decal.draw);
+            }
         }
         for draw in transparent {
             pass.set_pipeline(pipeline_for(&self.pipelines.scene, draw, true));
             pass.set_bind_group(1, &draw.bind_group, &[]);
+            pass.set_bind_group(2, &draw.texture.bind_group, &[]);
             set_mesh(&mut pass, draw);
+            for decal in draw.decals.iter().filter(|decal| decal.transparent) {
+                pass.set_pipeline(pipeline_for(&self.pipelines.scene, &decal.draw, true));
+                pass.set_bind_group(1, &decal.draw.bind_group, &[]);
+                pass.set_bind_group(2, &decal.draw.texture.bind_group, &[]);
+                set_mesh(&mut pass, &decal.draw);
+            }
         }
     }
 

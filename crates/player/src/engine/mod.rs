@@ -10,6 +10,7 @@
 //! binary, tests and later GUI work all drive the same [`Engine`].
 
 mod anim;
+mod assets;
 mod audio;
 mod camera;
 mod character;
@@ -23,6 +24,7 @@ mod physics;
 mod procedural_anim;
 mod scene;
 
+pub use assets::{ContentConfig, ContentError, ContentHost, SharedContentHost, open_shared};
 pub use audio::{AudioHost, CHANNELS as AUDIO_CHANNELS, SAMPLE_RATE as AUDIO_SAMPLE_RATE};
 pub use camera::{CameraBounds, CameraConfig, CameraController};
 pub use character::{CharacterConfig, build_default_character, build_default_character_at};
@@ -36,7 +38,7 @@ pub use metadata::ReflectionMetadata;
 pub use net::{Session, SessionError, SessionErrorRecord, SessionOutput};
 pub use physics::PhysicsWorldProvider;
 pub use procedural_anim::{AnimationConfig, CharacterPose, ProceduralAnimator};
-pub use scene::{SceneSettings, build_frame_input, build_snapshot};
+pub use scene::{SceneSettings, build_frame_input, build_snapshot, build_snapshot_with_content};
 
 use std::cell::RefCell;
 use std::fmt;
@@ -51,8 +53,9 @@ use rbx_formats::xml::{Diagnostic, XmlReader};
 use rbx_reflection::PropertyDescriptor;
 use rbx_reflection::ReflectionDatabase;
 use rbx_script::{
-    AnimProvider, AudioService, ErrorRecord, OutputKind, OutputRecord, PhysicsStep, ScriptContext,
-    ScriptContextKind, ScriptError, ScriptMetadata, SoundAssetResolver, WorldQueries,
+    AnimProvider, AudioService, ContentService, ErrorRecord, OutputKind, OutputRecord, PhysicsStep,
+    ScriptContext, ScriptContextKind, ScriptError, ScriptMetadata, SoundAssetResolver,
+    WorldQueries,
 };
 use rbx_variant::{Ref, Variant};
 
@@ -199,6 +202,8 @@ pub enum EngineError {
     Script(ScriptError),
     /// Building or driving an in-process network session failed.
     Session(Box<SessionError>),
+    /// The content directory or its manifest could not be opened.
+    Content(ContentError),
 }
 
 impl fmt::Display for EngineError {
@@ -212,6 +217,7 @@ impl fmt::Display for EngineError {
             Self::Xml(error) => write!(formatter, "XML place error: {error}"),
             Self::Script(error) => write!(formatter, "script host error: {error}"),
             Self::Session(error) => write!(formatter, "session error: {error}"),
+            Self::Content(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -224,6 +230,7 @@ impl std::error::Error for EngineError {
             Self::Xml(error) => Some(error),
             Self::Script(error) => Some(error),
             Self::Session(error) => Some(error.as_ref()),
+            Self::Content(error) => Some(error),
             Self::UnrecognizedFormat => None,
         }
     }
@@ -256,6 +263,12 @@ impl From<ScriptError> for EngineError {
 impl From<SessionError> for EngineError {
     fn from(error: SessionError) -> Self {
         Self::Session(Box::new(error))
+    }
+}
+
+impl From<ContentError> for EngineError {
+    fn from(error: ContentError) -> Self {
+        Self::Content(error)
     }
 }
 
@@ -420,6 +433,7 @@ pub fn write_error(record: &ErrorRecord, stderr: &mut impl Write) -> io::Result<
 /// `docs/spec/frame-pipeline.md`.
 pub struct Engine {
     context: ScriptContext,
+    content: Option<SharedContentHost>,
     audio: Rc<RefCell<AudioHost>>,
     input: Option<Rc<input::InputRuntime>>,
     characters: Rc<RefCell<CharacterSystem>>,
@@ -450,7 +464,13 @@ impl Engine {
     /// registry; [`load_place`] produces one. The host uses the compiled-in
     /// reflection database for its class and enum facts.
     pub fn new(dom: Dom, kind: ScriptContextKind) -> Result<Self, EngineError> {
-        Self::with_metadata(dom, kind, Rc::new(ReflectionMetadata::default()))
+        let content = Rc::new(RefCell::new(ContentHost::empty(".")));
+        Self::with_metadata_and_content(
+            dom,
+            kind,
+            Rc::new(ReflectionMetadata::default()),
+            Some(content),
+        )
     }
 
     /// Creates a script host over `dom` with caller-supplied metadata.
@@ -459,8 +479,35 @@ impl Engine {
         kind: ScriptContextKind,
         metadata: Rc<dyn ScriptMetadata>,
     ) -> Result<Self, EngineError> {
+        Self::with_metadata_and_content(dom, kind, metadata, None)
+    }
+
+    /// Creates a script host over `dom` with an installed content backend.
+    pub fn with_content(
+        dom: Dom,
+        kind: ScriptContextKind,
+        content: SharedContentHost,
+    ) -> Result<Self, EngineError> {
+        Self::with_metadata_and_content(
+            dom,
+            kind,
+            Rc::new(ReflectionMetadata::default()),
+            Some(content),
+        )
+    }
+
+    /// Creates a script host with caller-supplied metadata and content.
+    pub fn with_metadata_and_content(
+        dom: Dom,
+        kind: ScriptContextKind,
+        metadata: Rc<dyn ScriptMetadata>,
+        content: Option<SharedContentHost>,
+    ) -> Result<Self, EngineError> {
+        if let Some(content) = &content {
+            content.borrow_mut().prime(&dom);
+        }
         let mut context = ScriptContext::new(kind, dom, Rc::clone(&metadata))?;
-        let anim = anim::install(context.dom(), Rc::clone(&metadata));
+        let anim = anim::install(context.dom(), Rc::clone(&metadata), content.clone());
         context.set_anim_provider(Rc::clone(&anim));
         let audio = Rc::new(RefCell::new(AudioHost::new(
             context.dom(),
@@ -468,6 +515,12 @@ impl Engine {
         )));
         let service: Rc<RefCell<dyn AudioService>> = audio.clone();
         context.set_audio_service(service);
+        if let Some(content) = &content {
+            let service: Rc<RefCell<dyn ContentService>> = content.clone();
+            context.set_content_service(service);
+            let resolver = assets::sound_resolver(content);
+            audio.borrow_mut().set_resolver(resolver);
+        }
         let physics = Rc::new(RefCell::new(PhysicsWorldProvider::new(
             context.dom(),
             Rc::clone(&metadata),
@@ -502,6 +555,7 @@ impl Engine {
         let controller = (kind == ScriptContextKind::Client).then(PlayerController::new);
         Ok(Self {
             context,
+            content,
             audio,
             input: Some(runtime),
             characters,
@@ -534,6 +588,33 @@ impl Engine {
         &self.context
     }
 
+    /// The installed content backend, when the engine has one.
+    pub fn content(&self) -> Option<&SharedContentHost> {
+        self.content.as_ref()
+    }
+
+    /// Non-fatal manifest warnings, for the command line's `--verbose` mode.
+    pub fn content_warnings(&self) -> Vec<String> {
+        self.content
+            .as_ref()
+            .map(|content| content.borrow().warnings().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Builds the immutable render snapshot with the engine's content.
+    pub fn build_snapshot(
+        &mut self,
+        settings: &SceneSettings,
+    ) -> Option<rbx_render::RenderSnapshot> {
+        scene::build_frame_input_with_content(&self.context.dom(), settings, self.content.as_ref())
+            .build()
+    }
+
+    /// Builds the frame input with the engine's content.
+    pub fn build_frame_input(&mut self, settings: &SceneSettings) -> rbx_render::FrameInput {
+        scene::build_frame_input_with_content(&self.context.dom(), settings, self.content.as_ref())
+    }
+
     /// Mutable access to the underlying script context.
     ///
     /// Later host-side systems (input, replication, rendering) use this to
@@ -552,6 +633,15 @@ impl Engine {
     ///
     /// Negative and non-finite deltas are treated as zero by the host.
     pub fn advance(&mut self, seconds: f64) {
+        if let Some(content) = &self.content {
+            self.context.run_content_phase();
+            let ready = content.borrow_mut().take_ready_keys();
+            if !ready.is_empty() {
+                self.audio.borrow_mut().on_assets_ready(&ready);
+                let dom = self.context.dom();
+                content.borrow_mut().sync_image_consumers(&dom);
+            }
+        }
         self.context.advance(seconds);
         let actions = self.characters.borrow_mut().take_finish_actions();
         self.apply_character_finish(actions);

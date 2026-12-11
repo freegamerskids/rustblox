@@ -24,6 +24,43 @@ use crate::transparency::{decal_effective_transparency, effective_transparency};
 /// The maximum number of `Highlight` instances a client draws.
 pub const MAX_HIGHLIGHTS: usize = 255;
 
+/// Decoded RGBA8 pixels handed to the renderer as a texture.
+///
+/// The snapshot owns the pixel buffer by `Arc`, so a per-frame snapshot copies
+/// only the handle. Equality compares the handle identity, not the pixels.
+#[derive(Debug, Clone)]
+pub struct TextureData {
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Tightly packed RGBA8 pixels, `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+}
+
+impl TextureData {
+    /// Builds a texture, rejecting zero dimensions and a wrong-length buffer.
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))?;
+        (rgba.len() == expected).then_some(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+}
+
+impl PartialEq for TextureData {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width && self.height == other.height && self.rgba == other.rgba
+    }
+}
+
 /// Geometry source for a drawn part.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Geometry {
@@ -184,6 +221,8 @@ pub struct DecalPlacement {
     pub resample_mode: ResampleMode,
     /// Host asset key for the albedo image, if any.
     pub texture_id: Option<u64>,
+    /// Decoded albedo pixels, when the host resolved them.
+    pub texture: Option<Arc<TextureData>>,
 }
 
 impl Default for DecalPlacement {
@@ -200,6 +239,7 @@ impl Default for DecalPlacement {
             z_index: 1,
             resample_mode: ResampleMode::Default,
             texture_id: None,
+            texture: None,
         }
     }
 }
@@ -237,6 +277,8 @@ pub struct ScenePart {
     pub cframe: CFrame,
     /// Primitive or imported-mesh geometry.
     pub geometry: Geometry,
+    /// Base albedo texture sampled with the mesh UVs, if any.
+    pub texture: Option<Arc<TextureData>>,
     /// Colour, material and transparency.
     pub appearance: Appearance,
     /// Child decals and textures.
@@ -251,6 +293,7 @@ impl Default for ScenePart {
             creation_order: 0,
             cframe: CFrame::IDENTITY,
             geometry: Geometry::default(),
+            texture: None,
             appearance: Appearance::default(),
             decals: Vec::new(),
         }
@@ -361,6 +404,8 @@ pub struct DecalDraw {
     pub resample_mode: ResampleMode,
     /// Host asset key for the albedo image.
     pub texture_id: Option<u64>,
+    /// Decoded albedo pixels, when the host resolved them.
+    pub texture: Option<Arc<TextureData>>,
     /// Face-corner sampling coordinates.
     pub uvs: [Vector2; 4],
     /// Effective transparency after the local-modifier combination.
@@ -382,6 +427,8 @@ pub struct DrawItem {
     pub cframe: CFrame,
     /// Geometry source.
     pub geometry: Geometry,
+    /// Base albedo texture sampled with the mesh UVs.
+    pub texture: Option<Arc<TextureData>>,
     /// Appearance properties.
     pub appearance: Appearance,
     /// Whether the part surface itself is visible. A fully transparent part
@@ -483,6 +530,7 @@ impl FrameInput {
                         z_index: decal.z_index,
                         resample_mode: decal.resample_mode,
                         texture_id: decal.texture_id,
+                        texture: decal.texture.clone(),
                         uvs: decal.corner_uvs(part.geometry.size()),
                         effective_transparency: transparency,
                         alpha: 1.0 - transparency,
@@ -511,6 +559,7 @@ impl FrameInput {
                 creation_order: part.creation_order,
                 cframe: part.cframe,
                 geometry: part.geometry.clone(),
+                texture: part.texture.clone(),
                 appearance: part.appearance,
                 surface_visible,
                 effective_transparency: surface_transparency,

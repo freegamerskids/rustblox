@@ -35,6 +35,8 @@
 //! Terrain, CSG, particles, beams, trails and `Sky` are not part of the frame
 //! hand-off; `rbx-render` draws its own procedural sky.
 
+use std::cell::RefMut;
+
 use rbx_dom::{Dom, Instance};
 use rbx_math::{CFrame, Color3, NormalId, Vector2, Vector3};
 use rbx_render::{
@@ -46,6 +48,8 @@ use rbx_render::{
     TextureUv, TonemapperPreset, Viewport,
 };
 use rbx_variant::{EnumValue, Variant};
+
+use super::assets::ContentHost;
 
 /// The per-frame host inputs the scene mapper needs.
 ///
@@ -81,11 +85,27 @@ impl Default for SceneSettings {
 /// [`rbx_render::FrameInput::build`] turns into no snapshot. A tree with a
 /// workspace but no `CurrentCamera` also yields no snapshot.
 pub fn build_frame_input(dom: &Dom, settings: &SceneSettings) -> FrameInput {
+    build_frame_input_with_content(dom, settings, None)
+}
+
+/// Builds the frame input with an optional content backend for meshes and
+/// textures. The plain form renders the documented fallbacks.
+pub fn build_frame_input_with_content(
+    dom: &Dom,
+    settings: &SceneSettings,
+    content: Option<&std::rc::Rc<std::cell::RefCell<ContentHost>>>,
+) -> FrameInput {
     let root = dom.root();
     let workspace = root.find_service("Workspace").ok().flatten();
     let lighting_instance = root.find_service("Lighting").ok().flatten();
 
-    let scene = workspace.as_ref().map(collect_scene).unwrap_or_default();
+    let scene = workspace
+        .as_ref()
+        .map(|workspace| {
+            let mut content = content.map(|content| content.borrow_mut());
+            collect_scene(workspace, &mut content)
+        })
+        .unwrap_or_default();
     let camera_instance = workspace
         .as_ref()
         .and_then(|workspace| current_camera_instance(dom, workspace));
@@ -117,14 +137,23 @@ pub fn build_snapshot(dom: &Dom, settings: &SceneSettings) -> Option<RenderSnaps
     build_frame_input(dom, settings).build()
 }
 
+/// Builds the immutable render snapshot with an installed content backend.
+pub fn build_snapshot_with_content(
+    dom: &Dom,
+    settings: &SceneSettings,
+    content: Option<&std::rc::Rc<std::cell::RefCell<ContentHost>>>,
+) -> Option<RenderSnapshot> {
+    build_frame_input_with_content(dom, settings, content).build()
+}
+
 /// Collects every drawable part, light and highlight below `Workspace`.
-fn collect_scene(workspace: &Instance) -> Scene {
+fn collect_scene(workspace: &Instance, content: &mut Option<RefMut<'_, ContentHost>>) -> Scene {
     let mut scene = Scene::default();
     let mut stack: Vec<Instance> = workspace.children().into_iter().rev().collect();
     while let Some(instance) = stack.pop() {
         let class = instance.class_name();
         if is_primitive_part(&class) {
-            let mut part = part_from(&instance, &class);
+            let mut part = part_from(&instance, &class, content);
             collect_part_children(&instance, &mut part, &mut scene.lights);
             scene.parts.push(part);
         } else if class == "Highlight" {
@@ -147,7 +176,11 @@ fn is_primitive_part(class: &str) -> bool {
 }
 
 /// Builds one part description from its instance.
-fn part_from(instance: &Instance, class: &str) -> ScenePart {
+fn part_from(
+    instance: &Instance,
+    class: &str,
+    content: &mut Option<RefMut<'_, ContentHost>>,
+) -> ScenePart {
     let size = vector3_property(instance, "Size").unwrap_or(Vector3::new(4.0, 1.0, 2.0));
     let shape = match class {
         "WedgePart" => PartShape::Wedge,
@@ -175,15 +208,120 @@ fn part_from(instance: &Instance, class: &str) -> ScenePart {
         double_sided: class == "MeshPart"
             && bool_property(instance, "DoubleSided").unwrap_or(false),
     };
+    let mut cframe = cframe_property(instance, "CFrame").unwrap_or(CFrame::IDENTITY);
+    if class == "MeshPart"
+        && let Some(surface) = instance
+            .children()
+            .into_iter()
+            .find(|child| child.class_name() == "SurfaceAppearance")
+        && let Some(content) = content.as_mut()
+    {
+        // Every non-empty role requests its image when the parent is first
+        // drawn; the scene currently samples the albedo role.
+        for properties in [
+            &["ColorMapContent", "ColorMap"][..],
+            &["NormalMapContent", "NormalMap"][..],
+            &["RoughnessMapContent", "RoughnessMap"][..],
+            &["MetalnessMapContent", "MetalnessMap"][..],
+            &["EmissiveMaskContent"][..],
+        ] {
+            if let Some(asset) = effective_ref(&surface, properties) {
+                content.ensure_texture(&asset);
+            }
+        }
+    }
+    let base_texture = texture_reference(instance, class).and_then(|asset| {
+        content
+            .as_mut()
+            .and_then(|content| content.ensure_texture(&asset))
+    });
+    let mut geometry = Geometry::Primitive { shape, size };
+    if class == "MeshPart"
+        && let Some(mesh_ref) = effective_ref(instance, &["MeshContent", "MeshId"])
+        && let Some(mesh) = content
+            .as_mut()
+            .and_then(|content| content.ensure_mesh_part(&mesh_ref, size))
+    {
+        geometry = Geometry::Mesh { mesh, size };
+    }
+    if let Some(special) = special_mesh_geometry(instance, content) {
+        geometry = special;
+        if let Some(offset) = vector3_property(instance, "Offset") {
+            cframe = cframe * CFrame::new(offset.x, offset.y, offset.z);
+        }
+    }
     ScenePart {
         id: RenderId(instance.referent().get()),
         path: instance.get_full_name(),
         creation_order: instance.referent().get(),
-        cframe: cframe_property(instance, "CFrame").unwrap_or(CFrame::IDENTITY),
-        geometry: Geometry::Primitive { shape, size },
+        cframe,
+        geometry,
+        texture: base_texture,
         appearance,
-        decals: decals_for(instance),
+        decals: decals_for(instance, content),
     }
+}
+
+/// The effective base texture of a part, honoring `SurfaceAppearance`.
+fn texture_reference(instance: &Instance, class: &str) -> Option<String> {
+    if class == "MeshPart" {
+        if let Some(surface) = instance
+            .children()
+            .into_iter()
+            .find(|child| child.class_name() == "SurfaceAppearance")
+        {
+            return effective_ref(&surface, &["ColorMapContent", "ColorMap"]);
+        }
+        effective_ref(instance, &["TextureContent", "TextureID"])
+    } else if class == "SpecialMesh" {
+        effective_ref(instance, &["TextureContent", "TextureId"])
+    } else {
+        None
+    }
+}
+
+/// A `FileMesh` `SpecialMesh` child replaces the parent primitive geometry.
+fn special_mesh_geometry(
+    part: &Instance,
+    content: &mut Option<RefMut<'_, ContentHost>>,
+) -> Option<Geometry> {
+    for child in part.children() {
+        if child.class_name() != "SpecialMesh" {
+            continue;
+        }
+        if enum_property(&child, "MeshType").unwrap_or(0) != 5 {
+            continue;
+        }
+        let mesh_ref = effective_ref(&child, &["MeshContent", "MeshId"])?;
+        let scale = vector3_property(&child, "Scale").unwrap_or(Vector3::ONE);
+        let mesh = content
+            .as_mut()
+            .and_then(|content| content.ensure_special_mesh(&mesh_ref, scale))?;
+        let size = mesh.bounds.size();
+        return Some(Geometry::Mesh { mesh, size });
+    }
+    None
+}
+
+/// The first non-empty `Content` or `ContentId` alias of `instance`.
+fn effective_ref(instance: &Instance, properties: &[&str]) -> Option<String> {
+    for property in properties {
+        let Some(value) = instance.get_property(property) else {
+            continue;
+        };
+        match value {
+            Variant::Content(rbx_variant::Content::None) => continue,
+            Variant::Content(rbx_variant::Content::Object(_)) => return None,
+            Variant::Content(rbx_variant::Content::Uri(uri)) if uri.is_empty() => continue,
+            Variant::Content(rbx_variant::Content::Uri(uri)) => return Some(uri),
+            Variant::ContentId(content) if content.0.is_empty() => continue,
+            Variant::ContentId(content) => return Some(content.0),
+            Variant::String(text) if text.is_empty() => continue,
+            Variant::String(text) => return Some(text),
+            _ => continue,
+        }
+    }
+    None
 }
 
 /// Collects decals and the direct-child lights of a part or its attachments.
@@ -244,7 +382,10 @@ fn attachment_cframe(part_cframe: CFrame, attachment: &Instance) -> CFrame {
 }
 
 /// The decal and texture overlays that are direct children of a part.
-fn decals_for(part: &Instance) -> Vec<DecalPlacement> {
+fn decals_for(
+    part: &Instance,
+    content: &mut Option<RefMut<'_, ContentHost>>,
+) -> Vec<DecalPlacement> {
     let mut decals = Vec::new();
     for child in part.children() {
         let class = child.class_name();
@@ -276,6 +417,15 @@ fn decals_for(part: &Instance) -> Vec<DecalPlacement> {
                 }
             })
             .unwrap_or_default();
+        let texture = effective_ref(
+            &child,
+            &["ColorMapContent", "TextureContent", "ColorMap", "Texture"],
+        )
+        .and_then(|asset| {
+            content
+                .as_mut()
+                .and_then(|content| content.ensure_texture(&asset))
+        });
         decals.push(DecalPlacement {
             id: RenderId(child.referent().get()),
             path: child.get_full_name(),
@@ -291,6 +441,7 @@ fn decals_for(part: &Instance) -> Vec<DecalPlacement> {
             z_index: i32_property(&child, "ZIndex").unwrap_or(1),
             resample_mode,
             texture_id: None,
+            texture,
         });
     }
     decals

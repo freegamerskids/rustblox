@@ -35,8 +35,9 @@ use rbx_variant::{EnumValue, Ref, Variant, VariantType};
 pub(crate) fn install(
     dom: Rc<Dom>,
     metadata: Rc<dyn ScriptMetadata>,
+    content: Option<crate::engine::SharedContentHost>,
 ) -> Rc<RefCell<dyn AnimProvider>> {
-    Rc::new(RefCell::new(AnimEngine::new(dom, metadata)))
+    Rc::new(RefCell::new(AnimEngine::new(dom, metadata, content)))
 }
 
 /// One animator instance and its tracks.
@@ -72,6 +73,7 @@ struct RigSnapshot {
 struct AnimEngine {
     dom: Rc<Dom>,
     metadata: Rc<dyn ScriptMetadata>,
+    content: Option<crate::engine::SharedContentHost>,
     tweens: TweenService,
     animators: BTreeMap<u64, AnimatorState>,
     tracks: HashMap<u64, TrackRecord>,
@@ -80,10 +82,15 @@ struct AnimEngine {
 }
 
 impl AnimEngine {
-    fn new(dom: Rc<Dom>, metadata: Rc<dyn ScriptMetadata>) -> Self {
+    fn new(
+        dom: Rc<Dom>,
+        metadata: Rc<dyn ScriptMetadata>,
+        content: Option<crate::engine::SharedContentHost>,
+    ) -> Self {
         Self {
             dom,
             metadata,
+            content,
             tweens: TweenService::new(),
             animators: BTreeMap::new(),
             tracks: HashMap::new(),
@@ -227,13 +234,17 @@ impl AnimProvider for AnimEngine {
                 "LoadAnimation expects an Animation instance".into(),
             ));
         }
-        let sequence_instance = animation_instance
+        let sequence_instance = match animation_instance
             .children()
             .into_iter()
             .find(|child| child.is_a("KeyframeSequence"))
-            .ok_or(AnimError::AnimationNotResolved)?;
+        {
+            Some(sequence) => sequence,
+            None => resolved_sequence(&self.dom, self.content.as_ref(), &animation_instance)?,
+        };
         let sequence = sequence_from_instance(&sequence_instance)?;
-        let animation_id = content_string(&animation_instance, "AnimationId");
+        let animation_id =
+            effective_content_string(&animation_instance, &["AnimationContent", "AnimationId"]);
         let key = animator.get();
         let state = self.animators.entry(key).or_insert_with(|| AnimatorState {
             instance: animator_instance,
@@ -760,6 +771,62 @@ fn has_ancestor_class(instance: &Instance, class: &str) -> bool {
         current = node.parent();
     }
     false
+}
+
+/// The first non-empty `Content`/`ContentId` alias of `properties`.
+fn effective_content_string(instance: &Instance, properties: &[&str]) -> String {
+    for property in properties {
+        let value = content_string(instance, property);
+        if !value.is_empty() {
+            return value;
+        }
+    }
+    String::new()
+}
+
+/// Resolves an `AnimationId` through the local store and returns the first
+/// `KeyframeSequence` in document order.
+fn resolved_sequence(
+    dom: &Dom,
+    content: Option<&crate::engine::SharedContentHost>,
+    animation: &Instance,
+) -> Result<Instance, AnimError> {
+    let Some(content) = content else {
+        return Err(AnimError::AnimationNotResolved);
+    };
+    let reference = effective_content_string(animation, &["AnimationContent", "AnimationId"]);
+    if reference.is_empty() {
+        return Err(AnimError::AnimationNotResolved);
+    }
+    let mut content = content.borrow_mut();
+    let container = content
+        .animation_container(&reference)
+        .map_err(|_| AnimError::AnimationNotResolved)?;
+    let tree = crate::engine::assets::container_tree(&container)
+        .map_err(|_| AnimError::AnimationNotResolved)?;
+    let anchor = dom
+        .new_instance("Folder")
+        .map_err(|_| AnimError::AnimationNotResolved)?;
+    rbx_formats::dom::tree_to_dom(&tree, dom, Some(&anchor));
+    let roots = anchor.children();
+    let mut stack: Vec<Instance> = roots.into_iter().rev().collect();
+    let mut found = None;
+    while let Some(instance) = stack.pop() {
+        if instance.is_a("KeyframeSequence") {
+            found = Some(instance);
+            break;
+        }
+        for child in instance.children().into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    let Some(sequence) = found else {
+        return Err(AnimError::AnimationNotResolved);
+    };
+    sequence
+        .set_parent(None)
+        .map_err(|_| AnimError::AnimationNotResolved)?;
+    Ok(sequence)
 }
 
 fn content_string(instance: &Instance, property: &str) -> String {

@@ -1638,8 +1638,10 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 name = "player"
 version = "0.1.0"
 dependencies = [
+ "png",
  "pollster",
  "rbx-anim",
+ "rbx-assets",
  "rbx-audio",
  "rbx-dom",
  "rbx-formats",
@@ -1652,6 +1654,7 @@ dependencies = [
  "rbx-render",
  "rbx-script",
  "rbx-variant",
+ "sha2",
  "wgpu",
  "winit",
 ]

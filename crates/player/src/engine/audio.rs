@@ -157,6 +157,33 @@ impl AudioHost {
         self.resolver = None;
     }
 
+    /// Retries sounds and players whose key just became `Success`.
+    ///
+    /// The content phase runs before the scheduler frame, so a sound that was
+    /// loading in the previous frame resolves and fires `Loaded` in this one.
+    pub fn on_assets_ready(&mut self, keys: &[String]) {
+        let mut retry_sounds = Vec::new();
+        for (referent, state) in &self.sounds {
+            let asset = state.sound.sound_id();
+            if asset_matches(keys, asset) && state.attempted == asset {
+                retry_sounds.push(*referent);
+            }
+        }
+        for referent in retry_sounds {
+            let asset = self.sounds[&referent].sound.sound_id().to_owned();
+            self.try_load_sound(referent, &asset);
+        }
+        let retry_players: Vec<(Ref, String)> = self
+            .player_attempts
+            .iter()
+            .filter(|(_, asset)| asset_matches(keys, asset))
+            .map(|(referent, asset)| (*referent, asset.clone()))
+            .collect();
+        for (referent, asset) in retry_players {
+            self.try_load_player(referent, referent.get(), &asset);
+        }
+    }
+
     /// The mixer clock: seconds of processed output since the host was built.
     #[must_use]
     pub const fn mixer_time(&self) -> f64 {
@@ -2020,6 +2047,15 @@ impl SampleSource for OffsetSource<'_> {
         self.source
             .sample_linear(self.offset + frame as f64, channel)
     }
+}
+
+/// Whether a canonical ready key names `asset`.
+fn asset_matches(keys: &[String], asset: &str) -> bool {
+    let canonical = rbx_assets::ContentRef::parse(asset)
+        .key()
+        .map(str::to_owned);
+    keys.iter()
+        .any(|key| key == asset || canonical.as_deref() == Some(key.as_str()))
 }
 
 fn resolve_buffer(resolver: &dyn SoundAssetResolver, asset: &str) -> Option<SampleBuffer> {

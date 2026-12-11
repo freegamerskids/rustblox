@@ -1,0 +1,786 @@
+//! Content-directory wiring: the local store, provider and decoded assets.
+//!
+//! [`ContentConfig`] resolves the `--content-dir` option (or the default
+//! `<place-directory>/content`) and reports the startup errors of
+//! `docs/spec/assets.md` section 11. [`ContentHost`] owns the read-only
+//! [`rbx_assets::ContentProvider`] for one run or one shared session and adapts
+//! it to the surfaces the script host, renderer and audio mixer consume:
+//!
+//! - [`rbx_script::ContentService`] for `ContentProvider` and `InsertService`;
+//! - [`rbx_script::SoundAssetResolver`] for `Sound` and `AudioPlayer`;
+//! - part-local [`rbx_render::MeshData`] and [`rbx_render::TextureData`] values
+//!   for the frame snapshot and the canvas overlay;
+//! - untracked animation containers for `Animator:LoadAnimation`.
+//!
+//! No network I/O happens here. `http` and `https` references are manifest
+//! keys only, and the content directory is never created or modified.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use rbx_assets::{
+    AssetBytes, AssetContainer, AssetKind, ContentProvider, ContentRef, ContentStore, LoadError,
+    LoadErrorKind, ManifestError,
+};
+use rbx_dom::{Dom, Instance};
+use rbx_formats::Tree;
+use rbx_formats::dom::tree_to_dom;
+use rbx_formats::xml::XmlReader;
+use rbx_math::{Vector2, Vector3};
+use rbx_render::{MeshData, TextureData};
+use rbx_script::{
+    ContentEvent, ContentKind, ContentService, ContentStatus, SoundAsset, SoundAssetResolver,
+};
+use rbx_variant::{Content, Variant};
+
+use crate::engine::{PlaceFormat, ReflectionMetadata};
+
+/// A fatal content-directory or manifest problem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentError {
+    /// An explicit `--content-dir` path does not exist.
+    Missing(PathBuf),
+    /// An explicit `--content-dir` path is not a directory.
+    NotDirectory(PathBuf),
+    /// `manifest.json` is malformed or one of its paths is invalid.
+    Manifest {
+        /// The manifest path.
+        path: PathBuf,
+        /// The reader's reason.
+        reason: String,
+    },
+    /// A model or animation container could not be parsed.
+    Container(String),
+}
+
+impl fmt::Display for ContentError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(path) => {
+                write!(
+                    formatter,
+                    "content directory {} does not exist",
+                    path.display()
+                )
+            }
+            Self::NotDirectory(path) => write!(
+                formatter,
+                "content directory {} is not a directory",
+                path.display()
+            ),
+            Self::Manifest { path, reason } => {
+                write!(formatter, "content manifest {}: {reason}", path.display())
+            }
+            Self::Container(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ContentError {}
+
+impl From<ContentError> for rbx_script::ScriptError {
+    fn from(error: ContentError) -> Self {
+        Self::Lua(error.to_string())
+    }
+}
+
+/// The resolved content directory and project root of one run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentConfig {
+    directory: Option<PathBuf>,
+    project_root: PathBuf,
+    note: Option<String>,
+}
+
+impl ContentConfig {
+    /// Resolves `--content-dir` against the place file.
+    ///
+    /// An explicit path is relative to the process working directory and must
+    /// exist; the default is `<place-directory>/content`, which may be absent.
+    pub fn resolve(place: &Path, explicit: Option<PathBuf>) -> Result<Self, ContentError> {
+        let canonical_place = place.canonicalize().unwrap_or_else(|_| place.to_path_buf());
+        let project_root = canonical_place
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        match explicit {
+            Some(directory) => {
+                if !directory.exists() {
+                    return Err(ContentError::Missing(directory));
+                }
+                if !directory.is_dir() {
+                    return Err(ContentError::NotDirectory(directory));
+                }
+                Ok(Self {
+                    directory: Some(directory),
+                    project_root,
+                    note: None,
+                })
+            }
+            None => {
+                let directory = project_root.join("content");
+                if directory.is_dir() {
+                    Ok(Self {
+                        directory: Some(directory),
+                        project_root,
+                        note: None,
+                    })
+                } else {
+                    let note = directory.exists().then(|| {
+                        format!(
+                            "content directory {} is not a directory; using an empty store",
+                            directory.display()
+                        )
+                    });
+                    Ok(Self {
+                        directory: None,
+                        project_root,
+                        note,
+                    })
+                }
+            }
+        }
+    }
+
+    /// A config with no content directory.
+    pub fn empty(project_root: impl Into<PathBuf>) -> Self {
+        Self {
+            directory: None,
+            project_root: project_root.into(),
+            note: None,
+        }
+    }
+
+    /// The content directory, when one was supplied.
+    pub fn directory(&self) -> Option<&Path> {
+        self.directory.as_deref()
+    }
+
+    /// The project root used by `rbxlocal://`.
+    pub fn project_root(&self) -> &Path {
+        &self.project_root
+    }
+
+    /// A non-fatal startup note for `--verbose`.
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
+    /// Opens the store this config describes.
+    pub fn open(&self) -> Result<ContentStore, ContentError> {
+        let path = self
+            .directory
+            .as_ref()
+            .map(|directory| directory.join("manifest.json"));
+        ContentStore::open(self.directory.clone(), self.project_root.clone()).map_err(|error| {
+            ContentError::Manifest {
+                path: path.unwrap_or_else(|| PathBuf::from("manifest.json")),
+                reason: error.message().to_owned(),
+            }
+        })
+    }
+}
+
+/// The engine's content backend for one run or one shared session.
+pub struct ContentHost {
+    provider: ContentProvider,
+    ready_keys: Vec<String>,
+    mesh_parts: HashMap<String, Arc<MeshData>>,
+    special_meshes: HashMap<String, Arc<MeshData>>,
+    textures: HashMap<String, Arc<TextureData>>,
+    warnings: Vec<String>,
+}
+
+impl fmt::Debug for ContentHost {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ContentHost")
+            .field("directory", &self.provider.store().content_dir())
+            .field("statuses", &self.provider.request_queue_size())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ContentHost {
+    /// Opens a content directory described by `config`.
+    pub fn new(config: &ContentConfig) -> Result<Self, ContentError> {
+        let store = config.open()?;
+        let warnings = store
+            .warnings()
+            .iter()
+            .map(|warning| warning.message().to_owned())
+            .collect();
+        Ok(Self {
+            provider: ContentProvider::new(store),
+            ready_keys: Vec::new(),
+            mesh_parts: HashMap::new(),
+            special_meshes: HashMap::new(),
+            textures: HashMap::new(),
+            warnings,
+        })
+    }
+
+    /// An empty host with no content directory.
+    pub fn empty(project_root: impl Into<PathBuf>) -> Self {
+        let config = ContentConfig::empty(project_root);
+        Self::new(&config).expect("an empty content directory cannot fail to open")
+    }
+
+    /// The provider over this host's store.
+    pub fn provider(&mut self) -> &mut ContentProvider {
+        &mut self.provider
+    }
+
+    /// Non-fatal manifest warnings.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Requests and primes the content references of a freshly loaded tree.
+    ///
+    /// Requests made here are queued before the first frame, so the first
+    /// content phase makes them terminal, as section 9.1 requires.
+    pub fn prime(&mut self, dom: &Dom) {
+        if self.provider.store().content_dir().is_none() {
+            return;
+        }
+        let root = dom.root();
+        let mut stack = vec![root];
+        while let Some(instance) = stack.pop() {
+            let class = instance.class_name();
+            self.prime_instance(&instance, &class);
+            for child in instance.children() {
+                stack.push(child);
+            }
+        }
+    }
+
+    fn prime_instance(&mut self, instance: &Instance, class: &str) {
+        match class {
+            "ImageLabel" | "ImageButton" => {
+                if let Some(asset) = effective_ref(instance, &["ImageContent", "Image"]) {
+                    self.request(&asset, AssetKind::Image);
+                }
+            }
+            "Decal" | "Texture" => {
+                for properties in [
+                    &["ColorMapContent", "TextureContent", "ColorMap", "Texture"][..],
+                    &["NormalMapContent", "NormalMap"][..],
+                    &["RoughnessMapContent", "RoughnessMap"][..],
+                    &["MetalnessMapContent", "MetalnessMap"][..],
+                    &["EmissiveMaskContent"][..],
+                ] {
+                    if let Some(asset) = effective_ref(instance, properties) {
+                        self.request(&asset, AssetKind::Image);
+                    }
+                }
+            }
+            "MeshPart" => {
+                if let Some(asset) = effective_ref(instance, &["MeshContent", "MeshId"]) {
+                    self.request(&asset, AssetKind::Mesh);
+                }
+                if let Some(asset) = effective_ref(instance, &["TextureContent", "TextureID"]) {
+                    self.request(&asset, AssetKind::Image);
+                }
+            }
+            "SpecialMesh" => {
+                // Only `FileMesh` reads the asset properties; every other
+                // `MeshType` is a generated primitive.
+                if enum_value(instance, "MeshType") == Some(5) {
+                    if let Some(asset) = effective_ref(instance, &["MeshContent", "MeshId"]) {
+                        self.request(&asset, AssetKind::Mesh);
+                    }
+                    if let Some(asset) = effective_ref(instance, &["TextureContent", "TextureId"]) {
+                        self.request(&asset, AssetKind::Image);
+                    }
+                }
+            }
+            "Sound" => {
+                if let Some(asset) = effective_ref(instance, &["AudioContent", "SoundId"]) {
+                    self.request(&asset, AssetKind::Audio);
+                }
+            }
+            // `AudioPlayer` requests follow its `AutoLoad` rule in the audio
+            // host; `PreloadAsync` requests it explicitly.
+            _ => {}
+        }
+    }
+
+    fn request(&mut self, content: &str, kind: AssetKind) -> Option<String> {
+        self.provider
+            .request(content, kind)
+            .key()
+            .map(str::to_owned)
+    }
+
+    /// Takes the keys that became `Success` since the previous call.
+    pub fn take_ready_keys(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.ready_keys)
+    }
+
+    /// Requests a reference only when it has never been requested.
+    ///
+    /// Renderers and mixers use this path: a retained `Failure` is never
+    /// retried automatically, while the first observation starts the request.
+    fn request_untracked(&mut self, content: &str, kind: AssetKind) {
+        if self.provider.status(content) == rbx_assets::AssetFetchStatus::None {
+            self.provider.request(content, kind);
+        }
+    }
+
+    /// Requests an image if needed, then returns its decoded pixels.
+    pub fn ensure_image_rgba(&mut self, content: &str) -> Option<(u32, u32, Vec<u8>)> {
+        self.request_untracked(content, AssetKind::Image);
+        self.image_rgba(content)
+    }
+
+    /// Writes `ContentImageSize` for image labels whose image just loaded.
+    ///
+    /// The script-facing read is host-computed, but the GUI layout reads the
+    /// stored property; keeping it in sync makes the drawn source rectangle
+    /// match the decoded image without a special case in `rbx-gui`.
+    pub fn sync_image_consumers(&mut self, dom: &Dom) {
+        let mut stack = vec![dom.root()];
+        while let Some(instance) = stack.pop() {
+            let class = instance.class_name();
+            if class == "ImageLabel" || class == "ImageButton" {
+                let size = effective_ref(&instance, &["ImageContent", "Image"])
+                    .and_then(|asset| ContentRef::parse(&asset).key().map(str::to_owned))
+                    .and_then(|key| self.image_size(&key))
+                    .map(|(width, height)| {
+                        Variant::Vector2(Vector2::new(width as f32, height as f32))
+                    })
+                    .unwrap_or(Variant::Vector2(Vector2::ZERO));
+                if instance.get_property("ContentImageSize") != Some(size.clone()) {
+                    let _ = dom.without_event_observer(|| {
+                        instance.load_property("ContentImageSize", size)
+                    });
+                }
+            }
+            for child in instance.children() {
+                stack.push(child);
+            }
+        }
+    }
+
+    /// The decoded RGBA8 image of a successfully loaded key.
+    pub fn image_rgba(&mut self, content: &str) -> Option<(u32, u32, Vec<u8>)> {
+        let key = ContentRef::parse(content).key()?.to_owned();
+        let image = self.image_artifact(&key)?;
+        Some((image.width(), image.height(), image.rgba().to_vec()))
+    }
+
+    fn image_artifact(&mut self, key: &str) -> Option<Arc<rbx_assets::Image>> {
+        if self.provider.key_status(key) != rbx_assets::AssetFetchStatus::Success {
+            return None;
+        }
+        let artifact = self.provider.artifact_for_key(key, AssetKind::Image).ok()?;
+        artifact.as_image().cloned().map(Arc::new)
+    }
+
+    /// The render texture of a successfully loaded image reference.
+    pub fn texture(&mut self, content: &str) -> Option<Arc<TextureData>> {
+        let key = ContentRef::parse(content).key()?.to_owned();
+        if let Some(texture) = self.textures.get(&key) {
+            return Some(Arc::clone(texture));
+        }
+        let image = self.image_artifact(&key)?;
+        let texture = Arc::new(TextureData::new(
+            image.width(),
+            image.height(),
+            image.rgba().to_vec(),
+        )?);
+        self.textures.insert(key, Arc::clone(&texture));
+        Some(texture)
+    }
+
+    /// Requests a mesh if needed, then returns its part-local geometry.
+    pub fn ensure_mesh_part(&mut self, content: &str, size: Vector3) -> Option<Arc<MeshData>> {
+        self.request_untracked(content, AssetKind::Mesh);
+        self.mesh_part(content, size)
+    }
+
+    /// Requests a mesh if needed, then returns its special-mesh geometry.
+    pub fn ensure_special_mesh(&mut self, content: &str, scale: Vector3) -> Option<Arc<MeshData>> {
+        self.provider.request(content, AssetKind::Mesh);
+        self.special_mesh(content, scale)
+    }
+
+    /// Requests an image if needed, then returns its render texture.
+    pub fn ensure_texture(&mut self, content: &str) -> Option<Arc<TextureData>> {
+        self.request_untracked(content, AssetKind::Image);
+        self.texture(content)
+    }
+
+    /// The part-local geometry of a `MeshPart` mesh.
+    pub fn mesh_part(&mut self, content: &str, size: Vector3) -> Option<Arc<MeshData>> {
+        let key = ContentRef::parse(content).key()?.to_owned();
+        let cache_key = mesh_cache_key(&key, size);
+        if let Some(mesh) = self.mesh_parts.get(&cache_key) {
+            return Some(Arc::clone(mesh));
+        }
+        let mesh = self.mesh_artifact(&key)?;
+        let size = clamp_size(size);
+        let positions: Vec<Vector3> = (0..mesh.vertex_count())
+            .filter_map(|index| mesh.part_local_position(index, size))
+            .collect();
+        let normals = mesh.part_local_normals(size);
+        let data = Arc::new(
+            MeshData::new(
+                positions,
+                normals,
+                mesh.uvs().to_vec(),
+                mesh.indices().to_vec(),
+            )
+            .ok()?,
+        );
+        self.mesh_parts.insert(cache_key, Arc::clone(&data));
+        Some(data)
+    }
+
+    /// The part-local geometry of a `FileMesh` `SpecialMesh`.
+    pub fn special_mesh(&mut self, content: &str, scale: Vector3) -> Option<Arc<MeshData>> {
+        let key = ContentRef::parse(content).key()?.to_owned();
+        let cache_key = mesh_cache_key(&key, scale);
+        if let Some(mesh) = self.special_meshes.get(&cache_key) {
+            return Some(Arc::clone(mesh));
+        }
+        let mesh = self.mesh_artifact(&key)?;
+        let scale = clamp_size(scale);
+        let positions: Vec<Vector3> = (0..mesh.vertex_count())
+            .filter_map(|index| mesh.special_local_position(index, scale))
+            .collect();
+        let normals: Vec<Vector3> = (0..mesh.vertex_count())
+            .filter_map(|index| mesh.special_local_normal(index, scale))
+            .collect();
+        let data = Arc::new(
+            MeshData::new(
+                positions,
+                normals,
+                mesh.uvs().to_vec(),
+                mesh.indices().to_vec(),
+            )
+            .ok()?,
+        );
+        self.special_meshes.insert(cache_key, Arc::clone(&data));
+        Some(data)
+    }
+
+    fn mesh_artifact(&mut self, key: &str) -> Option<Arc<rbx_assets::Mesh>> {
+        if self.provider.key_status(key) != rbx_assets::AssetFetchStatus::Success {
+            return None;
+        }
+        let artifact = self.provider.artifact_for_key(key, AssetKind::Mesh).ok()?;
+        artifact.as_mesh().cloned().map(Arc::new)
+    }
+
+    /// Loads an animation container without creating a status record.
+    pub fn animation_container(&mut self, content: &str) -> Result<AssetContainer, LoadError> {
+        let artifact = self
+            .provider
+            .load_untracked(content, AssetKind::Animation)?;
+        artifact
+            .as_container()
+            .cloned()
+            .ok_or_else(|| LoadError::new(LoadErrorKind::KindMismatch, "not a container"))
+    }
+
+    /// Parses a model container and imports its roots into `dom` detached.
+    pub fn load_model(&mut self, id: i64, dom: &Dom) -> Result<Instance, String> {
+        let key = format!("rbxassetid://{id}");
+        let artifact = self
+            .provider
+            .artifact_for_key(&key, AssetKind::Model)
+            .map_err(|error| error.to_string())?;
+        let container = artifact
+            .as_container()
+            .ok_or_else(|| format!("InsertService: asset {id} could not be loaded"))?;
+        let name = self
+            .provider
+            .store()
+            .manifest()
+            .get(&key)
+            .and_then(|entry| entry.name.clone());
+        let tree = container_tree(container)?;
+        let wrapper = dom
+            .new_instance("Model")
+            .map_err(|error| error.to_string())?;
+        wrapper
+            .set_property(
+                "Name",
+                Variant::String(name.unwrap_or_else(|| format!("Asset{id}"))),
+            )
+            .map_err(|error| error.to_string())?;
+        tree_to_dom(&tree, dom, Some(&wrapper));
+        let children = wrapper.children();
+        if children.len() == 1 && children[0].class_name() == "Model" {
+            let model = children[0].clone();
+            model.set_parent(None).map_err(|error| error.to_string())?;
+            return Ok(model);
+        }
+        if children.is_empty() {
+            return Err(format!("InsertService: asset {id} could not be loaded"));
+        }
+        wrapper
+            .set_parent(None)
+            .map_err(|error| error.to_string())?;
+        Ok(wrapper)
+    }
+
+    /// Requests audio if needed, then returns its decoded samples.
+    pub fn ensure_sound(&mut self, content: &str) -> Option<SoundAsset> {
+        self.request_untracked(content, AssetKind::Audio);
+        self.sound_asset(content)
+    }
+
+    /// The decoded audio of a successfully loaded sound reference.
+    pub fn sound_asset(&mut self, content: &str) -> Option<SoundAsset> {
+        let key = ContentRef::parse(content).key()?.to_owned();
+        if self.provider.key_status(&key) != rbx_assets::AssetFetchStatus::Success {
+            return None;
+        }
+        let artifact = self
+            .provider
+            .artifact_for_key(&key, AssetKind::Audio)
+            .ok()?;
+        let clip = artifact.as_audio()?;
+        SoundAsset::new(
+            clip.sample_rate(),
+            clip.channels() as usize,
+            clip.samples().to_vec(),
+        )
+    }
+
+    fn status_of(&mut self, content: &str) -> ContentStatus {
+        map_status(self.provider.status(content))
+    }
+
+    fn canonical(&mut self, content: &str) -> Option<String> {
+        ContentRef::parse(content).key().map(str::to_owned)
+    }
+}
+
+impl ContentService for ContentHost {
+    fn request(&mut self, content: &str, kind: ContentKind) -> Option<String> {
+        ContentHost::request(self, content, asset_kind(kind))
+    }
+
+    fn status(&mut self, content: &str) -> ContentStatus {
+        self.status_of(content)
+    }
+
+    fn canonical_key(&mut self, content: &str) -> Option<String> {
+        self.canonical(content)
+    }
+
+    fn key_status(&mut self, key: &str) -> ContentStatus {
+        map_status(self.provider.key_status(key))
+    }
+
+    fn request_queue_size(&self) -> usize {
+        self.provider.request_queue_size()
+    }
+
+    fn step(&mut self) -> Vec<ContentEvent> {
+        let mut events = Vec::new();
+        for event in self.provider.step() {
+            match event {
+                rbx_assets::ProviderEvent::StatusChanged { key, status } => {
+                    if status == rbx_assets::AssetFetchStatus::Success {
+                        self.ready_keys.push(key.clone());
+                    }
+                    events.push(ContentEvent::StatusChanged {
+                        key,
+                        status: map_status(status),
+                    });
+                }
+                rbx_assets::ProviderEvent::AssetFetchFailed {
+                    key,
+                    reason,
+                    detail,
+                } => events.push(ContentEvent::Failed {
+                    key,
+                    detail: format!("{}: {detail}", reason.as_str()),
+                }),
+            }
+        }
+        events
+    }
+
+    fn failure(&mut self, key: &str) -> Option<String> {
+        self.provider.failure(key).map(ToString::to_string)
+    }
+
+    fn image_size(&mut self, key: &str) -> Option<(u32, u32)> {
+        let artifact = self.provider.artifact_for_key(key, AssetKind::Image).ok()?;
+        let image = artifact.as_image()?;
+        Some((image.width(), image.height()))
+    }
+
+    fn load_model(&mut self, id: i64, dom: &Dom) -> Result<Instance, String> {
+        ContentHost::load_model(self, id, dom)
+    }
+}
+
+/// Creates a [`SoundAssetResolver`] over a shared content host.
+pub fn sound_resolver(host: &SharedContentHost) -> Rc<dyn SoundAssetResolver> {
+    Rc::new(HostSoundResolver {
+        host: Rc::clone(host),
+    })
+}
+
+/// A [`SoundAssetResolver`] over a shared content host.
+struct HostSoundResolver {
+    host: Rc<std::cell::RefCell<ContentHost>>,
+}
+
+impl fmt::Debug for HostSoundResolver {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("HostSoundResolver").finish()
+    }
+}
+
+impl SoundAssetResolver for HostSoundResolver {
+    fn resolve(&self, asset: &str) -> Option<SoundAsset> {
+        self.host.borrow_mut().ensure_sound(asset)
+    }
+}
+
+fn asset_kind(kind: ContentKind) -> AssetKind {
+    match kind {
+        ContentKind::Image => AssetKind::Image,
+        ContentKind::Mesh => AssetKind::Mesh,
+        ContentKind::Audio => AssetKind::Audio,
+        ContentKind::Animation => AssetKind::Animation,
+        ContentKind::Model => AssetKind::Model,
+    }
+}
+
+fn map_status(status: rbx_assets::AssetFetchStatus) -> ContentStatus {
+    match status {
+        rbx_assets::AssetFetchStatus::Success => ContentStatus::Success,
+        rbx_assets::AssetFetchStatus::Failure => ContentStatus::Failure,
+        rbx_assets::AssetFetchStatus::None => ContentStatus::None,
+        rbx_assets::AssetFetchStatus::Loading => ContentStatus::Loading,
+        rbx_assets::AssetFetchStatus::TimedOut => ContentStatus::TimedOut,
+    }
+}
+
+fn effective_ref(instance: &Instance, properties: &[&str]) -> Option<String> {
+    for property in properties {
+        let Some(value) = instance.get_property(property) else {
+            continue;
+        };
+        match value {
+            Variant::Content(Content::None) => continue,
+            Variant::Content(Content::Object(_)) => return None,
+            Variant::Content(Content::Uri(uri)) if uri.is_empty() => continue,
+            Variant::Content(Content::Uri(uri)) => return Some(uri),
+            Variant::ContentId(content) if content.0.is_empty() => continue,
+            Variant::ContentId(content) => return Some(content.0),
+            Variant::String(text) if text.is_empty() => continue,
+            Variant::String(text) => return Some(text),
+            _ => continue,
+        }
+    }
+    None
+}
+
+fn enum_value(instance: &Instance, property: &str) -> Option<u32> {
+    match instance.get_property(property)? {
+        Variant::Enum(value) => Some(value.0),
+        Variant::Int32(value) => u32::try_from(value).ok(),
+        _ => None,
+    }
+}
+
+fn clamp_size(size: Vector3) -> Vector3 {
+    Vector3::new(size.x.max(0.001), size.y.max(0.001), size.z.max(0.001))
+}
+
+fn mesh_cache_key(key: &str, scale: Vector3) -> String {
+    format!(
+        "{key}|{:08x}|{:08x}|{:08x}",
+        scale.x.to_bits(),
+        scale.y.to_bits(),
+        scale.z.to_bits()
+    )
+}
+
+/// Parses an animation or model container into a serialized tree.
+pub(crate) fn container_tree(container: &AssetContainer) -> Result<Tree, String> {
+    let bytes = container.bytes();
+    match PlaceFormat::sniff(bytes) {
+        Some(PlaceFormat::Binary) => {
+            rbx_formats::binary::read(bytes).map_err(|error| error.to_string())
+        }
+        Some(PlaceFormat::Xml) => XmlReader::new()
+            .with_property_types(&ReflectionMetadata::default())
+            .read(bytes)
+            .map_err(|error| error.to_string()),
+        None => Err("the model bytes are not a Roblox container".to_owned()),
+    }
+}
+
+/// A parsed asset byte payload with the read hint a decoder needs.
+///
+/// Kept private: the typed higher-level accessors above are the engine-facing
+/// surface. It exists so tests can inspect the provider's verified bytes.
+#[allow(dead_code)]
+pub(crate) fn verified_bytes(bytes: AssetBytes) -> (Vec<u8>, [u8; 32]) {
+    (bytes.bytes, bytes.digest)
+}
+
+impl From<ManifestError> for ContentError {
+    fn from(error: ManifestError) -> Self {
+        ContentError::Manifest {
+            path: PathBuf::from("manifest.json"),
+            reason: error.message().to_owned(),
+        }
+    }
+}
+
+/// A shared content host: the session shares one status map and cache.
+pub type SharedContentHost = Rc<std::cell::RefCell<ContentHost>>;
+
+/// Opens a host from a config and wraps it for sharing.
+pub fn open_shared(config: &ContentConfig) -> Result<SharedContentHost, ContentError> {
+    Ok(Rc::new(std::cell::RefCell::new(ContentHost::new(config)?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_missing_directory_is_typed() {
+        let config =
+            ContentConfig::resolve(Path::new("missing-place.rbxlx"), Some("no-such-dir".into()));
+        assert!(matches!(config, Err(ContentError::Missing(_))));
+        let message = config.unwrap_err().to_string();
+        assert!(message.starts_with("content directory "));
+        assert!(message.ends_with(" does not exist"));
+    }
+
+    #[test]
+    fn an_absent_default_directory_is_an_empty_store() {
+        let directory = std::env::temp_dir().join(format!(
+            "rustblox-content-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let place = directory.join("place.rbxlx");
+        std::fs::write(&place, b"<roblox version=\"4\"></roblox>").expect("place");
+        let config = ContentConfig::resolve(&place, None).expect("config");
+        assert!(config.directory().is_none());
+        assert!(config.note().is_none());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+}

@@ -54,6 +54,7 @@ fn additive_blend() -> BlendState {
 pub(crate) struct PassLayouts {
     pub frame: BindGroupLayout,
     pub draw: BindGroupLayout,
+    pub texture: BindGroupLayout,
     pub shadow: BindGroupLayout,
     pub blur: BindGroupLayout,
     pub bloom: BindGroupLayout,
@@ -69,6 +70,7 @@ impl PassLayouts {
             shaders::create_bind_group_layouts(device, shaders::shader("scene")).into_iter();
         let frame = scene.next().expect("scene shader has a frame group");
         let draw = scene.next().expect("scene shader has a draw group");
+        let texture = scene.next().expect("scene shader has a texture group");
         let shadow = only_layout(shaders::create_bind_group_layouts(
             device,
             shaders::shader("shadow"),
@@ -96,6 +98,7 @@ impl PassLayouts {
         Self {
             frame,
             draw,
+            texture,
             shadow,
             blur,
             bloom,
@@ -281,7 +284,11 @@ impl Pipelines {
         let scene_layout = pipeline_layout(
             device,
             "rbx-render scene",
-            &[layouts.frame.clone(), layouts.draw.clone()],
+            &[
+                layouts.frame.clone(),
+                layouts.draw.clone(),
+                layouts.texture.clone(),
+            ],
         );
         let shadow_layout = pipeline_layout(
             device,

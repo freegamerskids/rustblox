@@ -1894,3 +1894,119 @@ No shared contract changed. `AssetContainer` deliberately exposes opaque bytes
 plus the container format so the later `rbx-formats` integration can parse
 models and extract `KeyframeSequence`s without adding an upward dependency
 from `rbx-assets`.
+
+## 16. Engine integration notes (`player`)
+
+This section records how the `player` crate wires the store into one run or
+one in-process session. It does not change the observable rules above.
+
+### 16.1 Command line and startup
+
+- `--content-dir <DIR>` and `--content-dir=<DIR>` are accepted by `run`,
+  `session` and `play`. A missing or empty value is a usage error (status 2).
+- An explicit relative path is resolved against the process working directory.
+  It must exist (`content directory <DIR> does not exist`) and be a directory
+  (`... is not a directory`); both are startup failures with status 1.
+- With no flag the default is `<place-directory>/content`. An absent directory
+  starts an empty store; an existing non-directory only prints a note under
+  `--verbose`.
+- A malformed manifest fails startup with `content manifest <path>: <reason>`.
+- `run` and `session` build one [`ContentHost`] before the script host boots.
+  `session` gives the server and every client the same host, so statuses,
+  queue size and the decoded cache are shared.
+- `play` resolves the same config before opening the window and builds the
+  session with it. `InsertService` clones and the native controller's sound
+  requests therefore use the same store.
+
+### 16.2 The content phase
+
+`Engine::advance` runs the content phase once, before the scheduler frame:
+
+1. the installed `rbx_script::ContentService` steps the provider and returns
+   its events;
+2. `rbx-script` fires each key's `AssetFetchStatusChanged` signal, then
+   `ContentProvider.AssetFetchFailed`;
+3. parked `PreloadAsync` snapshots whose keys are terminal run their callbacks
+   in collection order and resume their threads;
+4. parked `InsertService:LoadAsset` calls clone their model or raise;
+5. the engine takes the keys that became `Success` and asks the audio host to
+   retry those sounds and players; the audio row later in the same frame then
+   fires `Loaded` and `TimeLength`.
+6. `rbx-script`'s script-facing `GetAssetFetchStatus`, `RequestQueueSize` and
+   the `ImageLabel`/`ImageButton` `IsLoaded`/`ContentImageSize` values read the
+   same status map, so they agree with the signals.
+
+Requests made while loading a place are queued by `ContentHost::prime` before
+the first frame and may complete in that first content phase, as section 9.1
+allows. A request made by a script during a frame is applied in the next
+frame's content phase.
+
+### 16.3 Consumer mapping
+
+- `MeshPart` uses `MeshContent`, `MeshId`. A successful mesh becomes
+  part-local geometry with `unit(p) * Size`; the snapshot carries it as
+  `rbx_render::Geometry::Mesh` and the GPU uploads it. A missing or malformed
+  mesh keeps the block fallback.
+- A `FileMesh` `SpecialMesh` uses `unit(p) * extent * Scale` and its `Offset`;
+  the snapshot renders it instead of the parent primitive. Any other
+  `MeshType` and a missing mesh keep the parent primitive.
+- `MeshPart` base texture uses `TextureContent`, `TextureID`. A
+  `SurfaceAppearance` child replaces it with its `ColorMapContent`/`ColorMap`
+  albedo; empty roles use the renderer defaults. `SurfaceAppearance` maps are
+  not collected by `PreloadAsync` (section 8.4), and the current scene shader
+  samples only the albedo role; the other roles keep their geometric or
+  material defaults.
+- `Decal` and `Texture` use the albedo precedence of section 8.1. The decoded
+  image becomes an RGBA8 texture sampled on a face quad with the overlay's UV
+  transform; a missing image draws no overlay.
+- `ImageLabel`/`ImageButton` images are resolved by
+  `client::overlay::StoreImageResolver`, which reads the same host. A `Success`
+  key yields a cached `rbx-render` image handle at the adapter level; loading
+  and failure yield no command, never a placeholder.
+- `Sound` and `AudioPlayer` resolve through
+  `engine::assets::sound_resolver`. The resolver requests the key on the first
+  observation and returns decoded PCM only after `Success`; the audio host
+  then applies the decoded duration, `Loaded` and the playback state machine.
+- `Animator:LoadAnimation` uses an `Animation` child `KeyframeSequence` when
+  present. Otherwise it resolves the effective `AnimationContent`/`AnimationId`
+  synchronously through `ContentProvider::load_untracked`, parses the
+  `.rbxm`/`.rbxmx` container with `rbx-formats`, and clones the first
+  `KeyframeSequence` in document order. This path creates no status record and
+  raises `AnimationNotResolved` on failure.
+- `InsertService:LoadAsset` requests `rbxassetid://<id>` as `model`, yields
+  until terminal, then parses the container and imports it detached into the
+  live `Dom` under a temporary `Model`. One root `Model` is returned directly;
+  otherwise the wrapper is named from the manifest `name` or `Asset<id>`.
+
+### 16.4 Physics collision choice
+
+`docs/spec/physics.md` explicitly leaves `MeshPart` collision fidelity and
+`SpecialMesh` collisions out of scope. The player therefore keeps the physics
+shape of a `MeshPart` and of a `SpecialMesh` parent as the primitive box of the
+part's physical `Size`; the rendered geometry is independent of that choice.
+No convex hull is generated. A later collision-fidelity implementation can
+replace the box without changing the content pipeline.
+
+### 16.5 Snapshot texture data
+
+`rbx-render` adds `TextureData { width, height, rgba }`. `ScenePart` and
+`DecalPlacement` carry an optional `Arc<TextureData>`; the snapshot's
+`DrawItem` and `DecalDraw` copy the handle. The GPU backend uploads each
+distinct allocation once into an `Rgba8UnormSrgb` texture, binds a cached
+placeholder white texel when there is no map, samples the albedo in
+`scene.wgsl`, and draws decal quads with the same mesh pipeline. Alpha and
+transparency follow the existing blend passes.
+
+### 16.6 Tests
+
+`crates/player/tests/assets.rs` generates a temporary content directory with:
+
+- a 2×2 PNG image entry;
+- a glTF 2.0 quad whose rotated source bounds are the section 13.5 vector;
+- a 16-bit PCM WAV of 0.25 s at 8 kHz;
+- an `.rbxmx` `KeyframeSequence` and an `.rbxmx` `Model`.
+
+It asserts the normalised `MeshPart` vertex bounds, the block fallback for a
+missing mesh, an overlay image handle for an `ImageLabel`, `Sound.Loaded` and
+`Ended` timing from the decoded length, `PreloadAsync` callback order,
+`InsertService:LoadAsset`, and `LoadAnimation` from an animation container.

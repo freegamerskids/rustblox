@@ -72,6 +72,40 @@ pub trait ImageAssetResolver: fmt::Debug {
     fn resolve(&mut self, asset: &str) -> Option<ImageAsset>;
 }
 
+/// An [`ImageAssetResolver`] backed by the engine's content directory.
+///
+/// A reference resolves only after the content phase reports `Success`; while
+/// it is loading or failed, the image command is dropped exactly like the
+/// null resolver. The content host owns the decoded cache, so repeated frames
+/// do not re-read the file.
+pub struct StoreImageResolver {
+    host: crate::engine::SharedContentHost,
+}
+
+impl StoreImageResolver {
+    /// Wraps a shared content host.
+    pub fn new(host: crate::engine::SharedContentHost) -> Self {
+        Self { host }
+    }
+}
+
+impl fmt::Debug for StoreImageResolver {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("StoreImageResolver").finish()
+    }
+}
+
+impl ImageAssetResolver for StoreImageResolver {
+    fn resolve(&mut self, asset: &str) -> Option<ImageAsset> {
+        let (width, height, rgba) = self.host.borrow_mut().ensure_image_rgba(asset)?;
+        Some(ImageAsset {
+            width,
+            height,
+            rgba,
+        })
+    }
+}
+
 /// An [`ImageAssetResolver`] that resolves nothing.
 ///
 /// Every image command is dropped, so an image label draws only its layout
@@ -441,19 +475,33 @@ fn image_owners(scene: &GuiScene, layout: &GuiLayout) -> Vec<Option<String>> {
         }
         let asset = scene
             .instance(node.id)
-            .and_then(|instance| match instance.get_property("Image")? {
-                Variant::String(value) => Some(value),
-                Variant::ContentId(value) => Some(value.0),
-                Variant::Content(Content::Uri(value)) => Some(value),
-                Variant::Content(Content::None | Content::Object(_)) => None,
-                _ => None,
-            })
-            .filter(|asset| !asset.is_empty());
+            .and_then(|instance| effective_image(instance, &["ImageContent", "Image"]));
         for _ in &image.placements {
             owners.push(asset.clone());
         }
     }
     owners
+}
+
+/// The first non-empty `Content`/`ContentId` image alias of an instance.
+fn effective_image(instance: &rbx_dom::Instance, properties: &[&str]) -> Option<String> {
+    for property in properties {
+        let Some(value) = instance.get_property(property) else {
+            continue;
+        };
+        match value {
+            Variant::Content(Content::None) => continue,
+            Variant::Content(Content::Object(_)) => return None,
+            Variant::Content(Content::Uri(uri)) if uri.is_empty() => continue,
+            Variant::Content(Content::Uri(uri)) => return Some(uri),
+            Variant::ContentId(content) if content.0.is_empty() => continue,
+            Variant::ContentId(content) => return Some(content.0),
+            Variant::String(text) if text.is_empty() => continue,
+            Variant::String(text) => return Some(text),
+            _ => continue,
+        }
+    }
+    None
 }
 
 /// Converts one draw list command by command.

@@ -54,6 +54,8 @@ struct DrawUniforms {
 @group(0) @binding(2) var shadow_map: texture_depth_2d;
 @group(0) @binding(3) var shadow_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: DrawUniforms;
+@group(2) @binding(0) var albedo_texture: texture_2d<f32>;
+@group(2) @binding(1) var albedo_sampler: sampler;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -264,7 +266,9 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
     let normal = select(input.world_normal, -input.world_normal, !front_facing);
     let n = normalize(normal);
     let v = normalize(frame.camera_position.xyz - input.world_position);
-    let albedo = draw.albedo.rgb;
+    let sampled = textureSample(albedo_texture, albedo_sampler, input.uv);
+    let albedo = draw.albedo.rgb * sampled.rgb;
+    let surface_alpha = draw.albedo.w * sampled.a;
     let roughness = clamp(draw.material.x, 0.02, 1.0);
     let metalness = clamp(draw.material.y, 0.0, 1.0);
     let n_dot_v = max(dot(n, v), 1.0e-4);
@@ -362,6 +366,6 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         );
         shaded = mix(shaded, frame.fog_color.rgb, fog);
     }
-    let opacity = draw.albedo.w;
+    let opacity = surface_alpha;
     return vec4<f32>(shaded * opacity, opacity);
 }

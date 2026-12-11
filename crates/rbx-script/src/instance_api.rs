@@ -109,6 +109,9 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     if let Some(function) = crate::audio::member_function(lua, &this.host, &this.instance, key) {
         return Ok(Value::Function(function));
     }
+    if let Some(function) = crate::content::member_function(lua, &this.host, &this.instance, key) {
+        return Ok(Value::Function(function));
+    }
     if let Some(function) = crate::character_api::member_function(&this.host, &this.instance, key) {
         return Ok(Value::Function(function));
     }
@@ -159,6 +162,9 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
         return Ok(Some(value));
     }
     if let Some(value) = crate::audio::property(lua, host, instance, key)? {
+        return Ok(Some(value));
+    }
+    if let Some(value) = crate::content::property(lua, host, instance, key)? {
         return Ok(Some(value));
     }
     match key {
@@ -310,6 +316,9 @@ pub(crate) fn write_property(
         return Ok(());
     }
     if crate::audio::write_property(lua, host, instance, name, &value)? {
+        return Ok(());
+    }
+    if crate::content::write_property(lua, host, instance, name, &value)? {
         return Ok(());
     }
     if crate::input::write_member(host, instance, name, &value)? {

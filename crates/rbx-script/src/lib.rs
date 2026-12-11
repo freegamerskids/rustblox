@@ -16,6 +16,7 @@ mod anim_api;
 mod audio;
 mod character;
 mod character_api;
+mod content;
 mod convert;
 mod datatypes;
 mod enum_api;
@@ -42,6 +43,7 @@ pub use audio::{
     AudioValue, PlayerEvent, SoundAsset, SoundAssetResolver, SoundEvent, WiringEvent,
 };
 pub use character::{CharacterError, CharacterService, PropertyOutcome, PropertyWrite};
+pub use content::{ContentEvent, ContentKind, ContentService, ContentStatus};
 pub use error::{ErrorRecord, OutputKind, OutputRecord, ScriptError};
 pub use host::{ScriptContext, ScriptContextKind};
 pub use input::{

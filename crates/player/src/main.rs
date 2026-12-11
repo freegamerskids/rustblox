@@ -6,8 +6,11 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use player::client::{self, PlayError, PlayOptions};
-use player::engine::{self, Engine, EngineError, Session};
+use player::engine::{self, ContentConfig, ContentHost, Engine, EngineError, Session};
 use rbx_script::{OutputKind, ScriptContextKind};
 
 /// Frames advanced after boot when `--frames` is absent.
@@ -35,6 +38,7 @@ Run options:
   --frames <N>       Frames to advance after boot (default 60)
   --dt <SECONDS>     Simulated seconds per frame (default 1/60)
   --context <KIND>   Script context: server or client (default server)
+  --content-dir <DIR>  Local content directory (default <place-directory>/content)
   --strict           Exit with status 3 when a script error was uncaught
   --verbose          Report import skips and notes on stderr
   -h, --help         Print this help
@@ -43,6 +47,7 @@ Session options:
   --clients <N>      Client contexts to join (default 1)
   --frames <N>       Frames to advance (default 60)
   --dt <SECONDS>     Simulated seconds per frame (default 1/60)
+  --content-dir <DIR>  Local content directory (default <place-directory>/content)
   --strict           Exit with status 3 when a script error was uncaught
   --verbose          Report import skips and notes on stderr
   -h, --help         Print this help
@@ -53,6 +58,7 @@ Play options:
   --fps-cap <N>      Frames per second cap; 0 disables the cap (default 60)
   --session-clients <N>
                      Client contexts to join; at least 1 (default 1)
+  --content-dir <DIR>  Local content directory (default <place-directory>/content)
   -h, --help         Print this help
 ";
 
@@ -114,6 +120,7 @@ struct RunOptions {
     frames: u64,
     dt: f64,
     kind: ScriptContextKind,
+    content_dir: Option<PathBuf>,
     strict: bool,
     verbose: bool,
 }
@@ -125,6 +132,7 @@ struct SessionOptions {
     clients: usize,
     frames: u64,
     dt: f64,
+    content_dir: Option<PathBuf>,
     strict: bool,
     verbose: bool,
 }
@@ -164,7 +172,26 @@ fn execute(
         }
     }
 
-    let mut engine = Engine::new(loaded.dom, options.kind).map_err(CliError::Engine)?;
+    let config = ContentConfig::resolve(&options.place, options.content_dir.clone())
+        .map_err(EngineError::from)
+        .map_err(CliError::Engine)?;
+    if options.verbose
+        && let Some(note) = config.note()
+    {
+        writeln!(stderr, "{note}").map_err(CliError::Output)?;
+    }
+    let content = Rc::new(RefCell::new(
+        ContentHost::new(&config)
+            .map_err(EngineError::from)
+            .map_err(CliError::Engine)?,
+    ));
+    if options.verbose {
+        for warning in content.borrow().warnings() {
+            writeln!(stderr, "content: {warning}").map_err(CliError::Output)?;
+        }
+    }
+    let mut engine =
+        Engine::with_content(loaded.dom, options.kind, content).map_err(CliError::Engine)?;
     engine.boot();
     let mut uncaught = emit(&mut engine, stdout, stderr)?;
     for _ in 0..options.frames {
@@ -214,7 +241,25 @@ fn execute_session(
         }
     }
 
-    let mut session = Session::new(loaded.dom, options.clients, options.dt)
+    let config = ContentConfig::resolve(&options.place, options.content_dir.clone())
+        .map_err(EngineError::from)
+        .map_err(CliError::Engine)?;
+    if options.verbose
+        && let Some(note) = config.note()
+    {
+        writeln!(stderr, "{note}").map_err(CliError::Output)?;
+    }
+    let content = Rc::new(RefCell::new(
+        ContentHost::new(&config)
+            .map_err(EngineError::from)
+            .map_err(CliError::Engine)?,
+    ));
+    if options.verbose {
+        for warning in content.borrow().warnings() {
+            writeln!(stderr, "content: {warning}").map_err(CliError::Output)?;
+        }
+    }
+    let mut session = Session::with_content(loaded.dom, options.clients, options.dt, Some(content))
         .map_err(EngineError::from)
         .map_err(CliError::Engine)?;
     let mut uncaught = emit_session(&mut session, stdout, stderr)?;
@@ -325,6 +370,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut height = DEFAULT_HEIGHT;
     let mut fps_cap = DEFAULT_FPS_CAP;
     let mut session_clients = DEFAULT_SESSION_CLIENTS;
+    let mut content_dir: Option<PathBuf> = None;
     let mut positional_only = false;
 
     while let Some(argument) = args.next() {
@@ -434,6 +480,23 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                             return Err("--session-clients must be at least 1".to_owned());
                         }
                     }
+                    "content-dir" => {
+                        let value = match inline {
+                            Some(value) if !value.is_empty() => value,
+                            Some(_) => {
+                                return Err("--content-dir expects a path".to_owned());
+                            }
+                            None => match args.next() {
+                                Some(value) => value
+                                    .into_string()
+                                    .map_err(|_| "--content-dir expects a UTF-8 path".to_owned())?,
+                                None => {
+                                    return Err("--content-dir expects a path".to_owned());
+                                }
+                            },
+                        };
+                        content_dir = Some(PathBuf::from(value));
+                    }
                     "strict" => {
                         if command == Command::Play {
                             return Err("--strict is not valid for `play`".to_owned());
@@ -469,6 +532,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             frames,
             dt,
             kind,
+            content_dir,
             strict,
             verbose,
         }),
@@ -477,6 +541,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             clients,
             frames,
             dt,
+            content_dir,
             strict,
             verbose,
         }),
@@ -486,6 +551,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             height,
             fps_cap,
             session_clients,
+            content_dir,
         }),
     })
 }
@@ -526,6 +592,7 @@ mod tests {
         assert_eq!(options.kind, ScriptContextKind::Server);
         assert!(!options.strict);
         assert!(!options.verbose);
+        assert!(options.content_dir.is_none());
     }
 
     #[test]
@@ -623,6 +690,31 @@ mod tests {
         assert!(parse_args(&["play", "a.rbxl", "--frames", "1"]).is_err());
         assert!(parse_args(&["play", "a.rbxl", "--strict"]).is_err());
         assert!(parse_args(&["run", "a.rbxl", "--width", "2"]).is_err());
+    }
+
+    #[test]
+    fn content_dir_accepts_both_forms() {
+        let Invocation::Run(options) =
+            parse_args(&["run", "place.rbxlx", "--content-dir", "store"]).expect("parse")
+        else {
+            panic!("expected a run");
+        };
+        assert_eq!(options.content_dir, Some(PathBuf::from("store")));
+        let Invocation::Session(options) =
+            parse_args(&["session", "place.rbxlx", "--content-dir=store"]).expect("parse")
+        else {
+            panic!("expected a session");
+        };
+        assert_eq!(options.content_dir, Some(PathBuf::from("store")));
+        let Invocation::Play(options) =
+            parse_args(&["play", "place.rbxlx", "--content-dir", "store"]).expect("parse")
+        else {
+            panic!("expected a play");
+        };
+        assert_eq!(options.content_dir, Some(PathBuf::from("store")));
+        assert!(parse_args(&["run", "place.rbxlx", "--content-dir"]).is_err());
+        assert!(parse_args(&["run", "place.rbxlx", "--content-dir="]).is_err());
+        assert!(HELP.contains("--content-dir <DIR>"));
     }
 
     #[test]
