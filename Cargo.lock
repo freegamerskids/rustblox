@@ -2002,6 +2002,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rbx-effects"
+version = "0.1.0"
+dependencies = [
+ "rbx-math",
+]
+
+[[package]]
 name = "rbx-formats"
 version = "0.1.0"
 dependencies = [
