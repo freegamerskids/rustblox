@@ -27,7 +27,7 @@ end
 
 /// Lua-side wrappers for every yielding host API.
 const PRELUDE_SOURCE: &str = r#"
-local marker, require_begin, signal_wait_begin, sync_begin, desync_begin, invoke_server_begin, invoke_client_begin = ...
+local marker, require_begin, signal_wait_begin, sync_begin, desync_begin, invoke_server_begin, invoke_client_begin, wait_for_child_begin = ...
 
 local function request(kind, ...)
     return coroutine.yield(marker, kind, ...)
@@ -92,6 +92,28 @@ local function invoke_client(self, ...)
     return request("remote_call", invoke_client_begin(self, ...))
 end
 
+local function wait_for_child(self, name, timeout)
+    local kind, value = wait_for_child_begin(self, name, timeout, false)
+    if kind == "found" then
+        return value
+    end
+    if kind == "timeout" then
+        return nil
+    end
+    return request("wait_for_child")
+end
+
+local function wait_for_descendant(self, name, timeout)
+    local kind, value = wait_for_child_begin(self, name, timeout, true)
+    if kind == "found" then
+        return value
+    end
+    if kind == "timeout" then
+        return nil
+    end
+    return request("wait_for_child")
+end
+
 local function content_wait()
     return request("content_wait")
 end
@@ -102,6 +124,8 @@ end
 
 return {
     signal_wait = signal_wait,
+    wait_for_child = wait_for_child,
+    wait_for_descendant = wait_for_descendant,
     make_require = make_require,
     invoke_server = invoke_server,
     invoke_client = invoke_client,
@@ -204,6 +228,12 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         .signal_wait_begin
         .clone()
         .ok_or_else(|| ScriptError::Lua("signal wait begin is missing".to_owned()))?;
+    let wait_for_child_begin = host
+        .borrow()
+        .functions
+        .wait_for_child_begin
+        .clone()
+        .ok_or_else(|| ScriptError::Lua("child wait begin is missing".to_owned()))?;
     let (sync_begin, desync_begin) = task::install_phase_checks(lua, host)?;
     let prelude: Table = lua.load(PRELUDE_SOURCE).call((
         yield_marker(),
@@ -213,8 +243,11 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         desync_begin,
         invoke_server_begin,
         invoke_client_begin,
+        wait_for_child_begin,
     ))?;
     let signal_wait: Function = prelude.get("signal_wait")?;
+    let wait_for_child: Function = prelude.get("wait_for_child")?;
+    let wait_for_descendant: Function = prelude.get("wait_for_descendant")?;
     let require_factory: Function = prelude.get("make_require")?;
     let invoke_server: Function = prelude.get("invoke_server")?;
     let invoke_client: Function = prelude.get("invoke_client")?;
@@ -224,6 +257,14 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         let mut state = host.borrow_mut();
         state.functions.content_wait = Some(content_wait);
         state.functions.service_wait = Some(service_wait);
+        state
+            .functions
+            .instance_methods
+            .insert("WaitForChild", wait_for_child);
+        state
+            .functions
+            .instance_methods
+            .insert("WaitForDescendant", wait_for_descendant);
         state.signal_wait_method = Some(signal_wait.clone());
         state.functions.signal_methods.insert("Wait", signal_wait);
         state.functions.require_factory = Some(require_factory);

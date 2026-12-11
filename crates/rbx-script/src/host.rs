@@ -87,6 +87,28 @@ pub(crate) enum TimerKind {
     LegacySpawn,
     /// Legacy `delay`: callback receives no extra arguments.
     LegacyDelay,
+    /// `Instance:WaitForChild` or `Instance:WaitForDescendant`: resumes with
+    /// `nil` when the deadline passes.
+    WaitForChildTimeout,
+}
+
+/// One parked `WaitForChild`/`WaitForDescendant` request.
+pub(crate) struct ChildWait {
+    pub(crate) thread: u64,
+    pub(crate) target: Ref,
+    pub(crate) name: String,
+    pub(crate) recursive: bool,
+}
+
+/// The outcome of an `Instance:WaitForChild` request.
+pub(crate) enum ChildWaitOutcome {
+    /// The child already exists; the call returns it without yielding.
+    Found(Instance),
+    /// A non-positive timeout returns `nil` without yielding.
+    TimedOut,
+    /// The calling thread is parked until a matching child appears or the
+    /// timeout timer fires.
+    Parked,
 }
 
 /// A timer waiting for the simulated clock.
@@ -216,6 +238,8 @@ pub(crate) struct HostFunctions {
     pub(crate) empty: Option<Function>,
     pub(crate) require_factory: Option<Function>,
     pub(crate) signal_wait_begin: Option<Function>,
+    /// The `WaitForChild`/`WaitForDescendant` begin helper from the prelude.
+    pub(crate) wait_for_child_begin: Option<Function>,
     pub(crate) enum_root: Option<AnyUserData>,
 }
 
@@ -244,6 +268,8 @@ pub(crate) struct HostState {
     pub(crate) legacy_timers: Vec<Timer>,
     pub(crate) connections: HashMap<HostSignal, Vec<u64>>,
     pub(crate) connection_records: HashMap<u64, ConnectionRecord>,
+    /// Threads parked in `WaitForChild`/`WaitForDescendant`.
+    pub(crate) child_waits: Vec<ChildWait>,
     pub(crate) output: Vec<OutputRecord>,
     pub(crate) errors: Vec<ErrorRecord>,
     pub(crate) instance_objects: HashMap<Ref, AnyUserData>,
@@ -349,6 +375,7 @@ impl HostState {
             legacy_timers: Vec::new(),
             connections: HashMap::new(),
             connection_records: HashMap::new(),
+            child_waits: Vec::new(),
             output: Vec::new(),
             errors: Vec::new(),
             instance_objects: HashMap::new(),
@@ -1518,7 +1545,7 @@ fn handle_yield(
             });
             Ok(())
         }
-        "signal_wait" | "require" | "content_wait" | "service_wait" => Ok(()),
+        "signal_wait" | "wait_for_child" | "require" | "content_wait" | "service_wait" => Ok(()),
         "remote_call" => {
             crate::net::handle_remote_yield(host, id, &payload);
             Ok(())
@@ -1659,14 +1686,143 @@ fn sort_due(timers: &mut [Timer]) {
 fn run_timer(lua: &Lua, host: &Rc<RefCell<HostState>>, timer: Timer) -> Result<(), ScriptError> {
     let now = host.borrow().time;
     let elapsed = (now - timer.start).max(0.0);
+    if timer.kind == TimerKind::WaitForChildTimeout {
+        host.borrow_mut()
+            .child_waits
+            .retain(|wait| wait.thread != timer.thread);
+    }
     let args = match timer.kind {
         TimerKind::TaskWait => vec![Value::Number(timer_elapsed(elapsed))],
         TimerKind::TaskDelay => timer.args,
         TimerKind::LegacyWait => vec![Value::Number(elapsed), Value::Number(now)],
         TimerKind::LegacySpawn => vec![Value::Number(elapsed), Value::Number(now)],
         TimerKind::LegacyDelay => Vec::new(),
+        TimerKind::WaitForChildTimeout => vec![Value::Nil],
     };
     resume_thread(lua, host, timer.thread, MultiValue::from_vec(args), None)
+}
+
+/// Finds a child or parks the calling thread until one appears.
+///
+/// A found child returns immediately, even when `timeout` is zero or
+/// negative. A non-positive timeout with no child returns `TimedOut`. An
+/// infinite timeout parks the thread without a timer. A NaN timeout raises.
+pub(crate) fn wait_for_child(
+    host: &Rc<RefCell<HostState>>,
+    target: &Instance,
+    name: &str,
+    recursive: bool,
+    timeout: Option<f64>,
+) -> Result<ChildWaitOutcome, ScriptError> {
+    let member = if recursive {
+        "WaitForDescendant"
+    } else {
+        "WaitForChild"
+    };
+    if timeout.is_some_and(f64::is_nan) {
+        return Err(ScriptError::InvalidArgument {
+            member,
+            position: 2,
+            expected: "a number of seconds",
+        });
+    }
+    if let Some(child) = target.find_first_child(name, recursive) {
+        return Ok(ChildWaitOutcome::Found(child));
+    }
+    if timeout.is_some_and(|seconds| seconds <= 0.0) {
+        return Ok(ChildWaitOutcome::TimedOut);
+    }
+    let (thread, now) = {
+        let state = host.borrow();
+        let thread = state
+            .current_thread()
+            .ok_or(ScriptError::InvalidThreadState(
+                "the wait must be called from a script thread",
+            ))?;
+        (thread, state.time)
+    };
+    let mut state = host.borrow_mut();
+    state.child_waits.retain(|wait| wait.thread != thread);
+    state.child_waits.push(ChildWait {
+        thread,
+        target: target.referent(),
+        name: name.to_owned(),
+        recursive,
+    });
+    if let Some(seconds) = timeout.filter(|seconds| seconds.is_finite()) {
+        let seq = state.next_seq();
+        state.timers.push(Timer {
+            due: now + seconds,
+            seq,
+            thread,
+            start: now,
+            kind: TimerKind::WaitForChildTimeout,
+            args: Vec::new(),
+        });
+    }
+    Ok(ChildWaitOutcome::Parked)
+}
+
+/// Wakes the `WaitForChild`/`WaitForDescendant` waiters a tree occurrence
+/// satisfies.
+///
+/// A matching waiter is removed from the parked set, its timeout timer is
+/// cancelled, and the resumption is queued for the next resumption point so a
+/// script observes the completed tree operation rather than a half-applied
+/// parenting call.
+pub(crate) fn wake_child_waits(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    event: &rbx_dom::Event,
+) -> Result<(), ScriptError> {
+    use rbx_dom::{EventArgs, SignalKind, SignalTarget};
+    let recursive = match event.signal().kind() {
+        SignalKind::ChildAdded => false,
+        SignalKind::DescendantAdded => true,
+        _ => return Ok(()),
+    };
+    let SignalTarget::Instance {
+        referent: target, ..
+    } = event.signal().target()
+    else {
+        return Ok(());
+    };
+    let EventArgs::Instance(child) = event.args() else {
+        return Ok(());
+    };
+    let Some(child_instance) = host.borrow().instance(*child) else {
+        return Ok(());
+    };
+    let name = child_instance.name();
+    let mut threads: Vec<u64> = {
+        let state = host.borrow();
+        state
+            .child_waits
+            .iter()
+            .filter(|wait| {
+                wait.recursive == recursive && wait.target == *target && wait.name == name
+            })
+            .map(|wait| wait.thread)
+            .collect()
+    };
+    threads.dedup();
+    for thread in threads {
+        {
+            let mut state = host.borrow_mut();
+            state.child_waits.retain(|wait| wait.thread != thread);
+            state.timers.retain(|timer| {
+                !(timer.thread == thread && timer.kind == TimerKind::WaitForChildTimeout)
+            });
+        }
+        let value = Value::UserData(instance_api::instance_value(lua, host, &child_instance)?);
+        host.borrow_mut()
+            .deferred
+            .push_back(DeferredJob::RunThread {
+                thread,
+                args: vec![value],
+            });
+    }
+    Ok(())
 }
 
 /// The recorded elapsed time for a `task.wait` resumption.
@@ -1947,6 +2103,7 @@ pub(crate) fn remove_thread_work(host: &Rc<RefCell<HostState>>, id: u64) {
     let mut state = host.borrow_mut();
     state.timers.retain(|timer| timer.thread != id);
     state.legacy_timers.retain(|timer| timer.thread != id);
+    state.child_waits.retain(|wait| wait.thread != id);
     state.runnable.retain(|runnable| runnable.thread != id);
     state.deferred.retain(|job| match job {
         DeferredJob::RunThread { thread, .. } => *thread != id,

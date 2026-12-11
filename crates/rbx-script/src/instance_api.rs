@@ -192,6 +192,24 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
     if let Some(value) = crate::services_api::property(lua, host, instance, key)? {
         return Ok(Some(value));
     }
+    if class == "Player" && key == "PlayerGui" {
+        return Ok(Some(
+            match instance.find_first_child_of_class("PlayerGui") {
+                Some(player_gui) => Value::UserData(instance_value(lua, host, &player_gui)?),
+                None => Value::Nil,
+            },
+        ));
+    }
+    if class == "Player" && key == "Character" {
+        let character = match instance.get_property("Character") {
+            Some(Variant::Ref(Some(referent))) => host.borrow().instance(referent),
+            _ => None,
+        };
+        return Ok(Some(match character {
+            Some(character) => Value::UserData(instance_value(lua, host, &character)?),
+            None => Value::Nil,
+        }));
+    }
     match key {
         "Name" => return Ok(Some(Value::String(lua.create_string(instance.name())?))),
         "Parent" => {
@@ -337,6 +355,9 @@ pub(crate) fn write_property(
     from_script: bool,
 ) -> Result<(), ScriptError> {
     let class = instance.class_name();
+    if class == "Player" && name == "PlayerGui" {
+        return Err(ScriptError::ReadOnlyProperty(name.to_owned()));
+    }
     if crate::services_api::write_member(lua, host, instance, name, &value, from_script)? {
         return Ok(());
     }
@@ -950,6 +971,35 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         signal_api::fire_named(lua, &host, instance.referent(), "Event", captured)?;
         Ok(())
     });
+    let wait_for_child_begin = lua.create_function(
+        |lua,
+         (this, name, timeout, recursive): (
+            AnyUserData,
+            String,
+            Option<f64>,
+            Option<bool>,
+        )| {
+            let (instance, host) = instance_self(&this)?;
+            let outcome = host::wait_for_child(
+                &host,
+                &instance,
+                &name,
+                recursive.unwrap_or(false),
+                timeout,
+            )
+            .map_err(mlua::Error::from)?;
+            let (kind, value) = match outcome {
+                host::ChildWaitOutcome::Found(child) => (
+                    "found",
+                    Value::UserData(instance_value(lua, &host, &child)?),
+                ),
+                host::ChildWaitOutcome::TimedOut => ("timeout", Value::Nil),
+                host::ChildWaitOutcome::Parked => ("parked", Value::Nil),
+            };
+            Ok((lua.create_string(kind)?, value))
+        },
+    )?;
+    state.functions.wait_for_child_begin = Some(wait_for_child_begin);
     drop(state);
     crate::frame::install_run_service(lua, host)?;
     Ok(())
