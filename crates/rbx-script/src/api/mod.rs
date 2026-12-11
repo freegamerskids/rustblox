@@ -45,9 +45,10 @@ pub(crate) fn property_access(
 
 /// Whether a variant type has a Luau representation.
 ///
-/// A declared type without one (for example `UniqueId` or the internal tag
-/// and asset blobs) reads as `nil`. This keeps every reflected property
-/// readable without inventing a value the Luau API does not define.
+/// A declared type without one (for example `UniqueId` or the asset blobs)
+/// reads as `nil`. This keeps every reflected property readable without
+/// inventing a value the Luau API does not define. `Attributes` and `Tags`
+/// have a table representation and are bridged.
 fn has_script_bridge(ty: VariantType) -> bool {
     matches!(
         ty,
@@ -87,6 +88,8 @@ fn has_script_bridge(ty: VariantType) -> bool {
             | VariantType::Vector3
             | VariantType::Vector3int16
             | VariantType::SecurityCapabilities
+            | VariantType::Tags
+            | VariantType::Attributes
     )
 }
 
@@ -125,6 +128,26 @@ pub(crate) fn property_value(
         if let Some(enum_name) = enum_name {
             return enum_value_for(lua, host, &enum_name, *number);
         }
+    }
+    match value {
+        Variant::Attributes(attributes) => {
+            let table = lua.create_table()?;
+            for (name, value) in attributes {
+                table.raw_set(
+                    name.as_str(),
+                    variant_to_lua(lua, host, value).map_err(mlua::Error::from)?,
+                )?;
+            }
+            return Ok(Value::Table(table));
+        }
+        Variant::Tags(tags) => {
+            let table = lua.create_table()?;
+            for (index, tag) in tags.0.iter().enumerate() {
+                table.raw_set(index + 1, lua.create_string(tag)?)?;
+            }
+            return Ok(Value::Table(table));
+        }
+        _ => {}
     }
     if !has_script_bridge(value.ty()) || matches!(value, Variant::Content(Content::Object(_))) {
         return Ok(Value::Nil);

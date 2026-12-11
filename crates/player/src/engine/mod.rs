@@ -522,6 +522,7 @@ pub struct Engine {
     player_module: Option<player_module::PlayerModuleInstall>,
     player_module_error: Option<EngineError>,
     native_player_controls: bool,
+    gui_sync_error: Option<String>,
 }
 
 impl fmt::Debug for Engine {
@@ -685,6 +686,7 @@ impl Engine {
             player_module: None,
             player_module_error: None,
             native_player_controls: true,
+            gui_sync_error: None,
         })
     }
 
@@ -974,6 +976,41 @@ impl Engine {
         let actions = self.characters.borrow_mut().take_finish_actions();
         self.apply_character_finish(actions);
         self.update_player_controller(seconds);
+        if self.context.kind() == ScriptContextKind::Client {
+            self.gui_sync_error = self
+                .sync_gui_computed_properties()
+                .err()
+                .map(|error| error.to_string());
+        }
+    }
+
+    /// Lays out the player GUI and writes the computed `Absolute*` properties
+    /// back to the tree with the frame driver's deterministic font metrics.
+    ///
+    /// A windowed host installs its own system-font layout and hit tester, so
+    /// this fallback reports zero writes there. Otherwise every client frame
+    /// refreshes `AbsolutePosition`, `AbsoluteSize`, `AbsoluteRotation`,
+    /// `TextBounds` and `AbsoluteCanvasSize`, which is what scripts read on
+    /// the next frame. Returns the number of property writes performed.
+    pub fn sync_gui_computed_properties(&mut self) -> Result<usize, EngineError> {
+        let Some(input) = &self.input else {
+            return Ok(0);
+        };
+        if input.has_gui_override() {
+            return Ok(0);
+        }
+        let viewport = rbx_gui::Viewport::desktop(input.client_size(), input.gui_inset());
+        let dom = self.context.dom();
+        let scene = GuiScene::from_dom(&dom);
+        let layout = scene.layout(&viewport, &MonospaceFontMetrics::default());
+        scene
+            .sync_absolute_properties(&layout)
+            .map_err(EngineError::Dom)
+    }
+
+    /// The last GUI computed-property sync failure, if any.
+    pub fn gui_sync_error(&self) -> Option<&str> {
+        self.gui_sync_error.as_deref()
     }
 
     /// Runs the native default camera, controls and procedural animation at

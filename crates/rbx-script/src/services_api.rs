@@ -15,8 +15,8 @@ use rbx_variant::{Ref, Variant};
 
 use crate::ScriptContextKind;
 use crate::enum_api;
-use crate::error::ScriptError;
-use crate::host::{self, ConnectionHandler, ConnectionRecord, HostState};
+use crate::error::{IntoLuaResult, ScriptError};
+use crate::host::{self, ConnectionHandler, ConnectionRecord, HostState, flush};
 use crate::instance_api::{self, InstanceData};
 use crate::services::{
     self, DataStoreProvider, HttpResponseView, KeyInfo, MemoryHashMapUpdate, MemoryRangeBound,
@@ -2222,11 +2222,138 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         bind.clone(),
     ));
     methods.push((("RunService".to_owned(), "BindToClose".to_owned()), bind));
+
+    // CollectionService tag methods address the tree-wide tag set.
+    let add_tag = {
+        let host = Rc::clone(host);
+        lua.create_function(
+            move |lua, (this, instance, tag): (AnyUserData, Value, String)| {
+                collection_service(&this, "AddTag")?;
+                let instance = dom_instance_argument(&instance, "AddTag", 1)?;
+                instance.add_tag(&tag).lua()?;
+                flush(lua, &host)?;
+                Ok(())
+            },
+        )?
+    };
+    let remove_tag = {
+        let host = Rc::clone(host);
+        lua.create_function(
+            move |lua, (this, instance, tag): (AnyUserData, Value, String)| {
+                collection_service(&this, "RemoveTag")?;
+                let instance = dom_instance_argument(&instance, "RemoveTag", 1)?;
+                instance.remove_tag(&tag).lua()?;
+                flush(lua, &host)?;
+                Ok(())
+            },
+        )?
+    };
+    let get_tags = {
+        lua.create_function(move |lua, (this, instance): (AnyUserData, Value)| {
+            collection_service(&this, "GetTags")?;
+            let instance = dom_instance_argument(&instance, "GetTags", 1)?;
+            tags_table(lua, instance.tags())
+        })?
+    };
+    let has_tag = {
+        lua.create_function(
+            move |_, (this, instance, tag): (AnyUserData, Value, String)| {
+                collection_service(&this, "HasTag")?;
+                let instance = dom_instance_argument(&instance, "HasTag", 1)?;
+                Ok(instance.has_tag(&tag))
+            },
+        )?
+    };
+    let get_tagged = {
+        let host = Rc::clone(host);
+        lua.create_function(move |lua, (this, tag): (AnyUserData, String)| {
+            collection_service(&this, "GetTagged")?;
+            let dom = Rc::clone(&host.borrow().dom);
+            let table = lua.create_table()?;
+            for (index, instance) in dom.get_tagged(&tag).into_iter().enumerate() {
+                table.raw_set(
+                    index + 1,
+                    Value::UserData(instance_api::instance_value(lua, &host, &instance)?),
+                )?;
+            }
+            Ok(table)
+        })?
+    };
+    let get_all_tags = {
+        let host = Rc::clone(host);
+        lua.create_function(move |lua, this: AnyUserData| {
+            collection_service(&this, "GetAllTags")?;
+            let dom = Rc::clone(&host.borrow().dom);
+            tags_table(lua, dom.get_all_tags())
+        })?
+    };
+    let instance_added_signal = {
+        let host = Rc::clone(host);
+        lua.create_function(move |lua, (this, tag): (AnyUserData, String)| {
+            collection_service(&this, "GetInstanceAddedSignal")?;
+            let signal = host.borrow().dom.get_instance_added_signal(&tag);
+            let value = signal_api::signal_value(lua, &host, HostSignal::Dom(signal)).lua()?;
+            Ok(Value::UserData(value))
+        })?
+    };
+    let instance_removed_signal = {
+        let host = Rc::clone(host);
+        lua.create_function(move |lua, (this, tag): (AnyUserData, String)| {
+            collection_service(&this, "GetInstanceRemovedSignal")?;
+            let signal = host.borrow().dom.get_instance_removed_signal(&tag);
+            let value = signal_api::signal_value(lua, &host, HostSignal::Dom(signal)).lua()?;
+            Ok(Value::UserData(value))
+        })?
+    };
+    for (name, function) in [
+        ("AddTag", add_tag),
+        ("RemoveTag", remove_tag),
+        ("GetTags", get_tags),
+        ("HasTag", has_tag),
+        ("GetTagged", get_tagged),
+        ("GetAllTags", get_all_tags),
+        ("GetInstanceAddedSignal", instance_added_signal),
+        ("GetInstanceRemovedSignal", instance_removed_signal),
+    ] {
+        methods.push((("CollectionService".to_owned(), name.to_owned()), function));
+    }
     let mut state = host.borrow_mut();
     for (key, function) in methods {
         state.functions.service_methods.insert(key, function);
     }
     Ok(())
+}
+
+/// Requires the receiver of a `CollectionService` method.
+fn collection_service(this: &AnyUserData, member: &str) -> mlua::Result<()> {
+    let data = this
+        .borrow::<InstanceData>()
+        .map_err(|_| mlua::Error::RuntimeError(format!("{member} expects a CollectionService")))?;
+    if data.instance.class_name() != "CollectionService" {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{member} is a CollectionService method"
+        )));
+    }
+    Ok(())
+}
+
+/// Reads an `Instance` argument of a service method.
+fn dom_instance_argument(value: &Value, method: &str, position: usize) -> mlua::Result<Instance> {
+    match value {
+        Value::UserData(userdata) if userdata.is::<InstanceData>() => {
+            Ok(userdata.borrow::<InstanceData>()?.instance.clone())
+        }
+        other => Err(type_error(method, position, "Instance", other)),
+    }
+}
+
+/// Builds an array of tag strings.
+fn tags_table(lua: &Lua, tags: Vec<String>) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    for (index, tag) in tags.into_iter().enumerate() {
+        table.raw_set(index + 1, lua.create_string(&tag)?)?;
+    }
+    Ok(table)
 }
 
 /// The wrapped Luau function for a service member of `instance`.

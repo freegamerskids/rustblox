@@ -389,14 +389,41 @@ pub(crate) fn install_run_service(
         state.render_bindings.retain(|binding| binding.name != name);
         Ok(())
     })?;
+    let kind = host.borrow().kind;
+    let is_server = lua.create_function(move |_, this: AnyUserData| {
+        run_service_receiver(&this, "IsServer")?;
+        Ok(kind == ScriptContextKind::Server)
+    })?;
+    let is_client = lua.create_function(move |_, this: AnyUserData| {
+        run_service_receiver(&this, "IsClient")?;
+        Ok(kind == ScriptContextKind::Client)
+    })?;
+    let is_studio = lua.create_function(move |_, this: AnyUserData| {
+        run_service_receiver(&this, "IsStudio")?;
+        Ok(kind == ScriptContextKind::Plugin)
+    })?;
     let mut state = host.borrow_mut();
-    state
-        .functions
-        .instance_methods
-        .insert("BindToRenderStep", bind);
-    state
-        .functions
-        .instance_methods
-        .insert("UnbindFromRenderStep", unbind);
+    for (name, function) in [
+        ("BindToRenderStep", bind),
+        ("UnbindFromRenderStep", unbind),
+        ("IsServer", is_server),
+        ("IsClient", is_client),
+        ("IsStudio", is_studio),
+    ] {
+        state.functions.instance_methods.insert(name, function);
+    }
+    Ok(())
+}
+
+/// Requires a `RunService` receiver for a context-query method.
+fn run_service_receiver(this: &AnyUserData, member: &str) -> mlua::Result<()> {
+    let data = this
+        .borrow::<InstanceData>()
+        .map_err(|_| mlua::Error::RuntimeError(format!("{member} is a RunService method")))?;
+    if data.instance.class_name() != "RunService" {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{member} is a RunService method"
+        )));
+    }
     Ok(())
 }

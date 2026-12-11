@@ -692,6 +692,10 @@ pub(crate) fn member_function(
             matches!(key, "FireServer" | "FireClient" | "FireAllClients")
         }
         "RemoteFunction" => matches!(key, "InvokeServer" | "InvokeClient"),
+        "Players" => matches!(
+            key,
+            "GetPlayers" | "GetPlayerFromCharacter" | "GetPlayerByUserId"
+        ),
         _ => false,
     };
     if !allowed {
@@ -1039,6 +1043,9 @@ pub(crate) fn install(
     let fire_all = make_fire_all(lua, host)?;
     let invoke_server_begin = make_invoke_server_begin(lua, host)?;
     let invoke_client_begin = make_invoke_client_begin(lua, host)?;
+    let get_players = make_get_players(lua, host)?;
+    let get_player_from_character = make_get_player_from_character(lua, host)?;
+    let get_player_by_user_id = make_get_player_by_user_id(lua, host)?;
     {
         let mut state = host.borrow_mut();
         state
@@ -1053,8 +1060,119 @@ pub(crate) fn install(
             .functions
             .net_methods
             .insert("FireAllClients", fire_all);
+        state
+            .functions
+            .net_methods
+            .insert("GetPlayers", get_players);
+        state
+            .functions
+            .net_methods
+            .insert("GetPlayerFromCharacter", get_player_from_character);
+        state
+            .functions
+            .net_methods
+            .insert("GetPlayerByUserId", get_player_by_user_id);
     }
     Ok((invoke_server_begin, invoke_client_begin))
+}
+
+/// Requires the receiver of a `Players` method.
+fn players_of(this: &AnyUserData, member: &str) -> mlua::Result<rbx_dom::Instance> {
+    let data = this
+        .borrow::<InstanceData>()
+        .map_err(|_| mlua::Error::RuntimeError(format!("{member} expects a Players instance")))?;
+    if data.instance.class_name() != "Players" {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{member} is a Players method"
+        )));
+    }
+    Ok(data.instance.clone())
+}
+
+/// The `Player` children of a `Players` instance, in join order.
+fn player_children(players: &rbx_dom::Instance) -> Vec<rbx_dom::Instance> {
+    players
+        .children()
+        .into_iter()
+        .filter(|child| child.class_name() == "Player")
+        .collect()
+}
+
+fn make_get_players(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<Function, ScriptError> {
+    let host = Rc::clone(host);
+    Ok(lua.create_function(move |lua, this: AnyUserData| {
+        let players = players_of(&this, "GetPlayers")?;
+        let table = lua.create_table()?;
+        for (index, player) in player_children(&players).into_iter().enumerate() {
+            table.raw_set(
+                index + 1,
+                Value::UserData(instance_api::instance_value(lua, &host, &player)?),
+            )?;
+        }
+        Ok(table)
+    })?)
+}
+
+fn make_get_player_from_character(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+) -> Result<Function, ScriptError> {
+    let host = Rc::clone(host);
+    Ok(lua.create_function(
+        move |lua, (this, character): (AnyUserData, Value)| {
+            let players = players_of(&this, "GetPlayerFromCharacter")?;
+            let character = match character {
+                Value::Nil => return Ok(Value::Nil),
+                Value::UserData(userdata) if userdata.is::<InstanceData>() => {
+                    userdata.borrow::<InstanceData>()?.instance.referent()
+                }
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #1 to 'GetPlayerFromCharacter' (Instance expected, got {})",
+                        other.type_name()
+                    )));
+                }
+            };
+            for player in player_children(&players) {
+                if player.get_property("Character") == Some(Variant::Ref(Some(character))) {
+                    return Ok(Value::UserData(instance_api::instance_value(
+                        lua, &host, &player,
+                    )?));
+                }
+            }
+            Ok(Value::Nil)
+        },
+    )?)
+}
+
+fn make_get_player_by_user_id(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+) -> Result<Function, ScriptError> {
+    let host = Rc::clone(host);
+    Ok(
+        lua.create_function(move |lua, (this, user_id): (AnyUserData, Value)| {
+            let players = players_of(&this, "GetPlayerByUserId")?;
+            let user_id = match user_id {
+                Value::Integer(value) => value,
+                Value::Number(value) if value.is_finite() && value.fract() == 0.0 => value as i64,
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #1 to 'GetPlayerByUserId' (number expected, got {})",
+                        other.type_name()
+                    )));
+                }
+            };
+            for player in player_children(&players) {
+                if player.get_property("UserId") == Some(Variant::Int64(user_id)) {
+                    return Ok(Value::UserData(instance_api::instance_value(
+                        lua, &host, &player,
+                    )?));
+                }
+            }
+            Ok(Value::Nil)
+        })?,
+    )
 }
 
 fn remote_of(this: &AnyUserData, member: &str) -> mlua::Result<(Ref, String)> {

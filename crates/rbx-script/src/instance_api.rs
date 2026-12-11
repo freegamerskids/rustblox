@@ -1067,6 +1067,38 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         }
         Ok(table)
     });
+    method!(
+        state,
+        "AddTag",
+        |lua, (this, tag): (AnyUserData, String)| {
+            let (instance, host) = instance_self(&this)?;
+            instance.add_tag(&tag).lua()?;
+            flush(lua, &host)?;
+            Ok(())
+        }
+    );
+    method!(
+        state,
+        "RemoveTag",
+        |lua, (this, tag): (AnyUserData, String)| {
+            let (instance, host) = instance_self(&this)?;
+            instance.remove_tag(&tag).lua()?;
+            flush(lua, &host)?;
+            Ok(())
+        }
+    );
+    method!(state, "HasTag", |_, (this, tag): (AnyUserData, String)| {
+        let (instance, _) = instance_self(&this)?;
+        Ok(instance.has_tag(&tag))
+    });
+    method!(state, "GetTags", |lua, this: AnyUserData| {
+        let (instance, _) = instance_self(&this)?;
+        let table = lua.create_table()?;
+        for (index, tag) in instance.tags().into_iter().enumerate() {
+            table.raw_set(index + 1, lua.create_string(&tag)?)?;
+        }
+        Ok(table)
+    });
     method!(state, "GetPropertyChangedSignal", |lua,
                                                 (this, name): (
         AnyUserData,

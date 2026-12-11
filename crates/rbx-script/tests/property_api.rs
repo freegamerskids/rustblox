@@ -60,6 +60,16 @@ impl ScriptMetadata for ApiMetadata {
             ("Widget", "Secret") => Some(Variant::String("secret".to_owned())),
             ("Widget", "HiddenThing") => Some(Variant::Vector3(Vector3::ZERO)),
             ("Widget", "Packed") => Some(Variant::Color3uint8(Color3uint8::default())),
+            ("Widget", "Metadata") => {
+                let mut attributes = rbx_variant::Attributes::new();
+                attributes.insert("Score".to_owned(), Variant::Float64(7.0));
+                attributes.insert("Owner".to_owned(), Variant::String("hero".to_owned()));
+                Some(Variant::Attributes(attributes))
+            }
+            ("Widget", "TagList") => Some(Variant::Tags(rbx_variant::Tags(vec![
+                "Alpha".to_owned(),
+                "Beta".to_owned(),
+            ]))),
             ("Script", "Source") => Some(Variant::ProtectedString(rbx_variant::ProtectedString(
                 String::new(),
             ))),
@@ -78,6 +88,8 @@ impl ScriptMetadata for ApiMetadata {
             ("Widget", "Secret") => Some(spec(false, false, true, VariantType::String)),
             ("Widget", "HiddenThing") => Some(spec(false, true, false, VariantType::Vector3)),
             ("Widget", "Packed") => Some(spec(true, true, false, VariantType::Color3uint8)),
+            ("Widget", "Metadata") => Some(spec(true, false, false, VariantType::Attributes)),
+            ("Widget", "TagList") => Some(spec(true, false, false, VariantType::Tags)),
             ("Script", "Source") => Some(spec(true, false, false, VariantType::ProtectedString)),
             _ => None,
         }
@@ -286,6 +298,26 @@ print("property-signal", typeof(w:GetPropertyChangedSignal("Number")) == "RBXScr
             "event true",
             "connect true",
             "property-signal true",
+        ],
+    );
+}
+
+#[test]
+fn bridges_attributes_and_tags_values() {
+    let lines = run(r#"
+print("attributes", type(w.Metadata) == "table",
+    w.Metadata.Score == 7, w.Metadata.Owner == "hero")
+w.Metadata.Score = 1
+print("attributes-copy", w.Metadata.Score == 7)
+print("tags", type(w.TagList) == "table", #w.TagList == 2,
+    w.TagList[1] == "Alpha", w.TagList[2] == "Beta")
+"#);
+    expect(
+        &lines,
+        &[
+            "attributes true true true",
+            "attributes-copy true",
+            "tags true true true true",
         ],
     );
 }

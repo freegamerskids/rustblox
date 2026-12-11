@@ -288,6 +288,16 @@ impl InputRuntime {
         self.shared.client_size.get()
     }
 
+    /// The top-left GUI inset in pixels.
+    pub(crate) fn gui_inset(&self) -> Vector2 {
+        self.gui_inset.get()
+    }
+
+    /// Whether a host installed its own GUI layout and hit tester.
+    pub(crate) fn has_gui_override(&self) -> bool {
+        self.gui_override.get()
+    }
+
     /// Runs a query against the live `UserInputService` state.
     ///
     /// The native controller reads held keys, buttons, sticks and pointer
