@@ -2598,3 +2598,134 @@ Application:
   97 snapshot: magic[2], 00 00, uncomp u32 LE, zstd
   A9 LZ4: ULEB128 uncompressed size, LZ4 block, [u16 hash]
 ```
+
+## 16. Implementation notes: `rbx-raknet` (2026-12-11)
+
+These notes record where the first implementation makes a choice that this
+spec labels OPEN. Each choice is isolated in the named item so a later peer
+capture can change it without touching the rest of the crate. The crate is
+socket-free: the UDP layer, address discovery and the local clock are supplied
+by the caller.
+
+### 16.1 Profiles and sending
+
+- The offline decoder accepts both ID generations unconditionally, because
+  section 1.1 says implementations MUST accept both on receive. The
+  `OfflineProfile` value only selects which IDs an encoder writes; `Current`
+  is the default, `Legacy` exists for old captures, and `Dual` emits current.
+- The connected message IDs are the application IDs this spec lists; the
+  `0x83` chain is walked only for the transport-owning items whose body
+  lengths are self-delimiting. An unknown chain id ends parsing and hands the
+  remainder to the application layer, as section 9.2 requires; the decoder
+  never guesses a body length.
+
+### 16.2 Reliability-layer choices
+
+- **ACK/NAK number space** is datagram sequence numbers (open question 6).
+  ACK/NAK datagrams consume no sequence number. The implementation also
+  rejects the optional stock B/AS word: bit `0x04` set on a connected datagram
+  is `Error::Unsupported`, rather than being interpreted as a record count.
+  Packet-pair (`0x10`) and continuous-send (`0x08`) bits are accepted and
+  ignored. This lives in `datagram::DatagramFlags::validate`.
+- **RTO and retries**: the first ACK sample sets `SRTT` and `RTTVAR` to the
+  sample; later samples use the 0.05 smoothing, then
+  `RTO = 2*SRTT + 4*RTTVAR + 30 ms` capped at `max_rto_ms` (default 2000 ms).
+  Retransmission multiplies the current RTO by `2^retries`, also capped by
+  `max_rto_ms`; the 250 ms fast-retry path in open question 7 is not assumed.
+  This is `session::ReliabilityEndpoint::on_rtt_sample` and `backoff`.
+- **Windows**: the reliable receive window is 512 reliable indices; ordering
+  and sequencing use 32 channels. The congestion window is a byte window
+  initialised to one datagram payload, increased by one payload per ACK and
+  halved on NAK or timeout. Split and reorder buffers are bounded by `Limits`
+  (default 8 MiB, 32 concurrent splits, 512 ordered frames per channel);
+  exceeding a limit is a typed error, never an unbounded buffer. This lives in
+  `session::ReliabilityEndpoint` and `reliable::{ReliableWindow,
+  OrderingState, Reassembler}`.
+- **Retransmission indices**: a retransmitted reliable frame gets a fresh
+  datagram sequence and a fresh reliable index, with the original ordering and
+  sequencing indices preserved, so ordered deduplication uses the ordering
+  index rather than the reliable index.
+- **MTU**: candidates are 1492, 1200 and 576; the default local maximum is
+  1200 (the observed value). A server selects the largest candidate that fits
+  both the OCR1-inferred path MTU and its configured maximum. The IPv4
+  overhead is 28 bytes and IPv6 is 48, selected from the peer address. This
+  lives in `offline::{select_mtu, MtuDiscovery, OpenConnectionRequest1}`.
+
+### 16.3 Envelope choices
+
+- **Timestamp envelope (open question 19)**: the one- or two-timestamp form is
+  selected by the heuristic in section 7.3. If the byte after the first
+  timestamp is a known application ID, the wrapper is one timestamp;
+  otherwise, eight further bytes followed by a known ID select the legacy two
+  timestamp form. Anything else is malformed. This is
+  `roblox::TimestampEnvelope::decode`.
+- **`0x16` flags and trailer (open questions 17)**: `0x00` is Zstd, `0x01` is
+  raw LZ4 block and `0x02` is stored. The trailer is carried through but not
+  interpreted. The stored flag normally requires equal compressed and
+  uncompressed lengths; V13's stored vector carries a zero compressed length
+  and a five-byte body, so a zero length is also interpreted as "the body is
+  the uncompressed bytes", matching the legacy region convention. This is
+  isolated in `roblox::CompressedBatch::decode` and the `0x16` arm of
+  `measure_chain_item`.
+- **`0x97` selector (open question 16)**: any two-byte prefix is accepted when
+  bytes 2-3 of the body are zero and a Zstd frame starts at body offset 8.
+  This is the "verify bytes 3-4 are zero and the Zstd magic is at offset 9"
+  option from section 9.6, not an allowlist. A legacy compressed region is
+  tried when that shape is absent. The decoder lives in
+  `roblox::decode_schema_frame`.
+- **`0xA9` hash trailer (open question 18)**: decompress the whole remainder
+  first and require the exact declared size; if that fails and at least two
+  bytes remain, retry with the last two bytes treated as an opaque hash.
+  `roblox::decode_compressed_packet`.
+- **Compression features**: the crate's `zstd` and `lz4` Cargo features are on
+  by default. With a feature disabled, the envelope is still validated and
+  dispatched, but its payload is returned as `BatchData::Compressed` for the
+  caller to decompress. No decoder guesses a size.
+- **`0x83` chain**: empty chains (`83 00`) are legal; an unknown id stops the
+  chain with `ChainTrailer::Unknown`; a missing terminator, a body after the
+  terminator, or a length past the message is an error.
+- **Application dispatch**: `Session` emits `Event::Message` with opaque bytes,
+  reliability and channel. It does not interpret replication grammar.
+  Connected ping (`0x00`), pong (`0x03`) and `0x51`-`0x56` probes are handled
+  by the transport; `0xA0` is rejected as the transport NAK id.
+- **Unsupported branches**: `use_security = 1` in Reply 1/Reply 2 is rejected
+  as `UnsupportedSecurity`; OCR2/Reply2 with trailing bytes are malformed,
+  so no encrypted tail is ever treated as parsed. RUPP-wrapped or sealed
+  datagrams fail the valid-datagram check and become typed errors.
+
+### 16.4 Session choices
+
+- **State machine** is collapsed to `Disconnected -> Connecting -> Connected
+  -> Closing`, as section 4 permits: `Connecting` covers OCR1, OCR2, the
+  Connection Request and New Incoming Connection substeps. `Connected` is
+  entered when New Incoming Connection is sent (client) or received (server);
+  a server also treats the first valid connected datagram as implicit proof
+  when New Incoming Connection was lost.
+- **MTU/clock probes** (`0x51`-`0x56`) are passed through with their bodies
+  untouched; a probe in `0x51`-`0x53` is answered with the matching
+  `0x54`-`0x56` id and the same body (open question 4's echo candidate). They
+  never close the session and never reach the application.
+- **Disconnect reason codes** are carried as an optional big-endian `i32` and
+  are not indexed against a table; empty and five-byte `0x15` both decode.
+- **Ticket and password**: the connection password is the raw OCR remainder;
+  the default client sends the Player marker, and `ServerPolicy` can require
+  an exact value. The join ticket is not interpreted by this crate; `0x8A`
+  varstrings are bounded by `Limits::max_ticket_bytes`, and no ticket is
+  logged or cached by the transport.
+- **Rejections**: `0x11`, `0x12`, `0x14`, `0x17`, `0x18`, `0x19` and `0x15`
+  are decoded; the server emits `0x18` for a wrong configured password, `0x19`
+  for a RakNet version mismatch, a configured rejection at OCR1 time, and a
+  `0x15` reason on local close. `0x98` and `0x8E` remain application-level and
+  are dispatched opaquely.
+
+### 16.5 Test coverage
+
+- Section 11's V1-V16 vectors are asserted byte-for-byte for encoders and
+  field-for-field for decoders, including the Zstd, LZ4 and stored `0x16`
+  variants and both `0x97` forms.
+- `tests/malformed.rs` sweeps every truncation of the offline, frame-set, ACK,
+  chain, schema, LZ4-packet and join-data vectors, mutates every byte of them,
+  and checks declaration-bomb lengths, without panics.
+- A two-session test runs the full offline handshake, then delivers 200
+  reliable-ordered messages through a seeded link with 10 % loss, 5 %
+  duplication and latency jitter, asserting exactly-once in-order delivery.

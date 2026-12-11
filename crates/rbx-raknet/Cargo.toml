@@ -10,4 +10,13 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["zstd", "lz4"]
+# Zstd decompression for `0x83/0x16` and `0x97` payloads.
+zstd = ["dep:ruzstd"]
+# Raw LZ4 block decompression for `0x83/0x16`, `0xA9` and legacy regions.
+lz4 = ["dep:lz4_flex"]
+
 [dependencies]
+lz4_flex = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
