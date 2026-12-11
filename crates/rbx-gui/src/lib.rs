@@ -23,8 +23,8 @@ pub use draw::{
     StrokeDraw, TextDraw,
 };
 pub use enums::{
-    ApplyStrokeMode, AspectType, AutomaticSize, BorderStrokePosition, DominantAxis, FillDirection,
-    FontFace, FontFamily, FontWeight, GradientType, GuiKind, HorizontalAlignment,
+    ApplyStrokeMode, AspectType, AutomaticSize, BorderMode, BorderStrokePosition, DominantAxis,
+    FillDirection, FontFace, FontFamily, FontWeight, GradientType, GuiKind, HorizontalAlignment,
     ItemLineAlignment, LineJoinMode, ResampleMode, ScaleType, ScreenInsets, ScrollBarInset,
     ScrollingDirection, SortOrder, StartCorner, StrokeSizingMode, SurfaceGuiSizingMode,
     TableMajorAxis, TextDirection, TextTruncate, TextXAlignment, TextYAlignment, TileMode,

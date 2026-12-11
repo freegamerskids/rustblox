@@ -275,6 +275,18 @@ pub enum BorderStrokePosition {
     Center,
 }
 
+/// `GuiObject.BorderMode`: where the legacy 1-pixel border is placed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BorderMode {
+    /// The border grows outward from the object's rectangle.
+    #[default]
+    Outline,
+    /// The border straddles the edge.
+    Middle,
+    /// The border grows inward from the edge.
+    Inset,
+}
+
 /// `UIStroke.StrokeSizingMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum StrokeSizingMode {

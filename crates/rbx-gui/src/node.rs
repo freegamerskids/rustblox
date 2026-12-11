@@ -10,12 +10,12 @@
 use rbx_math::{Color3, ColorSequence, NumberSequence, Rect, UDim, UDim2, Vector2, Vector3};
 
 use crate::enums::{
-    ApplyStrokeMode, AspectType, AutomaticSize, BorderStrokePosition, DominantAxis, FillDirection,
-    FontFace, GradientType, HorizontalAlignment, ItemLineAlignment, LineJoinMode, ResampleMode,
-    ScaleType, ScreenInsets, ScrollBarInset, ScrollingDirection, SortOrder, StartCorner,
-    StrokeSizingMode, SurfaceGuiSizingMode, TableMajorAxis, TextDirection, TextTruncate,
-    TextXAlignment, TextYAlignment, TileMode, UIFlexAlignment, UIFlexMode, VerticalAlignment,
-    ZIndexBehavior,
+    ApplyStrokeMode, AspectType, AutomaticSize, BorderMode, BorderStrokePosition, DominantAxis,
+    FillDirection, FontFace, GradientType, HorizontalAlignment, ItemLineAlignment, LineJoinMode,
+    ResampleMode, ScaleType, ScreenInsets, ScrollBarInset, ScrollingDirection, SortOrder,
+    StartCorner, StrokeSizingMode, SurfaceGuiSizingMode, TableMajorAxis, TextDirection,
+    TextTruncate, TextXAlignment, TextYAlignment, TileMode, UIFlexAlignment, UIFlexMode,
+    VerticalAlignment, ZIndexBehavior,
 };
 
 /// An opaque, caller-assigned identity for one GUI node.
@@ -113,6 +113,8 @@ pub struct Border {
     pub transparency: f32,
     /// Border width in logical pixels.
     pub size: f32,
+    /// Where the band sits relative to the object's rectangle.
+    pub mode: BorderMode,
 }
 
 impl Default for Border {
@@ -121,6 +123,7 @@ impl Default for Border {
             color: Color3::new(0.0, 0.0, 0.0),
             transparency: 0.0,
             size: 1.0,
+            mode: BorderMode::Outline,
         }
     }
 }

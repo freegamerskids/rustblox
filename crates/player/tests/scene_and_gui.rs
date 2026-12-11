@@ -352,3 +352,62 @@ fn missing_camera_builds_no_snapshot() {
     let dom = Dom::with_reflection();
     assert!(build_snapshot(&dom, &scene_settings()).is_none());
 }
+
+#[test]
+fn legacy_borders_respect_background_transparency_and_mode() {
+    let dom = Dom::with_reflection();
+    let root = dom.root();
+    let starter_gui = root
+        .get_service("StarterGui")
+        .expect("create StarterGui")
+        .expect("StarterGui service");
+    let screen = make(&dom, "ScreenGui", &starter_gui, "Screen");
+    let frame = make(&dom, "Frame", &screen, "Border");
+    frame
+        .set_property("Size", Variant::UDim2(UDim2::from_offset(100.0, 100.0)))
+        .expect("size");
+    frame
+        .set_property("BorderSizePixel", Variant::Int32(2))
+        .expect("border size");
+    frame
+        .set_property(
+            "BackgroundColor3",
+            Variant::Color3(Color3::new(0.2, 0.2, 0.2)),
+        )
+        .expect("background");
+
+    let strokes = |scenario: &str| {
+        let scene = GuiScene::from_roots(std::slice::from_ref(&screen));
+        let viewport = GuiViewport::desktop(Vector2::new(200.0, 200.0), Vector2::ZERO);
+        let layout = scene.layout(&viewport, &MonospaceFontMetrics::default());
+        layout
+            .draws
+            .iter()
+            .filter_map(|draw| match draw {
+                rbx_gui::DrawCommand::Stroke(stroke) => Some((stroke.outer, stroke.inner)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|(outer, inner)| {
+                assert_eq!(outer.half_size.x, inner.half_size.x + 2.0, "{scenario}");
+                outer.half_size.x
+            })
+            .collect::<Vec<_>>()
+    };
+
+    frame
+        .set_property("BackgroundTransparency", Variant::Float32(1.0))
+        .expect("transparent");
+    assert!(strokes("transparent").is_empty());
+
+    frame
+        .set_property("BackgroundTransparency", Variant::Float32(0.5))
+        .expect("opaque");
+    set_enum(&frame, "BorderMode", 0); // Outline
+    assert_eq!(strokes("outline"), vec![52.0]);
+    set_enum(&frame, "BorderMode", 1); // Middle
+    assert_eq!(strokes("middle"), vec![51.0]);
+    set_enum(&frame, "BorderMode", 2); // Inset
+    assert_eq!(strokes("inset"), vec![50.0]);
+}

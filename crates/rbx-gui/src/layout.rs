@@ -679,6 +679,7 @@ impl<'a> Builder<'a> {
                         content_size,
                         absolute_size,
                         &items,
+                        false,
                     );
                     for (item, slot) in run.slots.iter() {
                         slot_for_position[item_positions[*item]] = Some(*slot);
@@ -983,7 +984,14 @@ impl<'a> Builder<'a> {
         }
         if let Some(layout) = &layout {
             return self
-                .run_layout(layout, Vector2::ZERO, content_size, absolute_size, &items)
+                .run_layout(
+                    layout,
+                    Vector2::ZERO,
+                    content_size,
+                    absolute_size,
+                    &items,
+                    true,
+                )
                 .content_size;
         }
         let mut extent = Vector2::ZERO;
@@ -1038,7 +1046,14 @@ impl<'a> Builder<'a> {
         }
         if let Some(layout) = &layout {
             return self
-                .run_layout(layout, Vector2::ZERO, content_size, absolute_size, &items)
+                .run_layout(
+                    layout,
+                    Vector2::ZERO,
+                    content_size,
+                    absolute_size,
+                    &items,
+                    true,
+                )
                 .content_size;
         }
         let pads = padding_edges(node, absolute_size);
@@ -1096,10 +1111,11 @@ impl<'a> Builder<'a> {
         size: Vector2,
         parent_abs: Vector2,
         items: &[ItemInput<'_>],
+        measure: bool,
     ) -> LayoutRun {
         let content = Rect::new(origin, origin + size);
         match layout {
-            LayoutRef::List(list) => run_list(list, content, items),
+            LayoutRef::List(list) => run_list(list, content, items, measure),
             LayoutRef::Grid(grid) => run_grid(grid, content, parent_abs, items),
             LayoutRef::Page(page) => run_page(page, content, items),
             LayoutRef::Table(_) => LayoutRun::default(),
@@ -1386,12 +1402,17 @@ impl<'a> Builder<'a> {
             && border.size > 0.0
             && border.transparency < 1.0
         {
+            let position = match border.mode {
+                crate::enums::BorderMode::Outline => BorderStrokePosition::Outer,
+                crate::enums::BorderMode::Middle => BorderStrokePosition::Center,
+                crate::enums::BorderMode::Inset => BorderStrokePosition::Inner,
+            };
             let geometry = StrokeGeometry::new(
                 quad.center,
                 node.absolute_size,
                 node.absolute_rotation,
                 border.size,
-                BorderStrokePosition::Inner,
+                position,
                 0.0,
             );
             commands.push(DrawCommand::Stroke(StrokeDraw {
@@ -1400,7 +1421,7 @@ impl<'a> Builder<'a> {
                 color: border.color,
                 transparency: border.transparency,
                 join: LineJoinMode::Miter,
-                position: BorderStrokePosition::Inner,
+                position,
                 corner,
                 gradient: None,
                 z_index: node.z_index,
@@ -1835,7 +1856,12 @@ fn build_size(main: f32, cross: f32, vertical: bool) -> Vector2 {
     }
 }
 
-fn run_list(layout: &ListLayout, content: Rect, items: &[ItemInput<'_>]) -> LayoutRun {
+fn run_list(
+    layout: &ListLayout,
+    content: Rect,
+    items: &[ItemInput<'_>],
+    measure: bool,
+) -> LayoutRun {
     let sorted = sort_items(layout.sort_order, items);
     if sorted.is_empty() {
         return LayoutRun::default();
@@ -1855,7 +1881,7 @@ fn run_list(layout: &ListLayout, content: Rect, items: &[ItemInput<'_>]) -> Layo
             .iter()
             .any(|&index| flex_item_of(items[index].node).is_some());
     if flex {
-        run_flex(layout, content, items, &sorted, padding, vertical)
+        run_flex(layout, content, items, &sorted, padding, vertical, measure)
     } else {
         run_plain(layout, content, items, &sorted, padding, vertical)
     }
@@ -1952,6 +1978,7 @@ fn item_alignment(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_flex(
     layout: &ListLayout,
     content: Rect,
@@ -1959,6 +1986,7 @@ fn run_flex(
     sorted: &[usize],
     padding: f32,
     vertical: bool,
+    measure: bool,
 ) -> LayoutRun {
     let content_main = if vertical {
         content.height()
@@ -2019,6 +2047,21 @@ fn run_flex(
         let mut main_sizes = basis_main.clone();
         let mut leading = 0.0;
         let mut gap = padding;
+        if measure {
+            // An automatic-size measurement uses each item's natural basis;
+            // distributing free space against the tentative (often zero)
+            // parent size would collapse `Fill` items and report a false
+            // zero extent.
+            let cross_extent = basis_cross.iter().copied().fold(0.0, f32::max);
+            results.push(FlexLine {
+                main_sizes: basis_main,
+                cross_sizes: basis_cross,
+                leading: 0.0,
+                gap: padding,
+                cross_extent,
+            });
+            continue;
+        }
         if main_flex == UIFlexAlignment::Fill {
             let each = (available / count as f32).max(0.0);
             main_sizes = vec![each; count];

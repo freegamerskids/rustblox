@@ -435,6 +435,12 @@ Builder Icons is in `extracontent-luapackages.zip`:
 
 The same `FontRegistry` answers both metric and glyph queries:
 
+- **Size scale:** `TextSize` is a line height. One requested pixel is
+  `1 / (ascender - descender)` of the face's design units, the same scale
+  `ab_glyph` uses for outlines and advances; shaping uses it too. BuilderSans
+  has a line height of 1.26 em, so `TextSize = 64` measures and rasterises at
+  an em square of about 50.8 px. Applying `unitsPerEm` instead would draw the
+  right glyphs on 1.26x too-wide advances.
 - **Advance:** for each character, take the selected face's horizontal
   advance at the requested pixel size; when two consecutive characters use
   the same face, add that face's pair kerning. The cluster advance is the sum.

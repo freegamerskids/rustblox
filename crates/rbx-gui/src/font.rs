@@ -733,8 +733,13 @@ fn shape_with_face(face: &LoadedFont, text: &str, size: f32) -> Option<Vec<Shape
         }
     }
     let shaper = rustybuzz::Face::from_slice(&face.bytes, 0)?;
-    let units_per_em = shaper.units_per_em();
-    if units_per_em <= 0 {
+    // `TextSize` is a line height, so one requested pixel maps to
+    // `1 / (ascender - descender)` font units. `ab_glyph` already uses the
+    // same scale for advances and rasterisation; shaping must share it or a
+    // run's substituted advances disagree with its glyphs (BuilderSans has a
+    // line height of 1.26 em).
+    let line_height = i32::from(shaper.ascender()) - i32::from(shaper.descender());
+    if line_height <= 0 {
         return None;
     }
     let mut buffer = rustybuzz::UnicodeBuffer::new();
@@ -747,7 +752,7 @@ fn shape_with_face(face: &LoadedFont, text: &str, size: f32) -> Option<Vec<Shape
     let shaped = rustybuzz::shape(&shaper, &features, buffer);
     let infos = shaped.glyph_infos();
     let positions = shaped.glyph_positions();
-    let scale = size / units_per_em as f32;
+    let scale = size / line_height as f32;
     let mut glyphs = Vec::with_capacity(infos.len());
     for (info, position) in infos.iter().zip(positions.iter()) {
         glyphs.push(ShapedGlyph {
@@ -1088,7 +1093,7 @@ mod tests {
     }
 
     #[test]
-    fn advance_scales_hmtx_by_units_per_em_exactly_once() {
+    fn advance_scales_hmtx_by_the_line_height_exactly_once() {
         let registry = registry();
         let face_request = face(
             "rbxasset://fonts/families/OpenTestSans.json",
@@ -1096,8 +1101,11 @@ mod tests {
             false,
         );
         let parsed = ttf_parser::Face::parse(REGULAR, 0).expect("the test face parses");
-        let units_per_em = f32::from(parsed.units_per_em());
-        assert!(units_per_em > 0.0);
+        // `TextSize` is a line height: one requested pixel is
+        // `1 / (ascender - descender)` font units, matching the shaping and
+        // rasterisation scales.
+        let line_height = f32::from(parsed.ascender()) - f32::from(parsed.descender());
+        assert!(line_height > 0.0);
         for character in ['A', 'e', '.'] {
             let Some(glyph) = parsed.glyph_index(character) else {
                 continue;
@@ -1107,7 +1115,7 @@ mod tests {
             };
             let units = f32::from(units);
             for size in [8.0, 14.0, 20.16] {
-                let expected = units / units_per_em * size;
+                let expected = units / line_height * size;
                 let measured = registry
                     .advance_char(character, &face_request, size)
                     .expect("covered character");

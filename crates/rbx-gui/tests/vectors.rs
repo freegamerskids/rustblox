@@ -370,6 +370,36 @@ fn hidden_objects_keep_observable_absolute_geometry() {
 }
 
 #[test]
+fn flex_fill_items_keep_their_basis_during_automatic_measurement() {
+    // A UIBlox snackbar: an AutomaticSize.XY row with a fixed icon and a
+    // Fill text label. Measuring against the tentative zero width used to
+    // shrink the Fill item to zero, collapsing the whole snackbar.
+    let mut outer = frame(1, 0.0, 0.0, 0.0, 0.0);
+    outer.automatic_size = AutomaticSize::X;
+    let mut list = ListLayout::new(NodeId(9));
+    list.fill_direction = FillDirection::Horizontal;
+    list.padding = UDim::new(0.0, 10.0);
+    outer.children.push(Node::ListLayout(list));
+    outer.children.push(object(frame(2, 0.0, 0.0, 20.0, 20.0)));
+    let mut props = TextProps::new("abc");
+    props.text_size = 10.0;
+    let mut label = text_label(3, props);
+    label.size = UDim2::from_offset(0.0, 50.0);
+    label.automatic_size = AutomaticSize::X;
+    label.children.push(Node::FlexItem(rbx_gui::FlexItem {
+        id: NodeId(4),
+        flex_mode: rbx_gui::UIFlexMode::Fill,
+        grow_ratio: 0.0,
+        shrink_ratio: 0.0,
+        item_line_alignment: rbx_gui::ItemLineAlignment::Automatic,
+    }));
+    outer.children.push(object(label));
+    let laid = layout(&screen(1, vec![object(outer)]));
+    assert_abs(&laid, 1, (0.0, 0.0), (45.0, 0.0));
+    assert_abs(&laid, 3, (30.0, 0.0), (15.0, 50.0));
+}
+
+#[test]
 fn l6_through_l8_flex() {
     let mut layout_node = ListLayout::new(NodeId(9));
     layout_node.fill_direction = FillDirection::Horizontal;

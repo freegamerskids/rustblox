@@ -394,6 +394,12 @@ bounds = (c.X - halfX, c.Y - halfY, c.X + halfX, c.Y + halfY)
   testing is geometric: a `Frame` with `BackgroundTransparency = 1` still
   receives pointer input over its rectangle. `UIStroke` thickness does not
   extend the hit area.
+- The legacy `GuiObject` border renders only when `BorderSizePixel > 0` and
+  `BackgroundTransparency < 1`: a fully transparent background hides the fill
+  and the border together. `BorderMode` places the band: `Outline` grows
+  outward from the object's rectangle, `Middle` straddles the edge, and
+  `Inset` grows inward. The border follows `UICorner` and rotation; it never
+  changes `AbsoluteSize`, layout slots or the hit area.
 - `Active`, `InputSink`, `Interactable` and `Selectable` do not remove an object
   from the hit list. They decide what happens after delivery, and are owned by
   `docs/spec/input.md`.
@@ -410,6 +416,9 @@ not pinned by a public default and are the canonical rustblox defaults.
 | `GuiObject` | `Rotation` | `0` |
 | `GuiObject` | `Visible` | `true` |
 | `GuiObject` | `ClipsDescendants` | `false` |
+| `GuiObject` | `BorderSizePixel` | `1` *(C1)* |
+| `GuiObject` | `BorderMode` | `Outline` *(C1)* |
+| `GuiObject` | `BackgroundTransparency` | `0` |
 | `GuiObject` | `ZIndex` | `1` |
 | `GuiObject` | `LayoutOrder` | `0` |
 | `GuiObject` | `AutomaticSize` | `None` |
@@ -735,6 +744,14 @@ For each flex line:
 rounding and shrink weights are not public; tests use factors of `1`, exact
 divisors and no fractional pixels.
 
+Flex and `AutomaticSize` compose by intrinsic sizing: while a parent measures
+an automatic axis, each flex line uses its items' basis sizes and their
+internal gaps. Free-space growth/shrink and the `UIFlexAlignment` modes apply
+only in the real layout pass against the resolved content rectangle. Without
+this split, a `UIFlexItem.FlexMode.Fill` item measured against the tentative
+zero size would shrink to zero and collapse its parent's automatic width (the
+Cloud Play snackbar's icon + title row is the observed case).
+
 ### 6.5 `UIGridLayout`
 
 Let `C` be the content rectangle. Resolve `CellSize` and `CellPadding` against
@@ -1030,7 +1047,11 @@ advance then comes from the shaped glyph sequence instead of the cluster sum
 For a text object with content rectangle `C` (its `AbsoluteSize` inset by
 `UIPadding`) and effective font size `S`:
 
-- The line height is `L = S * clamp(LineHeight, 1, 3)`.
+- The line height is `L = S * clamp(LineHeight, 1, 3)`. `S` is a line
+  height, not an em-square size: the font is scaled so its ascent-to-descent
+  height equals `S`. Glyph advances and rasterisation therefore use the same
+  `S / (ascent - descent)` font-unit scale (BuilderSans' line height is 1.26
+  em, so its em square at `TextSize = 64` is about 50.8 px).
 - Explicit newlines split lines. `RichText` `<br/>` is equivalent to a
   newline; rich-text comments produce no glyphs.
 - Without wrapping, each explicit line is kept; its width is the extent of its
@@ -1950,7 +1971,9 @@ local artefacts and are not committed.
 | SettingsHub People page empty: `PageViewClipper` measured `0 x 508`, its `ScrollingFrame` and every player row `0` wide | Hidden `GuiObject` subtrees were skipped entirely by the layout, so `HubBar.AbsoluteSize.X` read `0` while the menu was closed; `SettingsHub` sizes the page from that read | Resolve every object child, including invisible ones, for `AbsolutePosition`/`AbsoluteSize`/`AbsoluteRotation`; hidden nodes are not layout items, paint, or hit targets | `hidden_objects_keep_observable_absolute_geometry` |
 | People row names absent; avatar squares outlined but empty | Unwrapped text lines taller than the label were dropped, text on a zero-size (`0 x 0`) label was skipped, and glyphs were clipped to the label's content rectangle. Core UI name labels are zero-height by design and rely on overflow | Keep all explicit lines for unwrapped text; draw text regardless of the object's area; no self clipping (ancestor scissor only) | `unwrapped_text_overflows_its_own_label_bounds` |
 | `AutomaticCanvasSize` mismatch for anchored children | The manual-canvas content extent used `Position + Size` and ignored `AnchorPoint` | Measure the child's rendered rectangle | `sf1_through_sf4_scrolling_frames` (anchor case) |
-| "Too-wide text tracking" | Not a metric bug: advances equal the face's `hmtx` units scaled once by `unitsPerEm` at the requested `TextSize`, including the shaped run. The toast is BuilderSans Bold at `20.16` and the labels inherit style-sheet text sizes; the wide look comes from size/weight tokens and from raw localization keys | No metrics change; added an exact `hmtx / unitsPerEm` and double-size regression test | `advance_scales_hmtx_by_units_per_em_exactly_once` |
+| "Too-wide text tracking" at large `TextSize` (place title, topbar) | Shaped runs scaled `unitsPerEm` to pixels while the rasteriser and per-character metrics scaled the font's ascent-to-descent line height. Glyphs were the right size and advances 1.26x too wide for BuilderSans | Shaping now uses the same line-height scale as `ab_glyph`; `TextSize` remains a line height | `advance_scales_hmtx_by_the_line_height_exactly_once`, `builder_sans_advances_and_glyphs_share_the_line_height_scale` (ignored, local cache) |
+| Cloud Play snackbar renders as a white vertical pill at bottom centre (`590,592`–`618,700`), with a zero-width title | Instance: `CoreGui.InExperienceCloudPlay.TransientUIOverlay.Snackbar`. The outer snackbar and its `Content`/`Title` form an `AutomaticSize` flex row whose `Fill` items shrank against the tentative zero width during measurement, so the row collapsed to icon width and the title got width 0 | Flex measurement now uses basis sizes (intrinsic sizing) and distributes free space only in the real layout | `flex_fill_items_keep_their_basis_during_automatic_measurement` |
+| Thin 1 px boxes around invisible frames | The legacy border was created whenever `BorderSizePixel > 0`, even with a fully transparent background, and always drawn inset regardless of `BorderMode` | Suppress the border at `BackgroundTransparency = 1`; map `BorderMode` to Outline/Middle/Inset band placement | `legacy_borders_respect_background_transparency_and_mode` |
 | Notification toast paints over the SettingsHub tabs | The toast `ScreenGui` declares `DisplayOrder = 9` and `OnTopOfCoreBlur`; the core `RobloxGui` layer is order `0`, and core layers keep their relative `DisplayOrder` above the reserved core band | Faithful stacking; no layout change. The toast body is the Luobu warning, which should be gated by the platform/region flags (flag-parity owner) | n/a |
 | Leaderboard takes the touch presentation: a local-player row above the "People" header | The desktop host reported `UserInputService.TouchEnabled = true` at boot, so `PlayerList` selected its small-touch layout | The host now boots with desktop capabilities (`TouchEnabled`/`TouchScreenEnabled` false) and upgrades them only when a touch is observed or `--touch` is passed | `input_capabilities` tests, `InputTranslator` touch test |
 | Tab leaderboard absent in early captures | `CoreGui.PlayerList` mounts late in the session; before it mounts the layer is an empty `ScreenGui` | No engine change; captures wait longer and the list is part of the compare set | n/a |

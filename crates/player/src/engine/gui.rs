@@ -25,15 +25,15 @@ use std::fmt;
 use rbx_dom::{Dom, DomError, Instance};
 use rbx_gui::{
     ApplyStrokeMode, AspectRatioConstraint, AspectType, AutomaticSize, Background, Border,
-    BorderStrokePosition, ClipCommand, Content, Corner, CornerRadii, DominantAxis, DrawCommand,
-    FillDirection, FlexItem, FontFace, FontMetrics, Gradient, GradientType, GridLayout, Gui,
-    GuiKind, HorizontalAlignment, ImageProps, ItemLineAlignment, Layer, LineJoinMode, ListLayout,
-    Node, NodeId, ObjectNode, Padding, PageLayout, ResampleMode, ResolvedObject, RotatedRect,
-    Scale, ScaleType, ScreenGui, ScreenInsets, ScrollBarInset, ScrollingDirection, ScrollingProps,
-    SizeConstraint, SortOrder, StartCorner, Stroke, StrokeDraw, StrokeSizingMode, TableLayout,
-    TableMajorAxis, TextBoxProps, TextDirection, TextProps, TextSizeConstraint, TextStroke,
-    TextTruncate, TextXAlignment, TextYAlignment, TileMode, UIFlexAlignment, UIFlexMode,
-    VerticalAlignment, Viewport, ZIndexBehavior,
+    BorderMode, BorderStrokePosition, ClipCommand, Content, Corner, CornerRadii, DominantAxis,
+    DrawCommand, FillDirection, FlexItem, FontFace, FontMetrics, Gradient, GradientType,
+    GridLayout, Gui, GuiKind, HorizontalAlignment, ImageProps, ItemLineAlignment, Layer,
+    LineJoinMode, ListLayout, Node, NodeId, ObjectNode, Padding, PageLayout, ResampleMode,
+    ResolvedObject, RotatedRect, Scale, ScaleType, ScreenGui, ScreenInsets, ScrollBarInset,
+    ScrollingDirection, ScrollingProps, SizeConstraint, SortOrder, StartCorner, Stroke, StrokeDraw,
+    StrokeSizingMode, TableLayout, TableMajorAxis, TextBoxProps, TextDirection, TextProps,
+    TextSizeConstraint, TextStroke, TextTruncate, TextXAlignment, TextYAlignment, TileMode,
+    UIFlexAlignment, UIFlexMode, VerticalAlignment, Viewport, ZIndexBehavior,
 };
 use rbx_input::{
     GuiDelivery, GuiHitTest, GuiNavigationTarget, GuiPointer, GuiTarget, GuiTargetId, InputSink,
@@ -933,12 +933,17 @@ fn map_object(
         None
     };
     let border_size = props.i32("BorderSizePixel").unwrap_or(0).max(0) as f32;
-    let border = (border_size > 0.0).then(|| Border {
+    // A fully transparent background hides both the fill and the border.
+    let border = (border_size > 0.0 && background_transparency < 1.0).then(|| Border {
         color: props
             .color3("BorderColor3")
             .unwrap_or(Color3::new(0.0, 0.0, 0.0)),
         transparency: 0.0,
         size: border_size,
+        mode: props
+            .enum_value("BorderMode")
+            .map(border_mode)
+            .unwrap_or_default(),
     });
     let content = match kind {
         GuiKind::Frame => Content::None,
@@ -1476,6 +1481,14 @@ fn automatic_size(value: u32) -> AutomaticSize {
         2 => AutomaticSize::Y,
         3 => AutomaticSize::XY,
         _ => AutomaticSize::None,
+    }
+}
+
+fn border_mode(value: u32) -> BorderMode {
+    match value {
+        1 => BorderMode::Middle,
+        2 => BorderMode::Inset,
+        _ => BorderMode::Outline,
     }
 }
 
