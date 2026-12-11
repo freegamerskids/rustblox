@@ -1012,7 +1012,10 @@ image is already loaded.
 
 **Capture status at the end of this burn-down.** With the desktop settings,
 `114`-style join capture shows no Luobu warning toast and no Cloud Play
-snackbar, and the leaderboard is hidden. Tab shows it. The modern escape menu
+snackbar, and the leaderboard is hidden. Tab shows its panel; the single-row
+layout inside that panel is still visually incomplete compared with the
+leaderstats reference `72-ingame-leaderboard.png`, which is a layout issue,
+not a mount/visibility one. The modern escape menu
 mounts the People page (sidebar + page panel) but the sidebar's page switching
 is blocked by the `Instance:GetStyled` gap above, so the Settings and Help
 pages have no capture yet. A synthetic `rbxthumb://type=AvatarHeadShot&id=1&w=150&h=150`
