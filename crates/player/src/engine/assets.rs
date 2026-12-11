@@ -1604,8 +1604,13 @@ mod tests {
             "https://thumbnails.roblox.com/v1/assets?assetIds=42&size=150x150&format=Png"
         );
         assert!(
-            thumbnail_api_url(&ThumbnailRequest::new(ThumbnailType::FontFamily, 42, 150, 150))
-                .is_err(),
+            thumbnail_api_url(&ThumbnailRequest::new(
+                ThumbnailType::FontFamily,
+                42,
+                150,
+                150
+            ))
+            .is_err(),
             "an unsupported family is a typed refusal"
         );
     }

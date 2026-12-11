@@ -701,7 +701,7 @@ pub(crate) fn member_function(
             lua.create_function(move |lua, _: AnyUserData| {
                 require_core(&host, "GetCameraDevices")?;
                 // No capture device is enumerated offline.
-                Ok(lua.create_table()?)
+                lua.create_table()
             })
             .ok()
         }
