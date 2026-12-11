@@ -528,19 +528,6 @@ impl<'a> Builder<'a> {
                 layout_center - placement.parent_layout_center,
                 placement.rotation,
             );
-        if node.id.0 == 2 {
-            eprintln!(
-                "DBG placement={:?} layout_center={:?} rotated={:?} render={:?}",
-                placement,
-                layout_center,
-                rotate_vector(
-                    layout_center - placement.parent_layout_center,
-                    placement.rotation
-                ),
-                render_center
-            );
-        }
-
         let padding = padding_edges(node, absolute_size);
         let mut content_origin = absolute_position + Vector2::new(padding.left, padding.top);
         let mut content_size = Vector2::new(
@@ -602,7 +589,7 @@ impl<'a> Builder<'a> {
             layer,
             parent,
             kind: node.kind,
-            visible: true,
+            visible: node.visible && parent.is_none_or(|parent| self.nodes[parent].visible),
             clips_descendants: node.clips_descendants,
             z_index: node.z_index,
             layout_order: node.layout_order,
@@ -916,7 +903,22 @@ impl<'a> Builder<'a> {
             Content::Image(props) => {
                 let source = props.source_rect();
                 let scale = scale_product(node);
-                Vector2::new(source.width() * scale, source.height() * scale)
+                let image = Vector2::new(source.width() * scale, source.height() * scale);
+                if node.automatic_size == AutomaticSize::None {
+                    image
+                } else {
+                    // An image's automatic size is driven by its children (the
+                    // settings menu sizes ImageButtons this way); the image
+                    // source is the floor so an icon-only label still has a
+                    // size.
+                    let children = self.measure_children(
+                        node,
+                        absolute_size,
+                        content_size,
+                        parent_content_size,
+                    );
+                    Vector2::new(children.x.max(image.x), children.y.max(image.y))
+                }
             }
             Content::Scrolling(_) => {
                 self.measure_children(node, absolute_size, content_size, parent_content_size)

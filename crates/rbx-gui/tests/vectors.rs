@@ -1444,3 +1444,50 @@ fn scrolling_window_clips_hits() {
     assert!(laid.hit_ids(Vector2::new(180.0, 80.0)).contains(&NodeId(2)));
     assert!(!laid.hit_ids(Vector2::new(280.0, 80.0)).contains(&NodeId(2)));
 }
+
+#[test]
+fn nested_automatic_size_measures_inner_children() {
+    let mut label = frame(4, 0.0, 0.0, 840.0, 642.0);
+    label.name = "Page".to_owned();
+    let mut inner = frame(3, 0.0, 0.0, 0.0, 0.0);
+    inner.automatic_size = AutomaticSize::XY;
+    inner.children = vec![object(label)];
+    let mut middle = frame(2, 0.0, 0.0, 0.0, 0.0);
+    middle.automatic_size = AutomaticSize::XY;
+    middle.children = vec![object(inner)];
+    let laid = layout(&screen(1, vec![object(middle)]));
+    close_vec(node(&laid, 2).absolute_size, Vector2::new(840.0, 642.0));
+    close_vec(node(&laid, 3).absolute_size, Vector2::new(840.0, 642.0));
+}
+
+#[test]
+fn nested_automatic_size_with_list_and_padding() {
+    let mut bar = frame(4, 0.0, 0.0, 800.0, 60.0);
+    bar.name = "HubBar".to_owned();
+    let mut page = frame(3, 100.0, 100.0, 0.0, 0.0);
+    page.name = "Page".to_owned();
+    page.automatic_size = AutomaticSize::XY;
+    page.children = vec![
+        object(bar),
+        Node::ListLayout({
+            let mut layout = ListLayout::new(NodeId(5));
+            layout.fill_direction = FillDirection::Vertical;
+            layout
+        }),
+        Node::Padding(Padding {
+            id: NodeId(6),
+            left: UDim::new(0.0, 20.0),
+            right: UDim::new(0.0, 20.0),
+            top: UDim::new(0.0, 0.0),
+            bottom: UDim::new(0.0, 48.0),
+        }),
+    ];
+    let mut container = frame(2, 0.0, 0.0, 0.0, 0.0);
+    container.name = "MenuContainer".to_owned();
+    container.automatic_size = AutomaticSize::XY;
+    container.children = vec![object(page)];
+    let laid = layout(&screen(1, vec![object(container)]));
+    close_vec(node(&laid, 2).absolute_size, Vector2::new(940.0, 208.0));
+    close_vec(node(&laid, 3).absolute_size, Vector2::new(840.0, 108.0));
+    close_vec(node(&laid, 3).absolute_position, Vector2::new(100.0, 100.0));
+}
