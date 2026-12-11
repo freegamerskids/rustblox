@@ -1,5 +1,7 @@
-// Sun shadow pass: a depth-only orthographic projection centred on the
-// camera Focus point, covering the spec's 512-stud cube.
+// Sun shadow depth pass: a depth-only orthographic projection centred on the
+// camera Focus point, covering the spec's 512-stud cube. Opaque and
+// partially transparent casters both write depth; the companion
+// `shadow_transmit.wgsl` pass stores each caster's transmittance.
 
 struct ShadowUniforms {
     light_view_proj: mat4x4<f32>,
@@ -11,6 +13,7 @@ struct DrawUniforms {
     albedo: vec4<f32>,
     material: vec4<f32>,
     emission: vec4<f32>,
+    emissive: vec4<f32>,
     flags: vec4<u32>,
 };
 
@@ -19,8 +22,6 @@ struct DrawUniforms {
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
 };
 
 @vertex

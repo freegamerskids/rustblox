@@ -196,8 +196,8 @@ impl std::error::Error for MeshError {}
 
 /// CPU vertex and index data for one mesh.
 ///
-/// Positions, normals and UVs are parallel arrays; `indices` holds triangle
-/// corners in groups of three.
+/// Positions, normals, UVs and tangents are parallel arrays; `indices` holds
+/// triangle corners in groups of three.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MeshData {
     /// Vertex positions in part-local studs.
@@ -206,6 +206,9 @@ pub struct MeshData {
     pub normals: Vec<Vector3>,
     /// Texture coordinates.
     pub uvs: Vec<Vector2>,
+    /// Tangent-space basis tangents. XYZ is the unit tangent and W is the
+    /// bitangent handedness (`±1`) for `bitangent = cross(normal, tangent) * w`.
+    pub tangents: Vec<[f32; 4]>,
     /// Triangle indices.
     pub indices: Vec<u32>,
     /// Local-space axis-aligned bounds of the positions.
@@ -254,10 +257,12 @@ impl MeshData {
                     },
                 })
             });
+        let tangents = generate_tangents(&positions, &normals, &uvs, &indices);
         Self {
             positions,
             normals,
             uvs,
+            tangents,
             indices,
             bounds: bounds.unwrap_or_default(),
         }
@@ -288,6 +293,76 @@ impl MeshData {
         ];
         Some(vertices.map(|vertex| self.positions[vertex]))
     }
+}
+
+/// Computes one tangent per vertex from the UV derivatives.
+///
+/// Degenerate UV triangles contribute nothing; a vertex whose accumulated
+/// tangent is parallel to its normal falls back to an orthogonal axis. The
+/// handedness is the sign of the UV triangle determinant that contributed
+/// most strongly, so a mirrored mapping flips the bitangent.
+fn generate_tangents(
+    positions: &[Vector3],
+    normals: &[Vector3],
+    uvs: &[Vector2],
+    indices: &[u32],
+) -> Vec<[f32; 4]> {
+    let mut sums = vec![Vector3::ZERO; positions.len()];
+    let mut handedness = vec![0.0_f32; positions.len()];
+    for triangle in indices.as_chunks::<3>().0 {
+        let [a, b, c] = [
+            triangle[0] as usize,
+            triangle[1] as usize,
+            triangle[2] as usize,
+        ];
+        let (Some(&origin), Some(&edge1), Some(&edge2)) =
+            (positions.get(a), positions.get(b), positions.get(c))
+        else {
+            continue;
+        };
+        let (Some(&uv0), Some(&uv1), Some(&uv2)) = (uvs.get(a), uvs.get(b), uvs.get(c)) else {
+            continue;
+        };
+        let edge1 = edge1 - origin;
+        let edge2 = edge2 - origin;
+        let uv1 = uv1 - uv0;
+        let uv2 = uv2 - uv0;
+        let determinant = uv1.x * uv2.y - uv2.x * uv1.y;
+        if determinant.abs() < 1.0e-12 {
+            continue;
+        }
+        let reciprocal = 1.0 / determinant;
+        let tangent = (edge1 * uv2.y - edge2 * uv1.y) * reciprocal;
+        let sign = if determinant < 0.0 { -1.0 } else { 1.0 };
+        for vertex in [a, b, c] {
+            if let (Some(sum), Some(handed)) = (sums.get_mut(vertex), handedness.get_mut(vertex)) {
+                *sum = *sum + tangent;
+                *handed += sign;
+            }
+        }
+    }
+    positions
+        .iter()
+        .zip(normals)
+        .zip(&sums)
+        .zip(&handedness)
+        .map(|(((&_position, &normal), &sum), &sign)| {
+            let normal = normal.unit();
+            let projected = sum - normal * normal.dot(sum);
+            let tangent = if projected.dot(projected) > 1.0e-12 {
+                projected.unit()
+            } else {
+                let axis = if normal.x.abs() < 0.9 {
+                    Vector3::X_AXIS
+                } else {
+                    Vector3::Y_AXIS
+                };
+                (axis - normal * normal.dot(axis)).unit()
+            };
+            let w = if sign < 0.0 { -1.0 } else { 1.0 };
+            [tangent.x, tangent.y, tangent.z, w]
+        })
+        .collect()
 }
 
 struct MeshBuilder {
@@ -868,6 +943,71 @@ mod tests {
         assert_eq!(normals.len(), 6);
         let bounds = Bounds::from_center_size(Vector3::ZERO, Vector3::new(4.0, 2.0, 2.0));
         assert_eq!(data.bounds, bounds);
+    }
+
+    #[test]
+    fn tangents_follow_the_known_quad_uvs() {
+        use rbx_math::Vector2;
+        let data = MeshData::new(
+            vec![
+                Vector3::new(-1.0, -1.0, 0.0),
+                Vector3::new(1.0, -1.0, 0.0),
+                Vector3::new(1.0, 1.0, 0.0),
+                Vector3::new(-1.0, 1.0, 0.0),
+            ],
+            vec![Vector3::Z_AXIS; 4],
+            vec![
+                Vector2::new(0.0, 1.0),
+                Vector2::new(1.0, 1.0),
+                Vector2::new(1.0, 0.0),
+                Vector2::new(0.0, 0.0),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+        )
+        .expect("quad is valid");
+        assert_eq!(data.tangents.len(), 4);
+        for (index, tangent) in data.tangents.iter().enumerate() {
+            assert!(
+                (tangent[0] - 1.0).abs() < 1e-6
+                    && tangent[1].abs() < 1e-6
+                    && tangent[2].abs() < 1e-6,
+                "vertex {index} tangent is {tangent:?}"
+            );
+            // The UVs rise toward -Y, so the bitangent handedness is -1.
+            assert_eq!(tangent[3], -1.0, "vertex {index} handedness");
+        }
+    }
+
+    #[test]
+    fn every_primitive_has_a_unit_tangent() {
+        let shapes = [
+            PartShape::Block,
+            PartShape::Ball,
+            PartShape::Cylinder,
+            PartShape::Wedge,
+            PartShape::CornerWedge,
+            PartShape::Capsule,
+        ];
+        for shape in shapes {
+            let data = primitive_mesh(shape, Vector3::new(4.0, 2.0, 2.0));
+            assert_eq!(data.tangents.len(), data.positions.len());
+            for (index, tangent) in data.tangents.iter().enumerate() {
+                let length =
+                    (tangent[0] * tangent[0] + tangent[1] * tangent[1] + tangent[2] * tangent[2])
+                        .sqrt();
+                assert!(
+                    (length - 1.0).abs() < 1e-5,
+                    "{shape:?} vertex {index} tangent length {length}"
+                );
+                assert!(tangent[3] == 1.0 || tangent[3] == -1.0);
+                let normal = data.normals[index];
+                let dot = tangent[0] * normal.x + tangent[1] * normal.y + tangent[2] * normal.z;
+                assert!(
+                    dot.abs() < 1e-5,
+                    "{shape:?} vertex {index} tangent not orthogonal"
+                );
+            }
+        }
     }
 
     #[test]

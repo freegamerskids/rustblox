@@ -22,7 +22,7 @@ use rbx_effects::{
     ParticleOrientation, SceneInput, TextureId, TextureMode, TextureSet, TrailProperties,
 };
 use rbx_math::{CFrame, NumberRange, Vector2, Vector3};
-use rbx_render::{EffectDraw, RenderId, TextureData};
+use rbx_render::{EffectDraw, EffectLayers, RenderId, TextureData};
 use rbx_script::{
     EffectApiError, EffectService, PhysicsStep, PhysicsStepOutput, ScriptContextKind,
     ScriptMetadata,
@@ -1209,6 +1209,8 @@ pub(crate) fn build_draws(
             EffectFrame::Emitter(frame) => {
                 let mut draw = draw_for(dom, frame.id);
                 draw.texture = data.texture(frame.visual.texture);
+                draw.detail_texture = data.texture(frame.visual.detail);
+                draw.warp_texture = data.texture(frame.visual.warp);
                 append_particles(&mut draw, &frame.visual.particles, &basis);
                 if !draw.is_empty() {
                     draws.push(draw);
@@ -1290,6 +1292,8 @@ impl ViewBasis {
 }
 
 fn append_particles(draw: &mut EffectDraw, particles: &[ParticleInstance], view: &ViewBasis) {
+    let detail = draw.detail_texture.is_some();
+    let warp = draw.warp_texture.is_some();
     for particle in particles {
         if particle.size.x <= 0.0 || particle.size.y <= 0.0 || particle.transparency >= 1.0 {
             continue;
@@ -1337,7 +1341,23 @@ fn append_particles(draw: &mut EffectDraw, particles: &[ParticleInstance], view:
             particle.brightness,
             particle.z_offset,
         ];
-        draw.push_quad(
+        let layers = EffectLayers {
+            alpha_erosion: particle.layers.alpha_erosion,
+            detail_size: particle.layers.detail_size,
+            detail_squash: particle.layers.detail_squash,
+            detail_rotation: particle.layers.detail_rotation,
+            detail_scroll: particle.layers.detail_scroll,
+            detail_warp_strength: particle.layers.detail_warp_strength,
+            warp_size: particle.layers.warp_size,
+            warp_squash: particle.layers.warp_squash,
+            warp_rotation: particle.layers.warp_rotation,
+            warp_scroll: particle.layers.warp_scroll,
+            base_warp_strength: particle.layers.base_warp_strength,
+            detail,
+            warp,
+            frame_rect: [uv.u0, uv.v0, uv.u1, uv.v1],
+        };
+        draw.push_quad_layered(
             corners,
             normal,
             uvs,
@@ -1345,6 +1365,7 @@ fn append_particles(draw: &mut EffectDraw, particles: &[ParticleInstance], view:
             particle.frame.blend,
             color,
             params,
+            layers,
         );
     }
 }

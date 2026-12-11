@@ -18,6 +18,9 @@ pub(crate) const HDR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 pub(crate) const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
 /// The offscreen display format.
 pub(crate) const FINAL_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
+/// The single-channel mask format used by highlights and the shadow
+/// transmittance map.
+pub(crate) const HIGHLIGHT_FORMAT: TextureFormat = TextureFormat::R8Unorm;
 
 fn premultiplied_blend() -> BlendState {
     BlendState {
@@ -49,12 +52,35 @@ fn additive_blend() -> BlendState {
     }
 }
 
+/// Multiplies the destination by the fragment's transmittance.
+///
+/// The shadow transmittance target is cleared to `1`; each caster writes
+/// `1 - opacity`, so overlapping casters accumulate multiplicatively.
+fn transmittance_blend() -> BlendState {
+    BlendState {
+        color: BlendComponent {
+            src_factor: BlendFactor::Dst,
+            dst_factor: BlendFactor::Zero,
+            operation: BlendOperation::Add,
+        },
+        alpha: BlendComponent {
+            src_factor: BlendFactor::Dst,
+            dst_factor: BlendFactor::Zero,
+            operation: BlendOperation::Add,
+        },
+    }
+}
+
 /// The bind-group layouts shared by the pipelines.
 #[derive(Debug)]
 pub(crate) struct PassLayouts {
     pub frame: BindGroupLayout,
     pub draw: BindGroupLayout,
-    pub texture: BindGroupLayout,
+    pub scene_texture: BindGroupLayout,
+    pub effects_texture: BindGroupLayout,
+    pub highlight_mask: BindGroupLayout,
+    pub highlight_dilate: BindGroupLayout,
+    pub highlight_composite: BindGroupLayout,
     pub shadow: BindGroupLayout,
     pub blur: BindGroupLayout,
     pub bloom: BindGroupLayout,
@@ -72,9 +98,22 @@ impl PassLayouts {
         let frame = scene.next().expect("scene shader has a frame group");
         let draw = scene.next().expect("scene shader has a draw group");
         let texture = scene.next().expect("scene shader has a texture group");
+        let scene_texture = texture;
         let shadow = only_layout(shaders::create_bind_group_layouts(
             device,
             shaders::shader("shadow"),
+        ));
+        let highlight_mask = only_layout(shaders::create_bind_group_layouts(
+            device,
+            shaders::shader("highlight_mask"),
+        ));
+        let highlight_dilate = only_layout(shaders::create_bind_group_layouts(
+            device,
+            shaders::shader("highlight_dilate"),
+        ));
+        let highlight_composite = only_layout(shaders::create_bind_group_layouts(
+            device,
+            shaders::shader("highlight_composite"),
         ));
         let blur = only_layout(shaders::create_bind_group_layouts(
             device,
@@ -100,10 +139,15 @@ impl PassLayouts {
             shaders::create_bind_group_layouts(device, shaders::shader("effects")).into_iter();
         let _effects_frame = effects.next().expect("effects shader has a frame group");
         let effects_layout = effects.next().expect("effects shader has a draw group");
+        let effects_texture = effects.next().expect("effects shader has a texture group");
         Self {
             frame,
             draw,
-            texture,
+            scene_texture,
+            effects_texture,
+            highlight_mask,
+            highlight_dilate,
+            highlight_composite,
             shadow,
             blur,
             bloom,
@@ -140,6 +184,13 @@ pub(crate) struct Pipelines {
     pub terrain_solid: RenderPipeline,
     pub terrain_water: RenderPipeline,
     pub shadow: RenderPipeline,
+    pub shadow_terrain: RenderPipeline,
+    pub shadow_transmit: RenderPipeline,
+    pub shadow_transmit_terrain: RenderPipeline,
+    pub highlight_mask_ontop: RenderPipeline,
+    pub highlight_mask_occluded: RenderPipeline,
+    pub highlight_dilate: RenderPipeline,
+    pub highlight_composite: RenderPipeline,
     pub sky: RenderPipeline,
     pub blur: RenderPipeline,
     pub bloom: RenderPipeline,
@@ -292,13 +343,21 @@ impl Pipelines {
         let sun_rays_module = shaders::create_module(device, shaders::shader("sun_rays"));
         let tonemap_module = shaders::create_module(device, shaders::shader("tonemap"));
         let effects_module = shaders::create_module(device, shaders::shader("effects"));
+        let shadow_transmit_module =
+            shaders::create_module(device, shaders::shader("shadow_transmit"));
+        let highlight_mask_module =
+            shaders::create_module(device, shaders::shader("highlight_mask"));
+        let highlight_dilate_module =
+            shaders::create_module(device, shaders::shader("highlight_dilate"));
+        let highlight_composite_module =
+            shaders::create_module(device, shaders::shader("highlight_composite"));
         let scene_layout = pipeline_layout(
             device,
             "rbx-render scene",
             &[
                 layouts.frame.clone(),
                 layouts.draw.clone(),
-                layouts.texture.clone(),
+                layouts.scene_texture.clone(),
             ],
         );
         let shadow_layout = pipeline_layout(
@@ -342,8 +401,23 @@ impl Pipelines {
             &[
                 layouts.frame.clone(),
                 layouts.effects.clone(),
-                layouts.texture.clone(),
+                layouts.effects_texture.clone(),
             ],
+        );
+        let highlight_mask_layout = pipeline_layout(
+            device,
+            "rbx-render highlight mask",
+            std::slice::from_ref(&layouts.highlight_mask),
+        );
+        let highlight_dilate_layout = pipeline_layout(
+            device,
+            "rbx-render highlight dilate",
+            std::slice::from_ref(&layouts.highlight_dilate),
+        );
+        let highlight_composite_layout = pipeline_layout(
+            device,
+            "rbx-render highlight composite",
+            std::slice::from_ref(&layouts.highlight_composite),
         );
         let scene = ScenePipelines {
             opaque: mesh_pipeline(
@@ -466,6 +540,111 @@ impl Pipelines {
                 cull: Some(wgpu::Face::Front),
             },
         );
+        let shadow_terrain_buffers = [Some(terrain_vertex_layout())];
+        let shadow_terrain = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render shadow terrain",
+                layout: &shadow_layout,
+                vertex: &shadow_module,
+                fragment: None,
+                buffers: &shadow_terrain_buffers,
+                depth: Some(depth_state(
+                    true,
+                    CompareFunction::Less,
+                    DepthBiasState {
+                        constant: 2,
+                        slope_scale: 2.0,
+                        clamp: 0.0,
+                    },
+                )),
+                blend: None,
+                format: HDR_FORMAT,
+                cull: Some(wgpu::Face::Front),
+            },
+        );
+        let shadow_transmit = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render shadow transmittance",
+                layout: &shadow_layout,
+                vertex: &shadow_transmit_module,
+                fragment: Some(&shadow_transmit_module),
+                buffers: &shadow_buffers,
+                depth: None,
+                blend: Some(transmittance_blend()),
+                format: HIGHLIGHT_FORMAT,
+                cull: Some(wgpu::Face::Front),
+            },
+        );
+        let shadow_transmit_terrain = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render shadow transmittance terrain",
+                layout: &shadow_layout,
+                vertex: &shadow_transmit_module,
+                fragment: Some(&shadow_transmit_module),
+                buffers: &shadow_terrain_buffers,
+                depth: None,
+                blend: Some(transmittance_blend()),
+                format: HIGHLIGHT_FORMAT,
+                cull: Some(wgpu::Face::Front),
+            },
+        );
+        let highlight_mask_ontop = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render highlight mask on top",
+                layout: &highlight_mask_layout,
+                vertex: &highlight_mask_module,
+                fragment: Some(&highlight_mask_module),
+                buffers: &shadow_buffers,
+                depth: Some(depth_state(
+                    false,
+                    CompareFunction::Always,
+                    DepthBiasState::default(),
+                )),
+                blend: None,
+                format: HIGHLIGHT_FORMAT,
+                cull: None,
+            },
+        );
+        let highlight_mask_occluded = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render highlight mask occluded",
+                layout: &highlight_mask_layout,
+                vertex: &highlight_mask_module,
+                fragment: Some(&highlight_mask_module),
+                buffers: &shadow_buffers,
+                depth: Some(depth_state(
+                    false,
+                    CompareFunction::LessEqual,
+                    DepthBiasState::default(),
+                )),
+                blend: None,
+                format: HIGHLIGHT_FORMAT,
+                cull: None,
+            },
+        );
+        let highlight_dilate = fullscreen_pipeline(
+            device,
+            "rbx-render highlight dilate",
+            &highlight_dilate_layout,
+            &highlight_dilate_module,
+            &highlight_dilate_module,
+            HIGHLIGHT_FORMAT,
+            None,
+        );
+        let highlight_composite = fullscreen_pipeline(
+            device,
+            "rbx-render highlight composite",
+            &highlight_composite_layout,
+            &highlight_composite_module,
+            &highlight_composite_module,
+            HDR_FORMAT,
+            Some(premultiplied_blend()),
+        );
         let sky = create_pipeline(
             device,
             PipelineRequest {
@@ -563,6 +742,13 @@ impl Pipelines {
             terrain_solid,
             terrain_water,
             shadow,
+            shadow_terrain,
+            shadow_transmit,
+            shadow_transmit_terrain,
+            highlight_mask_ontop,
+            highlight_mask_occluded,
+            highlight_dilate,
+            highlight_composite,
             sky,
             blur,
             bloom,

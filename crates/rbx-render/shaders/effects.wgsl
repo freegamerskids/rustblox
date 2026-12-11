@@ -1,9 +1,10 @@
 // Effects pass: particle billboards and beam/trail ribbons.
 //
-// Authored for rustblox from docs/spec/effects.md section 3.6.4. The vertex
-// shader applies the camera-space `ZOffset` as a view-depth bias so the quad's
-// projected position and size are unchanged. The fragment shader samples the
-// base or flipbook crossfade frame, applies scene lighting scaled by
+// Authored for rustblox from docs/spec/effects.md sections 3.6.4 and 3.6.6.
+// The vertex shader applies the camera-space `ZOffset` as a view-depth bias so
+// the quad's projected position and size are unchanged. The fragment shader
+// composites the base (or flipbook crossfade) sample with the optional Warp,
+// Detail and AlphaErosion layers, applies scene lighting scaled by
 // `LightInfluence` and `Brightness`, and returns premultiplied colour whose
 // destination coverage encodes `LightEmission`:
 //
@@ -45,6 +46,7 @@ struct FrameUniforms {
     light_count: vec4<u32>,
     lighting_params: vec4<f32>,
     sky_params: vec4<f32>,
+    water_params: vec4<f32>,
 };
 
 struct EffectUniforms {
@@ -58,9 +60,15 @@ struct EffectUniforms {
 @group(0) @binding(1) var<storage, read> lights: array<LocalLight>;
 @group(0) @binding(2) var shadow_map: texture_depth_2d;
 @group(0) @binding(3) var shadow_sampler: sampler;
+@group(0) @binding(4) var shadow_transmittance: texture_2d<f32>;
+@group(0) @binding(5) var shadow_transmittance_sampler: sampler;
 @group(1) @binding(0) var<uniform> effect: EffectUniforms;
 @group(2) @binding(0) var base_texture: texture_2d<f32>;
 @group(2) @binding(1) var base_sampler: sampler;
+@group(2) @binding(2) var detail_texture: texture_2d<f32>;
+@group(2) @binding(3) var detail_sampler: sampler;
+@group(2) @binding(4) var warp_texture: texture_2d<f32>;
+@group(2) @binding(5) var warp_sampler: sampler;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -70,6 +78,11 @@ struct VertexInput {
     @location(4) params: vec4<f32>,
     @location(5) uv_next: vec2<f32>,
     @location(6) blend: f32,
+    @location(7) layer0: vec4<f32>,   // erosion, detail size, detail squash, detail rotation
+    @location(8) layer1: vec4<f32>,   // detail scroll xy, detail warp strength, unused
+    @location(9) layer2: vec4<f32>,   // warp size, warp squash, warp rotation, base warp strength
+    @location(10) layer3: vec4<f32>,  // warp scroll xy, detail enabled, warp enabled
+    @location(11) frame_rect: vec4<f32>, // u0, v0, u1, v1 of the flipbook frame
 };
 
 struct VertexOutput {
@@ -81,6 +94,11 @@ struct VertexOutput {
     @location(4) color: vec4<f32>,
     @location(5) params: vec4<f32>,
     @location(6) blend: f32,
+    @location(7) layer0: vec4<f32>,
+    @location(8) layer1: vec4<f32>,
+    @location(9) layer2: vec4<f32>,
+    @location(10) layer3: vec4<f32>,
+    @location(11) frame_rect: vec4<f32>,
 };
 
 @vertex
@@ -102,6 +120,11 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.color = input.color;
     output.params = input.params;
     output.blend = clamp(input.blend, 0.0, 1.0);
+    output.layer0 = input.layer0;
+    output.layer1 = input.layer1;
+    output.layer2 = input.layer2;
+    output.layer3 = input.layer3;
+    output.frame_rect = input.frame_rect;
     return output;
 }
 
@@ -184,11 +207,81 @@ fn scene_light(position: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     return max(light, vec3<f32>(0.0));
 }
 
+// The squash formula of effects.md 3.6.2: positive narrows horizontally and
+// heightens vertically, negative widens and flattens.
+fn squash_scales(squash: f32) -> vec2<f32> {
+    if squash >= 0.0 {
+        return vec2<f32>(1.0 / (1.0 + squash), 1.0 + squash);
+    }
+    return vec2<f32>(1.0 - squash, 1.0 / (1.0 - squash));
+}
+
+// Layer UV of effects.md 3.6.6. The size floor keeps a zero scale finite.
+fn layer_uv(local_uv: vec2<f32>, size: f32, squash: f32, rotation: f32, scroll: vec2<f32>) -> vec2<f32> {
+    let scale = max(size, 0.001) * squash_scales(squash);
+    let angle = radians(rotation);
+    let sin_angle = sin(angle);
+    let cos_angle = cos(angle);
+    let centred = local_uv - vec2<f32>(0.5);
+    let rotated = vec2<f32>(
+        centred.x * cos_angle - centred.y * sin_angle,
+        centred.x * sin_angle + centred.y * cos_angle,
+    );
+    return rotated / scale + vec2<f32>(0.5) + scroll;
+}
+
+fn erode_alpha(alpha: f32, erosion: f32) -> f32 {
+    let e = clamp(erosion, 0.0, 1.0);
+    if e >= 1.0 {
+        return 0.0;
+    }
+    return clamp((alpha - e) / (1.0 - e), 0.0, 1.0);
+}
+
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let current = textureSample(base_texture, base_sampler, input.uv);
-    let next = textureSample(base_texture, base_sampler, input.uv_next);
-    let texel = mix(current, next, input.blend);
+    let rect_min = input.frame_rect.xy;
+    let rect_size = max(input.frame_rect.zw - input.frame_rect.xy, vec2<f32>(1.0e-5));
+    let local_uv = clamp((input.uv - rect_min) / rect_size, vec2<f32>(0.0), vec2<f32>(1.0));
+    var base_uv = input.uv;
+    var base_uv_next = input.uv_next;
+    var detail_delta = vec2<f32>(0.0);
+    let warp_on = input.layer3.w >= 0.5;
+    let detail_on = input.layer3.z >= 0.5;
+    if warp_on {
+        let warp_uv = layer_uv(
+            local_uv,
+            input.layer2.x,
+            input.layer2.y,
+            input.layer2.z,
+            input.layer3.xy,
+        );
+        let field = textureSample(warp_texture, warp_sampler, warp_uv).rg;
+        let delta_base = (field - vec2<f32>(0.5)) * 0.2 * input.layer2.w;
+        // Convert the frame-local delta back to the atlas.
+        base_uv = base_uv + delta_base * rect_size;
+        base_uv_next = base_uv_next + delta_base * rect_size;
+        detail_delta = (field - vec2<f32>(0.5)) * 0.2 * input.layer1.z;
+    }
+    let current = textureSample(base_texture, base_sampler, base_uv);
+    let next = textureSample(base_texture, base_sampler, base_uv_next);
+    var texel = mix(current, next, input.blend);
+    texel.a = erode_alpha(texel.a, input.layer0.x);
+    if detail_on {
+        let detail_uv = layer_uv(
+            local_uv,
+            input.layer0.y,
+            input.layer0.z,
+            input.layer0.w,
+            input.layer1.xy,
+        ) + detail_delta;
+        let detail_sample = textureSample(detail_texture, detail_sampler, detail_uv);
+        // combined.rgb = base.rgb * lerp(1, detail.rgb, detail.a).
+        texel = vec4<f32>(
+            texel.rgb * mix(vec3<f32>(1.0), detail_sample.rgb, detail_sample.a),
+            texel.a * detail_sample.a,
+        );
+    }
     let coverage = clamp(input.color.a * texel.a, 0.0, 1.0);
     let influence = clamp(input.params.y, 0.0, 1.0);
     let brightness = clamp(input.params.z, 0.0, 10000.0);

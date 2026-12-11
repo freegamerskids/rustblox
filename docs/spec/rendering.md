@@ -2278,10 +2278,14 @@ leaves implicit. They do not change the contract above.
 
 - **Dom independence.** `crates/rbx-render` depends only on `rbx-math`. The
   integration fills plain description values: `ScenePart` (with `RenderId`,
-  full path, creation order, `CFrame`, `Geometry`, `Appearance` and decals),
-  `LocalLight`, `Highlight` and `FrameInput`. `FrameInput::build` returns
-  `None` when no camera is supplied, and otherwise copies the values into an
-  immutable `RenderSnapshot`.
+  full path, creation order, `CFrame`, `Geometry`, `Appearance`, an optional
+  `SurfaceMaps` payload and decals), `LocalLight`, `Highlight`,
+  `HighlightTargets`, the global `WaterAppearance` and `FrameInput`.
+  `FrameInput::build` returns `None` when no camera is supplied, and otherwise
+  copies the values into an immutable `RenderSnapshot`. The snapshot additions
+  are additive: a part without a `SurfaceAppearance` carries `surface: None`,
+  a scene without highlights carries an empty target list, and the water
+  values default to the documented property values.
 - **Camera precision.** Stored camera properties and exposed positions remain
   `f32`, but field-of-view tangents, FOV readbacks and projection arithmetic
   are evaluated in `f64`. V1's tangent tolerance is `1e-9`, which `f32` cannot
@@ -2392,13 +2396,33 @@ leaves implicit. They do not change the contract above.
   snapshot's `specular`/environment flags. Ambient occlusion is not computed:
   `occ = 0` and `ao = 1`, so the indoor/outdoor split always picks the outdoor
   ambient (or `Ambient` when `GlobalShadows` is false) and no per-pixel
-  occlusion darkening is added.
+  occlusion darkening is added. Primitive and imported meshes carry a
+  per-vertex tangent with bitangent handedness generated from the UV
+  derivatives; a `SurfaceAppearance` normal map is decoded as
+  `(rgb * 2 - 1)` in that tangent frame, and its roughness and metalness maps
+  replace the material values per §3.7.4. An emissive mask multiplies
+  `EmissiveTint * EmissiveStrength`. `SurfaceAppearance.AlphaMode` selects
+  opaque, alpha-tested, blended or tint-masking colour handling; the
+  `Transparency` blend threshold is `0.02`. `ResampleMode = Pixelated` is not
+  applied: every map uses the bilinear sampler.
 - **Shadows.** The sun shadow map is a single orthographic `Depth32Float`
   target centred on `Focus.Position`, covering the 512-stud cube at the
   quality table's resolution and filtered with a 12-tap Poisson disk scaled by
-  the snapshot's filter radius. Only opaque casters are drawn; partially
-  transparent casters do not attenuate the sun shadow at this tier, and
-  local-light shadow maps are not implemented.
+  the snapshot's filter radius. Every caster with effective transparency below
+  `1` writes depth, including solid terrain chunks. A companion `R8Unorm`
+  transmittance target is cleared to `1` and receives each caster's
+  `1 - opacity` with a multiply blend and no depth test, so overlapping
+  transparent casters attenuate multiplicatively and a shaded shadow sample
+  keeps the stored fraction of the sun. Local-light shadow maps are not
+  implemented.
+- **Highlights.** For each enabled `Highlight` the backend rasterises the
+  target draw items into an `R8Unorm` silhouette mask, using `Always` depth
+  for `AlwaysOnTop` and `LessEqual` against the scene depth for `Occluded`.
+  A separable maximum filter dilates the mask to the clamped
+  `LineThickness` radius, and a fullscreen composite writes the premultiplied
+  fill inside the silhouette and the outline in the dilated ring, with
+  opacities `1 - Transparency`. The composite runs after the transparent and
+  effects passes and before the post chain, so it is not fogged.
 - **Post effects.** The fixed order is depth of field plus blur (sigmas
   combined in quadrature into a separable Gaussian capped at 32 taps per
   side), bloom (bright pass, separable Gaussian, additive accumulation), sun
@@ -2409,17 +2433,20 @@ leaves implicit. They do not change the contract above.
 - **Sky and assets.** The snapshot carries no `Sky`, texture or LUT payload,
   so the backend draws the procedural sky from §3.13 (gradient, deterministic
   star sheet at the default density, sun and moon discs) and samples the same
-  sky for `Reflectance` and the environment terms. Decals, textures,
-  `SurfaceAppearance` maps and `Highlight` overlays need host asset or
-  geometry payloads the snapshot does not carry; the backend draws the parent
-  surfaces but not the overlay images. Glass refraction and the animated
-  `ForceField` pattern are not implemented; both render as blended surfaces.
+  sky for `Reflectance` and the environment terms. Decals, `Texture` overlays
+  and the decoded `SurfaceAppearance` maps reach the backend as snapshot
+  textures; a decal samples its albedo image and the `SurfaceAppearance`
+  roles sample their own. Glass refraction and the animated `ForceField`
+  pattern are not implemented; both render as blended surfaces.
 - **GPU tests.** `gpu::tests::renders_a_lit_cube_offscreen` renders a lit cube
   offscreen and checks opaque alpha, centre luminance and that the cube differs
   from the sky. `gpu::tests::renders_post_effects_and_transparency` renders
   every post-effect class plus `Glass` and `ForceField` items, and a sky-only
-  frame aimed at the sun for the sun-ray pass. Both are `#[ignore]`d with a
-  reason; the default tests need no GPU.
+  frame aimed at the sun for the sun-ray pass. `renders_a_normal_mapped_surface`
+  compares the shading of a mapped and an unmapped face,
+  `renders_a_terrain_shadow` compares terrain with and without a caster, and
+  `renders_a_highlight` counts the fill pixels of an `AlwaysOnTop` highlight.
+  All are `#[ignore]`d with a reason; the default tests need no GPU.
 - **2D overlay pass.** `gpu::OverlayPass` composites an `OverlayFrame` into
   the display target with `LoadOp::Load` after the 3D post chain and before
   presentation or readback. `gpu::OverlayDrawList` mirrors the `rbx-gui` draw

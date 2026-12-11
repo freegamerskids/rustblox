@@ -4,6 +4,9 @@
 // lighting model of docs/spec/rendering.md. Each vertex carries the material
 // colour produced from the terrain palette, so the fixed palette and any
 // `SetMaterialColor` edit reach the GPU without a per-draw colour table.
+// Solid chunks receive the sun shadow map and cast into it; the water surface
+// applies the visual-only wave displacement of section 3.8.1 plus the
+// WaterReflectance and WaterTransparency shading.
 
 struct LocalLight {
     position: vec4<f32>,
@@ -38,6 +41,7 @@ struct FrameUniforms {
     light_count: vec4<u32>,
     lighting_params: vec4<f32>,
     sky_params: vec4<f32>,
+    water_params: vec4<f32>,  // wave size, wave speed per minute, reflectance, time
 };
 
 struct DrawUniforms {
@@ -46,13 +50,16 @@ struct DrawUniforms {
     albedo: vec4<f32>,       // rgb white, w opacity
     material: vec4<f32>,     // roughness, metalness, reflectance, reflection response
     emission: vec4<f32>,
-    flags: vec4<u32>,
+    emissive: vec4<f32>,
+    flags: vec4<u32>,        // x water
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var<storage, read> lights: array<LocalLight>;
 @group(0) @binding(2) var shadow_map: texture_depth_2d;
 @group(0) @binding(3) var shadow_sampler: sampler;
+@group(0) @binding(4) var shadow_transmittance: texture_2d<f32>;
+@group(0) @binding(5) var shadow_transmittance_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: DrawUniforms;
 
 struct VertexInput {
@@ -68,15 +75,77 @@ struct VertexOutput {
     @location(2) color: vec3<f32>,
 };
 
+// The rustblox wave model of docs/spec/terrain.md 3.8.1. It is visual only:
+// the physics and query surface never move.
+fn water_wave(position: vec3<f32>) -> f32 {
+    let phase = 6.2831853 * (frame.water_params.y / 60.0) * frame.water_params.w
+        + (position.x + position.z) / 32.0;
+    return frame.water_params.x * sin(phase);
+}
+
+fn water_normal(position: vec3<f32>) -> vec3<f32> {
+    let phase = 6.2831853 * (frame.water_params.y / 60.0) * frame.water_params.w
+        + (position.x + position.z) / 32.0;
+    let slope = frame.water_params.x * cos(phase) / 32.0;
+    return normalize(vec3<f32>(-slope, 1.0, -slope));
+}
+
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
-    let world = draw.model * vec4<f32>(input.position, 1.0);
+    var world = draw.model * vec4<f32>(input.position, 1.0);
+    var normal = normalize(draw.normal_matrix * input.normal);
+    if draw.flags.x != 0u {
+        world.y = world.y + water_wave(world.xyz);
+        normal = water_normal(world.xyz);
+    }
     var output: VertexOutput;
     output.clip_position = frame.view_proj * world;
     output.world_position = world.xyz;
-    output.world_normal = normalize(draw.normal_matrix * input.normal);
+    output.world_normal = normal;
     output.color = input.color;
     return output;
+}
+
+fn shadow_factor(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
+    if frame.shadow_params.y < 0.5 {
+        return 1.0;
+    }
+    let biased = world_position + normal * frame.shadow_params.w;
+    let clip = frame.light_view_proj * vec4<f32>(biased, 1.0);
+    let ndc = clip.xyz / clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
+        return 1.0;
+    }
+    let radius = max(frame.shadow_params.x, 1.0) * frame.shadow_params.z;
+    let reference = ndc.z - 0.0015;
+    var taps = array<vec2<f32>, 12>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(0.326, -0.406),
+        vec2<f32>(-0.840, -0.074),
+        vec2<f32>(-0.696, 0.457),
+        vec2<f32>(0.969, 0.143),
+        vec2<f32>(-0.282, -0.688),
+        vec2<f32>(0.165, 0.833),
+        vec2<f32>(0.517, -0.746),
+        vec2<f32>(-0.932, -0.364),
+        vec2<f32>(-0.582, 0.752),
+        vec2<f32>(0.584, 0.614),
+        vec2<f32>(-0.063, -0.207),
+    );
+    var lit = 0.0;
+    for (var i = 0u; i < 12u; i = i + 1u) {
+        let sample_uv = uv + taps[i] * radius;
+        let stored = textureSampleLevel(shadow_map, shadow_sampler, sample_uv, 0);
+        let transmitted = textureSampleLevel(
+            shadow_transmittance,
+            shadow_transmittance_sampler,
+            sample_uv,
+            0,
+        ).r;
+        lit = lit + select(transmitted, 1.0, stored >= reference);
+    }
+    return lit / 12.0;
 }
 
 fn ambient_irradiance(normal: vec3<f32>) -> vec3<f32> {
@@ -120,9 +189,10 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
     let albedo = input.color;
     let n_dot_v = max(dot(n, v), 1.0e-4);
     var diffuse_energy = vec3<f32>(0.0);
+    let sun_shadow = shadow_factor(input.world_position, n);
     let sun_direction = normalize(frame.sun_direction.xyz);
     let sun_n_dot_l = max(dot(n, sun_direction), 0.0);
-    diffuse_energy = diffuse_energy + frame.sun_radiance.rgb * sun_n_dot_l;
+    diffuse_energy = diffuse_energy + frame.sun_radiance.rgb * sun_n_dot_l * sun_shadow;
     let moon_direction = normalize(frame.moon_direction.xyz);
     diffuse_energy = diffuse_energy + frame.moon_radiance.rgb * max(dot(n, moon_direction), 0.0);
     let count = min(frame.light_count.x, 32u);
@@ -137,10 +207,8 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
     }
     var shaded = albedo * ((1.0 - draw.material.y) / 3.14159265) * diffuse_energy
         + albedo * (1.0 - draw.material.y) * ambient_irradiance(n);
-    // Water adds a Fresnel-weighted sky tint; the roughness/metalness pair
-    // distinguishes it from the solid palette surface.
     if draw.flags.x != 0u {
-        let fresnel = pow(1.0 - n_dot_v, 5.0);
+        let fresnel = 0.02 + 0.98 * pow(1.0 - n_dot_v, 5.0);
         let reflected = procedural_sky(
             reflect(-v, n),
             sun_direction,
@@ -151,7 +219,8 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
             frame.sky_params.x,
             frame.sky_params.y,
         );
-        shaded = mix(shaded, reflected, fresnel * 0.35);
+        let reflectance = clamp(draw.material.z, 0.0, 1.0);
+        shaded = mix(shaded, reflected, reflectance * fresnel);
     }
     let distance = length(input.world_position - frame.camera_position.xyz);
     if frame.fog_params.y >= 0.5 {

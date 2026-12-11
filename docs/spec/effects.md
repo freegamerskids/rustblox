@@ -2044,14 +2044,16 @@ dom-independent and `rbx-render` receives only immutable snapshot data.
   snapshot is built, on client hosts only. A client without a camera still
   advances state; a server never creates visual state. The phase is not a
   Luau resumption point.
-- **Render hand-off.** `player::engine::scene` converts `FrameOutput` into
+- **Render hand-off.** `player::engine::scene` converts `FrameEffects` into
   `rbx_render::EffectDraw` items: quads for every particle orientation mode
   and explosion burst sprite, and triangle strips for beams and trails. A
   vertex carries world position and normal, RGB/alpha, the flipbook frame pair
-  and crossfade, and `(LightEmission, LightInfluence, Brightness, ZOffset)`.
-  `rbx-render`'s authored `effects.wgsl` pass applies scene lighting scaled by
-  `LightInfluence`, the premultiplied destination-retention blend that
-  interpolates between source-over and additive `LightEmission`, and a
+  and crossfade, `(LightEmission, LightInfluence, Brightness, ZOffset)`, the
+  per-particle Detail/Warp/AlphaErosion values of §3.6.6 and the flipbook
+  frame rectangle. Emitter draws also carry the resolved detail and warp
+  textures. `rbx-render`'s authored `effects.wgsl` pass applies scene lighting
+  scaled by `LightInfluence`, the premultiplied destination-retention blend
+  that interpolates between source-over and additive `LightEmission`, and a
   camera-space depth bias. It draws after opaque/transparent scene and terrain
   with depth testing and no depth writes. Base particle textures and flipbook
   atlases come from the content store when the reference resolves, otherwise
@@ -2062,8 +2064,13 @@ dom-independent and `rbx-render` receives only immutable snapshot data.
   exposed. `Explosion.Hit` is an ordinary named event raised through
   `SignalEmission`, so the workspace signal behaviour and deferred queue rules
   apply unchanged.
-- **Known rendering limit.** The GPU pass samples the base/flipbook image; the
-  per-particle Detail/Warp/AlphaErosion samples remain in `ParticleLayers` for
-  a later layered pass and are not composited by `effects.wgsl` in this
-  revision. Alpha erosion is therefore not visible yet, while the simulation
-  outputs still carry the spec values.
+- **Layered compositing.** `effects.wgsl` implements §3.6.6: it maps the
+  frame-local UV to the flipbook rectangle, samples base layers with clamp
+  addressing and detail/warp layers with repeat addressing, applies the warp
+  field's `0.2 * strength` UV delta to the base and detail layers separately,
+  erodes the base alpha before the detail product, and multiplies the detail
+  RGB by `lerp(1, detail.rgb, detail.a)` and the alpha by `detail.a`. An
+  absent (disabled or unresolved) layer texture leaves that layer out; the
+  simulator already selected `detail_cloud`/`warp_noise` for the enabled empty
+  content cases. Beams, trails and explosion sprites use the default identity
+  layer values.

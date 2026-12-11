@@ -23,6 +23,7 @@ struct FrameUniforms {
     light_count: vec4<u32>,
     lighting_params: vec4<f32>,
     sky_params: vec4<f32>,
+    water_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;

@@ -43,10 +43,11 @@ use rbx_math::{CFrame, Color3, NormalId, Vector2, Vector3};
 use rbx_render::{
     Appearance, Atmosphere, Bloom, Blur, Camera, CameraType, ColorCorrection, ColorGrading,
     DecalPlacement, DecalUv, DepthOfField, FieldOfViewMode, Fog, FrameInput, Geometry, Highlight,
-    HighlightDepthMode, LightAttenuationMode, Lighting, LightingStyle, LocalLight, LocalLightKind,
-    Material, OrthographicMode, OverlayPlacement, PartShape, PostEffect, ProjectionType,
-    QualityLevel, RenderId, RenderSnapshot, ResampleMode, Scene, ScenePart, SunRays, Technology,
-    TextureUv, TonemapperPreset, Viewport,
+    HighlightDepthMode, HighlightTargets, LightAttenuationMode, Lighting, LightingStyle,
+    LocalLight, LocalLightKind, Material, OrthographicMode, OverlayPlacement, PartShape,
+    PostEffect, ProjectionType, QualityLevel, RenderId, RenderSnapshot, ResampleMode, Scene,
+    ScenePart, SunRays, SurfaceAlphaMode, SurfaceMaps, Technology, TextureUv, TonemapperPreset,
+    Viewport, WaterAppearance,
 };
 use rbx_variant::{EnumValue, Variant};
 
@@ -143,7 +144,7 @@ pub fn build_frame_input_with_content_terrain_effects(
         .as_ref()
         .map(|workspace| {
             let mut content = content.map(|content| content.borrow_mut());
-            collect_scene(workspace, &mut content)
+            collect_scene(dom, workspace, &mut content)
         })
         .unwrap_or_default();
     if let Some(terrain) = terrain {
@@ -172,9 +173,31 @@ pub fn build_frame_input_with_content_terrain_effects(
         frame_delta: settings.frame_delta,
         camera,
         scene,
+        water: water_from(workspace.as_ref()),
         lighting: lighting_from(lighting_instance.as_ref()),
         quality: settings.quality,
         post_effects,
+    }
+}
+
+/// The water appearance values of the `Terrain` instance below `Workspace`.
+///
+/// `WaterTransparency` already reaches the renderer through each terrain
+/// draw's opacity, so only the shading and wave values are copied here.
+fn water_from(workspace: Option<&Instance>) -> WaterAppearance {
+    let default = WaterAppearance::default();
+    let Some(terrain) = workspace.and_then(|workspace| {
+        workspace
+            .children()
+            .into_iter()
+            .find(|child| child.class_name() == "Terrain")
+    }) else {
+        return default;
+    };
+    WaterAppearance {
+        reflectance: f32_property(&terrain, "WaterReflectance").unwrap_or(default.reflectance),
+        wave_size: f32_property(&terrain, "WaterWaveSize").unwrap_or(default.wave_size),
+        wave_speed: f32_property(&terrain, "WaterWaveSpeed").unwrap_or(default.wave_speed),
     }
 }
 
@@ -202,7 +225,11 @@ pub fn build_snapshot_with_terrain(
 }
 
 /// Collects every drawable part, light and highlight below `Workspace`.
-fn collect_scene(workspace: &Instance, content: &mut Option<RefMut<'_, ContentHost>>) -> Scene {
+fn collect_scene(
+    dom: &Dom,
+    workspace: &Instance,
+    content: &mut Option<RefMut<'_, ContentHost>>,
+) -> Scene {
     let mut scene = Scene::default();
     let mut stack: Vec<Instance> = workspace.children().into_iter().rev().collect();
     while let Some(instance) = stack.pop() {
@@ -212,13 +239,44 @@ fn collect_scene(workspace: &Instance, content: &mut Option<RefMut<'_, ContentHo
             collect_part_children(&instance, &mut part, &mut scene.lights);
             scene.parts.push(part);
         } else if class == "Highlight" {
-            scene.highlights.push(highlight_from(&instance));
+            let highlight = highlight_from(&instance);
+            scene.highlight_targets.push(HighlightTargets {
+                highlight: highlight.id,
+                targets: highlight_target_ids(dom, &instance),
+            });
+            scene.highlights.push(highlight);
         }
         for child in instance.children().into_iter().rev() {
             stack.push(child);
         }
     }
     scene
+}
+
+/// The drawn `BasePart` ids a highlight covers.
+///
+/// The target is `Adornee` when set, otherwise the highlight's parent. Every
+/// `BasePart` descendant of the target is included, and the target itself
+/// when it is a part. Only classes the scene mapper draws are collected, so a
+/// target that is not drawn contributes no pixels.
+fn highlight_target_ids(dom: &Dom, highlight: &Instance) -> Vec<RenderId> {
+    let target = ref_property(highlight, "Adornee")
+        .and_then(|referent| dom.instance(referent))
+        .or_else(|| highlight.parent());
+    let Some(target) = target else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    let mut stack = vec![target];
+    while let Some(instance) = stack.pop() {
+        if is_primitive_part(&instance.class_name()) {
+            ids.push(RenderId(instance.referent().get()));
+        }
+        for child in instance.children().into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    ids
 }
 
 /// Whether a class is drawn as a primitive part.
@@ -264,27 +322,11 @@ fn part_from(
             && bool_property(instance, "DoubleSided").unwrap_or(false),
     };
     let mut cframe = cframe_property(instance, "CFrame").unwrap_or(CFrame::IDENTITY);
-    if class == "MeshPart"
-        && let Some(surface) = instance
-            .children()
-            .into_iter()
-            .find(|child| child.class_name() == "SurfaceAppearance")
-        && let Some(content) = content.as_mut()
-    {
-        // Every non-empty role requests its image when the parent is first
-        // drawn; the scene currently samples the albedo role.
-        for properties in [
-            &["ColorMapContent", "ColorMap"][..],
-            &["NormalMapContent", "NormalMap"][..],
-            &["RoughnessMapContent", "RoughnessMap"][..],
-            &["MetalnessMapContent", "MetalnessMap"][..],
-            &["EmissiveMaskContent"][..],
-        ] {
-            if let Some(asset) = effective_ref(&surface, properties) {
-                content.ensure_texture(&asset);
-            }
-        }
-    }
+    let surface = if class == "MeshPart" {
+        surface_appearance(instance, content)
+    } else {
+        None
+    };
     let base_texture = texture_reference(instance, class).and_then(|asset| {
         content
             .as_mut()
@@ -313,8 +355,45 @@ fn part_from(
         geometry,
         texture: base_texture,
         appearance,
+        surface,
         decals: decals_for(instance, content),
     }
+}
+
+/// The decoded `SurfaceAppearance` of a `MeshPart`, when one is present.
+///
+/// Every non-empty map role is requested and used when it resolves; a role
+/// that is empty or still loading keeps its documented default. The first
+/// child in depth-first order is used, as `docs/spec/assets.md` 8.4 requires.
+fn surface_appearance(
+    instance: &Instance,
+    content: &mut Option<RefMut<'_, ContentHost>>,
+) -> Option<SurfaceMaps> {
+    let surface_instance = instance
+        .children()
+        .into_iter()
+        .find(|child| child.class_name() == "SurfaceAppearance")?;
+    let default = SurfaceMaps::default();
+    let mut texture = |properties: &[&str]| -> Option<std::sync::Arc<rbx_render::TextureData>> {
+        let asset = effective_ref(&surface_instance, properties)?;
+        content
+            .as_mut()
+            .and_then(|content| content.ensure_texture(&asset))
+    };
+    Some(SurfaceMaps {
+        color: color3_property(&surface_instance, "Color").unwrap_or(default.color),
+        alpha_mode: enum_property(&surface_instance, "AlphaMode")
+            .and_then(SurfaceAlphaMode::from_enum_value)
+            .unwrap_or(default.alpha_mode),
+        emissive_tint: color3_property(&surface_instance, "EmissiveTint")
+            .unwrap_or(default.emissive_tint),
+        emissive_strength: f32_property(&surface_instance, "EmissiveStrength")
+            .unwrap_or(default.emissive_strength),
+        normal: texture(&["NormalMapContent", "NormalMap"]),
+        roughness: texture(&["RoughnessMapContent", "RoughnessMap"]),
+        metalness: texture(&["MetalnessMapContent", "MetalnessMap"]),
+        emissive: texture(&["EmissiveMaskContent"]),
+    })
 }
 
 /// The effective base texture of a part, honoring `SurfaceAppearance`.

@@ -181,6 +181,110 @@ pub enum ResampleMode {
     Pixelated,
 }
 
+/// How the colour map's alpha is used by a `SurfaceAppearance`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SurfaceAlphaMode {
+    /// Alpha is ignored and the surface is opaque; `Transparency` controls
+    /// blending.
+    #[default]
+    Overlay,
+    /// Alpha is opacity. At surface transparency below `0.02` it is an alpha
+    /// test with a `0.5` threshold; above that the surface blends.
+    Transparency,
+    /// Alpha is ignored for opacity and instead scales the surface colour.
+    TintMask,
+    /// Alpha is ignored and the surface is fully opaque.
+    Opaque,
+}
+
+impl SurfaceAlphaMode {
+    /// Maps the reflection `SurfaceAppearance.AlphaMode` enum value.
+    pub const fn from_enum_value(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Overlay),
+            1 => Some(Self::Transparency),
+            2 => Some(Self::TintMask),
+            3 => Some(Self::Opaque),
+            _ => None,
+        }
+    }
+
+    /// The reflection enum value.
+    pub const fn enum_value(self) -> u32 {
+        match self {
+            Self::Overlay => 0,
+            Self::Transparency => 1,
+            Self::TintMask => 2,
+            Self::Opaque => 3,
+        }
+    }
+}
+
+/// The decoded PBR maps and parameters of a `SurfaceAppearance`.
+///
+/// The colour map replaces [`crate::scene::ScenePart::texture`]; the other
+/// roles default to the material values when the handle is `None`. Map
+/// channel conventions follow `docs/spec/rendering.md` §3.7.4.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SurfaceMaps {
+    /// Tint multiplied into the colour map.
+    pub color: Color3,
+    /// Alpha handling mode.
+    pub alpha_mode: SurfaceAlphaMode,
+    /// Emissive tint.
+    pub emissive_tint: Color3,
+    /// Emissive mask multiplier.
+    pub emissive_strength: f32,
+    /// Tangent-space normal map.
+    pub normal: Option<Arc<TextureData>>,
+    /// Roughness map, green channel.
+    pub roughness: Option<Arc<TextureData>>,
+    /// Metalness map, blue channel.
+    pub metalness: Option<Arc<TextureData>>,
+    /// Emissive mask.
+    pub emissive: Option<Arc<TextureData>>,
+}
+
+impl Default for SurfaceMaps {
+    fn default() -> Self {
+        Self {
+            color: Color3::new(1.0, 1.0, 1.0),
+            alpha_mode: SurfaceAlphaMode::Overlay,
+            emissive_tint: Color3::new(1.0, 1.0, 1.0),
+            emissive_strength: 1.0,
+            normal: None,
+            roughness: None,
+            metalness: None,
+            emissive: None,
+        }
+    }
+}
+
+impl SurfaceMaps {
+    /// Clamps the numeric range and replaces non-finite values with defaults.
+    pub fn clamped(self) -> Self {
+        Self {
+            color: Color3::new(
+                crate::finite_clamp(self.color.r, 0.0, 1.0, 1.0),
+                crate::finite_clamp(self.color.g, 0.0, 1.0, 1.0),
+                crate::finite_clamp(self.color.b, 0.0, 1.0, 1.0),
+            ),
+            emissive_tint: Color3::new(
+                crate::finite_clamp(self.emissive_tint.r, 0.0, 1.0, 1.0),
+                crate::finite_clamp(self.emissive_tint.g, 0.0, 1.0, 1.0),
+                crate::finite_clamp(self.emissive_tint.b, 0.0, 1.0, 1.0),
+            ),
+            emissive_strength: crate::finite_or(self.emissive_strength, 1.0).max(0.0),
+            ..self
+        }
+    }
+
+    /// Whether the colour map's alpha blends the surface at `transparency`.
+    pub fn blends_alpha(&self, transparency: f32) -> bool {
+        self.alpha_mode == SurfaceAlphaMode::Transparency && transparency >= 0.02
+    }
+}
+
 /// The placement rule for an overlay.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OverlayPlacement {
@@ -281,6 +385,8 @@ pub struct ScenePart {
     pub texture: Option<Arc<TextureData>>,
     /// Colour, material and transparency.
     pub appearance: Appearance,
+    /// A child `SurfaceAppearance`'s PBR maps, when present.
+    pub surface: Option<SurfaceMaps>,
     /// Child decals and textures.
     pub decals: Vec<DecalPlacement>,
 }
@@ -295,6 +401,7 @@ impl Default for ScenePart {
             geometry: Geometry::default(),
             texture: None,
             appearance: Appearance::default(),
+            surface: None,
             decals: Vec::new(),
         }
     }
@@ -371,6 +478,66 @@ pub enum HighlightDepthMode {
     Occluded,
 }
 
+/// The drawn parts a `Highlight` covers, in depth-first order.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HighlightTargets {
+    /// The highlight instance id this list belongs to.
+    pub highlight: RenderId,
+    /// Draw-item ids of every `BasePart` descendant of the target.
+    pub targets: Vec<RenderId>,
+}
+
+/// The water appearance values that affect the terrain water pass.
+///
+/// `transparency` reaches the renderer through each [`TerrainDraw::opacity`];
+/// the remaining values shape the surface here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WaterAppearance {
+    /// Environment reflection strength in `[0, 1]`.
+    pub reflectance: f32,
+    /// Peak wave displacement in studs, `[0, 1]`.
+    pub wave_size: f32,
+    /// Wave cycles per minute, `[0, 100]`.
+    pub wave_speed: f32,
+}
+
+impl Default for WaterAppearance {
+    fn default() -> Self {
+        Self {
+            reflectance: 1.0,
+            wave_size: 0.15,
+            wave_speed: 10.0,
+        }
+    }
+}
+
+impl WaterAppearance {
+    /// The values with their documented ranges applied.
+    pub fn clamped(self) -> Self {
+        Self {
+            reflectance: crate::finite_clamp(self.reflectance, 0.0, 1.0, 1.0),
+            wave_size: crate::finite_clamp(self.wave_size, 0.0, 1.0, 0.15),
+            wave_speed: crate::finite_clamp(self.wave_speed, 0.0, 100.0, 10.0),
+        }
+    }
+}
+
+/// The wavelength of the rustblox-only terrain wave model, in studs.
+pub const WATER_WAVELENGTH: f32 = 32.0;
+
+/// The visual water-surface displacement of the rustblox wave model.
+///
+/// This is `WaterWaveSize * sin(2π * (WaterWaveSpeed / 60) * t + (x + z) / 32)`
+/// from `docs/spec/terrain.md` §3.8.1. It never moves the query, collision or
+/// buoyancy surface. The returned value is bounded by the clamped wave size.
+pub fn water_wave_height(wave_size: f32, wave_speed: f32, x: f32, z: f32, time: f32) -> f32 {
+    let size = crate::finite_clamp(wave_size, 0.0, 1.0, 0.0);
+    let speed = crate::finite_clamp(wave_speed, 0.0, 100.0, 0.0);
+    let time = crate::finite_or(time, 0.0);
+    let phase = std::f32::consts::TAU * (speed / 60.0) * time + (x + z) / WATER_WAVELENGTH;
+    size * phase.sin()
+}
+
 /// One vertex of a terrain chunk mesh.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TerrainVertex {
@@ -430,6 +597,9 @@ pub struct Scene {
     /// Highlights in depth-first order; the first [`MAX_HIGHLIGHTS`] consume
     /// slots even when disabled.
     pub highlights: Vec<Highlight>,
+    /// Drawn-part ids for every highlight, in the same order as
+    /// [`Self::highlights`].
+    pub highlight_targets: Vec<HighlightTargets>,
     /// Particle billboards and beam/trail ribbon geometry from the effects
     /// phase.
     pub effects: Vec<crate::effects::EffectDraw>,
@@ -483,6 +653,8 @@ pub struct DrawItem {
     pub texture: Option<Arc<TextureData>>,
     /// Appearance properties.
     pub appearance: Appearance,
+    /// `SurfaceAppearance` PBR maps, when the part has one.
+    pub surface: Option<SurfaceMaps>,
     /// Whether the part surface itself is visible. A fully transparent part
     /// with visible decals keeps an item with this flag false.
     pub surface_visible: bool,
@@ -526,6 +698,8 @@ pub struct FrameInput {
     pub camera: Option<Camera>,
     /// Drawable scene.
     pub scene: Scene,
+    /// Terrain water shading and wave values.
+    pub water: WaterAppearance,
     /// Lighting state.
     pub lighting: Lighting,
     /// Quality level; `Automatic` resolves to `10`.
@@ -542,6 +716,7 @@ impl Default for FrameInput {
             frame_delta: 0.0,
             camera: None,
             scene: Scene::default(),
+            water: WaterAppearance::default(),
             lighting: Lighting::default(),
             quality: QualityLevel::AUTOMATIC,
             post_effects: Vec::new(),
@@ -605,6 +780,10 @@ impl FrameInput {
             let center = bounds.center();
             let sort_depth = camera.world_to_view_space(center).z;
             let offset = center - camera_position;
+            let surface = part.surface.clone().map(SurfaceMaps::clamped);
+            let surface_blend = surface
+                .as_ref()
+                .is_some_and(|surface| surface.blends_alpha(surface_transparency));
             let item = DrawItem {
                 id: part.id,
                 path: part.path.clone(),
@@ -613,6 +792,7 @@ impl FrameInput {
                 geometry: part.geometry.clone(),
                 texture: part.texture.clone(),
                 appearance: part.appearance,
+                surface,
                 surface_visible,
                 effective_transparency: surface_transparency,
                 bounds,
@@ -620,7 +800,12 @@ impl FrameInput {
                 sort_distance_squared: offset.dot(offset),
                 decals,
             };
-            if item.is_transparent() {
+            let transparent_item = if surface_visible {
+                item.effective_transparency > 0.0 || surface_blend
+            } else {
+                item.decals.iter().any(|decal| decal.alpha < 1.0)
+            };
+            if transparent_item {
                 transparent.push(item);
             } else {
                 opaque.push(item);
@@ -677,14 +862,25 @@ impl FrameInput {
                 ..*light
             })
             .collect();
-        let highlights = self
-            .scene
-            .highlights
-            .iter()
-            .take(MAX_HIGHLIGHTS)
-            .filter(|highlight| highlight.enabled)
-            .map(|highlight| highlight.clamped())
-            .collect();
+        let mut highlights = Vec::new();
+        let mut highlight_targets = Vec::new();
+        for highlight in self.scene.highlights.iter().take(MAX_HIGHLIGHTS) {
+            if !highlight.enabled {
+                continue;
+            }
+            highlights.push(highlight.clamped());
+            highlight_targets.push(
+                self.scene
+                    .highlight_targets
+                    .iter()
+                    .find(|targets| targets.highlight == highlight.id)
+                    .cloned()
+                    .unwrap_or(HighlightTargets {
+                        highlight: highlight.id,
+                        targets: Vec::new(),
+                    }),
+            );
+        }
         let allowed: Vec<PostEffect> = self
             .post_effects
             .iter()
@@ -716,6 +912,7 @@ impl FrameInput {
             render_cframe,
             projection,
             viewport: camera.viewport,
+            water: self.water.clamped(),
             lighting,
             quality: resolved,
             opaque,
@@ -723,6 +920,7 @@ impl FrameInput {
             terrain: terrain.into_iter().map(|(_, _, draw)| draw).collect(),
             lights,
             highlights,
+            highlight_targets,
             effects: self.scene.effects.clone(),
             post_effects,
         })
@@ -751,6 +949,8 @@ pub struct RenderSnapshot {
     pub projection: Projection,
     /// Fullscreen size and GUI insets.
     pub viewport: Viewport,
+    /// Terrain water shading and wave values.
+    pub water: WaterAppearance,
     /// Lighting values affecting drawing.
     pub lighting: LightingSnapshot,
     /// Resolved lighting tier and quality caps.
@@ -765,6 +965,9 @@ pub struct RenderSnapshot {
     pub lights: Vec<LocalLight>,
     /// Enabled highlights, at most [`MAX_HIGHLIGHTS`] slots.
     pub highlights: Vec<Highlight>,
+    /// The drawn parts of each enabled highlight, aligned with
+    /// [`Self::highlights`].
+    pub highlight_targets: Vec<HighlightTargets>,
     /// Particle billboards and beam/trail ribbon geometry, in registry order.
     pub effects: Vec<crate::effects::EffectDraw>,
     /// Enabled post effects in canonical pass order.
@@ -857,6 +1060,36 @@ mod tests {
     #[test]
     fn block_defaults_to_studio_size() {
         assert_eq!(Geometry::default().size(), Vector3::new(4.0, 1.0, 2.0));
+    }
+
+    #[test]
+    fn water_wave_matches_the_spec_samples() {
+        use super::water_wave_height;
+        assert!((water_wave_height(0.15, 10.0, 0.0, 0.0, 0.0)).abs() < 1e-6);
+        assert!((water_wave_height(0.15, 10.0, 0.0, 0.0, 1.5) - 0.15).abs() < 1e-6);
+        assert!((water_wave_height(0.4, 60.0, 0.0, 0.0, 0.25) - 0.4).abs() < 1e-6);
+        assert_eq!(
+            water_wave_height(0.4, 0.0, 3.0, 5.0, 1.0),
+            water_wave_height(0.4, 0.0, 3.0, 5.0, 12.0)
+        );
+        // The documented range clamps a larger size and speed.
+        assert!((water_wave_height(2.0, 10.0, 0.0, 0.0, 1.5) - 1.0).abs() < 1e-6);
+        assert!(water_wave_height(0.15, 10.0, 0.0, 0.0, f32::NAN).abs() < 1e-6);
+    }
+
+    #[test]
+    fn surface_alpha_mode_controls_the_blend_pass() {
+        use super::{SurfaceAlphaMode, SurfaceMaps};
+        let transparency = 0.0;
+        let mut surface = SurfaceMaps::default();
+        assert!(!surface.blends_alpha(transparency));
+        surface.alpha_mode = SurfaceAlphaMode::Transparency;
+        assert!(!surface.blends_alpha(0.01));
+        assert!(surface.blends_alpha(0.02));
+        assert_eq!(
+            SurfaceAlphaMode::from_enum_value(3),
+            Some(SurfaceAlphaMode::Opaque)
+        );
     }
 
     #[test]

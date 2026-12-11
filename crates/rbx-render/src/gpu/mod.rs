@@ -412,6 +412,230 @@ mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn renders_a_normal_mapped_surface() {
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored normal-map test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 0.0, 10.0), Vector3::ZERO),
+            ..Camera::with_viewport(Vector2::new(48.0, 48.0))
+        };
+        let part = |surface: Option<crate::SurfaceMaps>| ScenePart {
+            id: RenderId(1),
+            path: "Workspace.NormalMapped".to_owned(),
+            cframe: CFrame::IDENTITY,
+            geometry: Geometry::Primitive {
+                shape: PartShape::Block,
+                size: Vector3::new(4.0, 4.0, 1.0),
+            },
+            surface,
+            ..ScenePart::default()
+        };
+        let normal_map =
+            crate::TextureData::new(1, 1, vec![255, 0, 255, 255]).expect("one-pixel normal map");
+        let surface = crate::SurfaceMaps {
+            normal: Some(Arc::new(normal_map)),
+            ..crate::SurfaceMaps::default()
+        };
+        let mut render = |part: ScenePart| {
+            let input = FrameInput {
+                camera: Some(camera),
+                scene: Scene {
+                    parts: vec![part],
+                    ..Scene::default()
+                },
+                lighting: Lighting {
+                    technology: Technology::Future,
+                    ..Lighting::default()
+                },
+                quality: QualityLevel(21),
+                ..FrameInput::default()
+            };
+            let snapshot = input.build().expect("camera present");
+            renderer
+                .render_to_rgba(&snapshot, 48, 48)
+                .expect("normal-map render succeeds")
+        };
+        let flat = render(part(None));
+        let mapped = render(part(Some(surface)));
+        let flat_center = pixel_luminance(&flat, 48, 24, 24);
+        let mapped_center = pixel_luminance(&mapped, 48, 24, 24);
+        assert!(
+            (flat_center - mapped_center).abs() > 0.02,
+            "the tangent-space normal did not change the shading: {flat_center} vs {mapped_center}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn renders_a_terrain_shadow() {
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored terrain-shadow test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(10.0, 10.0, 10.0), Vector3::ZERO),
+            ..Camera::with_viewport(Vector2::new(48.0, 48.0))
+        };
+        let green = Color3::from_rgb(106.0, 127.0, 63.0);
+        let vertices =
+            [(-10.0, -10.0), (-10.0, 10.0), (10.0, 10.0), (10.0, -10.0)].map(|(x, z)| {
+                TerrainVertex {
+                    position: Vector3::new(x, 0.0, z),
+                    normal: Vector3::Y_AXIS,
+                    color: green,
+                }
+            });
+        let terrain = TerrainDraw {
+            key: 1,
+            mesh: Arc::new(TerrainMeshData {
+                vertices: vertices.to_vec(),
+                indices: vec![0, 1, 2, 0, 2, 3],
+            }),
+            water: false,
+            opacity: 1.0,
+            bounds: Bounds::new(
+                Vector3::new(-10.0, 0.0, -10.0),
+                Vector3::new(10.0, 0.0, 10.0),
+            ),
+        };
+        let block = |cast_shadow: bool| ScenePart {
+            id: RenderId(2),
+            path: "Workspace.Caster".to_owned(),
+            cframe: CFrame::new(0.0, 3.0, 0.0),
+            geometry: Geometry::Primitive {
+                shape: PartShape::Block,
+                size: Vector3::new(2.0, 2.0, 2.0),
+            },
+            appearance: crate::Appearance {
+                cast_shadow,
+                ..crate::Appearance::default()
+            },
+            ..ScenePart::default()
+        };
+        let mut render = |cast_shadow: bool| {
+            let input = FrameInput {
+                camera: Some(camera),
+                scene: Scene {
+                    parts: vec![block(cast_shadow)],
+                    terrain: vec![terrain.clone()],
+                    ..Scene::default()
+                },
+                lighting: Lighting {
+                    technology: Technology::ShadowMap,
+                    clock_time: 12.0,
+                    geographic_latitude: 0.0,
+                    ..Lighting::default()
+                },
+                quality: QualityLevel(14),
+                ..FrameInput::default()
+            };
+            let snapshot = input.build().expect("camera present");
+            renderer
+                .render_to_rgba(&snapshot, 48, 48)
+                .expect("terrain-shadow render succeeds")
+        };
+        let lit = render(false);
+        let shadowed = render(true);
+        let total: fn(&[u8]) -> f32 = |pixels| {
+            (0..48 * 48)
+                .map(|index| pixel_luminance(pixels, 48, index % 48, index / 48))
+                .sum()
+        };
+        assert!(
+            total(&shadowed) < total(&lit) - 0.5,
+            "terrain did not receive the caster's shadow: {} vs {}",
+            total(&shadowed),
+            total(&lit)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn renders_a_highlight() {
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored highlight test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 0.0, 10.0), Vector3::ZERO),
+            ..Camera::with_viewport(Vector2::new(32.0, 32.0))
+        };
+        let part = ScenePart {
+            id: RenderId(1),
+            path: "Workspace.Highlighted".to_owned(),
+            cframe: CFrame::IDENTITY,
+            geometry: Geometry::Primitive {
+                shape: PartShape::Block,
+                size: Vector3::new(4.0, 4.0, 4.0),
+            },
+            ..ScenePart::default()
+        };
+        let highlight = crate::Highlight {
+            id: RenderId(9),
+            fill_color: Color3::from_rgb(255.0, 0.0, 0.0),
+            fill_transparency: 0.0,
+            outline_color: Color3::from_rgb(255.0, 255.0, 0.0),
+            outline_transparency: 0.0,
+            depth_mode: crate::HighlightDepthMode::AlwaysOnTop,
+            line_thickness: 2.0,
+            ..crate::Highlight::default()
+        };
+        let mut render = |with_highlight: bool| {
+            let input = FrameInput {
+                camera: Some(camera),
+                scene: Scene {
+                    parts: vec![part.clone()],
+                    highlights: if with_highlight {
+                        vec![highlight]
+                    } else {
+                        Vec::new()
+                    },
+                    highlight_targets: if with_highlight {
+                        vec![crate::HighlightTargets {
+                            highlight: RenderId(9),
+                            targets: vec![RenderId(1)],
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Scene::default()
+                },
+                lighting: Lighting {
+                    technology: Technology::ShadowMap,
+                    ..Lighting::default()
+                },
+                quality: QualityLevel(14),
+                ..FrameInput::default()
+            };
+            let snapshot = input.build().expect("camera present");
+            renderer
+                .render_to_rgba(&snapshot, 32, 32)
+                .expect("highlight render succeeds")
+        };
+        let plain = render(false);
+        let highlighted = render(true);
+        let red = |pixels: &[u8]| {
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[0] > pixel[1].saturating_add(40))
+                .count()
+        };
+        assert!(red(&plain) < red(&highlighted));
+        assert!(
+            red(&highlighted) > 64,
+            "the highlight fill covered no pixels"
+        );
+    }
+
     fn pixel_luminance(pixels: &[u8], width: usize, x: usize, y: usize) -> f32 {
         let index = (y * width + x) * 4;
         0.2126 * pixels[index] as f32 / 255.0

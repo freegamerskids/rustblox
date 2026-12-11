@@ -3,7 +3,9 @@
 // The shading model is the canonical rustblox choice in
 // docs/spec/rendering.md section 3.10: Lambert diffuse, GGX/Smith/Schlick
 // specular, the sun and moon, the capped local-light list, ambient terms,
-// reflectance, then fog or atmosphere.
+// reflectance, then fog or atmosphere. Tangent-space normal maps, the
+// roughness/metalness/emissive maps of a SurfaceAppearance and the partial
+// transmittance of the sun shadow map are applied here.
 
 struct LocalLight {
     position: vec4<f32>,   // xyz emitter position, w range in studs
@@ -38,6 +40,7 @@ struct FrameUniforms {
     light_count: vec4<u32>,          // x local light count
     lighting_params: vec4<f32>,      // attenuation mode, brightness, technology, unused
     sky_params: vec4<f32>,           // sun cos radius, moon cos radius, star fade, specular flag
+    water_params: vec4<f32>,         // wave size, wave speed per minute, reflectance, time
 };
 
 struct DrawUniforms {
@@ -46,21 +49,30 @@ struct DrawUniforms {
     albedo: vec4<f32>,       // rgb, w opacity
     material: vec4<f32>,     // roughness, metalness, reflectance, reflection response
     emission: vec4<f32>,     // rgb, w unlit flag
-    flags: vec4<u32>,        // double sided, additive, unused, unused
+    emissive: vec4<f32>,     // SurfaceAppearance emissive tint rgb, w strength
+    flags: vec4<u32>,        // double sided, additive, map mask, alpha mode
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var<storage, read> lights: array<LocalLight>;
 @group(0) @binding(2) var shadow_map: texture_depth_2d;
 @group(0) @binding(3) var shadow_sampler: sampler;
+@group(0) @binding(4) var shadow_transmittance: texture_2d<f32>;
+@group(0) @binding(5) var shadow_transmittance_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: DrawUniforms;
 @group(2) @binding(0) var albedo_texture: texture_2d<f32>;
 @group(2) @binding(1) var albedo_sampler: sampler;
+@group(2) @binding(2) var normal_texture: texture_2d<f32>;
+@group(2) @binding(3) var roughness_texture: texture_2d<f32>;
+@group(2) @binding(4) var metalness_texture: texture_2d<f32>;
+@group(2) @binding(5) var emissive_texture: texture_2d<f32>;
+@group(2) @binding(6) var surface_sampler: sampler;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) tangent: vec4<f32>,
 };
 
 struct VertexOutput {
@@ -68,6 +80,8 @@ struct VertexOutput {
     @location(0) world_position: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) world_tangent: vec3<f32>,
+    @location(4) tangent_handedness: f32,
 };
 
 @vertex
@@ -78,6 +92,8 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.world_position = world.xyz;
     output.world_normal = normalize(draw.normal_matrix * input.normal);
     output.uv = input.uv;
+    output.world_tangent = normalize(draw.normal_matrix * input.tangent.xyz);
+    output.tangent_handedness = select(-1.0, 1.0, input.tangent.w >= 0.0);
     return output;
 }
 
@@ -202,7 +218,16 @@ fn shadow_factor(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
     for (var i = 0u; i < 12u; i = i + 1u) {
         let sample_uv = uv + taps[i] * radius;
         let stored = textureSampleLevel(shadow_map, shadow_sampler, sample_uv, 0);
-        lit = lit + select(0.0, 1.0, stored >= reference);
+        // A partially transparent caster stores its transmittance in the
+        // shadow colour target, so a shaded sample keeps that fraction of the
+        // sun instead of turning fully black.
+        let transmitted = textureSampleLevel(
+            shadow_transmittance,
+            shadow_transmittance_sampler,
+            sample_uv,
+            0,
+        ).r;
+        lit = lit + select(transmitted, 1.0, stored >= reference);
     }
     return lit / 12.0;
 }
@@ -263,16 +288,67 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
     let technology = i32(frame.lighting_params.z + 0.5);
     let unlit = draw.emission.w >= 0.5;
     let additive = draw.flags.y != 0u;
-    let normal = select(input.world_normal, -input.world_normal, !front_facing);
-    let n = normalize(normal);
+    let map_mask = draw.flags.z;
+    let has_surface = (map_mask & 16u) != 0u;
+    let alpha_mode = draw.flags.w;
+    let face = select(-1.0, 1.0, front_facing);
+    var n = normalize(input.world_normal) * face;
+    if has_surface && (map_mask & 1u) != 0u {
+        let tangent_sample = textureSample(normal_texture, surface_sampler, input.uv).rgb * 2.0 - 1.0;
+        var tangent = input.world_tangent - n * dot(n, input.world_tangent);
+        if dot(tangent, tangent) < 1.0e-10 {
+            tangent = select(
+                vec3<f32>(1.0, 0.0, 0.0),
+                vec3<f32>(0.0, 1.0, 0.0),
+                abs(n.x) > 0.9,
+            );
+        }
+        tangent = normalize(tangent);
+        let bitangent = normalize(cross(n, tangent)) * input.tangent_handedness;
+        n = normalize(
+            tangent * tangent_sample.x + bitangent * tangent_sample.y + n * tangent_sample.z
+        );
+    }
     let v = normalize(frame.camera_position.xyz - input.world_position);
     let sampled = textureSample(albedo_texture, albedo_sampler, input.uv);
-    let albedo = draw.albedo.rgb * sampled.rgb;
-    let surface_alpha = draw.albedo.w * sampled.a;
-    let roughness = clamp(draw.material.x, 0.02, 1.0);
-    let metalness = clamp(draw.material.y, 0.0, 1.0);
+    var albedo = draw.albedo.rgb * sampled.rgb;
+    var surface_alpha = 1.0;
+    if has_surface {
+        // SurfaceAppearance.AlphaMode:
+        // 0 Overlay ignores alpha, 1 Transparency uses it (with an alpha test
+        // on the opaque path), 2 TintMask scales the tint, 3 Opaque ignores it.
+        if alpha_mode == 2u {
+            albedo = albedo * sampled.a;
+        } else if alpha_mode == 1u {
+            if draw.albedo.w > 0.98 {
+                if sampled.a < 0.5 {
+                    discard;
+                }
+            } else {
+                surface_alpha = sampled.a;
+            }
+        }
+    } else {
+        surface_alpha = sampled.a;
+    }
+    let opacity = draw.albedo.w * surface_alpha;
+    var roughness = draw.material.x;
+    var metalness = draw.material.y;
+    if has_surface && (map_mask & 2u) != 0u {
+        roughness = textureSample(roughness_texture, surface_sampler, input.uv).g;
+    }
+    if has_surface && (map_mask & 4u) != 0u {
+        metalness = textureSample(metalness_texture, surface_sampler, input.uv).b;
+    }
+    roughness = clamp(roughness, 0.02, 1.0);
+    metalness = clamp(metalness, 0.0, 1.0);
     let n_dot_v = max(dot(n, v), 1.0e-4);
-    var shaded = draw.emission.rgb;
+    var emission = draw.emission.rgb;
+    if has_surface && (map_mask & 8u) != 0u {
+        let mask = textureSample(emissive_texture, surface_sampler, input.uv).r;
+        emission = emission + draw.emissive.rgb * mask * draw.emissive.w;
+    }
+    var shaded = emission;
     if additive {
         shaded = draw.emission.rgb;
     } else if !unlit {
@@ -324,7 +400,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         }
         let diffuse = albedo * ((1.0 - metalness) / 3.14159265) * diffuse_energy;
         let ambient = albedo * (1.0 - metalness) * ambient_irradiance(n);
-        shaded = diffuse + specular_energy + ambient + draw.emission.rgb;
+        shaded = diffuse + specular_energy + ambient + emission;
         if frame.sky_params.w >= 0.5 {
             let reflected = reflect(-v, n);
             let env = procedural_sky(
@@ -366,6 +442,5 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         );
         shaded = mix(shaded, frame.fog_color.rgb, fog);
     }
-    let opacity = surface_alpha;
     return vec4<f32>(shaded * opacity, opacity);
 }

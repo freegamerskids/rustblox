@@ -47,7 +47,7 @@ pub(crate) fn terrain_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
 
 /// The vertex layout consumed by `scene.wgsl` and `shadow.wgsl`.
 pub(crate) fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 3] = [
+    const ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
         wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Float32x3,
             offset: 0,
@@ -63,9 +63,14 @@ pub(crate) fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
             offset: 24,
             shader_location: 2,
         },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 32,
+            shader_location: 3,
+        },
     ];
     wgpu::VertexBufferLayout {
-        array_stride: 32,
+        array_stride: 48,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &ATTRIBUTES,
     }
@@ -73,10 +78,10 @@ pub(crate) fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
 
 /// The vertex layout consumed by `effects.wgsl`.
 ///
-/// `position(3) normal(3) uv(2) color(4) params(4) uv_next(2) blend(1)`,
-/// packed tightly in that order.
+/// `position(3) normal(3) uv(2) color(4) params(4) uv_next(2) blend(1)`
+/// then four layer vectors and the flipbook frame rectangle.
 pub(crate) fn effect_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 7] = [
+    const ATTRIBUTES: [wgpu::VertexAttribute; 12] = [
         wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Float32x3,
             offset: 0,
@@ -112,9 +117,34 @@ pub(crate) fn effect_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
             offset: 72,
             shader_location: 6,
         },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 76,
+            shader_location: 7,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 92,
+            shader_location: 8,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 108,
+            shader_location: 9,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 124,
+            shader_location: 10,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 140,
+            shader_location: 11,
+        },
     ];
     wgpu::VertexBufferLayout {
-        array_stride: 76,
+        array_stride: 156,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &ATTRIBUTES,
     }
@@ -131,11 +161,17 @@ pub(crate) struct GpuEffectVertex {
     pub params: [f32; 4],
     pub uv_next: [f32; 2],
     pub blend: f32,
+    pub layer0: [f32; 4],
+    pub layer1: [f32; 4],
+    pub layer2: [f32; 4],
+    pub layer3: [f32; 4],
+    pub frame_rect: [f32; 4],
 }
 
 impl GpuEffectVertex {
     /// Packs one snapshot vertex.
     pub fn from_vertex(vertex: &crate::effects::EffectVertex) -> Self {
+        let layers = &vertex.layers;
         Self {
             position: [vertex.position.x, vertex.position.y, vertex.position.z],
             normal: [vertex.normal.x, vertex.normal.y, vertex.normal.z],
@@ -144,6 +180,31 @@ impl GpuEffectVertex {
             params: vertex.params,
             uv_next: [vertex.uv_next.x, vertex.uv_next.y],
             blend: vertex.blend,
+            layer0: [
+                layers.alpha_erosion,
+                layers.detail_size,
+                layers.detail_squash,
+                layers.detail_rotation,
+            ],
+            layer1: [
+                layers.detail_scroll.x,
+                layers.detail_scroll.y,
+                layers.detail_warp_strength,
+                0.0,
+            ],
+            layer2: [
+                layers.warp_size,
+                layers.warp_squash,
+                layers.warp_rotation,
+                layers.base_warp_strength,
+            ],
+            layer3: [
+                layers.warp_scroll.x,
+                layers.warp_scroll.y,
+                if layers.detail { 1.0 } else { 0.0 },
+                if layers.warp { 1.0 } else { 0.0 },
+            ],
+            frame_rect: layers.frame_rect,
         }
     }
 }
@@ -244,6 +305,7 @@ struct Vertex {
     position: [f32; 3],
     normal: [f32; 3],
     uv: [f32; 2],
+    tangent: [f32; 4],
 }
 
 fn upload(
@@ -259,10 +321,12 @@ fn upload(
         .iter()
         .zip(&mesh.normals)
         .zip(&mesh.uvs)
-        .map(|((position, normal), uv)| Vertex {
+        .zip(&mesh.tangents)
+        .map(|(((position, normal), uv), tangent)| Vertex {
             position: [position.x, position.y, position.z],
             normal: [normal.x, normal.y, normal.z],
             uv: [uv.x, uv.y],
+            tangent: *tangent,
         })
         .collect();
     let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -331,9 +395,21 @@ mod tests {
     #[test]
     fn vertex_layout_matches_the_struct() {
         let layout = vertex_layout();
-        assert_eq!(layout.array_stride, 32);
-        assert_eq!(layout.attributes.len(), 3);
+        assert_eq!(layout.array_stride, 48);
+        assert_eq!(layout.attributes.len(), 4);
         assert_eq!(layout.attributes[2].offset, 24);
+        assert_eq!(layout.attributes[3].offset, 32);
+    }
+
+    #[test]
+    fn effect_layout_matches_the_struct() {
+        let layout = super::effect_vertex_layout();
+        assert_eq!(layout.array_stride, 156);
+        assert_eq!(layout.attributes.len(), 12);
+        assert_eq!(
+            std::mem::size_of::<super::GpuEffectVertex>(),
+            layout.array_stride as usize
+        );
     }
 
     #[test]

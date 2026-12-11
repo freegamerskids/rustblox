@@ -43,7 +43,7 @@ pub use decal::{
     face_coordinates, face_corners, face_normal_direction, texture_st, texture_uv,
     texture_uv_wrapped,
 };
-pub use effects::{EffectDraw, EffectVertex};
+pub use effects::{EffectDraw, EffectLayers, EffectVertex};
 pub use lighting::{
     Atmosphere, Celestial, Fog, LightAttenuationMode, Lighting, LightingSnapshot, ambient_colour,
     ambient_irradiance, colour_shift, moon_direction, sun_direction, sun_moon,
@@ -65,8 +65,9 @@ pub use quality::{
 };
 pub use scene::{
     Appearance, DecalDraw, DecalPlacement, DrawItem, FrameInput, Geometry, Highlight,
-    HighlightDepthMode, MAX_HIGHLIGHTS, OverlayPlacement, RenderSnapshot, ResampleMode, Scene,
-    ScenePart, TerrainDraw, TerrainMeshData, TerrainVertex, TextureData,
+    HighlightDepthMode, HighlightTargets, MAX_HIGHLIGHTS, OverlayPlacement, RenderSnapshot,
+    ResampleMode, Scene, ScenePart, SurfaceAlphaMode, SurfaceMaps, TerrainDraw, TerrainMeshData,
+    TerrainVertex, TextureData, WATER_WAVELENGTH, WaterAppearance, water_wave_height,
 };
 pub use transparency::{
     RenderPass, decal_alpha, decal_effective_transparency, effective_transparency,

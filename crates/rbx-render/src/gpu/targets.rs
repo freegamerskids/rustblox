@@ -54,6 +54,9 @@ pub(crate) struct Targets {
     pub bloom_b: TextureWithView,
     pub rays: TextureWithView,
     pub final_color: TextureWithView,
+    pub highlight_mask: TextureWithView,
+    pub highlight_dilated: TextureWithView,
+    pub highlight_temp: TextureWithView,
 }
 
 impl Targets {
@@ -100,6 +103,30 @@ impl Targets {
                 wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
+            ),
+            highlight_mask: create_texture(
+                device,
+                "rbx-render highlight mask",
+                width,
+                height,
+                super::pipelines::HIGHLIGHT_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            ),
+            highlight_dilated: create_texture(
+                device,
+                "rbx-render highlight dilated",
+                width,
+                height,
+                super::pipelines::HIGHLIGHT_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            ),
+            highlight_temp: create_texture(
+                device,
+                "rbx-render highlight temp",
+                width,
+                height,
+                super::pipelines::HIGHLIGHT_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             ),
         }
     }
@@ -156,26 +183,43 @@ impl Samplers {
     }
 }
 
-/// A 1x1 depth texture used when shadows are disabled.
-pub(crate) fn placeholder_shadow(device: &wgpu::Device) -> TextureWithView {
-    create_texture(
-        device,
-        "rbx-render shadow placeholder",
-        1,
-        1,
-        super::pipelines::DEPTH_FORMAT,
-        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-    )
+/// The sun shadow depth map and its transmittance companion.
+#[derive(Debug)]
+pub(crate) struct ShadowTargets {
+    /// Depth written by every caster.
+    pub depth: TextureWithView,
+    /// R8 transmittance: 1 is fully lit, 0 fully opaque.
+    pub transmittance: TextureWithView,
 }
 
-/// A depth texture for the sun shadow map.
-pub(crate) fn shadow_texture(device: &wgpu::Device, size: u32) -> TextureWithView {
-    create_texture(
-        device,
-        "rbx-render sun shadow",
-        size.max(1),
-        size.max(1),
-        super::pipelines::DEPTH_FORMAT,
-        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-    )
+fn shadow_pair(device: &wgpu::Device, label: &str, size: u32) -> ShadowTargets {
+    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+    ShadowTargets {
+        depth: create_texture(
+            device,
+            label,
+            size.max(1),
+            size.max(1),
+            super::pipelines::DEPTH_FORMAT,
+            usage,
+        ),
+        transmittance: create_texture(
+            device,
+            "rbx-render sun shadow transmittance",
+            size.max(1),
+            size.max(1),
+            super::pipelines::HIGHLIGHT_FORMAT,
+            usage,
+        ),
+    }
+}
+
+/// The 1x1 pair used when shadows are disabled.
+pub(crate) fn placeholder_shadow(device: &wgpu::Device) -> ShadowTargets {
+    shadow_pair(device, "rbx-render shadow placeholder", 1)
+}
+
+/// The sun shadow map pair at `size`.
+pub(crate) fn shadow_texture(device: &wgpu::Device, size: u32) -> ShadowTargets {
+    shadow_pair(device, "rbx-render sun shadow", size)
 }

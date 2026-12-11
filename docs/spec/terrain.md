@@ -980,7 +980,10 @@ wave(x, z, t) = WaterWaveSize · sin(2π · (WaterWaveSpeed / 60) · t + (x + z)
 
 with the phase in radians and a 32-stud wavelength. This is a **rustblox
 choice** for the visual detail; the renderer may use a richer superposition as
-long as the peak displacement is `WaterWaveSize`.
+long as the peak displacement is `WaterWaveSize`. `rbx-render` implements this
+exact single-wave model: `water_wave_height` is the CPU reference and
+`terrain.wgsl` evaluates the same formula from the renderer's accumulated
+frame clock. The implementation note in 8.4 records the shading details.
 
 #### 3.8.2 The water field and the surface
 
@@ -2184,14 +2187,24 @@ rebuilt chunks.
   the palette rule of 3.4.1.
 - `terrain.wgsl` is authored for this crate. It consumes the shared frame and
   draw uniform layouts, shades with the sun, moon, local lights, ambient and
-  fog, and applies a Fresnel sky tint to the water pass. Water opacity is
-  `1 - WaterTransparency`.
-- **Decision:** the renderer draws the flat isosurface; `WaterWaveSize` and
-  `WaterWaveSpeed` do not displace vertices yet. Section 3.8.1 marks their
-  shading as visual-only, and the mesh/query surface must not move, so this
-  leaves the physics and query surface exact.
+  fog, and applies the water reflectance and transparency. Water opacity is
+  `1 - WaterTransparency`; the reflected sky blends in with
+  `WaterReflectance * (0.02 + 0.98 * (1 - n·v)^5)`.
+- **Waves (rustblox choice):** a water vertex's world height is displaced by
+  the exact section 3.8.1 formula,
+  `WaterWaveSize * sin(2π * (WaterWaveSpeed / 60) * t + (x + z) / 32)`, and its
+  normal is recomputed from the analytic slope of that wave. `t` is the
+  renderer's accumulated `frameDelta` clock; it wraps every hour. Only the
+  drawn position and normal move: the query, raycast, collision and buoyancy
+  surfaces are the flat isosurface, so `WaterAt`, `WaterSurfaceY`, buoyancy and
+  humanoid swimming agree with the mesh unchanged.
 - the solid pass is opaque and depth-writing, the water pass is premultiplied
-  and depth-tested. Terrain is not part of the sun shadow map yet.
+  and depth-tested.
+- **Shadows:** solid terrain chunks cast into the sun depth map with the same
+  12-tap filtered matrix as parts, and both solid and water fragments receive
+  the shadow through `terrain.wgsl`. Water is not a caster. A partially
+  transparent caster attenuates the sun through the shared transmittance map
+  of `rendering.md` 3.8.5.
 
 ### 8.5 Humanoid
 
@@ -2221,4 +2234,7 @@ supplies the predicate of 3.8.4.
 `crates/rbx-physics/src/terrain.rs` unit tests cover the collider ray,
 contact and touch path in isolation. The ignored
 `rbx-render` GPU test `renders_filled_terrain` uploads a terrain chunk and
-checks it is lit and differs from the sky.
+checks it is lit and differs from the sky, and `renders_a_terrain_shadow`
+checks that the same chunk is darker with a caster than without one. The
+default `rbx-render` tests pin the wave function at the section 3.8.1 sample
+times.

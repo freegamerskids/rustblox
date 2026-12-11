@@ -78,9 +78,16 @@ const SCENE_BINDINGS: &[BindingSpec] = &[
         BindingKind::NonFilteringSampler,
         ShaderStages::FRAGMENT,
     ),
+    binding(0, 4, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 5, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
     binding(2, 0, BindingKind::Texture, ShaderStages::FRAGMENT),
     binding(2, 1, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+    binding(2, 2, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(2, 3, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(2, 4, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(2, 5, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(2, 6, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
 ];
 
 const TERRAIN_BINDINGS: &[BindingSpec] = &[
@@ -93,6 +100,8 @@ const TERRAIN_BINDINGS: &[BindingSpec] = &[
         BindingKind::NonFilteringSampler,
         ShaderStages::FRAGMENT,
     ),
+    binding(0, 4, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 5, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
 ];
 
@@ -106,14 +115,41 @@ const EFFECTS_BINDINGS: &[BindingSpec] = &[
         BindingKind::NonFilteringSampler,
         ShaderStages::FRAGMENT,
     ),
+    binding(0, 4, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 5, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
     binding(2, 0, BindingKind::Texture, ShaderStages::FRAGMENT),
     binding(2, 1, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+    binding(2, 2, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(2, 3, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+    binding(2, 4, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(2, 5, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
 ];
 
 const SHADOW_BINDINGS: &[BindingSpec] = &[
     binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX),
+];
+
+const SHADOW_TRANSMIT_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX),
+    binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX),
+];
+
+const HIGHLIGHT_MASK_BINDINGS: &[BindingSpec] =
+    &[binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX)];
+
+const HIGHLIGHT_DILATE_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::FRAGMENT),
+    binding(0, 1, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 2, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+];
+
+const HIGHLIGHT_COMPOSITE_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::FRAGMENT),
+    binding(0, 1, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 2, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 3, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
 ];
 
 const SKY_BINDINGS: &[BindingSpec] = &[binding(0, 0, BindingKind::Uniform, ShaderStages::FRAGMENT)];
@@ -203,6 +239,26 @@ pub(crate) const SHADERS: &[ShaderDef] = &[
         name: "tonemap",
         body: include_str!("../../shaders/tonemap.wgsl"),
         bindings: TONEMAP_BINDINGS,
+    },
+    ShaderDef {
+        name: "shadow_transmit",
+        body: include_str!("../../shaders/shadow_transmit.wgsl"),
+        bindings: SHADOW_TRANSMIT_BINDINGS,
+    },
+    ShaderDef {
+        name: "highlight_mask",
+        body: include_str!("../../shaders/highlight_mask.wgsl"),
+        bindings: HIGHLIGHT_MASK_BINDINGS,
+    },
+    ShaderDef {
+        name: "highlight_dilate",
+        body: include_str!("../../shaders/highlight_dilate.wgsl"),
+        bindings: HIGHLIGHT_DILATE_BINDINGS,
+    },
+    ShaderDef {
+        name: "highlight_composite",
+        body: include_str!("../../shaders/highlight_composite.wgsl"),
+        bindings: HIGHLIGHT_COMPOSITE_BINDINGS,
     },
 ];
 
@@ -304,8 +360,8 @@ mod tests {
     use super::{BindingKind, COMMON, SHADERS, ShaderDef, source};
     use crate::gpu::uniforms::{
         BloomUniforms, BlurUniforms, CorrectionUniform, DrawUniforms, EffectUniforms,
-        FrameUniforms, FullscreenUniforms, LightUniform, ShadowUniforms, SunRaysUniforms,
-        TonemapUniforms,
+        FrameUniforms, FullscreenUniforms, HighlightCompositeUniforms, HighlightDilateUniforms,
+        LightUniform, ShadowUniforms, SunRaysUniforms, TonemapUniforms,
     };
 
     fn validate(def: &ShaderDef) {
@@ -416,15 +472,17 @@ mod tests {
 
     #[test]
     fn uniform_structs_match_the_wgsl_sizes() {
-        assert_eq!(std::mem::size_of::<FrameUniforms>(), 496);
+        assert_eq!(std::mem::size_of::<FrameUniforms>(), 512);
         assert_eq!(std::mem::size_of::<EffectUniforms>(), 160);
-        assert_eq!(std::mem::size_of::<DrawUniforms>(), 176);
+        assert_eq!(std::mem::size_of::<DrawUniforms>(), 192);
         assert_eq!(std::mem::size_of::<LightUniform>(), 112);
         assert_eq!(std::mem::size_of::<ShadowUniforms>(), 64);
         assert_eq!(std::mem::size_of::<BlurUniforms>(), 256);
         assert_eq!(std::mem::size_of::<BloomUniforms>(), 32);
         assert_eq!(std::mem::size_of::<FullscreenUniforms>(), 16);
         assert_eq!(std::mem::size_of::<SunRaysUniforms>(), 48);
+        assert_eq!(std::mem::size_of::<HighlightDilateUniforms>(), 32);
+        assert_eq!(std::mem::size_of::<HighlightCompositeUniforms>(), 48);
         assert_eq!(std::mem::size_of::<CorrectionUniform>(), 32);
         assert_eq!(std::mem::size_of::<TonemapUniforms>(), 1040);
     }

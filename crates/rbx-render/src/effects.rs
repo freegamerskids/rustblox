@@ -15,6 +15,65 @@ use rbx_math::{Vector2, Vector3};
 use crate::RenderId;
 use crate::scene::TextureData;
 
+/// Per-particle Detail, Warp and AlphaErosion inputs of `effects.wgsl`.
+///
+/// The values are the rendered-age samples of `docs/spec/effects.md` §3.6.6;
+/// rotations are degrees and scroll offsets are in UV units. `detail` and
+/// `warp` are false when the corresponding layer texture is absent (disabled
+/// or unresolved), in which case the shader leaves that layer out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EffectLayers {
+    /// Base-texture erosion in `0..=1`.
+    pub alpha_erosion: f32,
+    /// Detail UV scale.
+    pub detail_size: f32,
+    /// Detail aspect value.
+    pub detail_squash: f32,
+    /// Detail rotation in degrees.
+    pub detail_rotation: f32,
+    /// Integrated detail scroll in UV units.
+    pub detail_scroll: Vector2,
+    /// Detail warp strength.
+    pub detail_warp_strength: f32,
+    /// Warp-field UV scale.
+    pub warp_size: f32,
+    /// Warp-field aspect value.
+    pub warp_squash: f32,
+    /// Warp-field rotation in degrees.
+    pub warp_rotation: f32,
+    /// Integrated warp-field scroll in UV units.
+    pub warp_scroll: Vector2,
+    /// Base-texture warp strength.
+    pub base_warp_strength: f32,
+    /// Whether the detail texture is bound.
+    pub detail: bool,
+    /// Whether the warp texture is bound.
+    pub warp: bool,
+    /// The particle's flipbook frame rectangle `(u0, v0, u1, v1)`.
+    pub frame_rect: [f32; 4],
+}
+
+impl Default for EffectLayers {
+    fn default() -> Self {
+        Self {
+            alpha_erosion: 0.0,
+            detail_size: 1.0,
+            detail_squash: 0.0,
+            detail_rotation: 0.0,
+            detail_scroll: Vector2::ZERO,
+            detail_warp_strength: 1.0,
+            warp_size: 1.0,
+            warp_squash: 0.0,
+            warp_rotation: 0.0,
+            warp_scroll: Vector2::ZERO,
+            base_warp_strength: 1.0,
+            detail: false,
+            warp: false,
+            frame_rect: [0.0, 0.0, 1.0, 1.0],
+        }
+    }
+}
+
 /// One vertex of a particle billboard or a beam/trail ribbon.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EffectVertex {
@@ -28,6 +87,8 @@ pub struct EffectVertex {
     pub color: [f32; 4],
     /// `(LightEmission, LightInfluence, Brightness, ZOffset)`.
     pub params: [f32; 4],
+    /// Detail, warp and alpha-erosion inputs.
+    pub layers: EffectLayers,
     /// The flipbook frame being crossfaded toward; equal to [`Self::uv`]
     /// when no crossfade is active.
     pub uv_next: Vector2,
@@ -50,6 +111,7 @@ impl EffectVertex {
             uv,
             color,
             params,
+            layers: EffectLayers::default(),
             uv_next: uv,
             blend: 0.0,
         }
@@ -59,6 +121,12 @@ impl EffectVertex {
     pub fn with_flipbook(mut self, uv_next: Vector2, blend: f32) -> Self {
         self.uv_next = uv_next;
         self.blend = blend.clamp(0.0, 1.0);
+        self
+    }
+
+    /// The vertex with Detail/Warp/AlphaErosion inputs.
+    pub fn with_layers(mut self, layers: EffectLayers) -> Self {
+        self.layers = layers;
         self
     }
 }
@@ -74,6 +142,10 @@ pub struct EffectDraw {
     pub creation_order: u64,
     /// The resolved base texture; `None` draws a solid colour.
     pub texture: Option<Arc<TextureData>>,
+    /// The resolved detail texture when the layer is active.
+    pub detail_texture: Option<Arc<TextureData>>,
+    /// The resolved warp-field texture when the layer is active.
+    pub warp_texture: Option<Arc<TextureData>>,
     /// Vertices in triangle order.
     pub vertices: Vec<EffectVertex>,
     /// Triangle indices into [`Self::vertices`].
@@ -88,6 +160,8 @@ impl EffectDraw {
             path: path.into(),
             creation_order,
             texture: None,
+            detail_texture: None,
+            warp_texture: None,
             vertices: Vec::new(),
             indices: Vec::new(),
         }
@@ -118,11 +192,37 @@ impl EffectDraw {
         color: [f32; 4],
         params: [f32; 4],
     ) {
+        self.push_quad_layered(
+            corners,
+            normal,
+            uvs,
+            uvs_next,
+            blend,
+            color,
+            params,
+            EffectLayers::default(),
+        );
+    }
+
+    /// Appends a quad with per-particle Detail/Warp/AlphaErosion inputs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_quad_layered(
+        &mut self,
+        corners: [Vector3; 4],
+        normal: Vector3,
+        uvs: [Vector2; 4],
+        uvs_next: [Vector2; 4],
+        blend: f32,
+        color: [f32; 4],
+        params: [f32; 4],
+        layers: EffectLayers,
+    ) {
         let base = self.vertices.len() as u32;
         for index in 0..4 {
             self.vertices.push(
                 EffectVertex::new(corners[index], normal, uvs[index], color, params)
-                    .with_flipbook(uvs_next[index], blend),
+                    .with_flipbook(uvs_next[index], blend)
+                    .with_layers(layers),
             );
         }
         self.indices

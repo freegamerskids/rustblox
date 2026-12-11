@@ -6,6 +6,7 @@ use std::sync::Arc;
 use bytemuck::bytes_of;
 use wgpu::util::DeviceExt;
 
+use crate::RenderId;
 use crate::decal::{face_corners, face_normal_direction};
 use crate::material::Material;
 use crate::mesh::MeshData;
@@ -16,11 +17,12 @@ use super::math::Mat4;
 use super::mesh_cache::{GpuEffectVertex, GpuMesh, MeshCache};
 use super::overlay::{ImageHandle, OverlayPass, OverlaySubmission, OverlayTextures};
 use super::pipelines::{FINAL_FORMAT, PassLayouts, Pipelines, ScenePipelines};
-use super::targets::{Samplers, Targets, TextureWithView, placeholder_shadow, shadow_texture};
-use super::texture_cache::{GpuTexture, TextureCache};
+use super::targets::{Samplers, ShadowTargets, Targets, placeholder_shadow, shadow_texture};
+use super::texture_cache::TextureCache;
 use super::uniforms::{
-    self, BloomUniforms, EffectUniforms, FrameUniforms, FullscreenUniforms, LightUniform,
-    MAX_LIGHTS, ShadowUniforms, SunRaysUniforms,
+    self, BloomUniforms, EffectUniforms, FrameUniforms, FullscreenUniforms,
+    HighlightCompositeUniforms, HighlightDilateUniforms, LightUniform, MAX_LIGHTS, ShadowUniforms,
+    SunRaysUniforms,
 };
 
 const BLACK: wgpu::Color = wgpu::Color {
@@ -38,9 +40,10 @@ const CLEAR_HDR: wgpu::Color = wgpu::Color {
 };
 
 struct PreparedDraw {
+    id: RenderId,
     mesh: Arc<GpuMesh>,
     bind_group: wgpu::BindGroup,
-    texture: Arc<GpuTexture>,
+    texture: Arc<wgpu::BindGroup>,
     _uniform: wgpu::Buffer,
     double_sided: bool,
     additive: bool,
@@ -59,6 +62,7 @@ struct PreparedTerrain {
     bind_group: wgpu::BindGroup,
     _uniform: wgpu::Buffer,
     water: bool,
+    casts: bool,
 }
 
 /// One effect draw item's geometry and texture binding.
@@ -87,8 +91,9 @@ pub struct GpuRenderer {
     frame_buffer: wgpu::Buffer,
     light_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
-    shadow: TextureWithView,
+    shadow: ShadowTargets,
     shadow_size: u32,
+    elapsed_time: f32,
     targets: Option<Targets>,
     overlay: OverlayPass,
 }
@@ -118,8 +123,10 @@ impl GpuRenderer {
             &layouts,
             &frame_buffer,
             &light_buffer,
-            &shadow.view,
+            &shadow.depth.view,
             &samplers.depth,
+            &shadow.transmittance.view,
+            &samplers.color,
         );
         Self {
             device,
@@ -134,6 +141,7 @@ impl GpuRenderer {
             frame_bind_group,
             shadow,
             shadow_size: 0,
+            elapsed_time: 0.0,
             targets: None,
             overlay,
         }
@@ -294,6 +302,9 @@ impl GpuRenderer {
             0
         };
         self.set_shadow_size(shadow_size);
+        self.elapsed_time = (self.elapsed_time
+            + crate::finite_or(snapshot.frame_delta, 0.0).max(0.0))
+        .rem_euclid(3600.0);
         if self
             .targets
             .as_ref()
@@ -302,7 +313,7 @@ impl GpuRenderer {
             self.targets = Some(Targets::new(&self.device, width, height));
         }
         let shadow = uniforms::shadow_state(snapshot, shadow_size);
-        let frame = uniforms::frame_uniforms(snapshot, shadow);
+        let frame = uniforms::frame_uniforms(snapshot, shadow, self.elapsed_time);
         self.queue
             .write_buffer(&self.frame_buffer, 0, bytes_of(&frame));
         let lights: Vec<LightUniform> = snapshot
@@ -344,12 +355,27 @@ impl GpuRenderer {
                 label: Some("rbx-render frame"),
             });
         if shadow.enabled {
-            self.encode_shadow(&mut encoder, &shadow_bind_group, &opaque, &transparent);
+            self.encode_shadow(
+                &mut encoder,
+                &shadow_bind_group,
+                &opaque,
+                &transparent,
+                &terrain,
+            );
         }
         self.encode_scene(&mut encoder, targets, &opaque, &transparent, &terrain);
         if let Some(effect_uniforms) = &effect_uniforms {
             self.encode_effects(&mut encoder, targets, effect_uniforms, &effects);
         }
+        self.encode_highlights(
+            &mut encoder,
+            snapshot,
+            targets,
+            &opaque,
+            &transparent,
+            width,
+            height,
+        );
         let view_proj = Mat4 {
             columns: frame.view_proj,
         };
@@ -410,8 +436,10 @@ impl GpuRenderer {
             &self.layouts,
             &self.frame_buffer,
             &self.light_buffer,
-            &self.shadow.view,
+            &self.shadow.depth.view,
             &self.samplers.depth,
+            &self.shadow.transmittance.view,
+            &self.samplers.color,
         );
     }
 
@@ -433,7 +461,7 @@ impl GpuRenderer {
         }
         let mut terrain = Vec::with_capacity(snapshot.terrain.len());
         for draw in &snapshot.terrain {
-            if let Some(prepared) = self.prepare_terrain(draw) {
+            if let Some(prepared) = self.prepare_terrain(draw, snapshot.water) {
                 terrain.push(prepared);
             }
         }
@@ -489,26 +517,34 @@ impl GpuRenderer {
                     contents: bytemuck::cast_slice(&draw.indices),
                     usage: wgpu::BufferUsages::INDEX,
                 });
-            let texture = self.textures.get(
+            let texture = self.textures.effect_bind_group(
                 &self.device,
                 &self.queue,
-                &self.layouts.texture,
+                &self.layouts.effects_texture,
+                &self.samplers.color,
+                &self.samplers.effects,
                 &self.samplers.effects,
                 draw.texture.as_ref(),
+                draw.detail_texture.as_ref(),
+                draw.warp_texture.as_ref(),
             );
             prepared.push(PreparedEffect {
                 vertex_buffer,
                 index_buffer,
                 index_count: draw.indices.len() as u32,
-                bind_group: texture.bind_group.clone(),
+                bind_group: (*texture).clone(),
             });
         }
         (Some(uniform_bind_group), prepared)
     }
 
-    fn prepare_terrain(&mut self, draw: &TerrainDraw) -> Option<PreparedTerrain> {
+    fn prepare_terrain(
+        &mut self,
+        draw: &TerrainDraw,
+        water: crate::scene::WaterAppearance,
+    ) -> Option<PreparedTerrain> {
         let mesh = self.meshes.get_terrain(&self.device, &draw.mesh)?;
-        let uniforms = uniforms::terrain_draw_uniforms(draw);
+        let uniforms = uniforms::terrain_draw_uniforms(draw, water);
         let buffer = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -529,6 +565,7 @@ impl GpuRenderer {
             bind_group,
             _uniform: buffer,
             water: draw.water,
+            casts: !draw.water,
         })
     }
 
@@ -537,12 +574,17 @@ impl GpuRenderer {
             return None;
         }
         let mesh = self.meshes.get(&self.device, &item.geometry)?;
-        let texture = self.textures.get(
+        let surface = item.surface.as_ref();
+        let texture = self.textures.material_bind_group(
             &self.device,
             &self.queue,
-            &self.layouts.texture,
+            &self.layouts.scene_texture,
             &self.samplers.color,
             item.texture.as_ref(),
+            surface.and_then(|surface| surface.normal.as_ref()),
+            surface.and_then(|surface| surface.roughness.as_ref()),
+            surface.and_then(|surface| surface.metalness.as_ref()),
+            surface.and_then(|surface| surface.emissive.as_ref()),
         );
         let uniforms = uniforms::draw_uniforms(item);
         let buffer = self
@@ -568,13 +610,14 @@ impl GpuRenderer {
             }
         }
         Some(PreparedDraw {
+            id: item.id,
             mesh,
             bind_group,
             texture,
             _uniform: buffer,
             double_sided: item.appearance.double_sided,
             additive,
-            casts: item.appearance.casts_shadow() && item.effective_transparency <= 0.0,
+            casts: item.appearance.casts_shadow() && item.effective_transparency < 1.0,
             decals,
         })
     }
@@ -611,6 +654,7 @@ impl GpuRenderer {
             },
             texture: Some(texture_data),
             appearance,
+            surface: None,
             surface_visible: true,
             effective_transparency: decal.effective_transparency,
             bounds: item.bounds,
@@ -619,12 +663,16 @@ impl GpuRenderer {
             decals: Vec::new(),
         };
         let gpu_mesh = self.meshes.get(&self.device, &fake.geometry)?;
-        let texture = self.textures.get(
+        let texture = self.textures.material_bind_group(
             &self.device,
             &self.queue,
-            &self.layouts.texture,
+            &self.layouts.scene_texture,
             &self.samplers.color,
             fake.texture.as_ref(),
+            None,
+            None,
+            None,
+            None,
         );
         let uniforms = uniforms::draw_uniforms(&fake);
         let buffer = self
@@ -644,6 +692,7 @@ impl GpuRenderer {
         });
         Some(PreparedDecal {
             draw: PreparedDraw {
+                id: fake.id,
                 mesh: gpu_mesh,
                 bind_group,
                 texture,
@@ -663,27 +712,76 @@ impl GpuRenderer {
         shadow_bind_group: &wgpu::BindGroup,
         opaque: &[PreparedDraw],
         transparent: &[PreparedDraw],
+        terrain: &[PreparedTerrain],
     ) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("rbx-render sun shadow"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.shadow.view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
+        // Depth pass: every caster writes the nearest light-space depth.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rbx-render sun shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow.depth.view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
                 }),
-                stencil_ops: None,
-            }),
-            ..Default::default()
-        });
-        pass.set_pipeline(&self.pipelines.shadow);
-        pass.set_bind_group(0, shadow_bind_group, &[]);
-        for draw in opaque.iter().chain(transparent).filter(|draw| draw.casts) {
-            pass.set_bind_group(1, &draw.bind_group, &[]);
-            pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
-            pass.set_index_buffer(draw.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipelines.shadow);
+            pass.set_bind_group(0, shadow_bind_group, &[]);
+            for draw in opaque.iter().chain(transparent).filter(|draw| draw.casts) {
+                pass.set_bind_group(1, &draw.bind_group, &[]);
+                pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(draw.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
+            }
+            if !terrain.is_empty() {
+                pass.set_pipeline(&self.pipelines.shadow_terrain);
+                for draw in terrain.iter().filter(|draw| draw.casts) {
+                    pass.set_bind_group(1, &draw.bind_group, &[]);
+                    set_terrain_mesh(&mut pass, draw);
+                }
+            }
+        }
+        // Transmittance pass: no depth test, multiply every caster's
+        // `1 - opacity` into a target cleared to 1.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rbx-render sun shadow transmittance"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.shadow.transmittance.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 1.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipelines.shadow_transmit);
+            pass.set_bind_group(0, shadow_bind_group, &[]);
+            for draw in opaque.iter().chain(transparent).filter(|draw| draw.casts) {
+                pass.set_bind_group(1, &draw.bind_group, &[]);
+                pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(draw.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
+            }
+            if !terrain.is_empty() {
+                pass.set_pipeline(&self.pipelines.shadow_transmit_terrain);
+                for draw in terrain.iter().filter(|draw| draw.casts) {
+                    pass.set_bind_group(1, &draw.bind_group, &[]);
+                    set_terrain_mesh(&mut pass, draw);
+                }
+            }
         }
     }
 
@@ -722,14 +820,14 @@ impl GpuRenderer {
         for draw in opaque {
             pass.set_pipeline(pipeline_for(&self.pipelines.scene, draw, false));
             pass.set_bind_group(1, &draw.bind_group, &[]);
-            pass.set_bind_group(2, &draw.texture.bind_group, &[]);
+            pass.set_bind_group(2, &*draw.texture, &[]);
             set_mesh(&mut pass, draw);
         }
         for draw in opaque {
             for decal in draw.decals.iter().filter(|decal| !decal.transparent) {
                 pass.set_pipeline(pipeline_for(&self.pipelines.scene, &decal.draw, false));
                 pass.set_bind_group(1, &decal.draw.bind_group, &[]);
-                pass.set_bind_group(2, &decal.draw.texture.bind_group, &[]);
+                pass.set_bind_group(2, &*decal.draw.texture, &[]);
                 set_mesh(&mut pass, &decal.draw);
             }
         }
@@ -741,12 +839,12 @@ impl GpuRenderer {
         for draw in transparent {
             pass.set_pipeline(pipeline_for(&self.pipelines.scene, draw, true));
             pass.set_bind_group(1, &draw.bind_group, &[]);
-            pass.set_bind_group(2, &draw.texture.bind_group, &[]);
+            pass.set_bind_group(2, &*draw.texture, &[]);
             set_mesh(&mut pass, draw);
             for decal in draw.decals.iter().filter(|decal| decal.transparent) {
                 pass.set_pipeline(pipeline_for(&self.pipelines.scene, &decal.draw, true));
                 pass.set_bind_group(1, &decal.draw.bind_group, &[]);
-                pass.set_bind_group(2, &decal.draw.texture.bind_group, &[]);
+                pass.set_bind_group(2, &*decal.draw.texture, &[]);
                 set_mesh(&mut pass, &decal.draw);
             }
         }
@@ -793,6 +891,147 @@ impl GpuRenderer {
             pass.set_vertex_buffer(0, effect.vertex_buffer.slice(..));
             pass.set_index_buffer(effect.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..effect.index_count, 0, 0..1);
+        }
+    }
+
+    /// Draws every enabled Highlight's fill and outline over the scene.
+    ///
+    /// One mask is rasterised per highlight, dilated separably to the clamped
+    /// `LineThickness` radius, and composited with the fill and outline
+    /// opacities. `Occluded` masks depth-test against the scene depth;
+    /// `AlwaysOnTop` ignores it. The composite runs before the post chain.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_highlights(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        snapshot: &RenderSnapshot,
+        targets: &Targets,
+        opaque: &[PreparedDraw],
+        transparent: &[PreparedDraw],
+        width: u32,
+        height: u32,
+    ) {
+        if snapshot.highlights.is_empty() {
+            return;
+        }
+        for (highlight, targets_list) in snapshot.highlights.iter().zip(&snapshot.highlight_targets)
+        {
+            let draws: Vec<&PreparedDraw> = opaque
+                .iter()
+                .chain(transparent)
+                .filter(|draw| targets_list.targets.contains(&draw.id))
+                .collect();
+            if draws.is_empty() {
+                continue;
+            }
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("rbx-render highlight mask"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.highlight_mask.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &targets.depth.view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                pass.set_pipeline(
+                    if highlight.depth_mode == crate::scene::HighlightDepthMode::Occluded {
+                        &self.pipelines.highlight_mask_occluded
+                    } else {
+                        &self.pipelines.highlight_mask_ontop
+                    },
+                );
+                for draw in &draws {
+                    pass.set_bind_group(0, &draw.bind_group, &[]);
+                    pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
+                    pass.set_index_buffer(
+                        draw.mesh.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
+                }
+            }
+            let texel = [1.0 / width.max(1) as f32, 1.0 / height.max(1) as f32];
+            let radius = highlight.line_thickness;
+            let horizontal = HighlightDilateUniforms {
+                texel: [texel[0], texel[1], 0.0, 0.0],
+                params: [1.0, 0.0, radius, 0.0],
+            };
+            run_fullscreen(
+                encoder,
+                &self.device,
+                "rbx-render highlight dilate horizontal",
+                &self.pipelines.highlight_dilate,
+                &self.layouts.highlight_dilate,
+                bytes_of(&horizontal),
+                &[(1, &targets.highlight_mask.view)],
+                &[(2, &self.samplers.color)],
+                &targets.highlight_temp.view,
+                wgpu::LoadOp::Clear(BLACK),
+            );
+            let vertical = HighlightDilateUniforms {
+                texel: [texel[0], texel[1], 0.0, 0.0],
+                params: [0.0, 1.0, radius, 0.0],
+            };
+            run_fullscreen(
+                encoder,
+                &self.device,
+                "rbx-render highlight dilate vertical",
+                &self.pipelines.highlight_dilate,
+                &self.layouts.highlight_dilate,
+                bytes_of(&vertical),
+                &[(1, &targets.highlight_temp.view)],
+                &[(2, &self.samplers.color)],
+                &targets.highlight_dilated.view,
+                wgpu::LoadOp::Clear(BLACK),
+            );
+            let composite = HighlightCompositeUniforms {
+                fill: [
+                    highlight.fill_color.r,
+                    highlight.fill_color.g,
+                    highlight.fill_color.b,
+                    0.0,
+                ],
+                outline: [
+                    highlight.outline_color.r,
+                    highlight.outline_color.g,
+                    highlight.outline_color.b,
+                    0.0,
+                ],
+                alpha: [
+                    1.0 - highlight.fill_transparency,
+                    1.0 - highlight.outline_transparency,
+                    0.0,
+                    0.0,
+                ],
+            };
+            run_fullscreen(
+                encoder,
+                &self.device,
+                "rbx-render highlight composite",
+                &self.pipelines.highlight_composite,
+                &self.layouts.highlight_composite,
+                bytes_of(&composite),
+                &[
+                    (1, &targets.highlight_mask.view),
+                    (2, &targets.highlight_dilated.view),
+                ],
+                &[(3, &self.samplers.color)],
+                &targets.scene.view,
+                wgpu::LoadOp::Load,
+            );
         }
     }
 
@@ -1027,6 +1266,7 @@ impl GpuRenderer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_frame_bind_group(
     device: &wgpu::Device,
     layouts: &PassLayouts,
@@ -1034,6 +1274,8 @@ fn create_frame_bind_group(
     light_buffer: &wgpu::Buffer,
     shadow_view: &wgpu::TextureView,
     depth_sampler: &wgpu::Sampler,
+    transmittance_view: &wgpu::TextureView,
+    color_sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("rbx-render frame"),
@@ -1054,6 +1296,14 @@ fn create_frame_bind_group(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::Sampler(depth_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(transmittance_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::Sampler(color_sampler),
             },
         ],
     })

@@ -68,6 +68,7 @@ pub(crate) struct FrameUniforms {
     pub light_count: [u32; 4],
     pub lighting_params: [f32; 4],
     pub sky_params: [f32; 4],
+    pub water_params: [f32; 4],
 }
 
 /// Per-frame uniforms for the effects pass, mirroring `EffectUniforms` in
@@ -113,6 +114,7 @@ pub(crate) struct DrawUniforms {
     pub albedo: [f32; 4],
     pub material: [f32; 4],
     pub emission: [f32; 4],
+    pub emissive: [f32; 4],
     pub flags: [u32; 4],
 }
 
@@ -173,6 +175,25 @@ pub(crate) struct SunRaysUniforms {
     pub sun_color: [f32; 4],
 }
 
+/// Highlight dilation uniforms, mirroring `DilateUniforms` in
+/// `highlight_dilate.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct HighlightDilateUniforms {
+    pub texel: [f32; 4],
+    pub params: [f32; 4],
+}
+
+/// Highlight fill/outline uniforms, mirroring `HighlightUniforms` in
+/// `highlight_composite.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct HighlightCompositeUniforms {
+    pub fill: [f32; 4],
+    pub outline: [f32; 4],
+    pub alpha: [f32; 4],
+}
+
 /// One colour correction, mirroring `Correction` in `tonemap.wgsl`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -200,7 +221,10 @@ pub(crate) struct ShadowState {
 }
 
 /// Packs the draw uniform of one terrain chunk.
-pub(crate) fn terrain_draw_uniforms(draw: &TerrainDraw) -> DrawUniforms {
+pub(crate) fn terrain_draw_uniforms(
+    draw: &TerrainDraw,
+    water: crate::scene::WaterAppearance,
+) -> DrawUniforms {
     let normal_matrix = [
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0, 0.0],
@@ -214,16 +238,24 @@ pub(crate) fn terrain_draw_uniforms(draw: &TerrainDraw) -> DrawUniforms {
         material: [
             roughness,
             metalness,
-            if draw.water { 0.8 } else { 0.15 },
+            if draw.water { water.reflectance } else { 0.5 },
             0.5,
         ],
         emission: [0.0, 0.0, 0.0, 0.0],
+        emissive: [0.0, 0.0, 0.0, 0.0],
         flags: [if draw.water { 1 } else { 0 }, 0, 0, 0],
     }
 }
 
 /// Packs everything the scene, sky and shadow shaders need.
-pub(crate) fn frame_uniforms(snapshot: &RenderSnapshot, shadow: ShadowState) -> FrameUniforms {
+///
+/// `water_time` is the renderer's accumulated visual clock in seconds; the
+/// terrain wave model uses it and nothing else does.
+pub(crate) fn frame_uniforms(
+    snapshot: &RenderSnapshot,
+    shadow: ShadowState,
+    water_time: f32,
+) -> FrameUniforms {
     let view_proj = view_projection(
         snapshot.render_cframe,
         snapshot.projection,
@@ -325,6 +357,12 @@ pub(crate) fn frame_uniforms(snapshot: &RenderSnapshot, shadow: ShadowState) -> 
             0.0,
             if lighting.specular { 1.0 } else { 0.0 },
         ],
+        water_params: [
+            snapshot.water.wave_size,
+            snapshot.water.wave_speed,
+            snapshot.water.reflectance,
+            finite_or(water_time, 0.0).max(0.0),
+        ],
     }
 }
 
@@ -359,30 +397,61 @@ pub(crate) fn draw_uniforms(item: &DrawItem) -> DrawUniforms {
     } else {
         0.0
     };
+    let tint = item
+        .surface
+        .as_ref()
+        .map_or(appearance.color, |surface| surface.color);
     let albedo = Color3::new(
-        appearance.color.r * material.albedo_multiplier,
-        appearance.color.g * material.albedo_multiplier,
-        appearance.color.b * material.albedo_multiplier,
+        tint.r * material.albedo_multiplier,
+        tint.g * material.albedo_multiplier,
+        tint.b * material.albedo_multiplier,
     );
     let mut emission = Color3::new(0.0, 0.0, 0.0);
     let mut unlit = false;
     let mut additive = false;
-    match appearance.material.category() {
-        MaterialCategory::Emissive => match appearance.material {
-            crate::material::Material::Neon => {
-                emission = Color3::new(albedo.r * 2.0, albedo.g * 2.0, albedo.b * 2.0);
-                unlit = true;
-            }
-            crate::material::Material::ForceField => {
-                emission = albedo;
-                additive = true;
+    if item.surface.is_none() {
+        match appearance.material.category() {
+            MaterialCategory::Emissive => match appearance.material {
+                crate::material::Material::Neon => {
+                    emission = Color3::new(albedo.r * 2.0, albedo.g * 2.0, albedo.b * 2.0);
+                    unlit = true;
+                }
+                crate::material::Material::ForceField => {
+                    emission = albedo;
+                    additive = true;
+                }
+                _ => {}
+            },
+            MaterialCategory::Lava => {
+                emission = Color3::new(albedo.r * 0.15, albedo.g * 0.15, albedo.b * 0.15);
             }
             _ => {}
-        },
-        MaterialCategory::Lava => {
-            emission = Color3::new(albedo.r * 0.15, albedo.g * 0.15, albedo.b * 0.15);
         }
-        _ => {}
+    }
+    let mut map_mask = 0_u32;
+    let mut alpha_mode = 0_u32;
+    let mut emissive = [1.0, 1.0, 1.0, 0.0];
+    if let Some(surface) = &item.surface {
+        map_mask |= 16;
+        if surface.normal.is_some() {
+            map_mask |= 1;
+        }
+        if surface.roughness.is_some() {
+            map_mask |= 2;
+        }
+        if surface.metalness.is_some() {
+            map_mask |= 4;
+        }
+        if surface.emissive.is_some() {
+            map_mask |= 8;
+        }
+        alpha_mode = surface.alpha_mode.enum_value();
+        emissive = [
+            surface.emissive_tint.r,
+            surface.emissive_tint.g,
+            surface.emissive_tint.b,
+            surface.emissive_strength,
+        ];
     }
     DrawUniforms {
         model: model.columns,
@@ -400,11 +469,12 @@ pub(crate) fn draw_uniforms(item: &DrawItem) -> DrawUniforms {
             emission.b,
             if unlit { 1.0 } else { 0.0 },
         ],
+        emissive,
         flags: [
             if appearance.double_sided { 1 } else { 0 },
             if additive { 1 } else { 0 },
-            0,
-            0,
+            map_mask,
+            alpha_mode,
         ],
     }
 }
