@@ -297,6 +297,8 @@ pub enum Error {
     Closed,
     /// The join was rejected with a typed reason.
     Rejected(JoinRejection),
+    /// A join-data schema, record or value was invalid.
+    Join(crate::roblox::join::JoinError),
 }
 
 impl From<DecodeError> for Error {
@@ -317,6 +319,12 @@ impl From<TransportError> for Error {
     }
 }
 
+impl From<crate::roblox::join::JoinError> for Error {
+    fn from(error: crate::roblox::join::JoinError) -> Self {
+        Self::Join(error)
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -330,6 +338,7 @@ impl fmt::Display for Error {
             Self::Unsupported(what) => write!(formatter, "{what} is not supported"),
             Self::Closed => formatter.write_str("session is closed"),
             Self::Rejected(rejection) => write!(formatter, "join rejected: {rejection}"),
+            Self::Join(error) => write!(formatter, "join data error: {error}"),
         }
     }
 }

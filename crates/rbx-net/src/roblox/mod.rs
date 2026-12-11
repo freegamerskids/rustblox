@@ -35,6 +35,7 @@
 
 pub mod application;
 pub mod error;
+pub mod join;
 pub mod messages;
 pub mod session;
 pub mod transport;
@@ -45,6 +46,10 @@ pub use application::{
     encode_chain,
 };
 pub use error::{DecodeError, Error, JoinRejection, TransportError};
+pub use join::{
+    DeferredStrings, JoinData, JoinDataLimits, JoinError, JoinInstance, JoinSchema, NetworkValue,
+    StringCache, WireType,
+};
 pub use messages::{
     CLIENT_INFO_FLAGS, Challenge, ChallengeAnswer, ClientInfo, CurrentTicket, EarlyData,
     FeatureEntry, FeatureReply, Globals, JoinLimits, JoinReply, JoinRequest, LegacyTicket,

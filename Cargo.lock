@@ -2289,11 +2289,13 @@ version = "0.1.0"
 dependencies = [
  "lz4_flex",
  "rbx-dom",
+ "rbx-formats",
  "rbx-math",
  "rbx-raknet",
  "rbx-reflection",
  "rbx-variant",
  "ruzstd",
+ "sha2",
 ]
 
 [[package]]

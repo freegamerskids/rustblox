@@ -134,6 +134,17 @@ pub(crate) fn dispatch<'a>(
     message: &[u8],
     limits: &rbx_raknet::Limits,
 ) -> Result<(), Error> {
+    dispatch_capturing(handler, None, message, limits)
+}
+
+/// Validates and dispatches one application message, also copying every
+/// `0x0B` join-data item body into `join_data` when a sink is supplied.
+pub(crate) fn dispatch_capturing<'a>(
+    handler: Option<&'a mut (dyn ApplicationHandler + 'static)>,
+    join_data: Option<&mut Vec<Vec<u8>>>,
+    message: &[u8],
+    limits: &rbx_raknet::Limits,
+) -> Result<(), Error> {
     let Some((&id, body)) = message.split_first() else {
         return Err(Error::Decode(DecodeError::Truncated {
             needed: 1,
@@ -141,7 +152,7 @@ pub(crate) fn dispatch<'a>(
         }));
     };
     match id {
-        ID_DATA => dispatch_chain(handler, message, limits),
+        ID_DATA => dispatch_chain(handler, join_data, message, limits),
         ID_COMPRESSED_PACKET => {
             let packet = decode_compressed_packet(message, limits).map_err(DecodeError::from)?;
             let bytes = match packet.data {
@@ -155,7 +166,7 @@ pub(crate) fn dispatch<'a>(
                     "empty compressed packet",
                 )));
             }
-            dispatch(handler, bytes.as_ref(), limits)
+            dispatch_capturing(handler, join_data, bytes.as_ref(), limits)
         }
         _ => {
             if let Some(handler) = handler {
@@ -168,11 +179,17 @@ pub(crate) fn dispatch<'a>(
 
 fn dispatch_chain<'a>(
     mut handler: Option<&'a mut (dyn ApplicationHandler + 'static)>,
+    mut join_data: Option<&mut Vec<Vec<u8>>>,
     message: &[u8],
     limits: &rbx_raknet::Limits,
 ) -> Result<(), Error> {
     let chain = decode_data_message(message, limits).map_err(DecodeError::from)?;
     for item in chain.items {
+        if item.id == crate::roblox::join::ID_REPLIC_JOIN_DATA
+            && let Some(sink) = join_data.as_deref_mut()
+        {
+            sink.push(item.body.to_vec());
+        }
         if item.id == ID_COMPRESSED_BATCH {
             let batch = CompressedBatch::decode(item.body, limits).map_err(DecodeError::from)?;
             let data = batch.decompress(limits).map_err(DecodeError::from)?;

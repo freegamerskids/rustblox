@@ -6,6 +6,7 @@ use crate::roblox::application::{
     ApplicationHandler, BatchCompression, ID_DATA, ID_REPLIC_END, dispatch, encode_batch_message,
 };
 use crate::roblox::error::{DecodeError, Error, JoinRejection};
+use crate::roblox::join::{ID_REPLIC_JOIN_DATA, JoinData, JoinSchema, NetValueLimits};
 use crate::roblox::messages::{
     Challenge, ChallengeAnswer, ClientInfo, EarlyData, FeatureReply, Globals, ID_CHALLENGE,
     ID_CLIENT_INFO, ID_EARLY_DATA, ID_MARKER_ACK, ID_PLACE_NONCE, ID_SPAWN_NAME, ID_SUBMIT_TICKET,
@@ -277,6 +278,39 @@ impl ServerSession {
         }
         self.wire.send(now_ms, message)?;
         self.last_app_sent_ms = now_ms;
+        Ok(())
+    }
+
+    /// Encodes `data` against `schema` and sends it as one or more `0x0B`
+    /// `ID_REPLIC_JOIN_DATA` batches on the reliable-ordered channel.
+    ///
+    /// Batches are split only when the encoded body would not fit the
+    /// negotiated chain and message caps. Every batch carries its own count,
+    /// zstd frame and deferred-string resolutions, so a receiver may apply
+    /// them in order. The caller still sends the `0x10` completion tag after
+    /// the last batch; this method does not invent one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the session's state or transport failure, or
+    /// [`Error::Join`](crate::roblox::Error::Join) when the snapshot cannot be
+    /// encoded.
+    pub fn send_join_data(
+        &mut self,
+        now_ms: u64,
+        data: &JoinData,
+        schema: &JoinSchema,
+    ) -> Result<(), Error> {
+        self.require_joined()?;
+        let limits = self.config.raknet.limits;
+        let max_body = limits
+            .max_chain_bytes
+            .min(limits.max_message_bytes)
+            .saturating_sub(3);
+        let batches = data.encode_batches(schema, &NetValueLimits::DEFAULT, max_body)?;
+        for body in batches {
+            self.send_chain(now_ms, &[(ID_REPLIC_JOIN_DATA, body.as_slice())])?;
+        }
         Ok(())
     }
 

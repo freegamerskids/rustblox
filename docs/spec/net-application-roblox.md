@@ -2202,3 +2202,167 @@ meaning, the `0x84` byte order, the current `0x81` prefix, `0x9B` signature
 presence, the `0xA7` body meaning, the `0x16` trailer and the rejection reason
 codes are inference or local policy. Each is isolated in one constant,
 function or decoder branch, and the transport spec section 17.3 lists them.
+
+## 17. Implementation notes: join data in `rbx-net` (2026-12-11)
+
+These notes record the concrete choices of
+`crates/rbx-net/src/roblox/join/`. They do not change the tables above; they
+say which reading this implementation writes, which it only accepts, and
+which value types have no representation yet.
+
+### 17.1 Shape and public entry points
+
+- `JoinSchema` owns the Profile B schema body of section 5.4: format version,
+  two reserved words, enums, classes with local property and event lists, and
+  the content-prefix and optimised-string tables. `JoinSchema::from_reflection`
+  builds one from the compiled-in reflection database for a requested class
+  set; `JoinSchema::encode`/`decode` produce the decompressed `0x97` payload.
+  The session's existing `encode_schema_frame` wraps it; the `0xA3 0xCF`
+  selector of section 16.3 is unchanged.
+- `JoinData` is a peer namespace plus creation records in wire order.
+  `JoinData::encode` writes one full `0x0B` item body (count, lengths, zstd
+  frame); `JoinData::encode_batches` splits at record boundaries for a chain
+  cap. `JoinData::decode`/`decode_many` read bodies, sharing one deferred
+  string cache across bodies.
+- `JoinInstance` carries the referent, resolved class name,
+  `deleteOnDisconnect`, the property map and the parent referent. Its
+  `encode_incremental`/`decode_incremental` expose the two-round
+  `ID_REPLIC_NEW_INSTANCE` layout; join data uses the one-round layout.
+- `ServerSession::send_join_data(now_ms, &JoinData, &JoinSchema)` encodes and
+  sends the batches. The caller still sends the `0x10` tag values 12 and 13.
+  `ClientSession` copies every received `0x0B` item body into an internal list;
+  `join_data_bodies()` exposes it and `decode_join_data(&JoinSchema)` returns
+  the typed value after the join.
+
+### 17.2 Schema ids and indices
+
+- A wire class id is the zero-based position in the class table, as in section
+  5.4. `JoinSchema::class_id` and `class_by_id` make the mapping explicit.
+- A local property index is the zero-based position in that class's property
+  list. A class may have at most 255 declarations so the last index is `0xFE`.
+- The global property list is the first occurrence of each property name while
+  flattening the class table in class order. `global_property_index` returns
+  those indices, and `parent_global_property_index` returns the total, which is
+  the `Parent` sentinel of section 7.3. Duplicate inherited declarations do
+  not create duplicate global entries.
+- `JoinSchema::from_reflection` sorts classes and enums by name, includes every
+  superclass of a requested class, orders a local list from the inheritance
+  root to the class (nearest declaration wins for overridden names), skips
+  `NotReplicated` properties and skips value types this layer cannot encode.
+  Event lists are empty because join data does not use them. A peer with its
+  own schema must send the same class and property ordering.
+- Enum ids index the schema enum list. Enum values on the wire are the numeric
+  enum item values of the reflection database, not item indices and not
+  schema ids. `[INFERENCE]`; the schema table itself carries only names and bit
+  sizes, so ordinal-as-index is not decidable from it.
+
+### 17.3 Join versus incremental property rounds
+
+- A join record has one property round and one `0xFF`. `0x02` records use two
+  rounds and two `0xFF` bytes. The first incremental round is the membership of
+  section 7.2: `String` (1), `ProtectedString0` (3), `ProtectedString3` (6),
+  `Instance` (28), `Content` (33), `SystemAddress` (34) and `LuauString` (47);
+  every other type is second-round. The decoder does not enforce the split on
+  input.
+- Join strings are `varuint` length plus bytes for the whole string family.
+  The incremental layout uses the per-direction cached-string table for tags 1,
+  3 and 6 and the raw var-length form for tag 2. `StringCache` implements the
+  slot rules of section 9.2; join data never touches it.
+- Section 9.1 calls the protected-string bodies empty. Section 9.2 says join
+  strings are always inline. Rustblox writes the bytes in both layouts; this
+  `[INFERENCE]` is isolated in `PROTECTED_STRING_CARRIES_BYTES`.
+- Join `Content` is a `varuint` string holding the whole URI. Incremental
+  `Content` uses the prefix/suffix selector; a URI with no matching schema
+  prefix is a typed unsupported-value error, not a silent empty value.
+
+### 17.4 Values
+
+- The codec covers every section 9 tag with a public layout. A declared
+  property type selects the body; a container element carries its own tag and,
+  for `Enum`, its `u16BE` schema enum id. Tuple/array/dictionary/map decode
+  into `NetworkValue`, including `Nil` positions and trailing nils.
+- `NetworkValue` is the wire value model. It also carries wire-only values
+  (`SystemAddress`, `DateTime`, `PathWaypoint`, single sequence keypoints,
+  `WorldPivotData`) that `rbx_variant::Variant` cannot store.
+  `from_variant`/`to_variant` report those as unsupported rather than folding
+  them into a lookalike.
+- `rbx_variant::Variant` has no tuple, array, dictionary or map variant, so
+  such values cannot come from a live property. They remain decodable through
+  `NetworkValue` for the future `PROP`/`EVENT` layers; a `Tree` property that
+  needs one is reported as unsupported.
+- Faces and axes use the reversed wire bit order of section 9.4. Both
+  conversions are public and tested.
+- Simple CFrame encoding writes selector `0` plus the nine `f32BE` matrix
+  entries, or a special selector when the matrix is bit-exactly one of the 24
+  proper signed rotations. The rotations are generated from the signed-axis
+  rule of section 9.3 rather than copied as a table; the twelve parallel
+  selectors are rejected as singular on read. Position always comes first.
+- Complicated CFrame decoding follows section 9.3 literally, including the
+  17-bit sign extensions and the omitted-component reconstruction. Encoding a
+  non-special rotation in that form is reported unsupported: the documented
+  `0x1FFFF` component masks occupy the same bits as the two-bit mode, so an
+  arbitrary rotation cannot be quantised and read back by the same formula
+  without altering it. A special rotation round-trips exactly.
+- `SharedString` writes a 16-byte digest. The digest algorithm is not public
+  (`[INFERENCE]`); rustblox uses the first 16 bytes of SHA-256 and isolates it
+  in `shared_string_digest`. Resolutions are emitted in first-use order after
+  all records in a batch as format `0`. Format `1` is accepted only when an
+  earlier batch or the supplied cache already resolved that digest; a repeated
+  format `0` is an error. An unresolved digest is an error after the stream
+  ends. `Tags` encodes as the NUL-joined blob in a `SharedString`.
+- Physical properties custom values write the five documented floats; reading
+  sets acoustic absorption to the live default of `1.0` because the wire has
+  no such field. A non-zero ColorSequence envelope is rejected on read because
+  `rbx_variant` has no envelope field; rustblox writes zero.
+- `NetworkValue` conversions are type-directed. `Content` on the wire covers
+  both `Content` and `ContentId`, and `SharedString` covers both a blob and a
+  tag list; after decoding a record the class and property name are resolved
+  through the same reflection database to restore the declared live type when
+  the wire tag is less specific.
+
+### 17.5 Tree and dom conversion
+
+- `JoinData::from_tree` walks roots and child lists depth-first, so parents
+  precede children. Every item must be reachable from a root; an orphan,
+  duplicate referent or missing item is a typed error. Properties absent from
+  the class's schema list are treated as non-replicated and omitted; a present
+  property whose variant has no wire form is an error.
+- `JoinData::to_tree` returns a `rbx_formats::Tree` with the referent map,
+  classes, properties, parent links, child order and root order. A record whose
+  parent is null or outside the batch becomes a root while keeping the recorded
+  parent link. Server-peer referents map to the instance id, other namespaces
+  pack into the high 32 bits. Duplicate referents and parent cycles are typed
+  errors.
+- `JoinData::import_into` and the free `import_tree` call the existing
+  `rbx_formats::dom::tree_to_dom` bridge; they do not duplicate its property,
+  tag, attribute or class policies. The reference rewrite is the bridge's.
+
+### 17.6 Value types reported as unsupported
+
+The following `rbx_variant::Variant` values have no encoding in this layer and
+return `JoinError::UnsupportedValue` with the class and property:
+`OptionalCFrame`, `Font`, `NetAssetRef`, `AssetContentMap`, `UniqueId` and
+`Attributes`; `Content::Object` is rejected because a property content value is
+a URI, not an owned object. `Tags` is supported through the shared-string blob.
+
+The following wire layouts are decoded only as `NetworkValue` because
+`rbx_variant` cannot store them: `Nil`, tuple/array/dictionary/map, system
+address, single number/colour sequence keypoints, path waypoint, date-time,
+world pivot and non-special `ComplicatedCFrame` encoding. The following tags
+are not decoded at all because their layout is not public: `0x17`
+`ComplicatedVector3`, `0x32/0x34-0x36/0x38-0x39/0x3B` (unassigned, and an
+unknown schema type is a typed error), `0x3A` `FacsReplicationData` and the
+schema-only `0x3C` subtype. `0x2F` `LuauString` is read far enough to consume
+the digest and signature and resolves to a `SharedString`; the signature is
+not represented and the tag is never emitted.
+
+### 17.7 Tests
+
+`crates/rbx-net/tests/roblox_join.rs` drives a `Dom` with a Model, Part,
+Script, ClickDetector and Folder through `dom_to_tree`, `JoinData::from_tree`,
+`ServerSession::send_join_data`, in-memory transport,
+`ClientSession::decode_join_data`, `to_tree`, `import_into` and compares every
+surviving property and the live values, including enum, CFrame, Vector3,
+Color3, Content, ProtectedString and Ref. `data.rs` and `value.rs` add the T8
+vector, the two-round incremental record, deferred shared strings, nested
+containers, and tag/truncation/mutation sweeps that must stay typed.

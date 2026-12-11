@@ -3,10 +3,11 @@
 use rbx_raknet::{Address, DisconnectReason, Event as RakNetEvent};
 
 use crate::roblox::application::{
-    ApplicationHandler, ApplicationMessage, BatchCompression, ID_DATA, ID_REPLIC_END, dispatch,
+    ApplicationHandler, ApplicationMessage, BatchCompression, ID_DATA, ID_REPLIC_END,
     encode_batch_message,
 };
 use crate::roblox::error::{DecodeError, Error, JoinRejection};
+use crate::roblox::join::{JoinData, JoinSchema, NetValueLimits};
 use crate::roblox::messages::{
     Challenge, ChallengeAnswer, ClientInfo, CurrentTicket, EarlyData, FeatureReply, Globals,
     ID_CHALLENGE, ID_FEATURE_REPLY, ID_GLOBALS, ID_KICK, ID_MARKER, ID_SCHEMA, JoinLimits,
@@ -164,6 +165,7 @@ pub struct ClientSession {
     kick_message: Option<String>,
     kicked: bool,
     handler: Option<Box<dyn ApplicationHandler>>,
+    join_data: Vec<Vec<u8>>,
     last_app_sent_ms: u64,
 }
 
@@ -191,6 +193,7 @@ impl ClientSession {
             kick_message: None,
             kicked: false,
             handler: None,
+            join_data: Vec::new(),
             last_app_sent_ms: 0,
         }
     }
@@ -243,6 +246,46 @@ impl ClientSession {
     /// The completed join, if any.
     pub fn joined(&self) -> Option<ClientJoinInfo> {
         self.joined
+    }
+
+    /// The raw `0x0B` item bodies received so far, in arrival order.
+    pub fn join_data_bodies(&self) -> &[Vec<u8>] {
+        &self.join_data
+    }
+
+    /// Decodes every received `0x0B` body with `schema`.
+    ///
+    /// Batches share one deferred-string cache, so a resolution in a later
+    /// batch can satisfy a digest used in an earlier one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::roblox::JoinError`] when a body is malformed or names
+    /// a class, property or shared string the schema does not provide.
+    pub fn decode_join_data(
+        &self,
+        schema: &JoinSchema,
+    ) -> Result<JoinData, crate::roblox::JoinError> {
+        self.decode_join_data_with_limits(schema, &NetValueLimits::DEFAULT)
+    }
+
+    /// Decodes every received `0x0B` body with explicit decoder caps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::roblox::JoinError`] when a body is malformed or names
+    /// a class, property or shared string the schema does not provide.
+    pub fn decode_join_data_with_limits(
+        &self,
+        schema: &JoinSchema,
+        limits: &NetValueLimits,
+    ) -> Result<JoinData, crate::roblox::JoinError> {
+        JoinData::decode_many(schema, &self.join_data, limits)
+    }
+
+    /// Drops the raw join-data bodies without touching the schema or globals.
+    pub fn clear_join_data(&mut self) {
+        self.join_data.clear();
     }
 
     /// Advances the session to `now_ms`, returning everything that happened.
@@ -468,13 +511,23 @@ impl ClientSession {
                 if self.kicked {
                     return Ok(());
                 }
-                dispatch(self.handler.as_deref_mut(), payload, &raknet_limits)
+                crate::roblox::application::dispatch_capturing(
+                    self.handler.as_deref_mut(),
+                    Some(&mut self.join_data),
+                    payload,
+                    &raknet_limits,
+                )
             }
             _ => {
                 if self.kicked {
                     return Ok(());
                 }
-                dispatch(self.handler.as_deref_mut(), payload, &raknet_limits)
+                crate::roblox::application::dispatch_capturing(
+                    self.handler.as_deref_mut(),
+                    Some(&mut self.join_data),
+                    payload,
+                    &raknet_limits,
+                )
             }
         }
     }
