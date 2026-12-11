@@ -416,6 +416,23 @@ environment (`script` is the module).
 A `ModuleScript`'s `Source` is protected from game scripts, like a `Script`'s
 (decision 12.2).
 
+### 4.7 Default player scripts (`PlayerModule`)
+
+The host may add a `PlayerModule` `ModuleScript` and a `PlayerScriptsLoader`
+`LocalScript` to the local player's `PlayerScripts` before the client boot.
+They are ordinary instances in a normal client container; the script host has
+no special case for them. `PlayerScriptsLoader` starts through normal
+`LocalScript` eligibility, requires the sibling module, and calls
+`GetControls`, `GetCameras` and `GetClickToMoveController`. `require` caches
+the module table per script host (section 5.2), so a place `LocalScript` that
+requires the same module shares the controllers. The observable contract and
+the injection policy are in `docs/spec/client-app.md`; the native controller
+that remains in headless sessions is described in
+`docs/spec/humanoid-character.md` section 8.5.
+
+**Decision:** the host, not `rbx-script`, decides whether the pair exists. A
+script context booted without the pair behaves exactly as before this feature.
+
 ## 5. `require`
 
 ### 5.1 Accepted arguments

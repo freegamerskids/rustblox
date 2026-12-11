@@ -475,6 +475,33 @@ audio is a display-side convenience, not a reason to stop a place.
   without the X11/Wayland extensions the test is not compiled and the ignore
   reason in this section is the documentation.
 
+### 3.11 Default player scripts
+
+`player play` installs the Luau `PlayerModule` before the session boots. After
+the place is loaded, the host checks
+`StarterPlayer.CreateDefaultPlayerModule` and, when it is not `false`, adds a
+`PlayerModule` ModuleScript and a `PlayerScriptsLoader` LocalScript to
+`StarterPlayer.StarterPlayerScripts`. The existing starter-script copy places
+them in each client's `PlayerScripts`; the client boot then hands the camera
+and control mapping to the scripts and keeps only the procedural animator in
+the native controller. The full script surface and the direct client-side path
+used by `play --join` are in `docs/spec/client-app.md`.
+
+`CreateDefaultPlayerModule = false` performs no injection: the client keeps
+the native controller and `PlayerScripts` has no `PlayerModule`. Headless
+commands (`run`, `session`, `join`) never inject the pair, so they keep the
+native controller too. `--corescripts-dir` is unaffected; it replaces the
+`CoreGui` set, not the player scripts.
+
+**Decision:** injection happens once, before the session boots. A runtime
+write to `CreateDefaultPlayerModule` does not add or remove the scripts.
+
+Window check: a temp place whose `StarterPlayerScripts` LocalScript requires
+`PlayerModule`, prints `GetControls`, and prints its character root position
+twice a second. Under X11, holding `W` moved the printed `Z` from `0.00` to
+`-40.00`; releasing the key stopped the motion. The scripted controls produced
+the movement with the native control mapping disabled.
+
 ## 4. Test vectors
 
 ### V1. Frame-cap arithmetic
@@ -651,6 +678,10 @@ the host, rebuilds and installs the GUI hit tester, and builds the
 `FrameInput::build()`; a headless test can inspect the same `FrameInput` and
 GUI draw list without a display or GPU. `FrameDriver::set_viewport` is called
 on window creation and on every resize.
+
+`play --join` requests the scripted `PlayerModule` on the joined client
+(`LiveClient::connect_with_content_and_player_module`); the headless `join`
+command does not. See `docs/spec/client-app.md` section 3.2.
 
 ### 5.3 Live frame behaviour
 

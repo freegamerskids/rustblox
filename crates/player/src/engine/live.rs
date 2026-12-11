@@ -330,7 +330,7 @@ impl PendingJoin {
 
     /// Builds the replica and client script host from the completed join.
     pub fn finish(self) -> Result<LiveClient, LiveError> {
-        self.finish_with_optional_content(None)
+        self.finish_with_optional_content(None, false)
     }
 
     /// Builds the replica with an installed content host.
@@ -340,12 +340,26 @@ impl PendingJoin {
     /// animation references are already requested when the first content
     /// phase runs.
     pub fn finish_with_content(self, content: SharedContentHost) -> Result<LiveClient, LiveError> {
-        self.finish_with_optional_content(Some(content))
+        self.finish_with_optional_content(Some(content), false)
+    }
+
+    /// Builds a windowed live client with the Luau default player scripts.
+    ///
+    /// The scripted `PlayerModule` is created in the local `PlayerScripts`
+    /// before the client boots. It obeys
+    /// `StarterPlayer.CreateDefaultPlayerModule` when the replica carries the
+    /// service and otherwise defaults to `true`.
+    pub fn finish_with_content_and_player_module(
+        self,
+        content: SharedContentHost,
+    ) -> Result<LiveClient, LiveError> {
+        self.finish_with_optional_content(Some(content), true)
     }
 
     fn finish_with_optional_content(
         self,
         content: Option<SharedContentHost>,
+        scripted_player_module: bool,
     ) -> Result<LiveClient, LiveError> {
         if !self.session.is_joined() {
             return Err(LiveError::NotJoined);
@@ -419,6 +433,7 @@ impl PendingJoin {
         let service: Rc<RefCell<dyn NetworkService>> = network.clone();
         engine.context_mut().set_network_service(service);
         engine.set_local_player(local_player.as_ref().map(Instance::referent));
+        engine.set_scripted_player_module(scripted_player_module);
         let intent = network.borrow().intent_flag();
         engine
             .characters()
@@ -478,7 +493,7 @@ impl LiveClient {
     /// This is the command-line path. Tests should drive [`PendingJoin::poll`]
     /// and [`LiveClient::advance`] with their own clock instead.
     pub fn connect(ticket: &PlaceTicket) -> Result<Self, LiveError> {
-        Self::connect_with(ticket, None)
+        Self::connect_with(ticket, None, false)
     }
 
     /// Performs a wall-clock join and builds the client over `content`.
@@ -491,12 +506,25 @@ impl LiveClient {
         ticket: &PlaceTicket,
         content: SharedContentHost,
     ) -> Result<Self, LiveError> {
-        Self::connect_with(ticket, Some(content))
+        Self::connect_with(ticket, Some(content), false)
+    }
+
+    /// Performs a wall-clock join for a displayed live window.
+    ///
+    /// The joined client installs the Luau default player scripts before its
+    /// first script line. The headless `join` command uses
+    /// [`Self::connect_with_content`] and keeps the native controller.
+    pub fn connect_with_content_and_player_module(
+        ticket: &PlaceTicket,
+        content: SharedContentHost,
+    ) -> Result<Self, LiveError> {
+        Self::connect_with(ticket, Some(content), true)
     }
 
     fn connect_with(
         ticket: &PlaceTicket,
         content: Option<SharedContentHost>,
+        scripted_player_module: bool,
     ) -> Result<Self, LiveError> {
         let mut pending = PendingJoin::connect(ticket)?;
         let start = Instant::now();
@@ -504,7 +532,8 @@ impl LiveClient {
             let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             let _ = pending.poll(now_ms)?;
             if pending.is_ready() {
-                return pending.finish_with_optional_content(content.clone());
+                return pending
+                    .finish_with_optional_content(content.clone(), scripted_player_module);
             }
             if now_ms >= LIVE_JOIN_TIMEOUT_MS {
                 return Err(LiveError::Timeout);

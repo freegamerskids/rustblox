@@ -262,6 +262,7 @@ pub fn run_play_with_services(
 ) -> Result<(), PlayError> {
     options.validate()?;
     let loaded = engine::load_place_file(&options.place)?;
+    engine::install_player_module_template(&loaded.dom)?;
     let config = ContentConfig::resolve(&options.place, options.content_dir.clone())?.with_remote(
         RemoteConfig::new(options.fetch_assets, options.asset_cache_dir.clone()),
     );
@@ -299,6 +300,7 @@ pub fn run_play_with_image_resolver(
 ) -> Result<(), PlayError> {
     options.validate()?;
     let loaded = engine::load_place_file(&options.place)?;
+    engine::install_player_module_template(&loaded.dom)?;
     let content = match &options.content_dir {
         Some(directory) => {
             let config = ContentConfig::resolve(&options.place, Some(directory.clone()))?;

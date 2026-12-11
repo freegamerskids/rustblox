@@ -1480,8 +1480,12 @@ team do not change anything. The change is server-authoritative.
 The default camera is a client-side controller. It is **rustblox choice**:
 the formulas, sensitivities and clamps below are ours, built from the public
 descriptions of the classic third-person camera [S7][S10] and the
-`CameraType.Custom` formula of `rendering.md` §3.3.5. No Roblox
-`PlayerModule` or camera script is installed (3.13.8).
+`CameraType.Custom` formula of `rendering.md` §3.3.5. This is the native
+controller used by a headless session and by a windowed client whose
+`StarterPlayer.CreateDefaultPlayerModule` is `false`. A windowed client with
+the default setting runs the Luau `PlayerModule` instead; its script-visible
+surface and the parts of this section it mirrors are in
+`docs/spec/client-app.md`.
 
 #### 3.12.1 Installation and state
 
@@ -1797,8 +1801,14 @@ replaces `PlayerModule` is not supported by this native controller.
 
 #### 3.13.8 Native implementation, no injected scripts
 
-**rustblox choice.** The default camera, controls and procedural animation
-run in the host (Rust), not as Roblox `LocalScript`s. Consequently:
+**rustblox choice.** The native camera, controls and procedural animation
+run in the host (Rust), not as Roblox `LocalScript`s. This section describes
+that native controller, which is what a headless session and a client with
+`CreateDefaultPlayerModule = false` run. A windowed client with the default
+setting instead installs the Luau `PlayerModule` described in
+`docs/spec/client-app.md`; its controls, camera and click-to-move are ordinary
+`PlayerScripts` scripts and the native camera/control mapping is disabled.
+Consequently, in the native configuration:
 
 - `Player.PlayerScripts` does not contain a `PlayerModule` or `ControlModule`;
 - a character does not contain an `Animate` script;
@@ -2388,7 +2398,11 @@ write-back pass; the solver and its data structures are unchanged.
 `player::engine` now carries the native default player experience described by
 sections 3.12-3.14. It is host code, not a `PlayerModule`, `ControlModule` or
 `Animate` script. `Engine::player_controller` exposes it for a front end and
-for tests.
+for tests. A windowed client with the default `CreateDefaultPlayerModule`
+hands its camera and control mapping to the Luau `PlayerModule`
+(`docs/spec/client-app.md`) and keeps only this controller's procedural
+animator; a headless session, and any client with the property `false`, keeps
+the whole native controller.
 
 - `engine/camera.rs` owns the `CameraType.Custom` follow camera. It writes
   `Workspace.CurrentCamera`'s `CFrame` and `Focus` after the frame's physics

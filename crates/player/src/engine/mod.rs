@@ -25,6 +25,7 @@ pub mod live;
 mod metadata;
 mod net;
 mod physics;
+mod player_module;
 mod procedural_anim;
 mod scene;
 mod services;
@@ -51,6 +52,7 @@ pub use live::{LiveClient, LiveError, PendingJoin};
 pub use metadata::ReflectionMetadata;
 pub use net::{Session, SessionError, SessionErrorRecord, SessionOutput};
 pub use physics::PhysicsWorldProvider;
+pub use player_module::install_player_module_template;
 pub use procedural_anim::{AnimationConfig, CharacterPose, ProceduralAnimator};
 pub use scene::{
     SceneSettings, build_frame_input, build_frame_input_with_content,
@@ -67,7 +69,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
 
-use rbx_dom::{ClassRegistry, Dom, PropertyRegistry, ReflectionClasses};
+use rbx_dom::{ClassRegistry, Dom, Instance, PropertyRegistry, ReflectionClasses};
 use rbx_formats::Tree;
 use rbx_formats::dom::{ImportNote, ImportReport, ImportSkip, tree_to_dom};
 use rbx_formats::xml::{Diagnostic, XmlReader};
@@ -233,6 +235,8 @@ pub enum EngineError {
     Service(rbx_services::ServiceError),
     /// The native core UI could not be installed.
     CoreGui(rbx_coregui::CoreGuiError),
+    /// The default player scripts could not be installed.
+    PlayerModule(String),
 }
 
 impl fmt::Display for EngineError {
@@ -251,6 +255,7 @@ impl fmt::Display for EngineError {
             Self::Content(error) => write!(formatter, "{error}"),
             Self::Service(error) => write!(formatter, "service backend error: {error}"),
             Self::CoreGui(error) => write!(formatter, "core UI error: {error}"),
+            Self::PlayerModule(message) => write!(formatter, "player module error: {message}"),
         }
     }
 }
@@ -268,6 +273,7 @@ impl std::error::Error for EngineError {
             Self::Content(error) => Some(error),
             Self::Service(error) => Some(error),
             Self::CoreGui(error) => Some(error),
+            Self::PlayerModule(_) => None,
             Self::UnrecognizedFormat => None,
         }
     }
@@ -512,6 +518,10 @@ pub struct Engine {
     core_gui: Option<rbx_coregui::CoreGui>,
     core_gui_error: Option<rbx_coregui::CoreGuiError>,
     core_scripts_dir: Option<std::path::PathBuf>,
+    scripted_player_module: bool,
+    player_module: Option<player_module::PlayerModuleInstall>,
+    player_module_error: Option<EngineError>,
+    native_player_controls: bool,
 }
 
 impl fmt::Debug for Engine {
@@ -671,6 +681,10 @@ impl Engine {
             core_gui: None,
             core_gui_error: None,
             core_scripts_dir: None,
+            scripted_player_module: false,
+            player_module: None,
+            player_module_error: None,
+            native_player_controls: true,
         })
     }
 
@@ -784,6 +798,7 @@ impl Engine {
     /// Runs the initial resumption point: one start job per eligible script in
     /// preorder, then the deferred and runnable work that follows.
     pub fn boot(&mut self) {
+        self.install_player_module();
         if self.context.kind() == ScriptContextKind::Client
             && self.core_gui.is_none()
             && self.core_gui_error.is_none()
@@ -807,6 +822,88 @@ impl Engine {
     /// booted keeps the set it started with.
     pub fn set_core_scripts_dir(&mut self, directory: Option<std::path::PathBuf>) {
         self.core_scripts_dir = directory;
+    }
+
+    /// Requests the Luau default player scripts for this client boot.
+    ///
+    /// A windowed host sets this before [`Self::boot`]. When the client has a
+    /// local player and `StarterPlayer.CreateDefaultPlayerModule` is not
+    /// `false`, the boot creates `PlayerScripts.PlayerModule` and
+    /// `PlayerScripts.PlayerScriptsLoader` and hands control to the Luau
+    /// controllers; the native controller's animation loop keeps running but
+    /// its camera and movement mapping stop. A client with the pair already
+    /// in `PlayerScripts` disables the native controller even without this
+    /// request, so the starter-template path works too.
+    ///
+    /// Headless hosts leave it `false` and keep the native controller.
+    pub fn set_scripted_player_module(&mut self, enabled: bool) {
+        self.scripted_player_module = enabled;
+    }
+
+    /// Whether a scripted `PlayerModule` was requested for this boot.
+    pub fn scripted_player_module(&self) -> bool {
+        self.scripted_player_module
+    }
+
+    /// Whether the client boot installed or found the `PlayerModule` pair.
+    pub fn player_module_installed(&self) -> bool {
+        self.player_module.is_some()
+    }
+
+    /// The `PlayerModule` ModuleScript the boot installed or found.
+    pub fn player_module_script(&self) -> Option<&Instance> {
+        self.player_module.as_ref().map(|install| &install.module)
+    }
+
+    /// The `PlayerScriptsLoader` LocalScript the boot installed or found.
+    pub fn player_scripts_loader(&self) -> Option<&Instance> {
+        self.player_module
+            .as_ref()
+            .and_then(|install| install.loader.as_ref())
+    }
+
+    /// Whether the boot created the script pair rather than finding a copy
+    /// placed by the starter-script template or the place.
+    pub fn player_module_created(&self) -> bool {
+        self.player_module
+            .as_ref()
+            .is_some_and(|install| install.created)
+    }
+
+    /// The installation failure, when the pair could not be created.
+    ///
+    /// A failed installation leaves the native controller in charge.
+    pub fn player_module_error(&self) -> Option<&EngineError> {
+        self.player_module_error.as_ref()
+    }
+
+    /// Whether the native camera, movement and jump mapping still runs.
+    ///
+    /// It is `false` while a scripted `PlayerModule` owns the client; the
+    /// procedural animator is not part of this flag.
+    pub fn native_player_controls_active(&self) -> bool {
+        self.native_player_controls
+    }
+
+    /// Installs the scripted player module or finds the pair a template copy
+    /// placed in `PlayerScripts`.
+    fn install_player_module(&mut self) {
+        if self.context.kind() != ScriptContextKind::Client
+            || self.player_module.is_some()
+            || self.player_module_error.is_some()
+        {
+            return;
+        }
+        let dom = self.context.dom();
+        let local_player = self.local_player.or_else(|| self.context.local_player());
+        match player_module::install_client(&dom, local_player, self.scripted_player_module) {
+            Ok(Some(install)) => {
+                self.player_module = Some(install);
+                self.native_player_controls = false;
+            }
+            Ok(None) => {}
+            Err(error) => self.player_module_error = Some(error),
+        }
     }
 
     /// The installed core UI, when this client booted it.
@@ -885,6 +982,22 @@ impl Engine {
         if self.controller.is_none() {
             return;
         }
+        let dt = if seconds.is_finite() && seconds > 0.0 {
+            seconds
+        } else {
+            0.0
+        };
+        if !self.native_player_controls {
+            // A scripted PlayerModule owns the camera and the movement
+            // mapping. The procedural animator is not part of the default
+            // PlayerModule, so it keeps running.
+            let dom = self.context.dom();
+            let time = self.context.time();
+            if let Some(controller) = self.controller.as_mut() {
+                controller.update_animation(&dom, &self.characters, &self.anim, time, dt);
+            }
+            return;
+        }
         let dom = self.context.dom();
         let time = self.context.time();
         let local_player = self.local_player.or_else(|| self.context.local_player());
@@ -895,11 +1008,6 @@ impl Engine {
         if self.context.kind() != ScriptContextKind::Client {
             input.dispatch_controls(time as f32 * 1000.0);
         }
-        let dt = if seconds.is_finite() && seconds > 0.0 {
-            seconds
-        } else {
-            0.0
-        };
         let Some(controller) = self.controller.as_mut() else {
             return;
         };

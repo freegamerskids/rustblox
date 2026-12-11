@@ -1,10 +1,17 @@
-//! Original Luau sources for the rustblox core user interface.
+//! Original Luau sources for the rustblox core user interface and the default
+//! player scripts.
 //!
-//! The modules are plain Luau text compiled with [`include_str!`]; they are not
-//! representations of Roblox's proprietary CoreScripts. Each module creates
-//! its own `ScreenGui` under the client-only `CoreGui` service and uses the
-//! same `Instance`, GUI, input and `StarterGui`/`GuiService` APIs a place
+//! The core UI modules are plain Luau text compiled with [`include_str!`]; they
+//! are not representations of Roblox's proprietary CoreScripts. Each module
+//! creates its own `ScreenGui` under the client-only `CoreGui` service and uses
+//! the same `Instance`, GUI, input and `StarterGui`/`GuiService` APIs a place
 //! script uses. The observable contract is `docs/spec/coregui.md`.
+//!
+//! `luau/player_module.luau` and `luau/player_scripts_loader.luau` are the
+//! default `PlayerModule` pair. They are not core scripts: the host copies them
+//! into `PlayerScripts` and they use the same public API a place script uses.
+//! See [`player_module_source`], [`player_scripts_loader_source`] and
+//! `docs/spec/client-app.md`.
 //!
 //! The fixed [`BOOT_ORDER`] starts the topbar first: it reports the topbar
 //! inset and creates the toggles the other modules react to. A host may replace
@@ -66,6 +73,28 @@ static SCRIPTS: [CoreScript; 7] = [
         source: include_str!("luau/escape_menu.luau"),
     },
 ];
+
+/// The instance name the host gives the default `PlayerModule` ModuleScript.
+pub const PLAYER_MODULE_NAME: &str = "PlayerModule";
+/// The instance name the host gives the `PlayerModule` loader LocalScript.
+pub const PLAYER_SCRIPTS_LOADER_NAME: &str = "PlayerScriptsLoader";
+
+/// The original Luau source of the default `PlayerModule`.
+///
+/// The module is a plain `ModuleScript`; `GetControls`, `GetCameras` and
+/// `GetClickToMoveController` start the controllers the first time they are
+/// called. The observable contract is `docs/spec/client-app.md`.
+pub fn player_module_source() -> &'static str {
+    include_str!("luau/player_module.luau")
+}
+
+/// The original Luau source of the `PlayerScriptsLoader` LocalScript.
+///
+/// It requires the sibling `PlayerModule` and calls the three getters so the
+/// default behaviour exists even in a place with no client scripts.
+pub fn player_scripts_loader_source() -> &'static str {
+    include_str!("luau/player_scripts_loader.luau")
+}
 
 /// The embedded modules, in boot order.
 pub fn scripts() -> &'static [CoreScript] {

@@ -449,6 +449,31 @@ impl PlayerController {
         self.config = config;
     }
 
+    /// Runs only the procedural animator for one frame.
+    ///
+    /// A scripted `PlayerModule` owns the camera and movement mapping, but the
+    /// procedural animation of the default character has no script
+    /// equivalent, so the host keeps advancing it.
+    pub(crate) fn update_animation(
+        &mut self,
+        dom: &Dom,
+        characters: &Rc<RefCell<CharacterSystem>>,
+        anim: &RefCell<dyn AnimProvider>,
+        time: f64,
+        dt: f64,
+    ) {
+        self.frame_dt = dt.max(0.0) as f32;
+        let player_characters = player_characters(dom);
+        self.animator.update(
+            dom,
+            &player_characters,
+            &mut characters.borrow_mut(),
+            anim,
+            time,
+            dt,
+        );
+    }
+
     /// Processes one frame after the scheduler frame has run.
     pub(crate) fn update(&mut self, frame: ControllerFrame<'_>) {
         self.frame_dt = frame.dt.max(0.0) as f32;

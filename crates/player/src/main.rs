@@ -713,8 +713,8 @@ fn execute_play_join(
     )
     .map_err(PlayError::from)
     .map_err(CliError::Play)?;
-    let client =
-        engine::live::LiveClient::connect_with_content(&ticket, content).map_err(CliError::Live)?;
+    let client = engine::live::LiveClient::connect_with_content_and_player_module(&ticket, content)
+        .map_err(CliError::Live)?;
     writeln!(
         stdout,
         "joined: place_id={} player_id={} peer_id={} mtu={}",

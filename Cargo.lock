@@ -2029,6 +2029,7 @@ dependencies = [
  "rbx-assets",
  "rbx-audio",
  "rbx-coregui",
+ "rbx-corescripts",
  "rbx-dom",
  "rbx-effects",
  "rbx-formats",
