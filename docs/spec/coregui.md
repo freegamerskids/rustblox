@@ -370,15 +370,18 @@ equipped or unequipped.
 
 ### 7.4 `Chat`
 
-A 420-pixel-wide panel anchored at the bottom-left, above the health bar and
-the hotbar. Its height is `clamp(floor(viewport height * 0.35), 120, 300)`
+A 420-pixel-wide `UI.Panel` surface anchored at the bottom-left, above the
+health bar and the hotbar, with `Theme.radius.lg` corners and the standard
+border band. Its height is `clamp(floor(viewport height * 0.35), 128, 300)`
 pixels, reduced when the space between the topbar and the health bar is
 smaller; it never overlaps the topbar, health bar or hotbar. A header row holds
-the title and the `Enter to send · Esc to close` hint, a `ScrollingFrame` log
-fills the middle and a single-line `TextBox` occupies the bottom row. The log
-keeps the newest 64 messages, wraps long lines, follows new messages to the
-bottom, and scrolls with the wheel or a pointer drag; it retains its history
-while the panel is closed.
+the title in `Theme.type.small` and the `Enter to send · Esc to close` hint in
+`Theme.type.micro`/`textMuted`, a `ScrollingFrame` log fills the middle and a
+single-line `TextBox` in `raised` occupies the bottom row. The input carries a
+one-pixel `border` stroke and a two-pixel accent `UI.FocusRing` while focused.
+The log keeps the newest 64 messages, wraps long lines, follows new messages to
+the bottom, and scrolls with the wheel or a pointer drag; it retains its
+history while the panel is closed.
 
 Return or Slash opens the panel and focuses the input. Typing goes only to the
 focused `TextBox`; the GUI layer marks the key events processed, so place

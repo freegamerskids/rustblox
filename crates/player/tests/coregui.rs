@@ -146,6 +146,14 @@ fn hidden_bool_property(instance: &Instance, property: &str) -> Option<bool> {
     }
 }
 
+fn f32_property(instance: &Instance, property: &str) -> Option<f32> {
+    match instance.get_property(property) {
+        Some(Variant::Float32(value)) => Some(value),
+        Some(Variant::Float64(value)) => Some(value as f32),
+        _ => None,
+    }
+}
+
 fn string_property(instance: &Instance, property: &str) -> Option<String> {
     match instance.get_property(property) {
         Some(Variant::String(value)) => Some(value),
@@ -526,10 +534,17 @@ fn escape_closes_the_chat_panel() {
         Some(true),
         "the chat input has keyboard focus"
     );
+    let ring = find(&input, "FocusRing").expect("input focus ring");
+    assert_eq!(f32_property(&ring, "Transparency"), Some(0.0));
 
     press(&mut engine, HostKey::Escape);
     assert_eq!(bool_property(&screen, "Enabled"), Some(false));
     assert_eq!(hidden_bool_property(&input, "HasFocus"), Some(false));
+    assert_eq!(
+        f32_property(&ring, "Transparency"),
+        Some(1.0),
+        "the focus ring hides with the input"
+    );
     assert!(chat_messages(&core).is_empty());
     assert!(engine.errors().is_empty(), "{:?}", engine.errors());
 }

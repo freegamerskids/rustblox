@@ -5,8 +5,8 @@
 -- focuses the input; Return sends, Escape closes. The log keeps the newest
 -- messages and follows them until the wheel or a drag scrolls it back.
 -- Messages are local only: chat channels and moderation are outside this
--- host. This is an original design; the palette and measurements are
--- rustblox choices.
+-- host. This is an original design; the tokens live in theme.luau, the
+-- widgets in components.luau and the contract in docs/spec/ui-design.md.
 
 local Players = game:GetService("Players")
 local StarterGui = game:GetService("StarterGui")
@@ -14,27 +14,21 @@ local UserInputService = game:GetService("UserInputService")
 local ContextActionService = game:GetService("ContextActionService")
 local CoreGui = game:GetService("CoreGui")
 
-local TOPBAR_HEIGHT = 40
-local HOTBAR_HEIGHT = 52
-local HOTBAR_BOTTOM = 12
-local HEALTH_HEIGHT = 32
-local HEALTH_BOTTOM = HOTBAR_BOTTOM + HOTBAR_HEIGHT + 8
-local CHAT_BOTTOM = HEALTH_BOTTOM + HEALTH_HEIGHT + 8
+-- The health bar's bottom edge is 88 pixels above the client bottom and 22
+-- pixels high (health.luau); the chat sits one gap above it.
+local TOPBAR_HEIGHT = Theme.topbar.height
+local HEALTH_HEIGHT = 22
+local HEALTH_BOTTOM = 88
+local CHAT_BOTTOM = HEALTH_BOTTOM + HEALTH_HEIGHT + Theme.space.sm
 local CHAT_WIDTH = 420
-local HEADER_HEIGHT = 26
-local INPUT_HEIGHT = 28
-local INPUT_BOTTOM = 10
-local LOG_GAP = 8
-local MIN_PANEL_HEIGHT = 120
+local HEADER_HEIGHT = 28
+local INPUT_HEIGHT = 30
+local INPUT_BOTTOM = Theme.space.md
+local LOG_GAP = Theme.space.sm
+local MIN_PANEL_HEIGHT = 128
 local MAX_PANEL_HEIGHT = 300
 local MAX_MESSAGES = 64
 local AUTO_CLOSE_SECONDS = 4
-
-local PANEL = Color3.fromRGB(22, 25, 32)
-local EDGE = Color3.fromRGB(62, 70, 90)
-local TEXT = Color3.fromRGB(235, 238, 245)
-local MUTED = Color3.fromRGB(150, 160, 180)
-local INPUT_BG = Color3.fromRGB(36, 41, 53)
 
 local screen = Instance.new("ScreenGui")
 screen.Name = "CoreChat"
@@ -44,56 +38,47 @@ screen.ResetOnSpawn = false
 screen.Enabled = false
 screen.Parent = CoreGui
 
-local panel = Instance.new("Frame")
-panel.Name = "Panel"
-panel.AnchorPoint = Vector2.new(0, 1)
-panel.Position = UDim2.new(0, 16, 1, -CHAT_BOTTOM)
-panel.Size = UDim2.fromOffset(CHAT_WIDTH, MIN_PANEL_HEIGHT)
-panel.BackgroundColor3 = PANEL
-panel.BackgroundTransparency = 0.08
-panel.BorderSizePixel = 0
-panel.ClipsDescendants = true
-panel.Parent = screen
-
-local corner = Instance.new("UICorner")
-corner.CornerRadius = UDim.new(0, 10)
-corner.Parent = panel
-
-local stroke = Instance.new("UIStroke")
-stroke.Color = EDGE
-stroke.Thickness = 1
-stroke.Transparency = 0.4
-stroke.Parent = panel
+local panel = UI.Panel(screen, {
+    name = "Panel",
+    position = UDim2.new(0, Theme.space.lg, 1, -CHAT_BOTTOM),
+    anchor = Vector2.new(0, 1),
+    size = UDim2.fromOffset(CHAT_WIDTH, MIN_PANEL_HEIGHT),
+    variant = "surface",
+    radius = Theme.radius.lg,
+    clip = true,
+})
 
 local title = Instance.new("TextLabel")
 title.Name = "Title"
-title.Position = UDim2.fromOffset(12, 6)
-title.Size = UDim2.fromOffset(120, 16)
+title.Position = UDim2.fromOffset(Theme.space.md, Theme.space.xs)
+title.Size = UDim2.fromOffset(120, 18)
 title.BackgroundTransparency = 1
+title.BorderSizePixel = 0
 title.Text = "Chat"
-title.TextColor3 = TEXT
-title.TextSize = 12
+title.TextColor3 = Theme.color("text")
+title.TextSize = Theme.type.small
 title.TextXAlignment = Enum.TextXAlignment.Left
 title.Parent = panel
 
 local hint = Instance.new("TextLabel")
 hint.Name = "Hint"
 hint.AnchorPoint = Vector2.new(1, 0)
-hint.Position = UDim2.new(1, -12, 0, 6)
-hint.Size = UDim2.fromOffset(200, 16)
+hint.Position = UDim2.new(1, -Theme.space.md, 0, Theme.space.xs)
+hint.Size = UDim2.fromOffset(200, 18)
 hint.BackgroundTransparency = 1
+hint.BorderSizePixel = 0
 hint.Text = "Enter to send · Esc to close"
-hint.TextColor3 = MUTED
-hint.TextSize = 10
+hint.TextColor3 = Theme.color("textMuted")
+hint.TextSize = Theme.type.micro
 hint.TextXAlignment = Enum.TextXAlignment.Right
 hint.Parent = panel
 
 local log = Instance.new("ScrollingFrame")
 log.Name = "Log"
-log.Position = UDim2.fromOffset(10, HEADER_HEIGHT)
+log.Position = UDim2.fromOffset(Theme.space.md, HEADER_HEIGHT)
 log.Size = UDim2.new(
     1,
-    -20,
+    -Theme.space.md * 2,
     1,
     -(HEADER_HEIGHT + LOG_GAP + INPUT_HEIGHT + INPUT_BOTTOM)
 )
@@ -105,42 +90,46 @@ log.ScrollingEnabled = true
 log.CanvasSize = UDim2.fromOffset(0, 0)
 log.AutomaticCanvasSize = Enum.AutomaticSize.Y
 log.ScrollBarThickness = 4
-log.ScrollBarImageColor3 = EDGE
+log.ScrollBarImageColor3 = Theme.color("borderStrong")
 log.Parent = panel
 
 local layout = Instance.new("UIListLayout")
 layout.FillDirection = Enum.FillDirection.Vertical
 layout.SortOrder = Enum.SortOrder.LayoutOrder
-layout.Padding = UDim.new(0, 4)
+layout.Padding = UDim.new(0, Theme.space.xs)
 layout.Parent = log
 
 local input = Instance.new("TextBox")
 input.Name = "ChatInput"
-input.Position = UDim2.new(0, 10, 1, -INPUT_BOTTOM - INPUT_HEIGHT)
-input.Size = UDim2.new(1, -20, 0, INPUT_HEIGHT)
-input.BackgroundColor3 = INPUT_BG
+input.Position = UDim2.new(0, Theme.space.md, 1, -INPUT_BOTTOM - INPUT_HEIGHT)
+input.Size = UDim2.new(1, -Theme.space.md * 2, 0, INPUT_HEIGHT)
+input.BackgroundColor3 = Theme.color("raised")
 input.BackgroundTransparency = 0
 input.BorderSizePixel = 0
 input.Text = ""
 input.PlaceholderText = "Say something…"
 input.ClearTextOnFocus = false
 input.MultiLine = false
-input.TextColor3 = TEXT
-input.PlaceholderColor3 = MUTED
-input.TextSize = 14
+input.TextColor3 = Theme.color("text")
+input.PlaceholderColor3 = Theme.color("textSubtle")
+input.TextSize = Theme.type.body
 input.TextXAlignment = Enum.TextXAlignment.Left
 input.TextYAlignment = Enum.TextYAlignment.Center
 input.Parent = panel
 
 local inputCorner = Instance.new("UICorner")
-inputCorner.CornerRadius = UDim.new(0, 6)
+inputCorner.CornerRadius = UDim.new(0, Theme.radius.md)
 inputCorner.Parent = input
 
-local inputStroke = Instance.new("UIStroke")
-inputStroke.Color = EDGE
-inputStroke.Thickness = 1
-inputStroke.Transparency = 0.5
-inputStroke.Parent = input
+local inputBorder = Instance.new("UIStroke")
+inputBorder.Name = "Border"
+inputBorder.Color = Theme.color("border")
+inputBorder.Thickness = Theme.stroke
+inputBorder.Transparency = 0
+inputBorder.Parent = input
+
+-- The accent focus ring marks the live keyboard target while chat is open.
+local inputRing = UI.FocusRing(input)
 
 local orders = {}
 local nextOrder = 0
@@ -171,7 +160,7 @@ local function targetPanelHeight()
     elseif desired > MAX_PANEL_HEIGHT then
         desired = MAX_PANEL_HEIGHT
     end
-    local available = math.floor(viewport - TOPBAR_HEIGHT - 8 - CHAT_BOTTOM)
+    local available = math.floor(viewport - TOPBAR_HEIGHT - Theme.space.sm - CHAT_BOTTOM)
     if available < 64 then
         available = 64
     end
@@ -219,12 +208,13 @@ local function pushLine(text, color)
     label.Name = "Message"
     nextOrder = nextOrder + 1
     label.LayoutOrder = nextOrder
-    label.Size = UDim2.new(1, -6, 0, 18)
+    label.Size = UDim2.new(1, -Theme.space.xs, 0, 18)
     label.AutomaticSize = Enum.AutomaticSize.Y
     label.BackgroundTransparency = 1
+    label.BorderSizePixel = 0
     label.Text = text
     label.TextColor3 = color
-    label.TextSize = 13
+    label.TextSize = Theme.type.body
     label.TextXAlignment = Enum.TextXAlignment.Left
     label.TextYAlignment = Enum.TextYAlignment.Top
     label.TextWrapped = true
@@ -253,11 +243,11 @@ local function speakerName()
 end
 
 local function addMessage(sender, text)
-    pushLine("[" .. sender .. "]: " .. text, TEXT)
+    pushLine("[" .. sender .. "]: " .. text, Theme.color("text"))
 end
 
 local function addSystemMessage(text)
-    pushLine("[System]: " .. text, MUTED)
+    pushLine("[System]: " .. text, Theme.color("textMuted"))
 end
 
 local function cancelAutoClose()
@@ -272,6 +262,7 @@ local function hide(releaseFocus)
     hiding = true
     cancelAutoClose()
     screen.Enabled = false
+    inputRing.show(false)
     input.Text = ""
     if releaseFocus ~= false then
         input:ReleaseFocus()
@@ -288,6 +279,7 @@ local function show()
     resize()
     follow = true
     input:CaptureFocus()
+    inputRing.show(true)
     task.defer(scrollToBottom)
 end
 
@@ -316,10 +308,15 @@ local function scheduleAutoClose()
     end)
 end
 
+input.Focused:Connect(function()
+    inputRing.show(true)
+end)
+
 input.FocusLost:Connect(function(enterPressed)
     if hiding then
         return
     end
+    inputRing.show(false)
     if enterPressed then
         local text = input.Text
         input.Text = ""
