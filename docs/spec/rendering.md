@@ -2420,3 +2420,50 @@ leaves implicit. They do not change the contract above.
   every post-effect class plus `Glass` and `ForceField` items, and a sky-only
   frame aimed at the sun for the sun-ray pass. Both are `#[ignore]`d with a
   reason; the default tests need no GPU.
+- **2D overlay pass.** `gpu::OverlayPass` composites an `OverlayFrame` into
+  the display target with `LoadOp::Load` after the 3D post chain and before
+  presentation or readback. `gpu::OverlayDrawList` mirrors the `rbx-gui` draw
+  list field-for-field plus a caller `ImageHandle` and texture size on image
+  commands; `rbx-render` does not depend on `rbx-gui`. One instanced rounded
+  rect is emitted per fill, gradient, image placement, glyph or stroke band.
+  Solid fills, gradient ramps, straight-alpha RGBA images and coverage-atlas
+  glyphs share one pipeline selected by per-instance flags; strokes are an
+  outer/inner rounded-rect ring in the same shader. Paints are premultiplied
+  and blend with `One` / `OneMinusSrcAlpha`. Per-item rotation is clockwise in
+  layer space. Gradient parameters implement the `UIGradient` linear, radial,
+  elliptical and conical formulas with clamp, repeat and mirror tiling; the
+  colour and transparency keypoints are packed into a storage buffer and
+  interpolated per fragment. Clip regions pack each shape as centre/half-size,
+  rotation and four radii; batches set a scissor from the shape AABBs while
+  the fragment stage multiplies the exact rounded masks, so rotated and
+  rounded clips stay correct. The display target carries sRGB-encoded pixels,
+  so a non-sRGB target receives encoded output while an sRGB target receives
+  linear output and encodes in hardware. `GpuRenderer` still owns only the 3D
+  chain; the player encodes the overlay into the same display view after the
+  renderer's post pass, which is the integration seam a renderer-side hook
+  would use.
+- **Fonts and text.** `rbx_render::text` loads the platform font set through
+  `fontdb` and bundles no font files. A request resolves the named family
+  case-insensitively (comma-separated alternatives first), then the
+  `DEFAULT_FAMILY_CHAIN` (`Roboto`, `Arial`, `Helvetica Neue`, `Helvetica`,
+  `Liberation Sans`, `DejaVu Sans`, `Noto Sans`, `Segoe UI`, `Ubuntu`,
+  `Cantarell`, `FreeSans`, `Nimbus Sans`, `sans-serif`), then any installed
+  face. Within a family the style distance wins, then absolute weight
+  distance, then the heavier face, then database order. Outlines are
+  rasterised with `ab_glyph` on first use. Sizes are quantised to sixteenths
+  of a pixel for both metrics and rasterisation. Ligatures, kerning and
+  complex shaping are not applied: a cluster's advance is the sum of its
+  characters' advances, which keeps layout and drawing consistent for the
+  `rbx-gui` adapter. A missing or unparseable face advances by half the em and
+  has no drawable glyph rather than failing layout. The glyph atlas is a
+  fixed-size RGBA8 coverage texture packed by a deterministic shelf allocator
+  in insertion order; a full atlas is a typed error and never evicts. Tests
+  use a synthetic glyph provider, so default tests need no installed font.
+- **Overlay tests.** `gpu::overlay::pass::tests::renders_gradient_rect_and_text_offscreen`
+  renders a rounded gradient rectangle and a two-glyph text run offscreen,
+  then checks the gradient direction, the clipped rounded corner, the rounded
+  interior and both glyph pixels. It is `#[ignore]`d with a reason. Default
+  tests validate `overlay.wgsl` with naga, compare its binding interface with
+  the Rust layout table, pin the uniform and instance sizes, exercise nested
+  clip resolution and check that a synthetic font packs the same atlas twice
+  with identical pixels.

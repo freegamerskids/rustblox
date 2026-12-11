@@ -26,6 +26,9 @@ mod transparency;
 
 pub mod backend;
 
+/// System-font loading, metrics, rasterisation and the glyph atlas.
+pub mod text;
+
 /// The wgpu backend, enabled by the default-on `gpu` feature.
 #[cfg(feature = "gpu")]
 pub mod gpu;

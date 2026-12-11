@@ -17,12 +17,21 @@
 
 mod math;
 mod mesh_cache;
+mod overlay;
 mod pipelines;
 mod renderer;
 mod shaders;
 mod targets;
 mod uniforms;
 
+pub use overlay::{
+    ImageHandle, OverlayBorderStrokePosition, OverlayClip, OverlayClipCommand, OverlayClipId,
+    OverlayClipShape, OverlayCommand, OverlayCornerRadii, OverlayDrawList, OverlayError,
+    OverlayFrame, OverlayGradient, OverlayGradientKind, OverlayGradientPaint, OverlayImage,
+    OverlayLineJoin, OverlayMark, OverlayPass, OverlayRect, OverlayRotatedRect, OverlayStroke,
+    OverlayStrokeSizing, OverlayText, OverlayTextDirection, OverlayTextRun, OverlayTextStroke,
+    OverlayTextStyle, OverlayTextures, OverlayTileMode,
+};
 pub use renderer::GpuRenderer;
 
 /// Why a GPU setup or render operation failed.

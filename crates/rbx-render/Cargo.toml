@@ -12,6 +12,8 @@ workspace = true
 
 [dependencies]
 rbx-math.workspace = true
+ab_glyph.workspace = true
+fontdb.workspace = true
 bytemuck = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }

@@ -1837,3 +1837,30 @@ observable rules; section 11 remains the acceptance contract.
     front-most first; `hit_ids(point)` returns their `NodeId`s. The `player`
     integration maps those ids to `rbx_input::GuiTarget` values and implements
     `GuiHitTest`. Sink decisions stay in `rbx-input`.
+
+14. **Renderer command mirror.** `rbx-render` is a peer of `rbx-gui` and may
+    not depend on it. `crates/rbx-render/src/gpu/overlay` therefore repeats the
+    draw list as `OverlayDrawList` with the same paint order, clip-region
+    indices and per-command fields (rect, gradient paint, source rectangle,
+    placed runs, stroke band, rotation, pivot and `ZIndex`). Image commands add
+    a caller `ImageHandle` and the full texture size, which the integration
+    supplies from its asset table. Clip commands replace the active region; a
+    region with no shapes clears it. Because `rbx-gui` already emits one region
+    containing every ancestor shape, the renderer receives nested clips as a
+    single intersection and needs no stack. The conversion from
+    `rbx_gui::DrawList` to `OverlayDrawList` lives in `player`.
+
+15. **Text metrics adapter and glyph atlas.** The `FontMetrics` trait is
+    implemented in `player` as a thin adapter over
+    `rbx_render::text::TextMetrics::advance(cluster, style)`. The renderer
+    loads system fonts through `fontdb`, matches the requested family, weight
+    and italic style through the documented fallback chain, and rasterises
+    glyphs with `ab_glyph` into a deterministic shelf-packed coverage atlas.
+    Sizes are quantised to sixteenths of a pixel for both metrics and
+    rasterisation, so layout advances and glyph placement agree. This adapter
+    supplies the metrics the layout engine consumes; the layout crate still
+    ships no font tables and default `rbx-gui` tests keep using their
+    monospace provider. Ligatures, kerning and complex shaping are not applied:
+    a cluster advances by the sum of its characters. A missing or unparseable
+    face advances by half the em without a drawable glyph. The renderer
+    composites the resulting command list after the 3D post chain.

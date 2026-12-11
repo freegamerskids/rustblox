@@ -27,6 +27,7 @@ rbx-gui = { path = "crates/rbx-gui" }
 rbx-anim = { path = "crates/rbx-anim" }
 
 # External crates: declare versions here only, reference with `.workspace = true`.
+ab_glyph = "0.2"
 base64 = "0.23"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
@@ -34,6 +35,7 @@ wgpu = "31"
 lz4_flex = { version = "0.14", features = ["safe-decode"] }
 mlua = { version = "0.12.3", features = ["luau", "vendored"] }
 postcard = { version = "1", features = ["use-std"] }
+fontdb = "0.24"
 quick-xml = "0.42"
 ruzstd = "0.9"
 serde = { version = "1", features = ["derive"] }
