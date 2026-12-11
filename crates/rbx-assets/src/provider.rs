@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use crate::decode::decode;
 use crate::error::{LoadError, LoadErrorKind, missing};
-use crate::{Artifact, AssetKind, ContentRef, ContentStore, DecodedCache};
+use crate::{
+    Artifact, AssetBytes, AssetKind, ContentRef, ContentSource, ContentStore, DecodedCache,
+    FetchManager,
+};
 
 /// The status values of `Enum.AssetFetchStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -105,11 +108,19 @@ struct Job {
 pub struct ContentProvider {
     store: ContentStore,
     cache: DecodedCache,
+    remote: Option<FetchManager>,
     records: HashMap<String, Record>,
     queue: VecDeque<Job>,
     events: Vec<ProviderEvent>,
     queue_size: usize,
     step_count: u64,
+}
+
+/// Bytes read for one request, plus the remote id when they were fetched.
+struct ReadBytes {
+    bytes: AssetBytes,
+    remote_id: Option<u64>,
+    thumbnail_dimensions: Option<(u32, u32)>,
 }
 
 impl ContentProvider {
@@ -118,6 +129,7 @@ impl ContentProvider {
         Self {
             store,
             cache: DecodedCache::default(),
+            remote: None,
             records: HashMap::new(),
             queue: VecDeque::new(),
             events: Vec::new(),
@@ -131,12 +143,45 @@ impl ContentProvider {
         Self {
             store,
             cache,
+            remote: None,
             records: HashMap::new(),
             queue: VecDeque::new(),
             events: Vec::new(),
             queue_size: 0,
             step_count: 0,
         }
+    }
+
+    /// Creates a provider that falls through to a remote manager for
+    /// `rbxassetid://` cache misses.
+    pub fn with_remote(store: ContentStore, remote: FetchManager) -> Self {
+        Self {
+            store,
+            cache: DecodedCache::default(),
+            remote: Some(remote),
+            records: HashMap::new(),
+            queue: VecDeque::new(),
+            events: Vec::new(),
+            queue_size: 0,
+            step_count: 0,
+        }
+    }
+
+    /// Installs or replaces the remote manager.
+    pub fn set_remote(&mut self, remote: FetchManager) {
+        self.remote = Some(remote);
+    }
+
+    /// Whether a remote manager is installed.
+    pub fn has_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// Whether network fetching is enabled on the installed manager.
+    pub fn remote_enabled(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(FetchManager::network_enabled)
     }
 
     /// The underlying content store.
@@ -303,38 +348,107 @@ impl ContentProvider {
         reference: &ContentRef,
         kind: AssetKind,
     ) -> Result<([u8; 32], Arc<Artifact>), LoadError> {
-        let resolved = self.store.resolve(reference, kind)?;
-        let bytes = self.store.read(&resolved)?;
-        let cached = self.cache.get(kind, bytes.digest);
+        let read = self.read_bytes(reference, kind)?;
+        let cached = self.cache.get(kind, read.bytes.digest);
         let was_cached = cached.is_some();
         let artifact = match cached {
-            Some(artifact) => artifact,
-            None => Arc::new(decode(
-                kind,
-                &bytes.bytes,
-                bytes.path_hint.as_deref(),
-                self.store.content_dir(),
-            )?),
+            Some(artifact) => {
+                check_thumbnail(&artifact, read.thumbnail_dimensions)?;
+                artifact
+            }
+            None => self.decode_artifact(&read, kind)?,
         };
-        if let Some((width, height)) = resolved.thumbnail_dimensions {
-            let image = artifact.as_image().ok_or_else(|| {
-                LoadError::new(LoadErrorKind::KindMismatch, "thumbnail is not an image")
-            })?;
-            if image.width() != width || image.height() != height {
-                return Err(LoadError::new(
-                    LoadErrorKind::Decode,
-                    format!(
-                        "thumbnail is {}x{}, expected {width}x{height}",
-                        image.width(),
-                        image.height()
-                    ),
-                ));
+        if !was_cached {
+            self.cache
+                .insert(kind, read.bytes.digest, Arc::clone(&artifact));
+        }
+        Ok((read.bytes.digest, artifact))
+    }
+
+    fn read_bytes(
+        &mut self,
+        reference: &ContentRef,
+        kind: AssetKind,
+    ) -> Result<ReadBytes, LoadError> {
+        match self.store.resolve(reference, kind) {
+            Ok(resolved) => {
+                let thumbnail_dimensions = resolved.thumbnail_dimensions;
+                let bytes = self.store.read(&resolved)?;
+                Ok(ReadBytes {
+                    bytes,
+                    remote_id: None,
+                    thumbnail_dimensions,
+                })
+            }
+            Err(error)
+                if error.kind() == LoadErrorKind::Missing
+                    && matches!(reference.source(), ContentSource::AssetId(_)) =>
+            {
+                self.remote_bytes(reference, kind, error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn remote_bytes(
+        &mut self,
+        reference: &ContentRef,
+        kind: AssetKind,
+        local_error: LoadError,
+    ) -> Result<ReadBytes, LoadError> {
+        let Some(remote) = self.remote.as_mut() else {
+            return Err(local_error);
+        };
+        let ContentSource::AssetId(text) = reference.source() else {
+            return Err(local_error);
+        };
+        let asset_id = text.parse::<u64>().map_err(|_| {
+            LoadError::new(
+                LoadErrorKind::InvalidReference,
+                format!("asset id `{text}` does not fit in 64 bits"),
+            )
+        })?;
+        let fetched = remote.fetch(asset_id, kind)?;
+        Ok(ReadBytes {
+            bytes: AssetBytes {
+                bytes: fetched.bytes,
+                digest: fetched.digest,
+                kind,
+                path_hint: None,
+            },
+            remote_id: Some(asset_id),
+            thumbnail_dimensions: None,
+        })
+    }
+
+    fn decode_artifact(
+        &mut self,
+        read: &ReadBytes,
+        kind: AssetKind,
+    ) -> Result<Arc<Artifact>, LoadError> {
+        let result = decode(
+            kind,
+            &read.bytes.bytes,
+            read.bytes.path_hint.as_deref(),
+            self.store.content_dir(),
+        );
+        match result {
+            Ok(artifact) => {
+                let artifact = Arc::new(artifact);
+                check_thumbnail(&artifact, read.thumbnail_dimensions)?;
+                Ok(artifact)
+            }
+            Err(error) => {
+                self.discard_remote(read.remote_id);
+                Err(error)
             }
         }
-        if !was_cached {
-            self.cache.insert(kind, bytes.digest, Arc::clone(&artifact));
+    }
+
+    fn discard_remote(&mut self, remote_id: Option<u64>) {
+        if let (Some(asset_id), Some(remote)) = (remote_id, self.remote.as_mut()) {
+            remote.discard(asset_id);
         }
-        Ok((bytes.digest, artifact))
     }
 
     fn load(&mut self, reference: &ContentRef, kind: AssetKind) -> Result<[u8; 32], LoadError> {
@@ -413,30 +527,10 @@ impl ContentProvider {
         {
             return Ok(artifact);
         }
-        let resolved = self.store.resolve(&reference, kind)?;
-        let bytes = self.store.read(&resolved)?;
-        let artifact = Arc::new(decode(
-            kind,
-            &bytes.bytes,
-            bytes.path_hint.as_deref(),
-            self.store.content_dir(),
-        )?);
-        if let Some((width, height)) = resolved.thumbnail_dimensions {
-            let image = artifact.as_image().ok_or_else(|| {
-                LoadError::new(LoadErrorKind::KindMismatch, "thumbnail is not an image")
-            })?;
-            if image.width() != width || image.height() != height {
-                return Err(LoadError::new(
-                    LoadErrorKind::Decode,
-                    format!(
-                        "thumbnail is {}x{}, expected {width}x{height}",
-                        image.width(),
-                        image.height()
-                    ),
-                ));
-            }
-        }
-        self.cache.insert(kind, bytes.digest, Arc::clone(&artifact));
+        let read = self.read_bytes(&reference, kind)?;
+        let artifact = self.decode_artifact(&read, kind)?;
+        self.cache
+            .insert(kind, read.bytes.digest, Arc::clone(&artifact));
         Ok(artifact)
     }
 
@@ -471,6 +565,26 @@ impl ContentProvider {
         }
         events
     }
+}
+
+fn check_thumbnail(artifact: &Artifact, dimensions: Option<(u32, u32)>) -> Result<(), LoadError> {
+    let Some((width, height)) = dimensions else {
+        return Ok(());
+    };
+    let image = artifact
+        .as_image()
+        .ok_or_else(|| LoadError::new(LoadErrorKind::KindMismatch, "thumbnail is not an image"))?;
+    if image.width() != width || image.height() != height {
+        return Err(LoadError::new(
+            LoadErrorKind::Decode,
+            format!(
+                "thumbnail is {}x{}, expected {width}x{height}",
+                image.width(),
+                image.height()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

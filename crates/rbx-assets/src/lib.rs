@@ -12,16 +12,21 @@
 //!   Vorbis, FLAC and MP3 audio ([`AudioClip`]), and validated pass-through of
 //!   `.rbxm`/`.rbxmx` containers ([`AssetContainer`]);
 //! - per-kind cached artifacts and the explicit load-state machine
-//!   ([`ContentProvider`], [`AssetFetchStatus`]).
+//!   ([`ContentProvider`], [`AssetFetchStatus`]);
+//! - the injectable remote transport, fetch policy, request budget and
+//!   on-disk cache ([`RemoteSource`], [`FetchManager`], [`DiskCache`]).
 //!
-//! The crate performs no network I/O. `http` and `https` references are
-//! lookup keys in the local manifest only.
+//! The crate never performs network I/O itself. [`FetchManager`] drives a
+//! [`RemoteSource`] installed by the caller; `http` and `https` references
+//! remain lookup keys in the local manifest only.
 
 mod audio;
 mod cache;
 mod container;
 mod decode;
+mod disk_cache;
 mod error;
+mod fetch;
 mod hash;
 mod image;
 mod kind;
@@ -29,6 +34,7 @@ mod manifest;
 mod mesh;
 mod percent;
 mod provider;
+mod remote;
 mod store;
 #[cfg(test)]
 mod test_support;
@@ -37,11 +43,20 @@ mod uri;
 pub use audio::AudioClip;
 pub use cache::{Artifact, CacheBudgets, DecodedCache};
 pub use container::{AssetContainer, ContainerFormat};
+pub use disk_cache::{CacheError, CachedAsset, DiskCache};
 pub use error::{LoadError, LoadErrorKind, ManifestError, ManifestWarning};
+pub use fetch::{
+    Clock, DEFAULT_USER_AGENT, FetchManager, FetchPolicy, FetchedAsset, Sleeper, SystemClock,
+    ThreadSleeper,
+};
 pub use image::Image;
 pub use kind::AssetKind;
 pub use manifest::{Manifest, ManifestEntry};
 pub use mesh::{Mesh, MeshBounds};
 pub use provider::{AssetFetchStatus, ContentProvider, ProviderEvent, RequestHandle};
+pub use remote::{
+    MAX_REMOTE_ASSET_BYTES, RemoteError, RemoteErrorKind, RemoteRequest, RemoteResponse,
+    RemoteSource, RemoteStatus,
+};
 pub use store::{AssetBytes, ContentStore, ResolvedAsset, ResolvedLocation};
 pub use uri::{ContentRef, ContentSource, InvalidReason, ThumbnailRef, ThumbnailType};

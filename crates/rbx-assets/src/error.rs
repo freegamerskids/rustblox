@@ -21,6 +21,22 @@ pub enum LoadErrorKind {
     HashMismatch,
     /// The manifest kind differs from the consumer's expected kind.
     KindMismatch,
+    /// The remote source required authentication (HTTP 401).
+    Unauthorized,
+    /// The remote source refused the request (HTTP 403).
+    Forbidden,
+    /// The remote source rate-limited the run (HTTP 429).
+    RateLimited,
+    /// The remote source failed with a server error (HTTP 5xx).
+    ServerError,
+    /// A transport, timeout or redirect failure.
+    Network,
+    /// The per-run network request budget is exhausted.
+    BudgetExhausted,
+    /// Fetching is disabled and no cache entry exists.
+    FetchDisabled,
+    /// The remote source returned an unexpected HTTP status.
+    HttpStatus,
     /// The bytes are not an accepted format for the kind.
     UnsupportedFormat,
     /// The bytes are an accepted format but are malformed.
@@ -39,6 +55,14 @@ impl LoadErrorKind {
             Self::SizeMismatch => "size_mismatch",
             Self::HashMismatch => "hash_mismatch",
             Self::KindMismatch => "kind_mismatch",
+            Self::Unauthorized => "unauthorized",
+            Self::Forbidden => "forbidden",
+            Self::RateLimited => "rate_limited",
+            Self::ServerError => "server_error",
+            Self::Network => "network",
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::FetchDisabled => "fetch_disabled",
+            Self::HttpStatus => "http_status",
             Self::UnsupportedFormat => "unsupported_format",
             Self::Decode => "decode",
         }

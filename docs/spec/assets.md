@@ -31,13 +31,17 @@ This spec covers:
 - `InsertService:LoadAsset` against the local store;
 - the `--content-dir` command-line option;
 - the observable behaviour when an asset is missing, malformed or of the
-  wrong kind.
+  wrong kind;
+- runtime fetching of public asset ids through Roblox's asset delivery
+  service, its redirect to the CDN, the on-disk asset cache, the request
+  policy, offline mode, and the `--fetch-assets` and `--asset-cache-dir`
+  options (section 5.5).
 
 Out of scope:
 
-- any network fetch, web API, cookie jar, authentication or CDN behaviour.
-  rustblox never contacts Roblox services, and content resolution performs no
-  network I/O at all;
+- authenticated, private, moderated-away or otherwise non-public assets, plus
+  every web API other than the public asset-delivery route in section 5.5.1;
+  there is no cookie jar and no account authentication;
 - asset upload, moderation, permissions, ownership and marketplace behaviour;
 - rendering equations, material response, texture sampling, mesh LOD policy
   and the GPU upload path (`docs/spec/rendering.md`);
@@ -84,6 +88,10 @@ used by the other specs in this directory.
 | S17 | Roblox Creator Hub, `Animation` class reference: <https://create.roblox.com/docs/reference/engine/classes/Animation> | `AnimationContent`/`AnimationId` |
 | S18 | Roblox Creator Hub, `ImageButton` class reference: <https://create.roblox.com/docs/reference/engine/classes/ImageButton> | `Image`/`ImageContent` and the hover and pressed image properties |
 | S19 | Roblox Creator Hub, `AudioPlayer` class reference: <https://create.roblox.com/docs/reference/engine/classes/AudioPlayer> | `Asset`/`AudioContent`, `AutoLoad`, `IsReady`, `TimeLength` |
+| S20 | Roblox Creator Hub, *Asset Delivery Api v2* (legacy domain reference): <https://create.roblox.com/docs/cloud/reference/domains/assetdelivery> | `GET /v1/asset` and `GET /v1/assetId/{assetId}` exist on `assetdelivery.roblox.com`; `/v1/asset` "retrieves an asset by ID ... and redirects to its download location"; the documented 401 response |
+| S21 | ArchiveTeam wiki, *Roblox*, section *Asset Delivery API*: <https://wiki.archiveteam.org/index.php/Roblox> | A captured 2025-01-10 exchange: HTTP/2 `302`, `location: https://sc2.rbxcdn.com/<hash>?__token__=...`, `roblox-assetid` and `roblox-assetversionnumber` response headers; the v2 JSON shape whose `locations[].location` is also a signed `*.rbxcdn.com` URL |
+| S22 | Roblox Developer Forum, *Asset Delivery API Documentation?* (topic 2623930): <https://devforum.roblox.com/t/asset-delivery-api-documentation/2623930> | The community form `https://assetdelivery.roblox.com/v1/asset/?ID={id}` returning the asset as a binary blob when the requester may fetch it |
+| S23 | Roblox Developer Forum, *Creator Action Required: New Asset Delivery API Endpoints for Community Tools* (topic 3574403): <https://devforum.roblox.com/t/creator-action-required-new-asset-delivery-api-endpoints-for-community-tools/3574403> | The newer `apis.roblox.com/asset-delivery-api/v1/assetId/{assetId}` JSON `location` alternative, and the community warning that the legacy domain can change without notice |
 
 ### 2.2 Tracker reference
 
@@ -111,7 +119,9 @@ from the tracker. No description text is copied.
 | F11 | IETF RFC 8259, *The JavaScript Object Notation (JSON) Data Interchange Format*: <https://www.rfc-editor.org/rfc/rfc8259> | Manifest syntax |
 | F12 | IETF RFC 3986, *Uniform Resource Identifier (URI): Generic Syntax*: <https://www.rfc-editor.org/rfc/rfc3986> | General URI components and percent-encoding |
 | F13 | IETF RFC 8089, *The "file" URI Scheme*: <https://www.rfc-editor.org/rfc/rfc8089> | Absolute local `file://` paths |
-| F14 | NIST FIPS 180-4, *Secure Hash Standard*: <https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf> | SHA-256 |
+| F14 | NIST FIPS 180-4, *Secure Hash Standard*: <https://nvlpubs.nist.gov/nistpubs/FIPS/FIPS180-4.pdf> | SHA-256 |
+| F15 | IETF RFC 9110, *HTTP Semantics*: <https://www.rfc-editor.org/rfc/rfc9110> | Status-code classes, redirect `Location`, conditional requests, `ETag` and `If-None-Match` |
+| F16 | IETF RFC 9111, *HTTP Caching*: <https://www.rfc-editor.org/rfc/rfc9111> | Freshness lifetime and revalidation concepts used by the asset cache |
 
 ### 2.4 Internal specifications
 
@@ -165,18 +175,36 @@ Every request has one expected **kind**:
 A manifest entry records its kind. A consumer whose expected kind differs from
 the entry's kind gets a failure; rustblox never reinterprets the bytes.
 
-### 3.3 No network policy
+### 3.3 Resolution order and network policy
 
-Content resolution MUST NOT open a network socket, start an HTTP client, read
-HTTP cookies, follow a redirect, or call a Roblox web service. `http` and
-`https` references are **lookup keys in the local manifest only**. A remote
-URL with no manifest entry is missing content, not a download to attempt.
-Thumbnails are not generated or rendered from a model; only locally supplied
-thumbnail images are used. `ContentProvider.BaseUrl` is stored but never used
-for resolution.
+Resolution consults three sources in this order:
 
-This makes resolution deterministic: for a fixed content directory and place
-file, the status of every key is a function of the local files alone.
+1. the content directory of section 5 (a manifest entry, a direct file, or the
+   thumbnail fallback tree);
+2. the on-disk asset cache of section 5.5.3;
+3. the remote asset-delivery service of section 5.5.1, and only for
+   `rbxassetid://<id>` references, only when fetching is enabled.
+
+`rbxasset`, `rbxlocal`, `file`, `rbxthumb`, `http` and `https` references never
+reach the cache or the network. `http` and `https` remain **lookup keys in the
+local manifest only**, exactly as section 4.6 says. A remote URL with no
+manifest entry is missing content, not a download to attempt. Thumbnails are
+not generated or rendered from a model; only local or cached images are used.
+`ContentProvider.BaseUrl` is stored but never used for resolution.
+
+A present but invalid content-directory entry is authoritative: it fails the
+load and does not fall through to the cache or network. Only the absence of a
+local entry permits the later sources.
+
+When fetching is disabled (`--fetch-assets off`, section 5.5.7), no socket is
+opened. The cache is still read, ignoring its TTL, so previously fetched
+content keeps loading. A cache miss is the typed `fetch_disabled` failure.
+
+When fetching is enabled, resolution is deterministic for a fixed content
+directory, cache directory and server state, but it is no longer a function of
+local files alone. The request policy, failures and the cache layout are fixed
+by section 5.5 so the observable result of one run can be replayed in tests
+with a fake transport and synthetic bytes.
 
 ## 4. Content URI forms
 
@@ -365,8 +393,9 @@ remote entries, while `rbxasset://`, `rbxlocal://` and `file://` still resolve
 directly. A missing `manifest.json` is not an error.
 
 The content directory is read-only. rustblox never creates, modifies, deletes
-or locks a file inside it. Decoded assets are cached in memory only; there is
-no on-disk cache or cache directory.
+or locks a file inside it. Decoded assets are cached in memory only. Fetched
+remote bytes use a separate cache directory (section 5.5.3), never the content
+directory.
 
 The `<content-dir>/rbxasset/` tree is how a user supplies files that would
 otherwise live in the original application's content folder. rustblox bundles
@@ -453,7 +482,9 @@ For every request resolved through a manifest entry, rustblox:
 
 A missing file, a size mismatch, a digest mismatch or a read error is a
 terminal failure with the corresponding reason category. There is no fallback
-to another file, to `rbxasset://`, or to a network fetch. A hash failure is
+to another file or to `rbxasset://`. A content-directory entry that exists but
+fails verification is also not retried through the remote cache or network: a
+present local entry is authoritative, as section 3.3 states. A hash failure is
 reported before decoding; malformed bytes are never passed to a decoder.
 
 Files reached through direct schemes (`rbxasset`, `rbxlocal`, `file`) have no
@@ -493,6 +524,256 @@ re-decodes it transparently; the status never moves backwards and no signal
 fires for the reload. A status of `Failure` is retained so automatic consumers
 do not retry it; an explicit request (9.4) clears the failure and starts a new
 attempt.
+
+### 5.5 Remote source
+
+This section defines the only network path in rustblox. It is opt-in for
+`run` and `session`, on by default for `play`, and always restricted to public
+assets.
+
+#### 5.5.1 Endpoint and redirect
+
+Only a canonical `rbxassetid://<id>` reference is fetchable. The request is:
+
+```text
+GET https://assetdelivery.roblox.com/v1/asset?id=<decimal id>
+User-Agent: rustblox/0.1.0 (+https://github.com/freegamerskids/rustblox)
+Accept: */*
+```
+
+There is no `Cookie`, no `Authorization`, no query parameter beyond `id`, and
+no request body. S20 and S22 document this route; S22 shows the community
+spelling with a trailing slash, which is equivalent on the server. A later
+implementation may use the equivalent path form, but it must not add
+authentication or private-asset behaviour.
+
+The service answers with either the asset bytes or a redirect to the CDN:
+
+| Status | Meaning | Handling |
+|:-------|:--------|:---------|
+| `200` | asset body | accept; `Content-Type` and `ETag` are read |
+| `301`, `302`, `303`, `307`, `308` | redirect | follow `Location` under the rule below |
+| `304` | not modified | only valid after a conditional request; refresh the cache entry |
+| `401` | authentication required | terminal `unauthorized`; not retried |
+| `403` | refused or not public | terminal `forbidden`; not retried |
+| `404` | no such asset | terminal `missing`; not retried |
+| `429` | rate limited | retry per 5.5.5, then `rate_limited` |
+| `5xx` | server failure | retry per 5.5.5, then `server_error` |
+| other | unexpected | terminal `http_status` |
+
+A redirect target MUST be an absolute `https` URL whose host is exactly
+`rbxcdn.com` or a subdomain of it (`*.rbxcdn.com`). The captured exchange in
+S21 shows the form
+`https://sc2.rbxcdn.com/<hash>?__token__=exp=...&Signature=...`; the hash,
+host index (`c0`–`c7`, `sc*`, …), token and query string are not part of the
+contract. The `Location` is used verbatim, query included, and is never
+persisted beyond the request that follows it. A redirect to any other host,
+a non-`https` target, a missing `Location`, or more than 5 redirects is a
+terminal `network` failure and no request is made to the refused host.
+
+The v2 JSON response (S21) and the Open Cloud
+`apis.roblox.com/asset-delivery-api/v1/assetId/{assetId}` JSON `location`
+route (S23) are documented alternatives. rustblox does not use them: the v1
+redirect gives the same bytes without parsing a second representation, and
+the legacy domain is explicitly allowed to change (S20, S23). See open
+question 21.
+
+The only response headers consulted are `Content-Type` and `ETag`. The
+captured `roblox-assetid` and `roblox-assetversionnumber` headers are ignored.
+
+#### 5.5.2 Content type and byte sniffing
+
+The expected kind fixes the decoder; the server's `Content-Type` is only a
+hint. Bytes are always checked against the decoders of section 6. A known
+content type that contradicts the expected kind is a failure, and a body that
+matches no accepted container is a failure. The accepted media types are:
+
+| Expected kind | Accepted `Content-Type` values | Byte check |
+|:--------------|:-------------------------------|:-----------|
+| `image` | `image/png`, `image/jpeg`, `image/jpg`, `application/octet-stream`, absent | PNG signature or JPEG `FF D8 FF` |
+| `audio` | `audio/ogg`, `application/ogg`, `audio/wav`, `audio/x-wav`, `audio/wave`, `audio/flac`, `audio/x-flac`, `audio/mpeg`, `audio/mp3`, `application/octet-stream`, absent | Ogg `OggS`; RIFF/WAVE; FLAC `fLaC`; MP3 `ID3` or an MPEG frame sync |
+| `mesh` | `model/gltf+json`, `model/gltf-binary`, `text/plain`, `application/octet-stream`, absent | `glTF` magic, JSON object with a glTF `asset`, or OBJ text with `v`/`f` records |
+| `animation`, `model` | `model/x-rbxm`, `application/x-rbxm`, `application/xml`, `text/xml`, `application/octet-stream`, absent | binary `<roblox!` or XML `<roblox version="4">` |
+
+`image/tga`, `image/webp`, `image/bmp`, `text/html`, `application/json` (for a
+non-glTF kind) and every other known type that is not listed above are
+`unsupported_format` before decoding. TGA is excluded because it has no magic
+and remote content has no file extension; PNG and JPEG are the only remote
+image formats.
+
+A fetched `mesh` whose body matches neither glTF/GLB nor OBJ is a typed
+`unsupported_format` failure whose detail names the asset id and states that
+Roblox's proprietary `.mesh` container is not supported. This is the expected
+result for an ordinary mesh asset: the current public asset-delivery route
+does not serve the open glTF/OBJ form. The failure is terminal for that key
+until an explicit retry (9.4); it is not retried automatically and is not
+cached. Supporting `.mesh` would need a clean-room format specification and is
+open question 22.
+
+An empty body, a body over 512 MiB, or a body whose declared content type
+contradicts its bytes is a failure. The existing section 6 decoders then
+produce the decoded artifact.
+
+#### 5.5.3 Cache layout
+
+Fetched bytes live outside the content directory, under the asset cache
+directory (`--asset-cache-dir`, default `./rbx-assets-cache`). The default
+directory is gitignored. The layout is:
+
+```text
+<asset-cache-dir>/v1/<decimal asset id>/body.bin
+<asset-cache-dir>/v1/<decimal asset id>/meta.json
+```
+
+`<decimal asset id>` is the canonical id from section 4.3 with no leading
+zeros. `body.bin` holds the exact response bytes. `meta.json` is UTF-8 JSON:
+
+```json
+{
+  "version": 1,
+  "sha256": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+  "size": 68,
+  "content_type": "image/png",
+  "etag": "\"a1b2c3\"",
+  "fetched_at": 1765432100
+}
+```
+
+- `version` MUST be `1`.
+- `sha256` is the digest of `body.bin`; a mismatch or a `size` mismatch makes
+  the entry invalid and it is treated as a miss.
+- `content_type` and `etag` may be `null` or absent.
+- `fetched_at` is Unix seconds.
+- The cache key is the asset id alone. The expected kind is not part of the
+  key; a body that only fails the expected kind is not served as another kind.
+
+Writes are atomic: the bytes are written to a uniquely named temporary file in
+the same directory, flushed, synchronised, and renamed over the destination;
+`body.bin` is renamed before `meta.json` is written the same way. A process
+crash may leave a body without metadata or a temporary file; both are ignored
+and may be removed. Cache writes are best-effort: a write failure never turns
+a successful load into a failure, and the bytes are still decoded from memory.
+Failures are never cached.
+
+The cache never stores a body over 512 MiB and never follows a redirect by
+reading cached metadata: only the raw body and its origin metadata are kept.
+The signed CDN URL and its expiry are not stored.
+
+#### 5.5.4 Freshness, TTL and size caps
+
+The default freshness lifetime (TTL) is 24 hours. An entry whose
+`fetched_at + TTL` is after the current time is fresh and is used without any
+network request.
+
+A stale entry is revalidated when fetching is enabled:
+
+1. if `etag` is present, request the asset with `If-None-Match: <etag>`;
+2. a `304` refreshes `fetched_at` and keeps the existing body;
+3. a `200` replaces the body and metadata;
+4. a `401`, `403` or `404` removes the entry and fails the load;
+5. a retryable failure keeps the stale entry for a later attempt and fails
+   this load.
+
+A stale entry is never served while fetching is enabled, even when
+revalidation fails. When fetching is disabled, TTL is ignored and any valid
+cache entry is served (5.5.7).
+
+The default total cache cap is 2 GiB. After a successful write, entries are
+evicted oldest `fetched_at` first until the total is within the cap. The entry
+just written is the newest and is normally preserved. The per-asset cap is
+512 MiB, matching section 6.1. Both caps are configuration, not observable
+script state; see section 15.13.
+
+#### 5.5.5 Request policy
+
+The transport is polite by default:
+
+| Rule | Default |
+|:-----|:--------|
+| Concurrent requests | at most 4; the synchronous provider issues one at a time |
+| Attempts per asset | 4 (the initial request plus 3 retries) |
+| Retry trigger | `429`, any `5xx`, transport failure and timeout |
+| Backoff | 0.5 s, 1 s, 2 s, doubling and capped at 8 s |
+| Per-run network budget | 256 requests |
+| Request timeout | 30 s |
+| Redirects | at most 5, CDN hosts only (5.5.1) |
+| User agent | `rustblox/0.1.0 (+https://github.com/freegamerskids/rustblox)` |
+
+Every network request counts against the budget, including retries and a
+conditional `304` request. Cache hits, cache reads and decode work do not.
+When the budget is exhausted the load fails with `budget_exhausted` and no
+further request is made for the rest of the run. `Retry-After` is ignored:
+the backoff schedule is fixed so tests and users see the same delays.
+
+The transport sends no cookies, no authentication header and no referrer.
+
+#### 5.5.6 Failure states and observable events
+
+A remote failure is a normal asynchronous load failure. The key moves
+`None → Loading → Failure`, the queue is decremented, the status signal fires
+`Failure`, and `ContentProvider.AssetFetchFailed` fires with the key and the
+reason category. `--verbose` prints one line with the category and detail.
+The categories are:
+
+| Condition | Reason category | Retried |
+|:----------|:----------------|:--------|
+| fetching disabled and no valid cache entry | `fetch_disabled` | no |
+| `401` | `unauthorized` | no |
+| `403` | `forbidden` | no |
+| `404` | `missing` | no |
+| `429` after the attempt schedule | `rate_limited` | yes |
+| `5xx` after the attempt schedule | `server_error` | yes |
+| budget exhausted | `budget_exhausted` | no |
+| timeout, DNS, TLS, refused redirect, too many redirects | `network` | yes for timeout/transport, no for redirect refusal |
+| content type or bytes not accepted | `unsupported_format` | no |
+| body over 512 MiB | `too_large` | no |
+| parse or decoder failure after sniffing | `decode` | no |
+| unexpected status | `http_status` | no |
+
+Every category above is terminal for the request. A retry happens inside the
+same request, before the terminal status, so scripts observe one `Loading`
+event and one terminal event. `TimedOut` remains unused; a timeout is
+`network`, not the enum's `TimedOut` value.
+
+A fetched animation or model container is passed to the existing parser
+unchanged. Its failure categories then follow section 6.5. A fetched image or
+audio body follows section 6.2/6.4. A synchronous `Animation` lookup (8.8)
+uses the same remote path but creates no status and no event, exactly as the
+local path.
+
+#### 5.5.7 Precedence and offline mode
+
+For an `rbxassetid://` reference the lookup order is:
+
+1. a content-directory manifest entry (and its verification);
+2. a valid cache entry;
+3. the remote service, when fetching is enabled.
+
+The order is observable through `AssetFetchStatus`, `AssetFetchFailed`, the
+number of transport requests and the cache contents. A local entry means zero
+requests even when the cache is cold. A fresh cache entry means zero requests.
+A stale cache entry means one conditional request; a `304` means no new bytes
+are written to the cache body.
+
+`--fetch-assets off` is the offline mode:
+
+- no connection is attempted for any reference;
+- the content directory and the cache are still read;
+- cache TTL is ignored, so stale entries load;
+- a cache miss is `fetch_disabled` for an asset-id reference, or the ordinary
+  local-store failure for every non-fetchable reference.
+
+With `--fetch-assets on`, only `rbxassetid://` references can reach the
+network. Everything else keeps the local-only rules of sections 4 and 5.
+
+#### 5.5.8 Command-line options
+
+The two options are defined with the others in section 11:
+
+- `--fetch-assets <on|off>`; default `on` for `play` and `off` for `run` and
+  `session`;
+- `--asset-cache-dir <DIR>`; default `./rbx-assets-cache`, resolved against
+  the process working directory.
 
 ## 6. Asset formats
 
@@ -964,7 +1245,8 @@ A content key moves through these states:
 | failed | `Failure` (1) | missing, unreadable, mismatched, unsupported or undecodable |
 
 `TimedOut` (4) exists in the enum but rustblox does not produce it: local file
-reads have no wall-clock deadline. See open question 14.
+reads have no wall-clock deadline, and a remote request timeout is the
+`network` failure category of section 5.5.6. See open question 14.
 
 Request rules:
 
@@ -1168,25 +1450,38 @@ The contract is:
 the local store; they raise `InsertService: asset versions are not supported`
 (open question 13). `AllowInsertFreeModels` is stored and ignored.
 
-## 11. `--content-dir`
+## 11. Content and asset-cache directories
 
 ### 11.1 Syntax
 
-The `player` binary accepts `--content-dir <DIR>` and `--content-dir=<DIR>` on
-`run`, `session` and `play`:
+The `player` binary accepts `--content-dir <DIR>`, `--fetch-assets <on|off>`
+and `--asset-cache-dir <DIR>` (each also in the `--name=value` form) on `run`,
+`session` and `play`:
 
 ```text
 player run <place> [--frames N] [--dt SECONDS] [--context server|client]
-                   [--content-dir DIR] [--strict] [--verbose]
+                   [--content-dir DIR] [--fetch-assets on|off]
+                   [--asset-cache-dir DIR] [--strict] [--verbose]
 player session <place> [--clients N] [--frames N] [--dt SECONDS]
-                       [--content-dir DIR] [--strict] [--verbose]
+                       [--content-dir DIR] [--fetch-assets on|off]
+                       [--asset-cache-dir DIR] [--strict] [--verbose]
 player play <place> [--width PIXELS] [--height PIXELS] [--fps-cap N]
                     [--session-clients N] [--content-dir DIR]
+                    [--fetch-assets on|off] [--asset-cache-dir DIR]
 ```
 
-The flag is accepted anywhere among that subcommand's options but before a
-`--` separator. Repeating it keeps the last value. Its help text is
-`--content-dir <DIR>  Local content directory (default <place-directory>/content)`.
+The flags are accepted anywhere among that subcommand's options but before a
+`--` separator. Repeating one keeps the last value. Their help text is:
+
+```text
+--content-dir <DIR>  Local content directory (default <place-directory>/content)
+--fetch-assets <on|off>  Fetch public assets from Roblox (default on for play, off otherwise)
+--asset-cache-dir <DIR>  Asset cache directory (default ./rbx-assets-cache)
+```
+
+`--fetch-assets` is on by default for `play` and off by default for `run` and
+`session`. `--asset-cache-dir` defaults to `./rbx-assets-cache` for every
+subcommand.
 
 ### 11.2 Resolution and errors
 
@@ -1212,8 +1507,24 @@ The flag is accepted anywhere among that subcommand's options but before a
 - The content directory is never created or modified.
 - The project root used by `rbxlocal://` is always the place file's directory;
   `--content-dir` does not move it.
+- `--fetch-assets` accepts exactly `on` and `off`, compared case-insensitively.
+  Any other value is a usage error: status 2. The flag never enables a source
+  other than the public asset-delivery route of section 5.5.1.
+- `--asset-cache-dir <DIR>` is resolved against the process's current working
+  directory, like `--content-dir`. `~` and environment variables are not
+  expanded. An omitted or empty value is a usage error: status 2.
+- With fetching on, a missing cache directory is created on startup. If it
+  cannot be created, or the named path exists but is not a directory, the
+  process prints `error: asset cache directory <DIR>: <reason>` and exits with
+  status 1. With fetching off, an absent cache directory is not created and
+  the cache is simply empty.
+- The asset cache directory must not be the content directory or a directory
+  inside it. rustblox does not enforce this with an error; a user who chooses
+  such a path still gets the section 5.5 precedence, with local manifest
+  entries winning. See open question 23.
 - In `session`, the server and all in-process clients share one provider,
-  status map and decoded cache. **rustblox choice:** see open question 18.
+  status map, request budget, cache directory and decoded cache.
+  **rustblox choice:** see open question 18.
 
 ## 12. Missing content
 
@@ -1235,9 +1546,10 @@ the complete observable fallback:
 | `Sky`, `Beam`, `Trail`, `ParticleEmitter` | no image, no substitute | same |
 
 No consumer substitutes a magenta checkerboard, a missing-texture checker, a
-default Roblox image, a network request or a generated thumbnail. A failed
-asynchronous key still appears in `GetAssetFetchStatus` as `Failure`, still
-fires `AssetFetchFailed`, and is still retried by an explicit request (9.4).
+default Roblox image, an extra network request beyond the section 5.5 attempt
+policy, or a generated thumbnail. A failed asynchronous key still appears in
+`GetAssetFetchStatus` as `Failure`, still fires `AssetFetchFailed`, and is
+still retried by an explicit request (9.4).
 A synchronous `Animation` failure has no status and no
 `AssetFetchFailed`, as 8.8 states.
 
@@ -1606,6 +1918,18 @@ request.
 | C9 | place at `/p/place.rbxlx`, no flag, `/p/content` absent | boots; id, thumbnail and remote references fail; direct schemes work |
 | C10 | `player session place.rbxlx --clients 2 --frames 0 --content-dir content` | both contexts share one queue and decoded cache |
 | C11 | `player --help` | the help text contains the `--content-dir` line |
+| C12 | `player run place.rbxlx --frames 0` with no fetch flag | fetching is off; no socket is opened; the default cache directory is `./rbx-assets-cache` |
+| C13 | `player play place.rbxlx --fetch-assets off` | the window starts; fetching is off |
+| C14 | `player run place.rbxlx --fetch-assets on` | fetching is on |
+| C15 | `player session place.rbxlx --clients 2 --fetch-assets=on` | fetching is on; both contexts share one request budget |
+| C16 | `player run place.rbxlx --fetch-assets maybe` | status 2 |
+| C17 | `player run place.rbxlx --fetch-assets` | status 2; `error: --fetch-assets requires a value` |
+| C18 | `player run place.rbxlx --asset-cache-dir=` | status 2 |
+| C19 | `player run place.rbxlx --asset-cache-dir cache` | cache root is `./cache`; it is created if a fetch succeeds |
+| C20 | `player run place.rbxlx --asset-cache-dir place.rbxlx` with fetching on | status 1; `error: asset cache directory place.rbxlx: ...` |
+| C21 | `player play place.rbxlx` with no fetch flag | fetching is on by default |
+| C22 | C12 with a cache hit for `rbxassetid://100` | the cached bytes load with no network |
+| C23 | C12 with no cache entry for `rbxassetid://100` | `Failure` with reason `fetch_disabled`; no network |
 
 ### 13.11 Missing content
 
@@ -1629,6 +1953,47 @@ request.
 | F2 | `Font.new("rbxasset://fonts/families/Arimo.json")` | system family Arimo; the JSON file is not read; no content request |
 | F3 | `Font.new("rbxassetid://123")` | the URI family is unresolved; the next alternative or the default chain is used; no status entry and no request |
 | F4 | `Font.new("NoSuchFamily, Arial")` | Arial is tried after the missing family, per R1's comma-separated alternatives |
+
+### 13.13 Remote source, cache and policy
+
+These vectors use a scripted fake transport and synthetic bytes; no test opens
+a socket. "Request count" means calls to the fake transport, each standing for
+one HTTP request. A synthetic 1×1 PNG texel `(10, 20, 30, 40)` is the image
+fixture. The default policy is the table in 5.5.5; a vector that names a
+different budget or attempt count uses a configured policy.
+
+| # | Setup | Expected |
+|:-:|:------|:---------|
+| R1 | fetch on; cold cache; transport returns `200`, `image/png`, the PNG | exactly one `RemoteRequest` for asset id 100; request URL `https://assetdelivery.roblox.com/v1/asset?id=100`; `User-Agent` is the 5.5.5 string; no `Cookie`/`Authorization`; decoded 1×1 RGBA `(10, 20, 30, 40)` |
+| R2 | transport answers `302` with `Location: https://sc2.rbxcdn.com/abc?__token__=x`, then `200` from that URL | two requests; the second is the exact `Location`; success |
+| R3 | `302` with `Location: https://evil.invalid/a` | failure `network`; zero requests to `evil.invalid` |
+| R4 | `302` to `http://sc2.rbxcdn.com/a` | failure `network`; no non-TLS request |
+| R5 | six chained `302`s to `*.rbxcdn.com` | failure `network`; at most 5 redirects were followed |
+| R6 | `200`, `image/png`, PNG bytes | success; decoded image |
+| R7 | `200`, `image/png`, BMP bytes | failure `unsupported_format`; no BMP decoder |
+| R8 | `200`, `image/tga`, valid TGA | failure `unsupported_format`; remote TGA is never attempted |
+| R9 | expected mesh; `200`, `application/octet-stream`, binary bytes that are not glTF/OBJ | failure `unsupported_format`; detail names `rbxassetid://<id>` and says the proprietary `.mesh` container is unsupported |
+| R10 | `401` | failure `unauthorized`; exactly one request; no retry; nothing cached |
+| R11 | `403` | failure `forbidden`; exactly one request; no retry; nothing cached |
+| R12 | `404` | failure `missing`; exactly one request; no retry |
+| R13 | `429`, `429`, `200` | three requests; recorded sleeps `[0.5 s, 1 s]`; success; one `Loading` and one `Success` event |
+| R14 | four `500`s | four requests; recorded sleeps `[0.5 s, 1 s, 2 s]`; failure `server_error`; one `AssetFetchFailed` |
+| R15 | budget 2, four `500`s | two requests; sleeps `[0.5 s, 1 s]`; the third attempt fails `budget_exhausted` without a request |
+| R16 | fresh cache entry (age 1 h) | success; zero requests; decoded from the cached body |
+| R17 | stale cache entry with `etag: "abc"`, transport returns `304` | one conditional request carrying `If-None-Match: "abc"`; success from the existing body; `fetched_at` refreshed; body bytes unchanged |
+| R18 | stale cache entry, transport returns `200` with different valid bytes | one request; success from the new body; cache body and metadata replaced |
+| R19 | stale cache entry, transport returns `403` | failure `forbidden`; the cache entry is removed |
+| R20 | stale cache entry, transport returns `500` four times | failure `server_error`; the stale entry is retained |
+| R21 | content manifest entry and a cold cache | success from the manifest; zero requests |
+| R22 | content manifest entry with a wrong digest | failure `hash_mismatch`; zero requests; no cache or network fallback |
+| R23 | fetch off; fresh or stale cache entry | success from the cache; zero requests; TTL ignored |
+| R24 | fetch off; no cache entry | failure `fetch_disabled`; zero requests |
+| R25 | fetch on; `https://example.invalid/a.png` with no manifest entry | failure `missing`; zero requests; only `rbxassetid://` is fetchable |
+| R26 | first run fetches and caches a 1×1 PNG; second run uses a transport that fails the test if called | second run succeeds from the cache; zero requests |
+| R27 | cache `meta.json` has a wrong `sha256` | the entry is treated as absent; one network request |
+| R28 | cache `meta.json` is truncated | the entry is treated as absent; one network request |
+| R29 | fetched body is 1 byte over the configured per-asset cap | failure `too_large`; nothing written to the cache |
+| R30 | `200` with `Content-Type: text/html` for an image | failure `unsupported_format`; the body is not decoded |
 
 ## 14. Open questions
 
@@ -1697,6 +2062,26 @@ request.
 20. **Hot reload.** Content files and the manifest are read once. Should a
     developer mode watch the directory and invalidate statuses, or is a restart
     the only supported workflow?
+21. **Asset-delivery endpoint stability.** The v1 route is a legacy,
+    cookie-authenticated API that Roblox may change or remove (S20, S23). The
+    v2 JSON redirect and the Open Cloud JSON `location` route are documented
+    alternatives. Should the transport prefer one, fall back between them, or
+    make the endpoint configurable? The current choice is one route, one
+    redirect hop type, no fallback.
+22. **Proprietary `.mesh`.** A fetched mesh asset is usually the proprietary
+    `.mesh` container, which rustblox does not decode. Supporting it would
+    need a clean-room format specification; until then the load fails with
+    `unsupported_format` naming the asset. Should a later revision add a
+    converter or a public glTF request parameter?
+23. **Cache placement.** The cache directory may be set inside the content
+    directory. The precedence rules still hold, but tools that scan the
+    content directory might treat cached files as authored content. Should the
+    player reject an overlapping path, and should cache encryption or
+    permissions be required?
+24. **Authenticated assets.** Only public assets are supported; `401`/`403`
+    are terminal. When account authentication lands (see AGENTS.md), should
+    the remote source send a session cookie or bearer token, and how should
+    cache entries be partitioned per account?
 
 ## 15. Implementation notes (`rbx-assets`)
 
@@ -1715,6 +2100,10 @@ This section records the choices made by the dom-independent implementation in
 | `ContentProvider`, `AssetFetchStatus`, `ProviderEvent` | section 9 statuses, queue, events, `step`, `load_sync` and `load_untracked` |
 | `ContentStore::read` | returns the verified bytes and digest for the caller's decoder |
 | `AssetContainer` | `.rbxm`/`.rbxmx` bytes passed through for `rbx-formats` to parse |
+| `RemoteSource`, `RemoteRequest`, `RemoteResponse`, `RemoteStatus` | the injectable transport of section 5.5.1 |
+| `FetchManager`, `FetchPolicy`, `FetchedAsset` | the retry/backoff/budget policy, cache precedence and offline mode of sections 5.5.4–5.5.7 |
+| `DiskCache`, `CachedAsset`, `CacheError` | the on-disk body/metadata layout, TTL and capacity eviction of section 5.5.3 |
+| `Clock`, `Sleeper`, `ThreadSleeper`, `SystemClock` | deterministic test injection for TTL and backoff |
 
 ### 15.2 Canonicalisation details
 
@@ -1904,6 +2293,43 @@ plus the container format so the later `rbx-formats` integration can parse
 models and extract `KeyframeSequence`s without adding an upward dependency
 from `rbx-assets`.
 
+### 15.13 Remote implementation
+
+- `remote.rs` defines the transport-free request/response types and the
+  `RemoteSource` trait. A request carries the asset id, the user agent and an
+  optional `If-None-Match` value; a response carries a status, content type,
+  ETag and bytes. `RemoteStatus` keeps HTTP status classes distinct without
+  exposing an HTTP crate.
+- `fetch.rs` owns `FetchManager`. It consults `DiskCache` first, then calls
+  the transport, and maps every outcome to a `LoadErrorKind` from 5.5.6.
+  Retries use the fixed delay schedule; `Sleeper` is injectable so tests
+  record delays without sleeping. `Clock` is injectable for TTL tests. The
+  budget is consumed per request attempt; the synchronous content phase
+  issues one request at a time, below the configured concurrency cap.
+- `disk_cache.rs` owns the `<root>/v1/<id>/body.bin` and `meta.json` layout.
+  Writes use a temporary file in the same directory, `sync_all`, then rename;
+  body before metadata. Reads verify size and SHA-256 and treat any error as a
+  miss. After a write the cache scans metadata for total size and evicts the
+  oldest `fetched_at` entries.
+- Payload sniffing lives with the manager: the expected `AssetKind` selects
+  the decoder family, the content type is checked for contradiction, and the
+  bytes must match a known signature. A remote mesh body that matches no
+  open mesh container produces an `unsupported_format` error whose detail
+  names the asset id and the proprietary `.mesh` container.
+- `ContentProvider` gains an optional `FetchManager`. A local
+  `ContentStore::resolve` miss for a `ContentSource::AssetId` falls through to
+  the manager; every other resolution error is final. A decode failure of
+  freshly fetched bytes discards the just-written cache entry, so a corrupt
+  body is not served until TTL. `load_untracked`, the artifact re-read path
+  and the asynchronous request path all use the same fallback.
+- `ContentProvider` with no remote installed keeps the previous local-only
+  behaviour, including a `missing` failure for an id with no manifest entry.
+  A player run always installs a manager; with `--fetch-assets off` that
+  manager reports `fetch_disabled` for an id cache miss.
+- No test touches the network. `FetchManager` unit tests use a scripted
+  `RemoteSource` and a recording `Sleeper`; cache tests use temporary
+  directories and fixed clocks.
+
 ## 16. Engine integration notes (`player`)
 
 This section records how the `player` crate wires the store into one run or
@@ -1913,6 +2339,11 @@ one in-process session. It does not change the observable rules above.
 
 - `--content-dir <DIR>` and `--content-dir=<DIR>` are accepted by `run`,
   `session` and `play`. A missing or empty value is a usage error (status 2).
+- `--fetch-assets on|off` and `--asset-cache-dir <DIR>` are accepted by all
+  three subcommands. The first defaults to on for `play` and off otherwise;
+  the second defaults to `./rbx-assets-cache`. An explicit cache directory is
+  created when fetching is on; a failure to create it is a startup failure
+  with the `asset cache directory <DIR>: <reason>` message and status 1.
 - An explicit relative path is resolved against the process working directory.
   It must exist (`content directory <DIR> does not exist`) and be a directory
   (`... is not a directory`); both are startup failures with status 1.
@@ -2048,3 +2479,28 @@ server and a client to one shared key and asserts each observes `Loading` and
 `Success` exactly once. Two more tests pass an unparented `Sound` and an
 unparented `AudioPlayer` to `PreloadAsync` and assert the sound's `IsLoaded`
 and `Loaded` and the player's `IsReady`/`TimeLength` without a tree position.
+
+### 16.7 Remote wiring
+
+- `engine::assets::UreqRemoteSource` is the production transport. It builds a
+  `ureq` agent with a 30 s request timeout, no automatic redirects and no
+  cookie jar. It issues the section 5.5.1 request, follows at most five
+  redirects itself, and only follows a redirect whose host is `rbxcdn.com` or
+  a subdomain. It reads the body with a 512 MiB + 1 limit and maps transport
+  failures, refused redirects and status codes to `RemoteError`/`RemoteStatus`.
+- `ContentConfig` carries an optional `RemoteConfig`. `ContentHost::new`
+  installs a `FetchManager` over `UreqRemoteSource` and a `DiskCache` at the
+  configured cache directory. `ContentHost::with_remote_source` is the
+  injection point used by tests: it replaces the transport and keeps the same
+  cache and policy path. `ContentHost::with_remote_source_and_sleeper` also
+  replaces the sleeper so a backoff test records delays without sleeping.
+- `run`, `session` and `play` resolve the two flags in `main.rs` and pass the
+  resulting `RemoteConfig` through `ContentConfig`. `PlayOptions` carries the
+  same two values so the windowed client builds the same host as `run`.
+- `ContentHost::prime` no longer returns early when there is no content
+  directory if a remote manager is installed; place-loaded asset ids can
+  therefore be fetched before the first frame.
+- The player tests use a scripted `RemoteSource` and temporary cache
+  directories. They cover a cache hit, a cache miss, a recorded backoff
+  schedule, budget exhaustion, a `403`, and content-directory precedence.
+  No test constructs `UreqRemoteSource` for a request or opens a socket.

@@ -37,20 +37,25 @@ impl AssetContainer {
     }
 }
 
+/// Recognises a binary or XML Roblox container without copying it.
+pub(crate) fn sniff(bytes: &[u8]) -> Option<ContainerFormat> {
+    if bytes.starts_with(b"<roblox!") {
+        return Some(ContainerFormat::Binary);
+    }
+    if is_roblox_xml(bytes) {
+        return Some(ContainerFormat::Xml);
+    }
+    None
+}
+
 /// Validates a container without interpreting its instance tree.
 pub(crate) fn parse(bytes: &[u8]) -> Result<AssetContainer, LoadError> {
     if bytes.is_empty() {
         return Err(decode("empty container"));
     }
-    if bytes.starts_with(b"<roblox!") {
+    if let Some(format) = sniff(bytes) {
         return Ok(AssetContainer {
-            format: ContainerFormat::Binary,
-            bytes: bytes.to_vec(),
-        });
-    }
-    if is_roblox_xml(bytes) {
-        return Ok(AssetContainer {
-            format: ContainerFormat::Xml,
+            format,
             bytes: bytes.to_vec(),
         });
     }

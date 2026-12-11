@@ -2220,6 +2220,7 @@ dependencies = [
  "jpeg-decoder",
  "png",
  "rbx-math",
+ "serde",
  "serde_json",
  "sha2",
  "symphonia",
