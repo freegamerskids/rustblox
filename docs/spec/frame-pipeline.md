@@ -322,6 +322,12 @@ Notes on the table:
   frame's render and before this frame's physics. [S2]
 - A client frame with no rendering (for example a host running the scheduler
   without a display) still runs rows 1 to 9 and omits rows 10 to 13.
+- The audio mixer is advanced once per frame with the frame's wall-clock
+  `frameDelta`, after the physics work in row 5 and before the
+  `PostSimulation` dispatch in row 6. It keeps its own monotonic clock and is
+  not limited by the physics 16-step cap, so `simDelta` does not move it.
+  Audio is not a Luau signal and adds no row of its own; see `audio.md`
+  §12.1.
 
 ### 3.6 Ordered timeline of one server frame
 
@@ -346,6 +352,11 @@ The server never dispatches `PreRender`, `RenderStepped` or
 `BindToRenderStep`; it has no input phase and no asynchronous render. It does
 have both replication phases, because replication logic exists on both sides of
 the boundary. [S2][S8][S14][C7]
+
+The server advances the audio mixer in the same place as the client: after the
+physics worldsteps in row 5 and before the `PostSimulation` dispatch in row 6,
+using `frameDelta`. Playback and graph state still advance on the server even
+though no samples reach hardware. See `audio.md` §12.1.
 
 ### 3.7 Physics stepping and delta reporting
 
