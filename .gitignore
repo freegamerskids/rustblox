@@ -4,3 +4,7 @@
 
 # Fetched third-party assets: runtime cache, never committed.
 /rbx-assets-cache
+
+# Roblox CoreScripts/LuaPackages fetched at runtime, and the owner's shader reference: never committed.
+/rbx-corescripts-cache
+/shaders-from-roblox
