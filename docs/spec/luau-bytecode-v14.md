@@ -161,6 +161,22 @@ index.
    203 would turn them into 150, 97 and 194, which exceed the proto's seven
    constants. The official loader's rewrite pass asserts the stock range, so
    the auxiliary word is plain data.
+5. **`FASTCALL` is one word (Observed, High).** Stock `getOpLength` has no
+   `LOP_FASTCALL` case: the instruction carries its skip distance to the
+   following `CALL` in `C`, and the word after it is the
+   `GETIMPORT`/`MOVE`/`GETUPVAL` it may jump over. Listing 68 as an
+   auxiliary-word opcode desynchronizes the walk; the next instruction's
+   opcode is then left encoded (`0x0c` stored as `0xa4` for a `GETIMPORT`)
+   and the VM executes an unknown opcode. `v14::takes_aux(68)` is therefore
+   false, and the structural verifier (below) walks every module with the
+   stock `getOpLength` set.
+6. **`CAPTURE`'s unused C byte (Observed, High).** Roblox's compiler stores
+   `C = 0xFF` for a register capture by reference (`CAPTURE A = 1`, `LCT_REF`),
+   `C = 0` for value and upvalue captures. Stock Luau reads only `A` and `B`
+   in `LOP_CAPTURE`, so both forms execute identically. The pre-extracted
+   supplement zeroed the byte; the translator preserves the pack's byte
+   because translation changes only opcode bytes. The two translations differ
+   on no other byte.
 
 The public reference C1 describes the same transform and reports that the
 decoder brute-forces the multiplier per chunk (`203` for current Roblox, `1`
@@ -287,8 +303,39 @@ compiled Source
   │     op = (word.low_byte * 203) mod 256
   │     reject op > 94; require an auxiliary word when op takes one
   │     write op back into the low byte
+  ├─ verify every decoded function (see below)
   └─ re-emit header + functions + main index (trailer dropped)
 ```
+
+**Structural verification.** The vendored VM trusts bytecode: `LOADK`,
+`GETIMPORT`, `NEWCLOSURE`, the jump instructions and register operands are
+indexed without bounds checks, so a bad chunk can crash instead of returning a
+load error. Translation therefore ends with a verification pass over the
+decoded functions. It parses each prototype's header, constants (including
+table shapes and closure/class references) and child-prototype list, then
+checks:
+
+- the instruction stream is framed by the stock `getOpLength` set, with no
+  unknown opcode and no missing auxiliary word;
+- every register operand is below `maxstacksize`, including the multi-register
+  forms (`CALL`/`RETURN`/`GETVARARGS`/`SETLIST` counts, `CONCAT` ranges, and
+  the numeric/generic loop layouts);
+- every constant index (immediate, auxiliary, import path and `K` operand) is
+  inside the constant table, and `GETIMPORT`/`DUPTABLE`/`DUPCLOSURE` reference
+  the right constant kind;
+- every upvalue operand is below `numupvalues` and every child prototype or
+  closure constant names a function that exists;
+- every jump (`JUMP`, `JUMPX`, conditional comparisons, loop edges,
+  `LOADB` and the fast-call/`FINCONSTRUCT` skip) lands on an instruction
+  boundary and never on an auxiliary word or a closure's `CAPTURE` sequence;
+- each `NEWCLOSURE`/`DUPCLOSURE` is followed by exactly its child's number of
+  `CAPTURE` instructions, and a `CAPTURE` never appears elsewhere;
+- each fast call targets a `CALL`, and `FASTCALL` is followed by one of
+  `GETIMPORT`, `MOVE` or `GETUPVAL`.
+
+A failed check is a typed error naming the function and instruction, and the
+module is not installed. The full 0.750 corpus passes: 48,273/48,273 modules,
+9,972,984 instruction words.
 
 The public API:
 
@@ -299,13 +346,18 @@ The public API:
 | `translate_source(&[u8]) -> Result<Vec<u8>, Error>` | explicit form of `to_loadable` |
 | `v14::Container::parse(&[u8])` | inspect the container, string table, functions, main index and trailer |
 | `v14::Container::translate()` / `encode()` | decode / re-encode one container |
+| `v14::Container::verify()` / `v14::verify(&[u8])` | verify a stock chunk's prototypes and instruction streams |
 | `v14::decode_opcode` / `encode_opcode` | the transform and its inverse |
 | `v14::takes_aux(op)`, `v14::locate_code(blob)` | instruction framing helpers |
 
-Errors are typed and never guessed: missing signature, truncation, unsupported
-version, a decoded opcode above 94, or a missing auxiliary word are rejected.
-The translator deliberately does not parse constants or debug data; the VM
-validates them, exactly as it does for a stock chunk.
+`Container::translate()` verifies its own output, so the host-facing
+`translate_source`/`to_loadable` never returns a chunk that failed the checks
+above. Errors are typed and never guessed: missing signature, truncation,
+unsupported version, an opcode above 94, a missing auxiliary word, an operand
+outside its table, a jump between instructions, or a malformed prototype are
+rejected. Translation does not rewrite constants or debug data; verification
+parses them, and the VM loads them unchanged, exactly as it does for a stock
+chunk.
 
 **Runtime use.** A script host should:
 
@@ -326,15 +378,24 @@ module.
 - `crates/rbx-bytecode/tests/synthetic.rs` (default, no Roblox bytes): compiles
   synthetic sources with the vendored compiler, encodes them with the
   documented transform, appends a synthetic trailer, and requires the
-  translator to reproduce the stock chunk byte-for-byte. It also executes the
-  translated chunk, checks the error paths, and covers version/opcode failures.
+  translator to reproduce the stock chunk byte-for-byte. Sources cover every
+  auxiliary-word family and nested prototypes; the dummy implementations of
+  `FASTCALL`, conditional jumps, `NEWCLOSURE`, `DUPCLOSURE`, loop registers and
+  `SUBRK`/`DIVRK` operands are checked against the compiler. Crafted chunks
+  with an unknown opcode, an out-of-range register, constant, prototype or
+  jump, a missing auxiliary word, and a broken capture sequence are rejected
+  with the matching typed error.
 - `crates/rbx-bytecode/tests/real_modules.rs` (ignored, needs Roblox content):
   compares instruction streams against same-version Studio sources, executes
-  two real modules against the Studio-compiled versions, and bulk-translates and
-  loads every `.luau.bc` under `RBX_BYTECODE_BULK_DIR`.
+  two real modules against the Studio-compiled versions, bulk-translates and
+  loads every `.luau.bc` under `RBX_BYTECODE_BULK_DIR`, and verifies all 48,273
+  sources of the three 0.750 packs.
 - Measured locally on the 0.750 content cache: 41,762/41,762 `InExperience`,
   4,820/4,820 `UniversalApp` and 1,691/1,691 `CrossExpVoiceDataModelPatch`
-  modules translated and loaded; 9,972,984 instructions validated.
+  modules translated and verified; 9,972,984 instructions validated.
+- The pre-extracted supplement (`source/CoreGui`) agrees with the translator
+  byte-for-byte on 23,090 same-size modules; the remaining 1,665 differ only in
+  the unused `CAPTURE` C byte described in §5 evidence 6.
 - `docs/spec/corescripts-pack.md` §5.2 records the container's existence and
   its earlier negative load result; this document supplies the missing opcode
   transform. That spec's counts and the 24-byte-trailer observations agree.

@@ -792,19 +792,21 @@ order the failures appeared. It is Observed from
 `player play --headless --corescripts roblox`.
 
 The selected tree is the Studio source package under
-`rbx-corescripts-cache/<version>/source`, with two compiled supplements the
-Studio package omits: `CoreGui/RobloxGui` (bytecode for the modules Studio
-ships without source) and `CorePackages/Workspace/Packages` (the player's
-application packages). The loader also reads the compiled
-`InExperience.rbxm` from `dl/extracontent-models.zip` and translates its
-chunks with `rbx-bytecode`; that path is opt-in via
-`RUSTBLOX_COMPILED_SUPPLEMENT=1` because the current translator diverges from
-the shipped extracts on a few opcode slots and can fault the Luau VM in the
-CorePackages universe (see the last gap). The pre-extracted supplement
-directories are what the tests below use. A missing supplement is not an
-error; the source tree alone boots through the same phases below.
-`--corescripts roblox` selects this tree, `--corescripts rustblox` keeps the
-fallback chrome and `auto` uses the source tree when it is present.
+`rbx-corescripts-cache/<version>/source`. The player's compiled
+`InExperience.rbxm` (`dl/extracontent-models.zip`) supplies the modules the
+Studio package omits: `CoreGui/RobloxGui`, `CorePackages` and the
+in-experience `CoreScripts`. The loader translates its chunks with
+`rbx-bytecode`, which verifies every decoded prototype before it reaches the
+VM; a module that fails verification is reported and skipped, never installed.
+`--corescripts-source studio|compiled|auto` chooses the module source:
+`studio` uses only the Studio package and the pre-extracted supplement
+directories, `compiled` requires the player patch, and `auto` (the default)
+uses the patch when the version cache has it. Precedence is Studio source
+text, then the compiled patch, then the pre-extracted supplements. A missing
+patch or supplement is not an error for `auto`/`studio`; the source tree alone
+boots through the same phases below. `--corescripts roblox` selects this tree,
+`--corescripts rustblox` keeps the fallback chrome and `auto` uses the source
+tree when it is present.
 
 | Phase | Iterations | Result |
 |:--|:--|:--|
@@ -865,13 +867,14 @@ sheet from opening):
 - The topbar's grouped-pill layout is present in the source tree but the
   pinned Windows layout in this build is the legacy bar; images and icon font
   are the visible difference from the reference capture.
-- **Compiled-patch translation.** `rbx-bytecode` and the previous extractor
-  disagree on a small number of opcode bytes per chunk (for example `00` vs
-  `ff`, `0c` vs `a4` in `ReportPersonMenuItemsContainer`). Loading the whole
-  CorePackages universe from the `rbx-bytecode` output faults the VM
-  (SIGSEGV) during boot; the pre-extracted bytecode boots. The runtime
-  compiled path stays behind `RUSTBLOX_COMPILED_SUPPLEMENT` until that
-  translator is reconciled module-by-module.
+- **Compiled-patch translation.** Resolved. The discrepancy was `FASTCALL`
+  (opcode 68) being walked as a two-word instruction: stock `getOpLength`
+  treats it as one word, so the following `GETIMPORT`/`GETUPVAL` kept its
+  encoded opcode and the VM faulted. The remaining `00` vs `ff` difference is
+  the unused C byte of a by-reference `CAPTURE`, which the VM ignores (see
+  `luau-bytecode-v14.md` §5). The decoded corpus now verifies 48,273/48,273
+  modules, and the compiled patch boots by default with captures identical to
+  the Studio-source path.
 
 ## 12. Open questions
 
