@@ -2588,6 +2588,12 @@ pub struct LiveJoinConfig {
     config: ClientConfig,
 }
 
+impl Drop for LiveJoinConfig {
+    fn drop(&mut self) {
+        self.config.zeroize_secrets();
+    }
+}
+
 impl LiveJoinConfig {
     /// The claimed player id sent in `0x8A`.
     pub fn player_id(&self) -> i64 {
@@ -2614,8 +2620,10 @@ impl LiveJoinConfig {
         self.config.session_id.len()
     }
 
-    fn into_client_config(self) -> ClientConfig {
-        self.config
+    fn into_client_config(mut self) -> ClientConfig {
+        // Take the config out so its secrets move to the session, which wipes
+        // them when it drops; this wrapper's own drop then sees a default.
+        std::mem::take(&mut self.config)
     }
 }
 

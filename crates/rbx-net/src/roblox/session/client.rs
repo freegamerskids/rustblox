@@ -21,7 +21,10 @@ use crate::roblox::transport::Transport;
 const ID_DATA_MESSAGE: u8 = crate::roblox::application::ID_DATA;
 
 /// A client session's tunables and caller-supplied join material.
-#[derive(Debug, Clone)]
+///
+/// `Debug` redacts the ticket, security key and session id; all three are
+/// zeroized on drop.
+#[derive(Clone)]
 pub struct ClientConfig {
     /// RakNet tunables.
     pub raknet: rbx_raknet::Config,
@@ -80,7 +83,41 @@ impl Default for ClientConfig {
     }
 }
 
+impl std::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("raknet", &self.raknet)
+            .field(
+                "ticket",
+                &format_args!("<redacted; {} bytes>", self.ticket.len()),
+            )
+            .field("player_id", &self.player_id)
+            .field("protocol_version", &self.protocol_version)
+            .field(
+                "security_key",
+                &format_args!("<redacted; {} bytes>", self.security_key.len()),
+            )
+            .field("platform", &self.platform)
+            .field("product_name", &self.product_name)
+            .field(
+                "session_id",
+                &format_args!("<redacted; {} bytes>", self.session_id.len()),
+            )
+            .field("client_info", &self.client_info)
+            .finish()
+    }
+}
+
 impl ClientConfig {
+    /// Wipes the ticket, security key and session id in place.
+    /// [`ClientSession`] calls this when it is dropped.
+    pub fn zeroize_secrets(&mut self) {
+        use zeroize::Zeroize as _;
+        self.ticket.zeroize();
+        self.security_key.zeroize();
+        self.session_id.zeroize();
+    }
+
     /// Builds the `0x8A` value sent by this configuration.
     pub fn ticket_message(&self) -> SubmitTicket {
         let hash = ticket_hash(&self.ticket);
@@ -167,6 +204,12 @@ pub struct ClientSession {
     handler: Option<Box<dyn ApplicationHandler>>,
     join_data: Vec<Vec<u8>>,
     last_app_sent_ms: u64,
+}
+
+impl Drop for ClientSession {
+    fn drop(&mut self) {
+        self.config.zeroize_secrets();
+    }
 }
 
 impl ClientSession {

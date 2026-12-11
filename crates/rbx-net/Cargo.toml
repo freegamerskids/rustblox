@@ -20,3 +20,4 @@ rbx-formats.workspace = true
 sha2.workspace = true
 lz4_flex.workspace = true
 ruzstd.workspace = true
+zeroize.workspace = true
