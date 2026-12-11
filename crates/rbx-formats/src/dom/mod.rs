@@ -285,6 +285,28 @@ impl std::error::Error for ExportError {}
 /// This function is total: malformed trees produce an [`ImportReport`], never
 /// a panic.
 pub fn tree_to_dom(tree: &Tree, dom: &Dom, parent: Option<&Instance>) -> ImportReport {
+    tree_to_dom_with_refs(tree, dom, parent).0
+}
+
+/// Imports a serialized tree and returns the referent mapping the importer
+/// produced.
+///
+/// The first element is the same [`ImportReport`] [`tree_to_dom`] returns.
+/// The second maps every serialized [`Tree`] referent to the live instance
+/// that materialized it. Referents whose class, item or attachment was
+/// rejected are absent: a skipped subtree contributes no entries. The mapping
+/// is the authoritative translation for a referent-carrying property or a
+/// wire protocol that speaks in serialized ids; it is not necessarily the
+/// identity map, because the live tree allocates its own references.
+///
+/// The map is sorted by the serialized referent. Its keys may collide
+/// numerically with live references (including the `DataModel` root) without
+/// affecting the mapping.
+pub fn tree_to_dom_with_refs(
+    tree: &Tree,
+    dom: &Dom,
+    parent: Option<&Instance>,
+) -> (ImportReport, BTreeMap<Ref, Ref>) {
     let mut report = ImportReport::default();
     let parent = match parent {
         Some(parent) if !parent.is_same_tree(&dom.root()) => {
@@ -306,7 +328,12 @@ pub fn tree_to_dom(tree: &Tree, dom: &Dom, parent: Option<&Instance>) -> ImportR
         report,
     };
     importer.run();
-    importer.report
+    let refs = importer
+        .created
+        .iter()
+        .map(|(serialized, instance)| (*serialized, instance.referent()))
+        .collect();
+    (importer.report, refs)
 }
 
 /// Serializes `roots` and their `Archivable` descendants into a [`Tree`].

@@ -1549,3 +1549,100 @@ fn export_writes_name_and_omits_default_archivable() {
         Some(&Variant::String("Folder".to_owned()))
     );
 }
+
+#[test]
+fn referent_map_translates_serialized_ids_and_cross_references() {
+    // The serialized root id deliberately looks like the DataModel's live
+    // root, and the child's looks like a live id the importer will allocate.
+    let root_ref = reference(1);
+    let child_ref = reference(2);
+    let link_ref = reference(3);
+
+    let mut tree = Tree {
+        roots: vec![root_ref, link_ref],
+        ..Tree::default()
+    };
+    let mut root = named_item(root_ref, "Folder", "Root");
+    root.children = vec![child_ref];
+    tree.items.insert(root_ref, root);
+    let mut child = named_item(child_ref, "Part", "Child");
+    child.parent = Some(root_ref);
+    tree.items.insert(child_ref, child);
+    let mut link = named_item(link_ref, "ObjectValue", "Link");
+    link.properties
+        .insert("Value".to_owned(), Variant::Ref(Some(child_ref)));
+    tree.items.insert(link_ref, link);
+
+    let dom = Dom::new(PermissiveClasses);
+    let data_model = dom.root().referent();
+    let (report, refs) = tree_to_dom_with_refs(&tree, &dom, None);
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    assert_eq!(refs.len(), 3);
+
+    let live_root = refs[&root_ref];
+    assert_ne!(
+        live_root, data_model,
+        "serialized Ref(1) is not the DataModel"
+    );
+    assert_eq!(dom.instance(live_root).expect("Root").name(), "Root");
+    let live_child = refs[&child_ref];
+    assert_eq!(dom.instance(live_child).expect("Child").name(), "Child");
+
+    let live_link = refs[&link_ref];
+    assert_eq!(
+        dom.instance(live_link).expect("Link").get_property("Value"),
+        Some(Variant::Ref(Some(live_child))),
+        "a serialized cross-reference is remapped to the live referent"
+    );
+}
+
+#[test]
+fn referent_map_omits_a_skipped_class() {
+    let kept_ref = reference(1);
+    let child_ref = reference(2);
+    let skipped_ref = reference(3);
+
+    let mut tree = Tree {
+        roots: vec![kept_ref, skipped_ref],
+        ..Tree::default()
+    };
+    let mut kept = named_item(kept_ref, "Folder", "Kept");
+    kept.children = vec![child_ref];
+    tree.items.insert(kept_ref, kept);
+    let mut child = named_item(child_ref, "Part", "Child");
+    child.parent = Some(kept_ref);
+    tree.items.insert(child_ref, child);
+    tree.items.insert(
+        skipped_ref,
+        named_item(skipped_ref, "Unobtainium", "Dropped"),
+    );
+
+    let dom = Dom::with_reflection();
+    let (report, refs) = tree_to_dom_with_refs(&tree, &dom, Some(&dom.root()));
+    assert!(
+        report.skipped.iter().any(|skip| matches!(
+            skip,
+            ImportSkip::Class { class, .. } if class == "Unobtainium"
+        )),
+        "{:?}",
+        report.skipped
+    );
+    assert!(!refs.contains_key(&skipped_ref));
+    assert!(refs.contains_key(&kept_ref));
+    assert!(refs.contains_key(&child_ref));
+}
+
+#[test]
+fn plain_tree_to_dom_still_returns_only_the_report() {
+    let referent = reference(1);
+    let mut tree = Tree {
+        roots: vec![referent],
+        ..Tree::default()
+    };
+    tree.items
+        .insert(referent, named_item(referent, "Folder", "Only"));
+    let dom = Dom::new(PermissiveClasses);
+    let report = tree_to_dom(&tree, &dom, None);
+    assert_eq!(report.imported.len(), 1);
+    assert!(report.skipped.is_empty());
+}
