@@ -1777,6 +1777,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rbx-terrain"
+version = "0.1.0"
+dependencies = [
+ "rbx-math",
+]
+
+[[package]]
 name = "rbx-variant"
 version = "0.1.0"
 dependencies = [
