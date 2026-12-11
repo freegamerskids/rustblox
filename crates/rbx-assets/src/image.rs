@@ -566,6 +566,49 @@ mod tests {
     }
 
     #[test]
+    fn decodes_grayscale_and_cmyk_jpegs() {
+        let gray = decode_image(include_bytes!("../testdata/gray_8x8.jpg"), Some("jpg")).unwrap();
+        let [red, green, blue, alpha] = gray.pixel(0, 0).unwrap();
+        assert!(red.abs_diff(green) <= 2);
+        assert!(green.abs_diff(blue) <= 2);
+        assert!(red.abs_diff(128) <= 3);
+        assert_eq!(alpha, 255);
+
+        let cmyk = decode_image(include_bytes!("../testdata/cmyk_8x8.jpg"), Some("jpg")).unwrap();
+        for y in 0..8 {
+            for x in 0..8 {
+                let [red, green, blue, alpha] = cmyk.pixel(x, y).unwrap();
+                assert!(red >= 200, "red {red}");
+                assert!(green <= 60, "green {green}");
+                assert!(blue <= 60, "blue {blue}");
+                assert_eq!(alpha, 255);
+            }
+        }
+    }
+
+    #[test]
+    fn honours_tga_right_origin() {
+        let mut tga = vec![0u8; 18];
+        tga[2] = 2;
+        tga[12..14].copy_from_slice(&2u16.to_le_bytes());
+        tga[14..16].copy_from_slice(&2u16.to_le_bytes());
+        tga[16] = 24;
+        tga[17] = 0x10;
+        // Bottom row stored right-to-left, then the top row.
+        tga.extend_from_slice(&[
+            0, 0, 255, // red, bottom-right
+            255, 0, 0, // blue, bottom-left
+            255, 255, 255, // white, top-right
+            0, 255, 0, // green, top-left
+        ]);
+        let image = decode_image(&tga, Some("tga")).unwrap();
+        assert_eq!(image.pixel(0, 0), Some([0, 255, 0, 255]));
+        assert_eq!(image.pixel(1, 0), Some([255, 255, 255, 255]));
+        assert_eq!(image.pixel(0, 1), Some([0, 0, 255, 255]));
+        assert_eq!(image.pixel(1, 1), Some([255, 0, 0, 255]));
+    }
+
+    #[test]
     fn decodes_red_jpeg_fixture() {
         let jpeg = include_bytes!("../testdata/red_8x8.jpg");
         let image = decode_image(jpeg, Some("jpg")).unwrap();

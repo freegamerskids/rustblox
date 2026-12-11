@@ -1859,6 +1859,8 @@ were downloaded.
 | File | Generation |
 |:-----|:-----------|
 | `red_8x8.jpg` | ImageMagick 8x8 solid red, 4:4:4, quality 95 |
+| `cmyk_8x8.jpg` | ImageMagick 8x8 solid red, CMYK colour space, quality 95 |
+| `gray_8x8.jpg` | ImageMagick 8x8 mid-gray, Grayscale colour space, quality 95 |
 | `mono_44100_4410.flac` | ffmpeg sine, 44,100 Hz mono, exactly 4,410 samples |
 | `stereo_48000.ogg` | ffmpeg `libvorbis`, 48 kHz stereo, 0.1 s nominal |
 | `mono_44100.mp3` | ffmpeg `libmp3lame` 64 kbit/s mono, 3,000 input samples (0.068 s nominal); with gapless metadata ignored the decoder yields 4 frames (4,608 samples, 0.1045 s), which is inside A7's 0.09-0.12 s range |

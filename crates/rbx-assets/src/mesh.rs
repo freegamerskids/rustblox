@@ -1118,6 +1118,81 @@ mod tests {
         }
     }
 
+    fn base64_encode(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut output = String::new();
+        for chunk in bytes.chunks(3) {
+            let first = u32::from(chunk[0]);
+            let second = u32::from(chunk.get(1).copied().unwrap_or(0));
+            let third = u32::from(chunk.get(2).copied().unwrap_or(0));
+            let value = (first << 16) | (second << 8) | third;
+            output.push(ALPHABET[((value >> 18) & 63) as usize] as char);
+            output.push(ALPHABET[((value >> 12) & 63) as usize] as char);
+            output.push(if chunk.len() > 1 {
+                ALPHABET[((value >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            output.push(if chunk.len() > 2 {
+                ALPHABET[(value & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        output
+    }
+
+    fn position_bytes(positions: &[[f32; 3]]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for position in positions {
+            for component in position {
+                bytes.extend_from_slice(&component.to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    fn triangle_json(buffer: &str) -> String {
+        format!(
+            "{{\"asset\":{{\"version\":\"2.0\"}},\"nodes\":[{{\"mesh\":0}}],\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0}}}}]}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[2,4,0]}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}}],\"buffers\":[{buffer}]}}"
+        )
+    }
+
+    #[test]
+    fn gltf_data_uri_and_missing_scenes_are_accepted() {
+        let positions = [[0.0f32, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 4.0, 0.0]];
+        let encoded = base64_encode(&position_bytes(&positions));
+        let buffer = format!(
+            "{{\"byteLength\":36,\"uri\":\"data:application/octet-stream;base64,{encoded}\"}}"
+        );
+        let json = triangle_json(&buffer);
+        let mesh = decode_mesh(json.as_bytes(), None, None).unwrap();
+        assert_eq!(mesh.triangle_count(), 1);
+        assert!(approx(mesh.extent(), Vector3::new(2.0, 4.0, 0.0)));
+    }
+
+    #[test]
+    fn gltf_external_buffers_resolve_inside_the_allowed_roots() {
+        use crate::test_support::TempDir;
+
+        let directory = TempDir::new("mesh-external");
+        let positions = [[0.0f32, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 4.0, 0.0]];
+        directory.write("models/data.bin", &position_bytes(&positions));
+        let buffer = "{\"byteLength\":36,\"uri\":\"data.bin\"}";
+        let json = triangle_json(buffer);
+        let mesh_path = directory.path().join("models/mesh.gltf");
+        let mesh = decode_mesh(json.as_bytes(), Some(&mesh_path), None).unwrap();
+        assert_eq!(mesh.triangle_count(), 1);
+
+        // A buffer outside the mesh directory is rejected when there is no
+        // content directory to widen the allowed roots.
+        directory.write("outside.bin", &position_bytes(&positions));
+        let buffer = "{\"byteLength\":36,\"uri\":\"../outside.bin\"}";
+        let json = triangle_json(buffer);
+        let error = decode_mesh(json.as_bytes(), Some(&mesh_path), None).unwrap_err();
+        assert_eq!(error.kind(), crate::LoadErrorKind::Decode);
+    }
+
     #[test]
     fn gltf_rejects_unsupported_required_extensions() {
         let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
