@@ -582,3 +582,20 @@ An ignored GPU test builds a `ScreenGui` with a red 32×32 `Frame` at the
 origin and a `TextLabel`, prepares the overlay at 64×64 and renders through
 `render_to_rgba_with_overlay`. Pixel `(4, 4)` is red with alpha 255, proving the
 2D overlay composited over the 3D display pass.
+
+## 4. Live join notes (2026-12-11)
+
+`player play --join <PLACE_ID>` keeps the command's established live-join
+shape: it parses as the `join` invocation and runs the client script host
+headlessly for the default 60 frames. It does **not** open the window in this
+revision. The window host in `player::client` is still constructed around an
+in-process `Session` (server plus clients), so displaying a live replica is a
+separate integration; until it lands, `play --join` accepts the play options
+that parsing already allows but the window, GPU, GUI overlay and audio paths
+are not entered. This is recorded as an open integration rather than silently
+falling back: no window is reported as opened.
+
+The live library API and its frame points are documented in
+`docs/spec/player-run.md` section 5. For the windowed in-process path the
+existing frame loop, `Camera.ViewportSize` write, overlay and audio rules are
+unchanged.

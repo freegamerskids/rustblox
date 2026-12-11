@@ -39,7 +39,9 @@ Usage:
   player session <place> [options]
   player play <place> [options]
   player auth-ticket --place <ID> [--credential-file <FILE>]
-  player join --place <ID> [--credential-file <FILE>] [--job <ID>] [--teleport]
+  player join <PLACE_ID> [--credential-file <FILE>] [--job <ID>] [--teleport]
+              [--frames N]
+  player join --place <ID> [options]   (equivalent)
 
 Run options:
   --frames <N>       Frames to advance after boot (default 60)
@@ -65,7 +67,7 @@ Run options:
   --exit-on-empty    Close with ServerEmpty when the last player leaves
   --strict           Exit with status 3 when a script error was uncaught
   --verbose          Report import skips and notes on stderr
-  --join <ID>        Live-join this place instead of running the local place (handshake only)
+  --join <ID>        Join this live place and run its client replica
   -h, --help         Print this help
 
 Auth-ticket and join options:
@@ -74,7 +76,8 @@ Auth-ticket and join options:
                      Read the .ROBLOSECURITY value from FILE (default: RUSTBLOX_ROBLOX_COOKIE)
   --job <ID>         Join a specific server job
   --teleport         Mark the join as a teleport
-  --join <ID>        Live-join this place (handshake only); valid on run, session and play
+  --join <ID>        Join this live place and run its client replica
+  --frames <N>       Frames to advance after the live join (default 60)
   -h, --help         Print this help
 
 Session options:
@@ -101,7 +104,7 @@ Session options:
   --exit-on-empty    Close with ServerEmpty when the last player leaves
   --strict           Exit with status 3 when a script error was uncaught
   --verbose          Report import skips and notes on stderr
-  --join <ID>        Live-join this place instead of running the local place (handshake only)
+  --join <ID>        Join this live place and run its client replica
   -h, --help         Print this help
 
 Play options:
@@ -129,7 +132,7 @@ Play options:
   --marketplace-catalog <FILE>  Local product catalogue
   --shutdown-timeout <SECONDS>  BindToClose wait budget (default 30)
   --exit-on-empty    Close with ServerEmpty when the last player leaves
-  --join <ID>        Live-join this place instead of opening the local place (handshake only)
+  --join <ID>        Join this live place and run its client replica
   -h, --help         Print this help
 ";
 
@@ -159,7 +162,7 @@ fn main() -> ExitCode {
             let _ = writeln!(stderr, "error: {error}");
             ExitCode::from(1)
         }
-        Err(CliError::LiveJoin(error)) => {
+        Err(CliError::Live(error)) => {
             let _ = writeln!(stderr, "error: {error}");
             ExitCode::from(1)
         }
@@ -183,8 +186,8 @@ enum CliError {
     Credential(auth::CredentialError),
     /// Ticket acquisition failed.
     Auth(auth::TicketError),
-    /// The live join handshake failed.
-    LiveJoin(auth::LiveJoinError),
+    /// The live client join or run failed.
+    Live(engine::live::LiveError),
     /// Writing host output failed.
     Output(io::Error),
 }
@@ -202,7 +205,7 @@ enum Invocation {
     Play(PlayOptions, ServiceOptions),
     /// Acquire and print one place ticket.
     AuthTicket(TicketOptions),
-    /// Acquire a ticket and perform the live join handshake.
+    /// Acquire a ticket and run the live client replica.
     Join(TicketOptions),
 }
 
@@ -213,6 +216,7 @@ struct TicketOptions {
     credential_file: Option<PathBuf>,
     job_id: Option<JobId>,
     teleport: bool,
+    frames: u64,
 }
 
 impl TicketOptions {
@@ -325,7 +329,7 @@ fn dispatch(
         Invocation::Session(options) => execute_session(options, stdout, stderr),
         Invocation::Play(options, services) => execute_play(options, services, stdout, stderr),
         Invocation::AuthTicket(options) => execute_auth_ticket(options, stdout),
-        Invocation::Join(options) => execute_join(options, stdout),
+        Invocation::Join(options) => execute_join(options, stdout, stderr),
     }
 }
 
@@ -345,26 +349,66 @@ fn execute_auth_ticket(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Acquires one ticket and completes the live join handshake.
-fn execute_join(options: TicketOptions, stdout: &mut impl Write) -> Result<ExitCode, CliError> {
+/// Acquires one ticket, joins the live place and runs its client replica.
+fn execute_join(
+    options: TicketOptions,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<ExitCode, CliError> {
     let credential =
         auth::load_credential(options.credential_file.as_deref()).map_err(CliError::Credential)?;
     let mut provider =
         auth::LiveTicketProvider::new(auth::UreqTicketHttp::new(), auth::SystemTicketClock);
-    let report = auth::live_join(&mut provider, &credential, &options.target())
-        .map_err(CliError::LiveJoin)?;
+    let ticket = provider
+        .place_ticket(&credential, &options.target())
+        .map_err(CliError::Auth)?;
+    let mut client = engine::live::LiveClient::connect(&ticket).map_err(CliError::Live)?;
     writeln!(
         stdout,
         "joined: place_id={} player_id={} peer_id={} mtu={}",
-        report.place_id,
-        report.player_id,
-        report.peer_id,
-        report
-            .mtu
+        client.place_id(),
+        client.player_id(),
+        client.peer_id(),
+        client
+            .mtu()
             .map_or_else(|| "none".to_owned(), |mtu| mtu.to_string())
     )
     .map_err(CliError::Output)?;
+    write_live_output(&mut client, stdout, stderr)?;
+    for _ in 0..options.frames {
+        client.advance(DEFAULT_DT);
+        write_live_output(&mut client, stdout, stderr)?;
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Streams one live client's capture, using the session context tag.
+fn write_live_output(
+    client: &mut engine::live::LiveClient,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<(), CliError> {
+    for record in client.take_output() {
+        match record.kind {
+            OutputKind::Print => {
+                writeln!(stdout, "[client1] {}", record.text).map_err(CliError::Output)?;
+            }
+            OutputKind::Warn => {
+                writeln!(stderr, "warning: [client1] {}", record.text).map_err(CliError::Output)?;
+            }
+        }
+    }
+    for record in client.take_errors() {
+        writeln!(stderr, "error: [client1] {}", record.message).map_err(CliError::Output)?;
+        let trace = record.trace.trim_end();
+        if !trace.is_empty() {
+            writeln!(stderr, "{trace}").map_err(CliError::Output)?;
+        }
+    }
+    for error in client.take_network_errors() {
+        writeln!(stderr, "warning: [client1] network: {error}").map_err(CliError::Output)?;
+    }
+    Ok(())
 }
 
 /// Loads the place, boots the chosen script context and advances its frames,
@@ -696,6 +740,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 };
                 if matches!(command, Command::AuthTicket | Command::Join)
                     && !matches!(name, "place" | "credential-file" | "job" | "teleport")
+                    && !(command == Command::Join && name == "frames")
                 {
                     return Err(format!("--{name} is not valid for `{}`", command.name()));
                 }
@@ -732,6 +777,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                     "frames" => {
                         if command == Command::Play {
                             return Err("--frames is not valid for `play`".to_owned());
+                        }
+                        if command == Command::AuthTicket {
+                            return Err("--frames is not valid for `auth-ticket`".to_owned());
                         }
                         let value = option_value(&mut args, inline, "--frames")?;
                         frames = value.parse::<u64>().map_err(|_| {
@@ -1002,6 +1050,15 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 continue;
             }
         }
+        if command == Command::Join
+            && place_id.is_none()
+            && let Some(text) = argument.to_str()
+            && let Ok(id) = text.parse::<i64>()
+            && id > 0
+        {
+            place_id = Some(id);
+            continue;
+        }
         if place.replace(PathBuf::from(argument)).is_some() {
             return Err("more than one place file was given".to_owned());
         }
@@ -1016,6 +1073,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             credential_file,
             job_id,
             teleport,
+            frames,
         }));
     }
     if matches!(command, Command::AuthTicket | Command::Join) {
@@ -1029,6 +1087,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             credential_file,
             job_id,
             teleport,
+            frames,
         };
         return Ok(match command {
             Command::AuthTicket => Invocation::AuthTicket(options),
@@ -1471,8 +1530,7 @@ mod tests {
         );
         assert!(options.teleport);
 
-        let Invocation::Join(options) = parse_args(&["join", "--place", "456"]).expect("parse")
-        else {
+        let Invocation::Join(options) = parse_args(&["join", "456"]).expect("parse") else {
             panic!("expected a join invocation");
         };
         assert_eq!(options.place_id, 456);
@@ -1496,10 +1554,16 @@ mod tests {
             parse_args(&["play", "--join=1"]).expect("parse"),
             Invocation::Join(_)
         ));
+        let Invocation::Join(options) =
+            parse_args(&["join", "--place", "1", "--frames", "7"]).expect("parse")
+        else {
+            panic!("expected a join invocation");
+        };
+        assert_eq!(options.frames, 7);
         assert!(parse_args(&["auth-ticket"]).is_err());
         assert!(parse_args(&["auth-ticket", "--place", "0"]).is_err());
         assert!(parse_args(&["auth-ticket", "--place", "1", "place.rbxl"]).is_err());
-        assert!(parse_args(&["join", "--place", "1", "--frames", "1"]).is_err());
+        assert!(parse_args(&["auth-ticket", "--place", "1", "--frames", "1"]).is_err());
         assert!(parse_args(&["run", "place.rbxl", "--join", "1"]).is_err());
         assert!(parse_args(&["run", "place.rbxl", "--credential-file", "c"]).is_err());
     }

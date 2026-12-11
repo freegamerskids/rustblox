@@ -21,6 +21,7 @@ mod gui;
 mod gui_events;
 mod humanoid;
 mod input;
+pub mod live;
 mod metadata;
 mod net;
 mod physics;
@@ -46,6 +47,7 @@ pub use gui::{
     collect_screen_guis, player_gui_roots,
 };
 pub use humanoid::CharacterSystem;
+pub use live::{LiveClient, LiveError, PendingJoin};
 pub use metadata::ReflectionMetadata;
 pub use net::{Session, SessionError, SessionErrorRecord, SessionOutput};
 pub use physics::PhysicsWorldProvider;

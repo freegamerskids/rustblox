@@ -284,3 +284,105 @@ A binary model whose only root is class `Unobtainium`:
 | `\xEF\xBB\xBF  <roblox ...>` | XML |
 | `<?xml version="1.0"?><roblox ...>` | XML |
 | `not a place` | none |
+
+## 5. Live client join (2026-12-11)
+
+The live path is additive to the local runner. It is opt-in and never changes
+the default `run`/`session` load path.
+
+### 5.1 Command line
+
+```
+player join <PLACE_ID> [--credential-file F] [--frames N]
+player join --place <PLACE_ID> [...]
+player run|session|play --join <PLACE_ID> [options]
+```
+
+- `join` takes the place id as its one positional argument or through
+  `--place`; both spellings are equivalent. `--credential-file` overrides
+  `RUSTBLOX_ROBLOX_COOKIE`. `--job` and `--teleport` are forwarded to the
+  ticket target.
+- `--frames N` is the number of client scheduler frames advanced after the
+  join, default **60**, each advancing **1/60 s**. `player play --join` keeps
+  the `play` default and does not open its window in this revision.
+- `--join` with a local place path remains a usage error. `--frames` is
+  rejected by `auth-ticket` and by `play` unless `--join` selected the live
+  invocation.
+
+### 5.2 Join and build
+
+1. The production provider acquires one place ticket (section 4 of
+   `auth-ticket.md`). The ticket is not printed.
+2. The advertised `MachineAddress`/`ServerPort` falls back to
+   `ServerConnections`, then `UdmuxEndpoints`. The client binds a local UDP
+   socket and runs `rbx-net`'s `ClientSession` to `Joined`; a `0x9B` challenge
+   is reported as unsupported.
+3. The server's `0x97` schema is decoded, the received `0x0B` bodies are
+   decoded against it, and the resulting `rbx_formats::Tree` is imported into a
+   `Dom` whose roots resolve through `GetService`. Import skips are available
+   from `LiveClient::import_report`.
+4. The client `Engine` boots with `ScriptContextKind::Client`. The local
+   `Player` is matched by replicated `UserId`; a single `Player` child is the
+   fallback. `StarterPlayer.StarterPlayerScripts` contents are copied into the
+   local `Player.PlayerScripts` before boot when the template is present in the
+   replica. `ReplicatedFirst` scripts need no copy and boot in the same
+   preorder pass.
+
+### 5.3 Per-frame behaviour and API
+
+`player::engine::live` exposes `PendingJoin` (connect, poll, ready, finish)
+and `LiveClient` (advance, run, engine access, output/errors/network-error
+drains, place/player/peer ids, MTU, local player, root child count).
+
+- **Receive** runs at frame-pipeline row 1, before `PreAnimation`. The bridge
+  polls the session, applies `0x85` physics entries and `0x03` specialised
+  property updates to the replica, and queues remote deliveries; the script
+  host dispatches them immediately after receive, which is the published
+  pre-`PreAnimation` order.
+- **Send** runs at row 9 after the `Heartbeat` drain: queued remote events and
+  function calls are released, then the local character's current root
+  transform is uploaded as a client `0x85` body when the controller emitted an
+  intent.
+- The clock is caller-owned. `LiveClient::advance(seconds)` adds the rounded
+  milliseconds to the session clock before the engine runs; no wall clock is
+  read after `LiveClient::connect`.
+
+### 5.4 Output and statuses
+
+| Record | Stream | Format |
+|---|---|---|
+| `print` | stdout | `[client1] <text>` |
+| `warn` | stderr | `warning: [client1] <text>` |
+| uncaught error | stderr | `error: [client1] <message>`, then the trace lines |
+| network failure | stderr | `warning: [client1] network: <error>` |
+
+`join` prints one `joined: place_id=... player_id=... peer_id=... mtu=...`
+line before draining boot output. A successful run exits 0; ticket, join,
+schema or import failures print `error: <redacted text>` and exit 1. Uncaught
+script errors are reported but do not change the status; the live command has
+no `--strict`.
+
+### 5.5 Test coverage
+
+`crates/player/tests/live_join.rs` starts a `ServerSession` on a loopback UDP
+socket, joins a client through a synthetic `PlaceTicket`, sends a snapshot
+with a Part, a RemoteEvent, a ReplicatedFirst LocalScript and a
+StarterPlayerScripts template, answers the client's remote event, and streams
+a `0x85` CFrame change. It asserts the exact captured lines
+(`client Player1`, `starter`, `reply pong`, `pos 10.00 20.00 30.00`) and that
+the replica Part CFrame is the server transform within quantisation. A second
+test is `#[ignore = "needs network and a credential"]`: it reads
+`RUSTBLOX_LIVE_PLACE_ID`, acquires a real ticket, joins, runs 30 frames and
+prints the replica root child count.
+
+### 5.6 Not yet exercised against a stock server
+
+- decoding the stock server's `0x97` schema and its full value-type set;
+- `0x10` tag body byte order (the chain layer fixes four bytes; this client
+  accepts either order of the value 13);
+- `StarterPlayerScripts` presence in a stock replica and the absence of a
+  `DataModel.Loaded` script-facing signal;
+- incremental `0x0B`/`0x02` creation, streaming, ordinary `0x03` property
+  updates, and character spawning after the join;
+- the ticket routes themselves remain the unverified surface recorded in
+  `auth-ticket.md` sections 12 and 14.5.

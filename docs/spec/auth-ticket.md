@@ -1708,9 +1708,11 @@ host, path (no query), status and attempt only.
   metadata. `SessionId` and `RandomSeed1` print as `<redacted>`; the ticket,
   cookie, CSRF token and assertion never print.
 - `--join <PLACE_ID>` on `run`, `session` or `play`, or the `join` command,
-  performs the same acquisition and then the handshake only. It stops after
-  `ClientEvent::Joined`; building a world from the server's join data is a
-  separate task. A `0x9B` challenge is reported as unsupported, not solved.
+  performs the same acquisition. Section 15 below replaces the handshake-only
+  stop with the live client build: the session is kept past
+  `ClientEvent::Joined`, its `0x0B` snapshot is imported and a client script
+  host runs for the requested frames. A `0x9B` challenge is reported as
+  unsupported, not solved.
 - `client_config_from_ticket` requires a positive `UserId` (the claim sent in
   `0x8A`), uses protocol version `36`, platform and product `rustblox`, the
   join response's `SessionId`, a `0x92` place nonce and a `0x90` JSON document
@@ -1743,3 +1745,30 @@ Everything below is a choice, not a sourced wire fact:
 - the extra credential character restrictions (printable ASCII without
   `;`, `"` or `\`) beyond the NUL/CR/LF rule of section 5.2;
 - `ClientConfig` platform/product values and the `0x90` key set.
+
+## 15. Implementation notes: live client build (2026-12-11)
+
+These notes extend section 14. The ticket boundary itself is unchanged.
+
+- `player::engine::live::LiveClient` is the first consumer that keeps the
+  session after `ClientEvent::Joined`. `PendingJoin::connect` validates the
+  join metadata with the same size rules as `live_join_config`, copies the
+  opaque ticket once into `ClientConfig`, resolves the advertised game-server
+  address, and binds a non-blocking UDP socket. `LiveClient::connect` polls a
+  wall clock for at most 45 seconds; tests drive `PendingJoin::poll` with their
+  own millisecond clock.
+- `player join <PLACE_ID>` (or `join --place <ID>`) and `--join <PLACE_ID>` on
+  `run`, `session` and `play` acquire a place ticket through the production
+  provider and then run the live client for `--frames` frames (default 60,
+  1/60 s each). `play --join` stays a headless invocation; the window host is
+  still bound to the in-process `Session`.
+- After the join the client decodes the server's `0x97` schema, decodes every
+  received `0x0B` body, converts the snapshot to `rbx_formats::Tree`, and
+  imports it with the `DataModel` root as the parent. Importing roots detached
+  rejects every NotCreatable service, so the root parent is required.
+- The ticket, cookie, CSRF token, assertion and session id never appear in a
+  `LiveError`, in host output or in the CLI diagnostics. Ticket acquisition
+  failures remain `CliError::Auth`; join, schema and import failures map to
+  `CliError::Live`; both print `error: <text>` and exit with status 1. A
+  disconnect after the join is reported as a network warning at the frame that
+  observes it, not as a process failure, matching the client loop policy.
