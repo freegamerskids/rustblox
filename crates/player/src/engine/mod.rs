@@ -16,6 +16,7 @@ mod camera;
 mod character;
 mod controls;
 mod gui;
+mod gui_events;
 mod humanoid;
 mod input;
 mod metadata;
@@ -489,6 +490,7 @@ pub struct Engine {
     services: Option<ServicesHost>,
     output_seen: usize,
     error_seen: usize,
+    gui_events: gui_events::GuiEventState,
 }
 
 impl fmt::Debug for Engine {
@@ -603,6 +605,7 @@ impl Engine {
         let runtime = Rc::new(input::InputRuntime::new(context.dom(), metadata));
         if kind == ScriptContextKind::Client {
             context.set_input_provider(runtime.clone());
+            context.set_gui_interaction(runtime.clone());
         }
         let controller = (kind == ScriptContextKind::Client).then(PlayerController::new);
         Ok(Self {
@@ -620,6 +623,7 @@ impl Engine {
             services: None,
             output_seen: 0,
             error_seen: 0,
+            gui_events: gui_events::GuiEventState::default(),
         })
     }
 
@@ -747,6 +751,7 @@ impl Engine {
             }
         }
         self.context.advance(seconds);
+        self.dispatch_gui_events();
         let actions = self.characters.borrow_mut().take_finish_actions();
         self.apply_character_finish(actions);
         self.update_player_controller(seconds);

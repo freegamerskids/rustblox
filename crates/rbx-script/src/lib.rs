@@ -23,6 +23,7 @@ mod enum_api;
 mod error;
 mod frame;
 mod globals;
+mod gui_api;
 mod host;
 mod input;
 mod instance_api;
@@ -49,6 +50,7 @@ pub use audio::{
 pub use character::{CharacterError, CharacterService, PropertyOutcome, PropertyWrite};
 pub use content::{ContentEvent, ContentKind, ContentService, ContentStatus};
 pub use error::{ErrorRecord, OutputKind, OutputRecord, ScriptError};
+pub use gui_api::{GuiInputEvent, GuiInteraction, GuiMouseEvent, GuiSignal};
 pub use host::{ScriptContext, ScriptContextKind};
 pub use input::{
     ActionCallView, ActionInputView, BoundActionInfoView, InputActionHandler, InputEventSink,

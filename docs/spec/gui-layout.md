@@ -1864,3 +1864,14 @@ observable rules; section 11 remains the acceptance contract.
     a cluster advances by the sum of its characters. A missing or unparseable
     face advances by half the em without a drawable glyph. The renderer
     composites the resulting command list after the 3D post chain.
+
+16. **GUI script-signal DOM mirror.** The player GUI event translator owns the
+    observable state changes that a GUI action causes: `GuiState` and the
+    `AutoButtonColor` press tint on buttons, `TextBox.Text`/`HasFocus`/
+    `CursorPosition`/`SelectionStart` on focus and edits, and
+    `ScrollingFrame.CanvasPosition` plus the synced `AbsoluteCanvasSize` and
+    `AbsoluteWindowSize` on wheel or drag scrolling. The writes use the loader
+    path for read-only properties so the tree records them without the script
+    access refusal. A scroll clamp is recomputed from a fresh layout when the
+    absolute values are missing, and is clamped to the resolved canvas on the
+    frame's enabled axes. Wheel scrolling uses 48 logical pixels per notch.

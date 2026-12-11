@@ -306,6 +306,10 @@ pub(crate) struct HostState {
     pub(crate) input_pending: Vec<crate::input::PendingInputOp>,
     /// Whether a provider batch is currently dispatching.
     pub(crate) input_dispatching: bool,
+    /// The GUI interaction provider installed by the integration layer.
+    pub(crate) gui: Option<Rc<dyn crate::gui_api::GuiInteraction>>,
+    /// The `GuiService.SelectedObject` referent, when a script selected one.
+    pub(crate) selected_object: Option<Ref>,
 }
 
 impl HostState {
@@ -381,6 +385,8 @@ impl HostState {
             input_objects: None,
             input_pending: Vec::new(),
             input_dispatching: false,
+            gui: None,
+            selected_object: None,
         })
     }
 
@@ -771,6 +777,26 @@ impl ScriptContext {
         let mut state = self.state.borrow_mut();
         state.input = None;
         state.input_service = None;
+    }
+
+    /// Installs the GUI interaction provider used by `TextBox` focus methods
+    /// and `GuiService.SelectedObject`.
+    pub fn set_gui_interaction(&mut self, provider: Rc<dyn crate::gui_api::GuiInteraction>) {
+        self.state.borrow_mut().gui = Some(provider);
+    }
+
+    /// Delivers the GUI-object signals translated for one input batch.
+    ///
+    /// The signals fire through the normal named-event path, so the
+    /// workspace signal behaviour applies, then the tree occurrences caused
+    /// by the same batch are flushed and deferred work is drained.
+    pub fn dispatch_gui_signals(
+        &mut self,
+        signals: Vec<crate::gui_api::GuiSignal>,
+    ) -> Result<(), ScriptError> {
+        crate::gui_api::dispatch(&self.lua, &self.state, signals)?;
+        flush(&self.lua, &self.state)?;
+        drain_workpoint(&self.lua, &self.state)
     }
 
     /// Every network receive or send failure recorded so far.

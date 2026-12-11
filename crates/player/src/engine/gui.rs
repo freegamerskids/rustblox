@@ -267,8 +267,10 @@ impl super::Engine {
     /// The first installation disables the input runtime's built-in monospace
     /// rebuild, so a window that lays the GUI out with real font metrics keeps
     /// its tester across every input batch.
-    pub fn set_gui_hit_test(&mut self, test: PlayerGuiHitTest) {
+    pub fn set_gui_hit_test(&mut self, mut test: PlayerGuiHitTest) {
         if let Some(input) = &self.input {
+            test.set_deliveries(input.gui_deliveries());
+            input.set_gui_targets(test.targets().clone());
             input.set_gui_test(Box::new(test));
         }
     }
@@ -309,7 +311,7 @@ impl FontMetrics for MonospaceFontMetrics {
 }
 
 /// One delivered GUI-layer action, recorded by [`PlayerGuiHitTest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DeliveredGuiAction {
     /// The object that received the action.
     pub target: GuiTargetId,
@@ -317,6 +319,20 @@ pub struct DeliveredGuiAction {
     pub kind: GuiActionKind,
     /// Text payload for a text-input action.
     pub text: Option<String>,
+    /// The live input for input, button-activation and focus-release actions.
+    pub input: Option<rbx_input::InputObject>,
+    /// The mouse button of a button-specific action.
+    pub button: Option<rbx_input::UserInputType>,
+    /// The GUI-space pointer position of a pointer action or hit test.
+    pub position: Option<Vector2>,
+    /// The rapid-click count of an activation.
+    pub click_count: Option<u32>,
+    /// Whether a focus release was caused by Enter.
+    pub enter_pressed: Option<bool>,
+    /// The front-most-first target identities of a recorded hit test.
+    pub hits: Vec<GuiTargetId>,
+    /// The pointer kind of a recorded hit test.
+    pub pointer: Option<rbx_input::GuiPointerKind>,
 }
 
 /// The action classes [`PlayerGuiHitTest`] records.
@@ -344,6 +360,8 @@ pub enum GuiActionKind {
     TextBoxFocused,
     /// `TextBox.FocusLost`.
     TextBoxFocusReleased,
+    /// A pointer hit test, including an empty hit list.
+    HitTest,
 }
 
 /// The GUI hit-test layer over an [`rbx_gui::GuiLayout`] hit list.
@@ -356,7 +374,7 @@ pub enum GuiActionKind {
 pub struct PlayerGuiHitTest {
     layout: rbx_gui::GuiLayout,
     targets: HashMap<NodeId, GuiTarget>,
-    deliveries: Vec<DeliveredGuiAction>,
+    deliveries: std::rc::Rc<std::cell::RefCell<Vec<DeliveredGuiAction>>>,
     /// Added to a GUI-space pointer before the layout hit test.
     inset: Vector2,
 }
@@ -373,12 +391,45 @@ impl PlayerGuiHitTest {
         targets: HashMap<NodeId, GuiTarget>,
         inset: Vector2,
     ) -> Self {
+        Self::with_shared_deliveries(
+            layout,
+            targets,
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            inset,
+        )
+    }
+
+    /// Builds a hit tester that records into a shared delivery buffer.
+    pub fn with_shared_deliveries(
+        layout: rbx_gui::GuiLayout,
+        targets: HashMap<NodeId, GuiTarget>,
+        deliveries: std::rc::Rc<std::cell::RefCell<Vec<DeliveredGuiAction>>>,
+        inset: Vector2,
+    ) -> Self {
         Self {
             layout,
             targets,
-            deliveries: Vec::new(),
+            deliveries,
             inset,
         }
+    }
+
+    /// The shared delivery buffer this tester records into.
+    pub fn deliveries(&self) -> std::rc::Rc<std::cell::RefCell<Vec<DeliveredGuiAction>>> {
+        std::rc::Rc::clone(&self.deliveries)
+    }
+
+    /// Makes this tester record into an existing delivery buffer.
+    pub fn set_deliveries(
+        &mut self,
+        deliveries: std::rc::Rc<std::cell::RefCell<Vec<DeliveredGuiAction>>>,
+    ) {
+        self.deliveries = deliveries;
+    }
+
+    /// The input targets this tester resolves hit identities with.
+    pub fn targets(&self) -> &HashMap<NodeId, GuiTarget> {
+        &self.targets
     }
 
     /// The layout this tester queries.
@@ -388,7 +439,7 @@ impl PlayerGuiHitTest {
 
     /// Drains the deliveries recorded so far.
     pub fn take_deliveries(&mut self) -> Vec<DeliveredGuiAction> {
-        std::mem::take(&mut self.deliveries)
+        std::mem::take(&mut *self.deliveries.borrow_mut())
     }
 
     /// Whether a visible button with `Modal = true` is in an enabled layer.
@@ -403,43 +454,117 @@ impl PlayerGuiHitTest {
 
 impl GuiHitTest for PlayerGuiHitTest {
     fn hit_test(&mut self, pointer: GuiPointer) -> Vec<GuiTarget> {
-        self.layout
+        let hits: Vec<GuiTarget> = self
+            .layout
             .hit_ids(pointer.position + self.inset)
             .into_iter()
             .filter_map(|id| self.targets.get(&id).cloned())
-            .collect()
+            .collect();
+        self.deliveries.borrow_mut().push(DeliveredGuiAction {
+            target: GuiTargetId::default(),
+            kind: GuiActionKind::HitTest,
+            text: None,
+            input: None,
+            button: None,
+            position: Some(pointer.position),
+            click_count: None,
+            enter_pressed: None,
+            hits: hits.iter().map(|hit| hit.id).collect(),
+            pointer: Some(pointer.kind),
+        });
+        hits
     }
 
     fn deliver(&mut self, delivery: GuiDelivery<'_>) {
-        let (target, kind, text) = match delivery {
-            GuiDelivery::InputBegan { target, .. } => (target.id, GuiActionKind::InputBegan, None),
-            GuiDelivery::InputChanged { target, .. } => {
-                (target.id, GuiActionKind::InputChanged, None)
+        let mut action = DeliveredGuiAction {
+            target: GuiTargetId::default(),
+            kind: GuiActionKind::InputBegan,
+            text: None,
+            input: None,
+            button: None,
+            position: None,
+            click_count: None,
+            enter_pressed: None,
+            hits: Vec::new(),
+            pointer: None,
+        };
+        match delivery {
+            GuiDelivery::InputBegan { target, input } => {
+                action.target = target.id;
+                action.kind = GuiActionKind::InputBegan;
+                action.input = Some(input.clone());
             }
-            GuiDelivery::InputEnded { target, .. } => (target.id, GuiActionKind::InputEnded, None),
-            GuiDelivery::ButtonDown { target, .. } => (target.id, GuiActionKind::ButtonDown, None),
-            GuiDelivery::ButtonUp { target, .. } => (target.id, GuiActionKind::ButtonUp, None),
-            GuiDelivery::ButtonClicked { target, .. } => {
-                (target.id, GuiActionKind::ButtonClicked, None)
+            GuiDelivery::InputChanged { target, input } => {
+                action.target = target.id;
+                action.kind = GuiActionKind::InputChanged;
+                action.input = Some(input.clone());
             }
-            GuiDelivery::ButtonActivated { target, .. } => {
-                (target.id, GuiActionKind::ButtonActivated, None)
+            GuiDelivery::InputEnded { target, input } => {
+                action.target = target.id;
+                action.kind = GuiActionKind::InputEnded;
+                action.input = Some(input.clone());
             }
-            GuiDelivery::SecondaryActivated { target, .. } => {
-                (target.id, GuiActionKind::SecondaryActivated, None)
+            GuiDelivery::ButtonDown {
+                target,
+                button,
+                position,
+            } => {
+                action.target = target.id;
+                action.kind = GuiActionKind::ButtonDown;
+                action.button = Some(button);
+                action.position = Some(position);
+            }
+            GuiDelivery::ButtonUp {
+                target,
+                button,
+                position,
+            } => {
+                action.target = target.id;
+                action.kind = GuiActionKind::ButtonUp;
+                action.button = Some(button);
+                action.position = Some(position);
+            }
+            GuiDelivery::ButtonClicked { target, button } => {
+                action.target = target.id;
+                action.kind = GuiActionKind::ButtonClicked;
+                action.button = Some(button);
+            }
+            GuiDelivery::ButtonActivated {
+                target,
+                input,
+                click_count,
+            } => {
+                action.target = target.id;
+                action.kind = GuiActionKind::ButtonActivated;
+                action.input = Some(input.clone());
+                action.click_count = Some(click_count);
+            }
+            GuiDelivery::SecondaryActivated { target, input } => {
+                action.target = target.id;
+                action.kind = GuiActionKind::SecondaryActivated;
+                action.input = Some(input.clone());
             }
             GuiDelivery::TextInput { target, text } => {
-                (target.id, GuiActionKind::TextInput, Some(text.to_owned()))
+                action.target = target.id;
+                action.kind = GuiActionKind::TextInput;
+                action.text = Some(text.to_owned());
             }
             GuiDelivery::TextBoxFocused { target } => {
-                (target.id, GuiActionKind::TextBoxFocused, None)
+                action.target = target.id;
+                action.kind = GuiActionKind::TextBoxFocused;
             }
-            GuiDelivery::TextBoxFocusReleased { text_box, .. } => {
-                (text_box, GuiActionKind::TextBoxFocusReleased, None)
+            GuiDelivery::TextBoxFocusReleased {
+                text_box,
+                enter_pressed,
+                input,
+            } => {
+                action.target = text_box;
+                action.kind = GuiActionKind::TextBoxFocusReleased;
+                action.enter_pressed = Some(enter_pressed);
+                action.input = input.cloned();
             }
-        };
-        self.deliveries
-            .push(DeliveredGuiAction { target, kind, text });
+        }
+        self.deliveries.borrow_mut().push(action);
     }
 
     fn has_modal_button(&self) -> bool {

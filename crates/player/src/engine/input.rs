@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use rbx_dom::Dom;
-use rbx_gui::{Insets, Viewport};
+use rbx_gui::{Insets, NodeId, Viewport};
 use rbx_input::{
     ActionCall, ActionHandler, ActionInput, ContextActionResult, DeviceCapabilities, GuiHitTest,
     GuiTarget, HostEvent, InputEvent, InputObject, InputObjectProperty, InputSink, KeyCode,
@@ -20,13 +20,13 @@ use rbx_input::{
 };
 use rbx_math::{Vector2, Vector3};
 use rbx_script::{
-    ActionCallView, ActionInputView, BoundActionInfoView, InputActionHandler, InputEventSink,
-    InputEventView, InputObjectView, InputProperty, InputProvider, InputProviderError,
-    ScriptMetadata,
+    ActionCallView, ActionInputView, BoundActionInfoView, GuiInteraction, InputActionHandler,
+    InputEventSink, InputEventView, InputObjectView, InputProperty, InputProvider,
+    InputProviderError, ScriptMetadata,
 };
-use rbx_variant::{EnumValue, Variant};
+use rbx_variant::{EnumValue, Ref, Variant};
 
-use super::gui::{GuiScene, MonospaceFontMetrics, PlayerGuiHitTest};
+use super::gui::{DeliveredGuiAction, GuiScene, MonospaceFontMetrics, PlayerGuiHitTest};
 
 /// The default client area used before a front end supplies one.
 const DEFAULT_CLIENT_SIZE: Vector2 = Vector2::new(1920.0, 1080.0);
@@ -50,6 +50,14 @@ pub(crate) struct InputRuntime {
     mouse_icon_enabled: Cell<bool>,
     touch_screen: bool,
     metadata: Rc<dyn ScriptMetadata>,
+    /// The ordered GUI-layer actions the last batches delivered.
+    gui_deliveries: Rc<RefCell<Vec<DeliveredGuiAction>>>,
+    /// The input targets resolved from the most recent GUI layout.
+    gui_targets: RefCell<HashMap<u64, GuiTarget>>,
+    /// Focus deliveries already reported by a synchronous method call.
+    suppressed_focus: RefCell<Vec<u64>>,
+    /// Release deliveries already reported by a synchronous method call.
+    suppressed_release: RefCell<Vec<u64>>,
 }
 
 /// The queryable state last read from the service.
@@ -115,6 +123,8 @@ enum ServiceMutation {
     TouchEnabled(bool),
     GamepadsEnabled(bool),
     NavigationGamepad(UserInputType, bool),
+    CaptureFocus(rbx_variant::Ref),
+    ReleaseFocus(bool),
 }
 
 impl InputRuntime {
@@ -139,6 +149,10 @@ impl InputRuntime {
             mouse_icon_enabled: Cell::new(true),
             touch_screen: true,
             metadata,
+            gui_deliveries: Rc::new(RefCell::new(Vec::new())),
+            gui_targets: RefCell::new(HashMap::new()),
+            suppressed_focus: RefCell::new(Vec::new()),
+            suppressed_release: RefCell::new(Vec::new()),
         };
         runtime.refresh();
         runtime
@@ -239,9 +253,70 @@ impl InputRuntime {
                 target.input_sink = input_sink_from_value(value);
             }
         }
+        self.gui_targets.borrow_mut().clear();
+        for (node, target) in &targets {
+            self.gui_targets.borrow_mut().insert(node.0, target.clone());
+        }
         self.service
             .borrow_mut()
-            .set_gui(Box::new(PlayerGuiHitTest::new(layout, targets)));
+            .set_gui(Box::new(PlayerGuiHitTest::with_shared_deliveries(
+                layout,
+                targets,
+                Rc::clone(&self.gui_deliveries),
+                Vector2::ZERO,
+            )));
+    }
+
+    /// The shared GUI delivery buffer recorded by the hit tester.
+    pub(crate) fn gui_deliveries(&self) -> Rc<RefCell<Vec<super::gui::DeliveredGuiAction>>> {
+        Rc::clone(&self.gui_deliveries)
+    }
+
+    /// Takes the GUI-layer actions recorded since the previous call.
+    pub(crate) fn take_gui_deliveries(&self) -> Vec<super::gui::DeliveredGuiAction> {
+        std::mem::take(&mut *self.gui_deliveries.borrow_mut())
+    }
+
+    /// Replaces the target map used for script-driven focus requests.
+    pub(crate) fn set_gui_targets(&self, targets: HashMap<rbx_gui::NodeId, GuiTarget>) {
+        let mut map = self.gui_targets.borrow_mut();
+        map.clear();
+        for (node, target) in targets {
+            map.insert(node.0, target);
+        }
+    }
+
+    /// The script-visible view for a live input object.
+    pub(crate) fn input_view(&self, input: &InputObject) -> Rc<dyn InputObjectView> {
+        self.object(input)
+    }
+
+    /// A reflection default for a class property.
+    pub(crate) fn default_property(&self, class: &str, name: &str) -> Option<Variant> {
+        self.metadata.default_property(class, name)
+    }
+
+    /// Whether a synchronous focus call already reported this delivery.
+    pub(crate) fn consume_focus_suppression(&self, target: rbx_input::GuiTargetId) -> bool {
+        remove_suppression(&self.suppressed_focus, target.get())
+    }
+
+    /// Whether a synchronous release call already reported this delivery.
+    pub(crate) fn consume_release_suppression(&self, target: rbx_input::GuiTargetId) -> bool {
+        remove_suppression(&self.suppressed_release, target.get())
+    }
+
+    /// Resolves the input target for an instance referent.
+    fn resolve_target(&self, referent: rbx_variant::Ref) -> Option<GuiTarget> {
+        if let Some(target) = self.gui_targets.borrow().get(&referent.get()) {
+            return Some(target.clone());
+        }
+        let scene = GuiScene::from_dom(&self.dom);
+        let target = scene.targets().get(&NodeId(referent.get())).cloned()?;
+        self.gui_targets
+            .borrow_mut()
+            .insert(referent.get(), target.clone());
+        Some(target)
     }
 
     /// Reads the current service state into the mirror.
@@ -317,6 +392,9 @@ impl InputRuntime {
 
     /// Applies mutations that were queued while a dispatch owned the service.
     fn apply_pending_mutations(&self) {
+        if self.service.try_borrow_mut().is_err() {
+            return;
+        }
         let mutations = std::mem::take(&mut *self.pending_mutations.borrow_mut());
         if mutations.is_empty() {
             return;
@@ -324,7 +402,36 @@ impl InputRuntime {
         {
             let mut service = self.service.borrow_mut();
             for mutation in mutations {
-                apply_mutation(&mut service, mutation);
+                match mutation {
+                    ServiceMutation::CaptureFocus(referent) => {
+                        let Some(target) = self.resolve_target(referent) else {
+                            continue;
+                        };
+                        let previous = service.get_focused_text_box();
+                        let recorded = self.gui_deliveries.borrow().len();
+                        service.capture_text_box_focus(target.clone());
+                        if service.get_focused_text_box() == Some(target.id)
+                            && previous != Some(target.id)
+                            && self.gui_deliveries.borrow().len() > recorded
+                        {
+                            self.suppressed_focus.borrow_mut().push(target.id.get());
+                            if let Some(previous) = previous {
+                                self.suppressed_release.borrow_mut().push(previous.get());
+                            }
+                        }
+                    }
+                    ServiceMutation::ReleaseFocus(submitted) => {
+                        let previous = service.get_focused_text_box();
+                        let recorded = self.gui_deliveries.borrow().len();
+                        service.release_text_box_focus(submitted);
+                        if let Some(previous) = previous
+                            && self.gui_deliveries.borrow().len() > recorded
+                        {
+                            self.suppressed_release.borrow_mut().push(previous.get());
+                        }
+                    }
+                    other => apply_mutation(&mut service, other),
+                }
             }
         }
         self.refresh();
@@ -900,6 +1007,48 @@ fn apply_mutation(service: &mut UserInputService, mutation: ServiceMutation) {
         ServiceMutation::NavigationGamepad(pad, enabled) => {
             service.set_navigation_gamepad(pad, enabled);
         }
+        ServiceMutation::CaptureFocus(_) | ServiceMutation::ReleaseFocus(_) => {}
+    }
+}
+
+/// Removes one identity from a suppression queue.
+fn remove_suppression(queue: &RefCell<Vec<u64>>, id: u64) -> bool {
+    let mut queue = queue.borrow_mut();
+    if let Some(position) = queue.iter().position(|candidate| *candidate == id) {
+        queue.remove(position);
+        return true;
+    }
+    false
+}
+
+impl GuiInteraction for InputRuntime {
+    fn capture_text_box_focus(&self, object: Ref) {
+        self.pending_mutations
+            .borrow_mut()
+            .push(ServiceMutation::CaptureFocus(object));
+        self.apply_pending_mutations();
+    }
+
+    fn release_text_box_focus(&self, submitted: bool) {
+        self.pending_mutations
+            .borrow_mut()
+            .push(ServiceMutation::ReleaseFocus(submitted));
+        self.apply_pending_mutations();
+    }
+
+    fn focused_text_box(&self) -> Option<Ref> {
+        let focused = self
+            .service
+            .try_borrow()
+            .ok()
+            .and_then(|service| service.get_focused_text_box())
+            .map(rbx_input::GuiTargetId::get)
+            .or_else(|| self.mirror.borrow().focused_text_box);
+        focused.and_then(Ref::new)
+    }
+
+    fn is_text_box_focused(&self, object: Ref) -> bool {
+        self.focused_text_box() == Some(object)
     }
 }
 

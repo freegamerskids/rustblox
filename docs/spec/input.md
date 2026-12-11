@@ -3028,3 +3028,50 @@ are descriptive, not additional behaviour.
   traversal; `Sink`, any other value, `nil`, an error and a yield all sink the
   input. A yielded handler thread continues under the normal scheduler, but
   its eventual return does not change the already-recorded sink.
+- **GUI script signals.** `PlayerGuiHitTest` records every hit test and every
+  GUI-layer delivery in one ordered buffer. After the client frame's input
+  row, the player translates the buffer into `GuiObject` signals and hands
+  them to the script host. The translation runs after the batch's
+  `UserInputService` signals rather than inside the sink traversal, so a GUI
+  handler observes the same live `InputObject` but not the per-event
+  interleaving of section 3.6.4. Signals still fire in the relative order
+  section 3.10.4 gives for button activation.
+- **Hover.** A mouse hit test updates the hover set for every batch, including
+  a hit test with an empty list. The first object in each set difference gets
+  `MouseEnter` and the last gets `MouseLeave` at the current GUI-space
+  pointer, which is what makes leaving all GUI objects observable when no
+  `InputChanged` fan-out exists. `MouseMoved` follows the movement fan-out
+  for each hit object.
+- **Button visuals.** `GuiState` is written as `Press` before the button
+  signal pair, then `Hover` or `Idle` on release (and `NonInteractable` when
+  `Interactable` is false). With `AutoButtonColor` on, the press stores the
+  current `BackgroundColor3` and renders it at 70% brightness; the release
+  restores the stored colour.
+- **Text box editing.** Click focus, `CaptureFocus` and `ReleaseFocus` update
+  `HasFocus`, `Text`, `CursorPosition` and `SelectionStart` before the
+  corresponding signal runs. The keyboard edit path maps physical key codes to
+  US-layout characters with Shift, inserts `\n` for Return in a multi-line box,
+  implements Backspace/Delete/Left/Right/Home/End, and clamps the caret to
+  UTF-8 byte offsets. `ClearTextOnFocus`, `TextEditable`, `MultiLine` and the
+  placeholder rendering follow `docs/spec/gui-layout.md` section 7.7.
+  A `CaptureFocus`/`ReleaseFocus` call reports its focus pair synchronously;
+  the queued delivery from the same input service is suppressed so the pair
+  fires once. `IsFocused` reads the input service's focused identity.
+- **ScrollingFrame input.** A wheel notch over a scrollable frame moves
+  `CanvasPosition` by 48 logical pixels on the Y axis, clamped to
+  `AbsoluteCanvasSize - AbsoluteWindowSize`; the same clamp is computed from a
+  fresh `GuiScene` layout when no window host has synced the absolute values.
+  `AbsoluteCanvasSize` and `AbsoluteWindowSize` are written for observability.
+  A primary mouse or touch drag over a scrollable frame scrolls by the
+  negative pointer delta on the frame's enabled axes. The front-most
+  scrollable frame in the hit list consumes each notch; nested frames behind
+  it do not.
+- **Button wheel signals.** A wheel over any hit object fires
+  `MouseWheelForward`/`MouseWheelBackward` with the current GUI-space pointer
+  before the scroll applies.
+- **GuiService selection.** `GuiService.SelectedObject` is host-owned state,
+  not a stored instance property: it accepts a `GuiObject` or `nil`, returns
+  the object, and fires `SelectionLost` on the previous object before
+  `SelectionGained` on the new one, both with
+  `GuiNavigationDirection.None`. GUI navigation and automatic selection are
+  outside this revision.
