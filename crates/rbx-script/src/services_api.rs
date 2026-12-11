@@ -2043,6 +2043,17 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     for (name, function) in http_methods {
         methods.push((("HttpService".to_owned(), name.to_owned()), function));
     }
+    methods.push((
+        ("HttpService".to_owned(), "RequestInternal".to_owned()),
+        wrapped(lua, host, &wait, |lua, host, args| {
+            let (_, values) = split_self(args)?;
+            begin_request_internal(lua, host, values)
+        })?,
+    ));
+
+    for (name, function) in session_methods(lua)? {
+        methods.push((("SessionService".to_owned(), name), function));
+    }
 
     let teleport_methods = [
         (
@@ -4375,17 +4386,91 @@ fn begin_json_encode(
     values: Vec<Value>,
 ) -> mlua::Result<Value> {
     let value = services::lua_to_service(host, &at(&values, 0))?;
-    let text = http(host)?.json_encode(&value).map_err(runtime_error)?;
+    let value = to_service_json_value(&value);
+    let text = rbx_services::json::encode(&value)
+        .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
     services::pack(lua, [Value::String(lua.create_string(&text)?)])
+}
+
+/// Converts the script host's service value into the canonical JSON model.
+fn to_service_json_value(value: &ServiceValue) -> rbx_services::Value {
+    match value {
+        ServiceValue::Null => rbx_services::Value::Null,
+        ServiceValue::Bool(value) => rbx_services::Value::Bool(*value),
+        ServiceValue::Number(value) => rbx_services::Value::Number(*value),
+        ServiceValue::String(bytes) => rbx_services::Value::String(bytes.clone()),
+        ServiceValue::Buffer(bytes) => rbx_services::Value::Buffer(bytes.clone()),
+        ServiceValue::Table(table) => {
+            let mut converted = rbx_services::Table::new();
+            for (key, value) in table.entries() {
+                let key = match key {
+                    ServiceKey::Number(number) => rbx_services::TableKey::number(*number),
+                    ServiceKey::String(bytes) => rbx_services::TableKey::String(bytes.clone()),
+                    ServiceKey::Unsupported => rbx_services::TableKey::Unsupported,
+                };
+                converted.insert(key, to_service_json_value(value));
+            }
+            rbx_services::Value::Table(converted)
+        }
+        ServiceValue::Cyclic => rbx_services::Value::Cyclic,
+        ServiceValue::Unsupported(kind) => rbx_services::Value::Unsupported(match kind {
+            services::ServiceUnsupported::Function => rbx_services::UnsupportedType::Function,
+            services::ServiceUnsupported::Thread => rbx_services::UnsupportedType::Thread,
+            services::ServiceUnsupported::Userdata => rbx_services::UnsupportedType::Userdata,
+            services::ServiceUnsupported::Instance => rbx_services::UnsupportedType::Instance,
+            services::ServiceUnsupported::EnumItem => rbx_services::UnsupportedType::EnumItem,
+            services::ServiceUnsupported::Signal => rbx_services::UnsupportedType::Signal,
+            services::ServiceUnsupported::Connection => rbx_services::UnsupportedType::Connection,
+            services::ServiceUnsupported::Secret => rbx_services::UnsupportedType::Secret,
+        }),
+    }
+}
+
+/// Converts the canonical JSON model back into a script host service value.
+fn from_service_json_value(value: rbx_services::Value) -> ServiceValue {
+    match value {
+        rbx_services::Value::Null => ServiceValue::Null,
+        rbx_services::Value::Bool(value) => ServiceValue::Bool(value),
+        rbx_services::Value::Number(value) => ServiceValue::Number(value),
+        rbx_services::Value::String(bytes) => ServiceValue::String(bytes),
+        rbx_services::Value::Buffer(bytes) => ServiceValue::Buffer(bytes),
+        rbx_services::Value::Table(table) => {
+            let entries = table
+                .entries()
+                .map(|(key, value)| {
+                    let key = match key {
+                        rbx_services::TableKey::Number(number) => ServiceKey::number(*number),
+                        rbx_services::TableKey::String(bytes) => ServiceKey::String(bytes.clone()),
+                        rbx_services::TableKey::Unsupported => ServiceKey::Unsupported,
+                    };
+                    (key, from_service_json_value(value.clone()))
+                })
+                .collect::<Vec<_>>();
+            ServiceValue::Table(ServiceTable::from_entries(entries))
+        }
+        rbx_services::Value::Cyclic => ServiceValue::Cyclic,
+        rbx_services::Value::Unsupported(kind) => ServiceValue::Unsupported(match kind {
+            rbx_services::UnsupportedType::Function => services::ServiceUnsupported::Function,
+            rbx_services::UnsupportedType::Thread => services::ServiceUnsupported::Thread,
+            rbx_services::UnsupportedType::Userdata => services::ServiceUnsupported::Userdata,
+            rbx_services::UnsupportedType::Instance => services::ServiceUnsupported::Instance,
+            rbx_services::UnsupportedType::EnumItem => services::ServiceUnsupported::EnumItem,
+            rbx_services::UnsupportedType::Signal => services::ServiceUnsupported::Signal,
+            rbx_services::UnsupportedType::Connection => services::ServiceUnsupported::Connection,
+            rbx_services::UnsupportedType::Secret => services::ServiceUnsupported::Secret,
+        }),
+    }
 }
 
 fn begin_json_decode(
     lua: &Lua,
-    host: &Rc<RefCell<HostState>>,
+    _host: &Rc<RefCell<HostState>>,
     values: Vec<Value>,
 ) -> mlua::Result<Value> {
     let bytes = arg_string("JSONDecode", 1, &at(&values, 0))?;
-    let value = http(host)?.json_decode(&bytes).map_err(runtime_error)?;
+    let value = rbx_services::json::decode(&bytes)
+        .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
+    let value = from_service_json_value(value);
     services::pack(lua, [services::service_to_lua(lua, &value)?])
 }
 
@@ -4395,22 +4480,207 @@ fn begin_generate_guid(
     values: Vec<Value>,
 ) -> mlua::Result<Value> {
     let wrap = arg_bool_default("GenerateGUID", 1, &at(&values, 0), true)?;
-    let guid = http(host)?.generate_guid(wrap);
+    let guid = generate_guid(host.borrow().time);
+    let guid = if wrap { format!("{{{guid}}}") } else { guid };
     services::pack(lua, [Value::String(lua.create_string(&guid)?)])
 }
 
 fn begin_url_encode(
     lua: &Lua,
-    host: &Rc<RefCell<HostState>>,
+    _host: &Rc<RefCell<HostState>>,
     values: Vec<Value>,
 ) -> mlua::Result<Value> {
     let bytes = arg_string("UrlEncode", 1, &at(&values, 0))?;
-    let text = http(host)?.url_encode(&bytes);
+    let text = rbx_services::url_encode_bytes(&bytes);
     services::pack(lua, [Value::String(lua.create_string(&text)?)])
+}
+
+fn generate_guid(time: f64) -> String {
+    let bits = (time * 1_000_000.0) as u128;
+    let low = bits as u64;
+    let high = (bits >> 64) as u64 ^ 0x5255_5354_424c_4f58;
+    format!(
+        "{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}",
+        high as u32,
+        (high >> 32) as u16,
+        (high >> 48) as u16 & 0x0fff,
+        (low >> 48) as u16 & 0x0fff,
+        low & 0xffff_ffff_ffff
+    )
 }
 
 fn is_client(host: &Rc<RefCell<HostState>>) -> bool {
     host.borrow().kind == ScriptContextKind::Client
+}
+
+/// The host state behind a service instance argument.
+fn service_instance_host(this: &AnyUserData) -> mlua::Result<Rc<RefCell<HostState>>> {
+    let data = this
+        .borrow::<InstanceData>()
+        .map_err(|_| mlua::Error::RuntimeError("expected an Instance".to_owned()))?;
+    Ok(Rc::clone(&data.host))
+}
+
+/// Reads a required string argument by position.
+fn session_string(values: &[Value], index: usize, member: &'static str) -> mlua::Result<String> {
+    match values.get(index) {
+        Some(Value::String(text)) => text.to_str().map(|text| text.to_string()),
+        _ => Err(mlua::Error::RuntimeError(format!(
+            "invalid argument #{} to '{member}' (string expected)",
+            index + 1
+        ))),
+    }
+}
+
+/// Builds the in-memory `SessionService` methods the core scripts use.
+fn session_methods(lua: &Lua) -> mlua::Result<Vec<(String, Function)>> {
+    let mut methods = Vec::new();
+    let get_root = lua.create_function(|_, args: MultiValue| {
+        let (this, _) = split_self(args)?;
+        let host = service_instance_host(&this)?;
+        Ok(host.borrow().session_root.clone())
+    })?;
+    methods.push(("GetRootSID".to_owned(), get_root));
+    let get_tag = lua.create_function(|_, args: MultiValue| {
+        let (this, _) = split_self(args)?;
+        let host = service_instance_host(&this)?;
+        Ok(host.borrow().session_tag.clone())
+    })?;
+    methods.push(("GetSessionTag".to_owned(), get_tag));
+    let set_session = lua.create_function(|_, args: MultiValue| {
+        let (this, values) = split_self(args)?;
+        let host = service_instance_host(&this)?;
+        let name = session_string(&values, 1, "SetSession")?;
+        host.borrow_mut().sessions.entry(name.clone()).or_default();
+        Ok(name)
+    })?;
+    methods.push(("SetSession".to_owned(), set_session.clone()));
+    methods.push(("ReplaceSession".to_owned(), set_session));
+    let exists = lua.create_function(|_, args: MultiValue| {
+        let (this, values) = split_self(args)?;
+        let host = service_instance_host(&this)?;
+        let name = session_string(&values, 0, "SessionExists")?;
+        Ok(host.borrow().sessions.contains_key(&name))
+    })?;
+    methods.push(("SessionExists".to_owned(), exists));
+    let remove = lua.create_function(|_, args: MultiValue| {
+        let (this, values) = split_self(args)?;
+        let host = service_instance_host(&this)?;
+        let name = session_string(&values, 0, "RemoveSession")?;
+        host.borrow_mut().sessions.remove(&name);
+        Ok(())
+    })?;
+    methods.push(("RemoveSession".to_owned(), remove));
+    let get_meta = lua.create_function(|lua, args: MultiValue| {
+        let (this, values) = split_self(args)?;
+        let host = service_instance_host(&this)?;
+        let name = session_string(&values, 0, "GetMetadata")?;
+        let key = session_string(&values, 1, "GetMetadata")?;
+        let state = host.borrow();
+        Ok(state
+            .sessions
+            .get(&name)
+            .and_then(|metadata| metadata.get(&key))
+            .cloned()
+            .map_or(Value::Nil, |text| match lua.create_string(text) {
+                Ok(text) => Value::String(text),
+                Err(_) => Value::Nil,
+            }))
+    })?;
+    methods.push(("GetMetadata".to_owned(), get_meta));
+    let set_meta = lua.create_function(|_, args: MultiValue| {
+        let (this, values) = split_self(args)?;
+        let host = service_instance_host(&this)?;
+        let name = session_string(&values, 0, "SetMetadata")?;
+        let key = session_string(&values, 1, "SetMetadata")?;
+        let value = values
+            .get(2)
+            .and_then(|value| value.to_string().ok())
+            .unwrap_or_default();
+        host.borrow_mut()
+            .sessions
+            .entry(name)
+            .or_default()
+            .insert(key, value);
+        Ok(())
+    })?;
+    methods.push(("SetMetadata".to_owned(), set_meta));
+    let remove_meta = lua.create_function(|_, args: MultiValue| {
+        let (this, values) = split_self(args)?;
+        let host = service_instance_host(&this)?;
+        let name = session_string(&values, 0, "RemoveMetadata")?;
+        let key = session_string(&values, 1, "RemoveMetadata")?;
+        if let Some(metadata) = host.borrow_mut().sessions.get_mut(&name) {
+            metadata.remove(&key);
+        }
+        Ok(())
+    })?;
+    methods.push(("RemoveMetadata".to_owned(), remove_meta));
+    let remove_key = lua.create_function(|_, args: MultiValue| {
+        let (this, values) = split_self(args)?;
+        let host = service_instance_host(&this)?;
+        let key = session_string(&values, 0, "RemoveSessionsWithMetadataKey")?;
+        host.borrow_mut()
+            .sessions
+            .retain(|_, metadata| !metadata.contains_key(&key));
+        Ok(())
+    })?;
+    methods.push(("RemoveSessionsWithMetadataKey".to_owned(), remove_key));
+    let info = lua.create_function(|_, args: MultiValue| {
+        let (this, _) = split_self(args)?;
+        let host = service_instance_host(&this)?;
+        let sessions: Vec<String> = host.borrow().sessions.keys().cloned().collect();
+        Ok(format!("[{}]", sessions.join(",")))
+    })?;
+    methods.push(("GenerateSessionInfoString".to_owned(), info));
+    Ok(methods)
+}
+
+/// `HttpService:RequestInternal(options)` as the in-experience scripts use it.
+///
+/// The return is an object with `Start(callback)`. A client cannot use the
+/// server HTTP provider, and this host never reaches the network from a core
+/// script, so `Start` reports a typed failure with an empty response. The
+/// callback still runs, which settles the promise the caller built around it.
+fn begin_request_internal(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    values: Vec<Value>,
+) -> mlua::Result<Value> {
+    let Some(Value::Table(options)) = values.first() else {
+        return Err(mlua::Error::RuntimeError(
+            "invalid argument #1 to 'RequestInternal' (table expected)".to_owned(),
+        ));
+    };
+    let url = options.get::<Option<String>>("Url")?.unwrap_or_default();
+    let enabled = runtime(host)
+        .and_then(|runtime| runtime.http())
+        .is_some_and(|http| http.http_enabled());
+    let message = if url.is_empty() && !enabled {
+        "HttpService: RequestInternal requires an options table with Url".to_owned()
+    } else if enabled {
+        "HttpService: RequestInternal is not available in this host".to_owned()
+    } else {
+        "Http requests are not enabled".to_owned()
+    };
+    let headers = lua.create_table()?;
+    let response = lua.create_table()?;
+    response.set("Success", false)?;
+    response.set("StatusCode", 0i64)?;
+    response.set("StatusMessage", message.clone())?;
+    response.set("Body", "")?;
+    response.set("Headers", headers)?;
+    let request = lua.create_table()?;
+    let callback_response = response.clone();
+    request.set(
+        "Start",
+        lua.create_function(move |_, (_this, callback): (Value, Function)| {
+            callback.call::<()>((false, callback_response.clone()))?;
+            Ok(())
+        })?,
+    )?;
+    request.set("Cancel", lua.create_function(|_, ()| Ok(()))?)?;
+    services::pack(lua, [Value::Table(request)])
 }
 
 fn begin_request_async(

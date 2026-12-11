@@ -402,6 +402,18 @@ pub(crate) fn install_run_service(
         run_service_receiver(&this, "IsStudio")?;
         Ok(kind == ScriptContextKind::Plugin)
     })?;
+    let is_edit = lua.create_function(move |_, this: AnyUserData| {
+        run_service_receiver(&this, "IsEdit")?;
+        Ok(false)
+    })?;
+    let is_running = lua.create_function(move |_, this: AnyUserData| {
+        run_service_receiver(&this, "IsRunning")?;
+        Ok(true)
+    })?;
+    let is_run_mode = lua.create_function(move |_, this: AnyUserData| {
+        run_service_receiver(&this, "IsRunMode")?;
+        Ok(true)
+    })?;
     let mut state = host.borrow_mut();
     for (name, function) in [
         ("BindToRenderStep", bind),
@@ -409,6 +421,9 @@ pub(crate) fn install_run_service(
         ("IsServer", is_server),
         ("IsClient", is_client),
         ("IsStudio", is_studio),
+        ("IsEdit", is_edit),
+        ("IsRunning", is_running),
+        ("IsRunMode", is_run_mode),
     ] {
         state.functions.instance_methods.insert(name, function);
     }

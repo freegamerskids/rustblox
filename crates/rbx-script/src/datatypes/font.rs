@@ -16,12 +16,45 @@ pub(super) fn register(lua: &Lua) -> mlua::Result<()> {
     register_physical_properties(lua)
 }
 
+fn font_host(lua: &Lua) -> Option<std::rc::Rc<std::cell::RefCell<crate::host::HostState>>> {
+    lua.app_data_ref::<crate::instance_api::HostHandle>()
+        .map(|handle| std::rc::Rc::clone(&handle.0))
+}
+
 impl UserData for LuaType<Font> {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_meta_field(MetaMethod::Type, "Font");
         fields.add_field_method_get("Family", |_, font| Ok(font.family.clone()));
-        fields.add_field_method_get("Weight", |_, font| Ok(font.weight));
-        fields.add_field_method_get("Style", |_, font| Ok(style_name(font.style)));
+        fields.add_field_method_get("Weight", |lua, font| {
+            match font_host(lua) {
+                Some(host) => Ok(crate::input::enum_item_value(
+                    lua,
+                    &host,
+                    "FontWeight",
+                    u32::from(font.weight),
+                )?),
+                // The datatype unit tests run without a script host.
+                None => Ok(Value::Integer(i64::from(font.weight))),
+            }
+        });
+        fields.add_field_method_get("Style", |lua, font| {
+            let style = match font.style {
+                FontStyle::Normal => 0,
+                FontStyle::Italic => 1,
+            };
+            match font_host(lua) {
+                Some(host) => Ok(crate::input::enum_item_value(
+                    lua,
+                    &host,
+                    "FontStyle",
+                    style,
+                )?),
+                None => Ok(Value::String(lua.create_string(match font.style {
+                    FontStyle::Normal => "Normal",
+                    FontStyle::Italic => "Italic",
+                })?)),
+            }
+        });
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
@@ -76,7 +109,24 @@ fn style_name(style: FontStyle) -> &'static str {
     }
 }
 
+fn enum_item(value: &Value, enumeration: &str) -> Option<u32> {
+    let Value::UserData(userdata) = value else {
+        return None;
+    };
+    let item = userdata.borrow::<crate::enum_api::EnumItemData>().ok()?;
+    (item.enum_name == enumeration).then_some(item.value)
+}
+
 fn parse_style(value: &Value) -> DataTypeResult<FontStyle> {
+    if let Some(value) = enum_item(value, "FontStyle") {
+        return match value {
+            0 => Ok(FontStyle::Normal),
+            1 => Ok(FontStyle::Italic),
+            other => Err(DatatypeError::InvalidArgument(format!(
+                "unknown FontStyle value {other}"
+            ))),
+        };
+    }
     match value {
         Value::Number(_) | Value::Integer(_) => match super::integer(value)? {
             0 => Ok(FontStyle::Normal),
@@ -105,6 +155,11 @@ fn parse_style(value: &Value) -> DataTypeResult<FontStyle> {
 }
 
 fn parse_weight(value: &Value) -> DataTypeResult<u16> {
+    if let Some(weight) = enum_item(value, "FontWeight") {
+        return u16::try_from(weight).map_err(|_| {
+            DatatypeError::InvalidArgument("Font weight is outside 0..=65535".into())
+        });
+    }
     if let Value::String(_) = value {
         let name = super::string(value)?;
         let weight = match name.to_ascii_lowercase().as_str() {
@@ -150,6 +205,36 @@ fn register_font(lua: &Lua) -> mlua::Result<()> {
                     family,
                     weight,
                     style,
+                    cached_face_id: None,
+                },
+            )
+        })?,
+    )?;
+    table.set(
+        "fromEnum",
+        lua.create_function(|lua, value: Value| -> mlua::Result<AnyUserData> {
+            let Value::UserData(userdata) = value else {
+                return Err(mlua::Error::RuntimeError(
+                    "Font.fromEnum expects an Enum.Font".to_owned(),
+                ));
+            };
+            let item = userdata
+                .borrow::<crate::enum_api::EnumItemData>()
+                .map_err(|_| {
+                    mlua::Error::RuntimeError("Font.fromEnum expects an Enum.Font".to_owned())
+                })?;
+            if item.enum_name != "Font" {
+                return Err(mlua::Error::RuntimeError(
+                    "Font.fromEnum expects an Enum.Font".to_owned(),
+                ));
+            }
+            let family = format!("rbxasset://fonts/families/{}.json", item.item_name);
+            create_userdata(
+                lua,
+                Font {
+                    family,
+                    weight: 400,
+                    style: FontStyle::Normal,
                     cached_face_id: None,
                 },
             )

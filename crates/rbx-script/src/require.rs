@@ -73,6 +73,9 @@ fn resolve_target(
                 is_module(&state, &module)
             };
             if !known {
+                if std::env::var_os("RUSTBLOX_DEBUG_REQUIRE").is_some() {
+                    eprintln!("[require] {} is not a module", module.get_full_name());
+                }
                 return Err(ScriptError::NotAModule);
             }
             Ok(module)
@@ -226,11 +229,11 @@ fn start_module(
     module: &Instance,
     referent: Ref,
 ) -> Result<MultiValue, ScriptError> {
-    let source = host.borrow().source_of(module);
+    let source = host.borrow().source_for(module);
     let full_name = module.get_full_name();
     let environment = globals::chunk_environment(lua, host, module)?;
-    let function = match lua
-        .load(&source)
+    let function = match source
+        .load(lua)
         .set_name(&full_name)
         .set_environment(environment)
         .into_function()
@@ -252,15 +255,22 @@ fn start_module(
             ]));
         }
     };
-    let (depth, stack) = {
+    let (depth, stack, caller_core) = {
         let state = host.borrow();
         let depth = state.current_depth();
         let stack = state
             .current_thread()
             .and_then(|id| state.threads.get(&id))
             .map_or_else(Vec::new, |thread| thread.require_stack.clone());
-        (depth, stack)
+        let caller_core = state
+            .current_thread()
+            .and_then(|id| state.threads.get(&id))
+            .is_some_and(|thread| thread.core);
+        (depth, stack, caller_core)
     };
+    if caller_core {
+        host.borrow_mut().script_core.insert(referent);
+    }
     let mut require_stack = stack;
     require_stack.push(referent);
     let thread = create_function_thread(
@@ -340,8 +350,17 @@ pub(crate) fn finish_module(
         Ok(_) => Err(Value::String(
             lua.create_string("Module code did not return exactly one value")?,
         )),
-        Err((value, _)) => Err(value),
+        Err((value, _)) => Err(match value {
+            Value::String(_) => value,
+            other => Value::String(lua.create_string(other.to_string()?)?),
+        }),
     };
+    if std::env::var_os("RUSTBLOX_DEBUG_REQUIRE").is_some()
+        && matches!(outcome, Ok(ref value) if matches!(value, Value::Nil))
+        && let Some(instance) = host.borrow().instance(referent)
+    {
+        eprintln!("[require] {} returned nil", instance.get_full_name());
+    }
     match outcome {
         Ok(value) => {
             host.borrow_mut()

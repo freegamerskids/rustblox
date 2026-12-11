@@ -22,10 +22,13 @@ mod content;
 mod convert;
 mod coregui_api;
 mod coregui_script;
+mod corescript;
+mod corescript_api;
 mod datatypes;
 mod effects;
 mod enum_api;
 mod error;
+mod flags;
 mod frame;
 mod globals;
 mod gui_api;
@@ -60,8 +63,10 @@ pub use camera_api::{
 pub use character::{CharacterError, CharacterService, PropertyOutcome, PropertyWrite};
 pub use content::{ContentEvent, ContentKind, ContentService, ContentStatus};
 pub use coregui_api::{CoreGuiService, CoreGuiType, CoreNotification};
+pub use corescript::CoreScriptSource;
 pub use effects::{EffectApiError, EffectService};
 pub use error::{ErrorRecord, OutputKind, OutputRecord, ScriptError};
+pub use flags::FlagValue;
 pub use gui_api::{GuiInputEvent, GuiInteraction, GuiMouseEvent, GuiSignal, GuiSignalSink};
 pub use host::{ScriptContext, ScriptContextKind};
 pub use input::{
@@ -69,7 +74,7 @@ pub use input::{
     InputEventSink, InputEventView, InputObjectView, InputProperty, InputProvider,
     InputProviderError, PLACE_ACTION_PRIORITY_LIMIT,
 };
-pub use metadata::{PropertySpec, ScriptMetadata};
+pub use metadata::{MemberSecurity, PropertySpec, ScriptMetadata};
 pub use net::{
     MAX_REMOTE_TABLE_DEPTH, NetworkError, NetworkEvent, NetworkService, RemoteArgs, RemoteCall,
     RemoteGraph, RemoteTable, RemoteTableId, RemoteValue,

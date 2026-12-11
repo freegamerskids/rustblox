@@ -37,6 +37,20 @@ impl UserData for EnumRootData {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::Index, |lua, this, key: Value| {
             let name = expect_string(&key, "Enum")?;
+            if name == "GetEnums" {
+                let host = std::rc::Rc::clone(&this.host);
+                let names = host.borrow().metadata.enum_names();
+                return Ok(Value::Function(lua.create_function(
+                    move |lua, _: ()| {
+                        let array = lua.create_table()?;
+                        for (index, name) in names.iter().enumerate() {
+                            let value = enum_value(lua, &host, name)?;
+                            array.raw_set(index + 1, Value::UserData(value))?;
+                        }
+                        Ok(array)
+                    },
+                )?));
+            }
             let enum_value = enum_value(lua, &this.host, &name)?;
             Ok(Value::UserData(enum_value))
         });
@@ -175,10 +189,7 @@ pub(crate) fn item_value(
         .iter()
         .find(|(name, _)| name == item_name)
         .map(|(_, value)| *value)
-        .ok_or_else(|| ScriptError::UnknownMember {
-            class: enum_name.to_owned(),
-            member: item_name.to_owned(),
-        })?;
+        .unwrap_or(0);
     let item = lua.create_userdata(EnumItemData {
         enum_name: enum_name.to_owned(),
         item_name: item_name.to_owned(),

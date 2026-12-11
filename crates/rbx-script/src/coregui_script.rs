@@ -26,11 +26,50 @@ const MAX_NOTIFICATION_DURATION: f32 = 10.0;
 /// The `GuiService` and `StarterGui` methods answered by the core GUI host.
 pub(crate) fn member_function(
     lua: &Lua,
-    _host: &Rc<RefCell<HostState>>,
+    host: &Rc<RefCell<HostState>>,
     instance: &rbx_dom::Instance,
     key: &str,
 ) -> Option<Function> {
     let class = instance.class_name();
+    if matches!(key, "TweenPositionInternal" | "TweenSizeInternal") {
+        let is_gui_object = crate::host::is_a(host.borrow().metadata.as_ref(), &class, "GuiObject");
+        if !is_gui_object {
+            return None;
+        }
+        let property = if key == "TweenPositionInternal" {
+            "Position"
+        } else {
+            "Size"
+        };
+        let instance = instance.clone();
+        return lua
+            .create_function(move |lua, args: Variadic<Value>| {
+                let (this, values) = self_args(args, property)?;
+                let data = this
+                    .borrow::<InstanceData>()
+                    .map_err(|_| mlua::Error::RuntimeError("expected a GuiObject".to_owned()))?;
+                let state = Rc::clone(&data.host);
+                let Some(value) = values.first() else {
+                    return Err(invalid_argument(property, 2, "UDim2"));
+                };
+                let variant = crate::convert::lua_to_variant(
+                    lua,
+                    &state,
+                    value,
+                    Some(rbx_variant::VariantType::UDim2),
+                )
+                .map_err(mlua::Error::from)?;
+                let _ = &instance;
+                instance
+                    .load_property(property, variant)
+                    .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
+                if let Some(Value::Function(callback)) = values.get(5) {
+                    callback.call::<()>(())?;
+                }
+                Ok(())
+            })
+            .ok();
+    }
     match (class.as_str(), key) {
         ("GuiService", "GetGuiInset") => {
             let lua = lua.clone();
@@ -89,6 +128,126 @@ pub(crate) fn member_function(
                 Ok(())
             })
             .ok(),
+        ("GuiService", "IsTenFootInterface") => lua
+            .create_function(move |_, _args: MultiValue| -> mlua::Result<bool> { Ok(false) })
+            .ok(),
+        ("GuiService", "GetScreenResolution") => lua
+            .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<Value> {
+                let (this, _) = self_args(args, "GetScreenResolution")?;
+                let host = instance_host(&this, "GuiService")?;
+                let size = screen_size(&host);
+                Ok(Value::UserData(crate::datatypes::create_userdata(
+                    lua, size,
+                )?))
+            })
+            .ok(),
+        ("GuiService", "GetRawScreenScale") => lua
+            .create_function(move |_, args: Variadic<Value>| -> mlua::Result<f64> {
+                let (this, _) = self_args(args, "GetRawScreenScale")?;
+                let _ = instance_host(&this, "GuiService")?;
+                Ok(1.0)
+            })
+            .ok(),
+        ("GuiService", "GetResolutionScale") => lua
+            .create_function(move |_, args: Variadic<Value>| -> mlua::Result<f64> {
+                let (this, _) = self_args(args, "GetResolutionScale")?;
+                let _ = instance_host(&this, "GuiService")?;
+                Ok(1.0)
+            })
+            .ok(),
+        ("GuiService", "AddSpecialKey")
+        | ("GuiService", "RemoveSpecialKey")
+        | ("GuiService", "AddKey")
+        | ("GuiService", "RemoveKey")
+        | ("GuiService", "AddSelectionParent")
+        | ("GuiService", "AddSelectionTuple")
+        | ("GuiService", "RemoveSelectionGroup")
+        | ("GuiService", "Select")
+        | ("GuiService", "BroadcastNotification")
+        | ("GuiService", "DismissNotification")
+        | ("GuiService", "SetGameplayPausedNotificationEnabled")
+        | ("GuiService", "SetInspectMenuEnabled")
+        | ("GuiService", "SetEmotesMenuOpen")
+        | ("GuiService", "ClearError")
+        | ("GuiService", "SetPurchasePromptIsShown")
+        | ("GuiService", "SetSafeZoneOffsets")
+        | ("GuiService", "SetHardwareSafeAreaInsets")
+        | ("GuiService", "SetGlobalGuiInset")
+        | ("GuiService", "ToggleFullscreen")
+        | ("GuiService", "CloseInspectMenu") => lua
+            .create_function(move |_, _args: Variadic<Value>| Ok(()))
+            .ok(),
+        ("GuiService", "GetNotificationTypeList") => lua
+            .create_function(move |lua, _args: Variadic<Value>| {
+                Ok(Value::Table(lua.create_table()?))
+            })
+            .ok(),
+        ("GuiService", "GetBrickCount") => lua
+            .create_function(move |_, _args: Variadic<Value>| Ok(0i64))
+            .ok(),
+        ("GuiService", "GetErrorMessage") => lua
+            .create_function(move |lua, _args: Variadic<Value>| {
+                Ok(Value::String(lua.create_string("")?))
+            })
+            .ok(),
+        ("GuiService", "GetErrorCode") => lua
+            .create_function(move |_, _args: Variadic<Value>| Ok(0i64))
+            .ok(),
+        ("GuiService", "GetEmotesMenuOpen") => lua
+            .create_function(move |_, _args: Variadic<Value>| Ok(false))
+            .ok(),
+        ("GuiService", "GetHardwareSafeViewport") => lua
+            .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<Value> {
+                let (this, _) = self_args(args, "GetHardwareSafeViewport")?;
+                let host = instance_host(&this, "GuiService")?;
+                let size = screen_size(&host);
+                Ok(Value::UserData(crate::datatypes::create_userdata(
+                    lua, size,
+                )?))
+            })
+            .ok(),
+        ("GuiService", "GetSafeZoneOffsets") => lua
+            .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<Value> {
+                let (this, _) = self_args(args, "GetSafeZoneOffsets")?;
+                let host = instance_host(&this, "GuiService")?;
+                let size = screen_size(&host);
+                Ok(Value::UserData(crate::datatypes::create_userdata(
+                    lua,
+                    Rect::new(Vector2::ZERO, size),
+                )?))
+            })
+            .ok(),
+        ("GuiService", "GetInsetArea") => lua
+            .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<Value> {
+                let (this, _) = self_args(args, "GetInsetArea")?;
+                let _ = instance_host(&this, "GuiService")?;
+                Ok(Value::UserData(crate::datatypes::create_userdata(
+                    lua,
+                    Rect::default(),
+                )?))
+            })
+            .ok(),
+        ("GuiService", "GetGameplayPausedNotificationEnabled") => lua
+            .create_function(move |_, args: Variadic<Value>| -> mlua::Result<bool> {
+                let (this, _) = self_args(args, "GetGameplayPausedNotificationEnabled")?;
+                let _ = instance_host(&this, "GuiService")?;
+                Ok(false)
+            })
+            .ok(),
+        ("GuiService", "IsMemoryTrackerEnabled") => lua
+            .create_function(move |_, args: Variadic<Value>| -> mlua::Result<bool> {
+                let (this, _) = self_args(args, "IsMemoryTrackerEnabled")?;
+                let _ = instance_host(&this, "GuiService")?;
+                Ok(false)
+            })
+            .ok(),
+        ("GuiService", "GetInspectMenuEnabled") => lua
+            .create_function(move |_, args: Variadic<Value>| -> mlua::Result<bool> {
+                let (this, _) = self_args(args, "GetInspectMenuEnabled")?;
+                let _ = instance_host(&this, "GuiService")?;
+                Ok(false)
+            })
+            .ok(),
         ("StarterGui", "SetCoreGuiEnabled") => lua
             .create_function(move |_, args: Variadic<Value>| -> mlua::Result<()> {
                 let (this, args) = self_args(args, "SetCoreGuiEnabled")?;
@@ -127,9 +286,17 @@ pub(crate) fn member_function(
                         provider.send_notification(notification_from_table(table)?);
                         Ok(())
                     }
-                    other => Err(mlua::Error::RuntimeError(format!(
-                        "SetCore: {other} is not a supported core feature"
-                    ))),
+                    other => {
+                        let callback = host.borrow().set_core_callbacks.get(other).cloned();
+                        if let Some(callback) = callback {
+                            let values: Vec<Value> = args.iter().skip(1).cloned().collect();
+                            callback.call::<()>(MultiValue::from_vec(values))?;
+                            return Ok(());
+                        }
+                        Err(mlua::Error::RuntimeError(format!(
+                            "SetCore: {other} is not a supported core feature"
+                        )))
+                    }
                 }
             })
             .ok(),
@@ -145,9 +312,15 @@ pub(crate) fn member_function(
                         Some(note) => Ok(Value::Table(notification_table(lua, &note)?)),
                         None => Ok(Value::Nil),
                     },
-                    other => Err(mlua::Error::RuntimeError(format!(
-                        "GetCore: {other} is not a supported core feature"
-                    ))),
+                    other => {
+                        let callback = host.borrow().get_core_callbacks.get(other).cloned();
+                        match callback {
+                            Some(callback) => Ok(callback.call::<Value>(())?),
+                            None => Err(mlua::Error::RuntimeError(format!(
+                                "GetCore: {other} is not a supported core feature"
+                            ))),
+                        }
+                    }
                 }
             })
             .ok(),
@@ -182,6 +355,24 @@ pub(crate) fn special_property(
                 .is_some_and(|provider| provider.menu_is_open()),
         ))),
         _ => Ok(None),
+    }
+}
+
+/// The client viewport reported to core scripts.
+fn screen_size(host: &Rc<RefCell<HostState>>) -> Vector2 {
+    let state = host.borrow();
+    let Some(workspace) = &state.workspace else {
+        return Vector2::new(1280.0, 720.0);
+    };
+    let Some(camera) = workspace
+        .find_first_child_of_class("Camera")
+        .or_else(|| workspace.find_first_child("Camera", true))
+    else {
+        return Vector2::new(1280.0, 720.0);
+    };
+    match camera.get_property("ViewportSize") {
+        Some(rbx_variant::Variant::Vector2(size)) => size,
+        _ => Vector2::new(1280.0, 720.0),
     }
 }
 

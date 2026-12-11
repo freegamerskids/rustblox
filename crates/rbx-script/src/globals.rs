@@ -15,9 +15,15 @@ use crate::{require, signal_api, task};
 /// The Lua chunk that wraps a thread body and captures uncaught errors.
 const HELPER_SOURCE: &str = r#"
 return function(f, ...)
-    local results = table.pack(xpcall(f, function(e)
-        return e, debug.traceback(tostring(e))
-    end, ...))
+    local function describe(e)
+        local ok, text = pcall(tostring, e)
+        return ok and text or "<error object>"
+    end
+    local function handler(e)
+        local ok, trace = pcall(debug.traceback, describe(e))
+        return e, ok and trace or describe(e)
+    end
+    local results = table.pack(xpcall(f, handler, ...))
     if results[1] then
         return true, table.unpack(results, 2, results.n)
     end
@@ -27,7 +33,7 @@ end
 
 /// Lua-side wrappers for every yielding host API.
 const PRELUDE_SOURCE: &str = r#"
-local marker, require_begin, signal_wait_begin, sync_begin, desync_begin, invoke_server_begin, invoke_client_begin, wait_for_child_begin = ...
+local marker, require_begin, signal_wait_begin, sync_begin, desync_begin, invoke_server_begin, invoke_client_begin, wait_for_child_begin, is_host_thread = ...
 
 local function request(kind, ...)
     return coroutine.yield(marker, kind, ...)
@@ -67,6 +73,12 @@ function wait(duration)
 end
 
 local function signal_wait(self)
+    if not is_host_thread() then
+        -- A script-created coroutine cannot park through the host scheduler;
+        -- suspend it instead of erroring or spinning.
+        coroutine.yield()
+        return
+    end
     signal_wait_begin(self)
     return request("signal_wait")
 end
@@ -174,7 +186,10 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     globals.set("game", Value::UserData(game_value.clone()))?;
     if let Some(workspace) = workspace {
         let workspace_value = instance_api::instance_value(lua, host, &workspace)?;
-        globals.set("workspace", Value::UserData(workspace_value))?;
+        globals.set("workspace", Value::UserData(workspace_value.clone()))?;
+        // Some generated application modules reference the service by its
+        // class capitalization; keep the alias available.
+        globals.set("Workspace", Value::UserData(workspace_value))?;
     }
     let enum_root = enum_api::root_value(lua, host)?;
     globals.set("Enum", Value::UserData(enum_root))?;
@@ -235,6 +250,14 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         .clone()
         .ok_or_else(|| ScriptError::Lua("child wait begin is missing".to_owned()))?;
     let (sync_begin, desync_begin) = task::install_phase_checks(lua, host)?;
+    let is_host_thread = {
+        let thread_host = Rc::clone(host);
+        lua.create_function(move |lua, ()| {
+            let thread = lua.current_thread();
+            let state = thread_host.borrow();
+            Ok(crate::host::thread_id(&state, &thread).is_some())
+        })?
+    };
     let prelude: Table = lua.load(PRELUDE_SOURCE).call((
         yield_marker(),
         require_begin,
@@ -244,6 +267,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         invoke_server_begin,
         invoke_client_begin,
         wait_for_child_begin,
+        is_host_thread,
     ))?;
     let signal_wait: Function = prelude.get("signal_wait")?;
     let wait_for_child: Function = prelude.get("wait_for_child")?;
@@ -282,7 +306,23 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     crate::services_api::install(lua, host)?;
     legacy_globals(lua, host)?;
 
-    let _ = lua.sandbox(true);
+    // Host errors surface as structured error objects; legacy callers pass
+    // them straight to debug.traceback, which expects text.
+    lua.load(
+        r#"
+local raw = debug.traceback
+debug.traceback = function(message, level)
+    if type(message) ~= "string" then
+        message = tostring(message)
+    end
+    return raw(message, level)
+end
+"#,
+    )
+    .exec()?;
+    if std::env::var_os("RUSTBLOX_NO_SANDBOX").is_none() {
+        let _ = lua.sandbox(true);
+    }
     Ok(())
 }
 
@@ -477,12 +517,12 @@ fn install_global_extras(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(),
         "version",
         lua.create_function(move |_, ()| Ok(version.clone()))?,
     )?;
-    let settings = settings_object(lua)?;
+    let settings = settings_object(lua, host)?;
     globals.set(
         "settings",
         lua.create_function(move |_, ()| Ok(settings.clone()))?,
     )?;
-    let user_settings = settings_object(lua)?;
+    let user_settings = settings_object(lua, host)?;
     globals.set(
         "UserSettings",
         lua.create_function(move |_, ()| Ok(user_settings.clone()))?,
@@ -490,12 +530,119 @@ fn install_global_extras(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(),
     Ok(())
 }
 
-/// Builds a minimal settings object: `GetService(name)` returns a stable,
-/// writable table for that service.
-fn settings_object(lua: &Lua) -> Result<Table, ScriptError> {
+/// Builds the `settings()` object. `GetService(name)` returns a stable,
+/// writable table for that service; the flag and variable members answer from
+/// the context's fast-flag table, so core scripts see the local client
+/// settings rather than hard-coded values.
+fn settings_object(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<Table, ScriptError> {
     let object = lua.create_table()?;
     let services = lua.create_table()?;
     let cache = services.clone();
+    let service_host = Rc::clone(host);
+    let flag_host = Rc::clone(host);
+    object.set(
+        "GetFFlag",
+        lua.create_function(move |_, (_self, name): (Value, String)| {
+            let mut state = flag_host.borrow_mut();
+            match state.flags.effective(&name) {
+                Some(crate::flags::FlagValue::Bool(value)) => Ok(value),
+                Some(_) => Ok(false),
+                None => {
+                    if let Some(text) = state.flags.report_missing(&name) {
+                        state.output.push(OutputRecord {
+                            kind: OutputKind::Warn,
+                            text,
+                        });
+                    }
+                    Ok(false)
+                }
+            }
+        })?,
+    )?;
+    let int_host = Rc::clone(host);
+    object.set(
+        "GetFInt",
+        lua.create_function(move |_, (_self, name): (Value, String)| {
+            let mut state = int_host.borrow_mut();
+            match state.flags.effective(&name) {
+                Some(crate::flags::FlagValue::Int(value)) => Ok(value),
+                Some(_) => Ok(0),
+                None => {
+                    if let Some(text) = state.flags.report_missing(&name) {
+                        state.output.push(OutputRecord {
+                            kind: OutputKind::Warn,
+                            text,
+                        });
+                    }
+                    Ok(0)
+                }
+            }
+        })?,
+    )?;
+    let string_host = Rc::clone(host);
+    object.set(
+        "GetFVariable",
+        lua.create_function(move |lua, (_self, name): (Value, String)| {
+            let mut state = string_host.borrow_mut();
+            match state.flags.effective(&name) {
+                Some(crate::flags::FlagValue::String(value)) => {
+                    Ok(Value::String(lua.create_string(value)?))
+                }
+                Some(_) => Ok(Value::String(lua.create_string("")?)),
+                None => {
+                    if let Some(text) = state.flags.report_missing(&name) {
+                        state.output.push(OutputRecord {
+                            kind: OutputKind::Warn,
+                            text,
+                        });
+                    }
+                    Ok(Value::String(lua.create_string("")?))
+                }
+            }
+        })?,
+    )?;
+    let string_host = Rc::clone(host);
+    object.set(
+        "GetFString",
+        lua.create_function(move |lua, (_self, name): (Value, String)| {
+            let mut state = string_host.borrow_mut();
+            match state.flags.effective(&name) {
+                Some(crate::flags::FlagValue::String(value)) => {
+                    Ok(Value::String(lua.create_string(value)?))
+                }
+                Some(_) => Ok(Value::String(lua.create_string("")?)),
+                None => {
+                    if let Some(text) = state.flags.report_missing(&name) {
+                        state.output.push(OutputRecord {
+                            kind: OutputKind::Warn,
+                            text,
+                        });
+                    }
+                    Ok(Value::String(lua.create_string("")?))
+                }
+            }
+        })?,
+    )?;
+    let fast_host = Rc::clone(host);
+    object.set(
+        "GetFastFlag",
+        lua.create_function(move |_, (_self, name): (Value, String)| {
+            let mut state = fast_host.borrow_mut();
+            match state.flags.effective(&name) {
+                Some(crate::flags::FlagValue::Bool(value)) => Ok(value),
+                Some(_) => Ok(false),
+                None => {
+                    if let Some(text) = state.flags.report_missing(&name) {
+                        state.output.push(OutputRecord {
+                            kind: OutputKind::Warn,
+                            text,
+                        });
+                    }
+                    Ok(false)
+                }
+            }
+        })?,
+    )?;
     object.set(
         "GetService",
         lua.create_function(move |lua, args: MultiValue| {
@@ -513,11 +660,156 @@ fn settings_object(lua: &Lua) -> Result<Table, ScriptError> {
                 return Ok(Value::Table(service));
             }
             let service = lua.create_table()?;
+            if name == "UserGameSettings" || name == "GameSettings" {
+                fill_game_settings(lua, &service_host, &service)?;
+            }
             cache.set(name.as_str(), service.clone())?;
             Ok(Value::Table(service))
         })?,
     )?;
+    let game_settings = lua.create_table()?;
+    fill_game_settings(lua, host, &game_settings)?;
+    object.set("GameSettings", game_settings.clone())?;
+    object.set("UserGameSettings", game_settings)?;
+    let rendering = lua.create_table()?;
+    rendering.set("EnableFRM", Value::Boolean(false))?;
+    rendering.set("QualityLevel", Value::Integer(10))?;
+    rendering.set("EditQualityLevel", Value::Integer(10))?;
+    rendering.set("SavedQualityLevel", Value::Integer(10))?;
+    rendering.set("GraphicsQuality", Value::Integer(10))?;
+    rendering.set("MeshCacheSize", Value::Integer(0))?;
+    rendering.set(
+        "GetMaxQualityLevel",
+        lua.create_function(|_, _: Value| Ok(21i64))?,
+    )?;
+    rendering.set(
+        "GetQualityLevel",
+        lua.create_function(|_, _: Value| Ok(10i64))?,
+    )?;
+    rendering.set(
+        "GetEditQualityLevel",
+        lua.create_function(|_, _: Value| Ok(10i64))?,
+    )?;
+    rendering.set(
+        "GetSavedQualityLevel",
+        lua.create_function(|_, _: Value| Ok(10i64))?,
+    )?;
+    for name in [
+        "SetQualityLevel",
+        "SetEditQualityLevel",
+        "SetSavedQualityLevel",
+        "SetMeshCacheSize",
+    ] {
+        rendering.set(name, lua.create_function(|_, _: (Value, Value)| Ok(()))?)?;
+    }
+    object.set("Rendering", rendering)?;
+    let network = lua.create_table()?;
+    network.set("HttpProxyEnabled", Value::Boolean(false))?;
+    network.set("HttpProxyURL", Value::String(lua.create_string("")?))?;
+    object.set("Network", network)?;
     Ok(object)
+}
+
+/// Builds an enum item, falling back to its numeric value when the metadata
+/// does not carry that enum (the test fixture and minimal server metadata).
+fn enum_default(lua: &Lua, host: &Rc<RefCell<HostState>>, enum_name: &str, value: u32) -> Value {
+    crate::input::enum_item_value(lua, host, enum_name, value)
+        .unwrap_or(Value::Integer(i64::from(value)))
+}
+
+fn fill_game_settings(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    service: &Table,
+) -> Result<(), ScriptError> {
+    service.set(
+        "SavedQualityLevel",
+        enum_default(lua, host, "SavedQualitySetting", 0),
+    )?;
+    service.set("PerformanceStatsVisible", Value::Boolean(false))?;
+    service.set("PreferredTransparency", Value::Number(0.5))?;
+    service.set(
+        "PreferredTextSize",
+        enum_default(lua, host, "PreferredTextSize", 1),
+    )?;
+    for name in [
+        "MouseSensitivity",
+        "GamepadCameraSensitivity",
+        "MasterVolume",
+        "VoiceChatVolume",
+        "PartyVoiceVolume",
+        "HapticStrength",
+    ] {
+        service.set(name, Value::Number(1.0))?;
+    }
+    for name in [
+        "ChatVisible",
+        "ChatTranslationEnabled",
+        "ChatTranslationFTUXShown",
+        "CameraYInverted",
+        "IsUsingCameraYInverted",
+        "IsUsingGamepadCameraSensitivity",
+        "ComputerCameraMovementChanged",
+        "ComputerMovementChanged",
+        "TouchCameraMovementChanged",
+        "TouchMovementChanged",
+        "ReducedMotion",
+        "VignetteEnabled",
+        "VREnabled",
+        "Fullscreen",
+        "StartMaximized",
+        "UiNavigationKeyBindEnabled",
+        "PerformanceStatsVisible",
+        "ReadAloud",
+    ] {
+        service.set(name, Value::Boolean(false))?;
+    }
+    for name in ["MouseSensitivityFirstPerson", "MouseSensitivityThirdPerson"] {
+        service.set(
+            name,
+            crate::datatypes::create_userdata(lua, rbx_math::Vector2::new(1.0, 1.0))
+                .map(Value::UserData)?,
+        )?;
+    }
+    service.set("ControlMode", Value::Integer(0))?;
+    service.set("ComputerCameraMovementMode", Value::Integer(0))?;
+    service.set("ComputerMovementMode", Value::Integer(0))?;
+    service.set("TouchCameraMovementMode", Value::Integer(0))?;
+    service.set("TouchMovementMode", Value::Integer(0))?;
+    service.set("RotationType", Value::Integer(0))?;
+    service.set("GraphicsQualityLevel", Value::Integer(10))?;
+    service.set("FramerateCap", Value::Integer(60))?;
+    let event: Value = lua
+        .load("return Instance.new('BindableEvent').Event")
+        .eval()?;
+    service.set("PerformanceStatsVisibleChanged", event)?;
+    let fullscreen_event: Value = lua
+        .load("return Instance.new('BindableEvent').Event")
+        .eval()?;
+    service.set("FullscreenChanged", fullscreen_event)?;
+    service.set(
+        "InFullScreen",
+        lua.create_function(|_, _: Value| Ok(false))?,
+    )?;
+    let signal = lua.create_table()?;
+    let connect = lua.create_function(|lua, _args: MultiValue| {
+        let connection = lua.create_table()?;
+        connection.set("Disconnect", lua.create_function(|_, _: Value| Ok(()))?)?;
+        connection.set("disconnect", lua.create_function(|_, _: Value| Ok(()))?)?;
+        connection.set("Connected", true)?;
+        Ok(connection)
+    })?;
+    signal.set("Connect", connect.clone())?;
+    signal.set("connect", connect)?;
+    signal.set("Wait", lua.create_function(|_, _: Value| Ok(()))?)?;
+    signal.set("wait", lua.create_function(|_, _: Value| Ok(()))?)?;
+    let signal_clone = signal.clone();
+    service.set(
+        "GetPropertyChangedSignal",
+        lua.create_function(move |_, _: (Value, Value)| Ok(signal_clone.clone()))?,
+    )?;
+    service.set("Changed", signal)?;
+    Ok(())
 }
 
 /// One broken-down UTC timestamp.

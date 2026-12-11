@@ -22,6 +22,9 @@ impl UserData for LuaType<Color3> {
         fields.add_field_method_get("R", |_, color| Ok(color.r));
         fields.add_field_method_get("G", |_, color| Ok(color.g));
         fields.add_field_method_get("B", |_, color| Ok(color.b));
+        fields.add_field_method_get("r", |_, color| Ok(color.r));
+        fields.add_field_method_get("g", |_, color| Ok(color.g));
+        fields.add_field_method_get("b", |_, color| Ok(color.b));
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
@@ -134,6 +137,7 @@ fn register_brick_color(lua: &Lua) -> mlua::Result<()> {
         "new",
         lua.create_function(|lua, args: Variadic<Value>| -> mlua::Result<AnyUserData> {
             let color = match args.len() {
+                0 => BrickColor::from_name("White").expect("White is a BrickColor"),
                 1 => match &args[0] {
                     Value::String(_) => {
                         let name = super::string(&args[0])?;
@@ -174,6 +178,36 @@ fn register_brick_color(lua: &Lua) -> mlua::Result<()> {
             create_userdata(lua, color)
         })?,
     )?;
+    for name in [
+        "White",
+        "Black",
+        "Neutral",
+        "Gray",
+        "DarkGray",
+        "Red",
+        "Bright red",
+        "Dark red",
+        "Blue",
+        "Bright blue",
+        "Dark blue",
+        "Green",
+        "Bright green",
+        "Dark green",
+        "Yellow",
+        "Bright yellow",
+        "Orange",
+        "Brown",
+        "Purple",
+        "Pink",
+        "Cyan",
+    ] {
+        if let Some(color) = BrickColor::from_name(name) {
+            table.set(
+                name,
+                lua.create_function(move |lua, ()| create_userdata(lua, color))?,
+            )?;
+        }
+    }
     table.set(
         "palette",
         lua.create_function(|lua, index: Value| -> mlua::Result<AnyUserData> {

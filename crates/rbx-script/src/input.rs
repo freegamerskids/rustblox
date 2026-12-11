@@ -496,7 +496,7 @@ pub(crate) enum PendingInputOp {
 }
 
 /// The UIS method names answered by the provider.
-const UIS_METHODS: [&str; 19] = [
+const UIS_METHODS: [&str; 21] = [
     "IsKeyDown",
     "GetKeysPressed",
     "IsMouseButtonPressed",
@@ -511,6 +511,8 @@ const UIS_METHODS: [&str; 19] = [
     "GetSupportedGamepadKeyCodes",
     "GetGamepadState",
     "GetStringForKeyCode",
+    "GetPlatform",
+    "GetImageForKeyCode",
     "GetFocusedTextBox",
     "GetNavigationGamepads",
     "IsNavigationGamepad",
@@ -532,7 +534,7 @@ pub const CORE_ACTION_PRIORITY: i32 = i32::MAX;
 pub const PLACE_ACTION_PRIORITY_LIMIT: i32 = 3000;
 
 /// The CAS method names answered by the provider.
-const CAS_METHODS: [&str; 7] = [
+const CAS_METHODS: [&str; 9] = [
     "BindAction",
     "BindActionAtPriority",
     "BindActionToInputTypes",
@@ -540,6 +542,8 @@ const CAS_METHODS: [&str; 7] = [
     "UnbindAllActions",
     "GetBoundActionInfo",
     "GetAllBoundActionInfo",
+    "BindCoreAction",
+    "UnbindCoreAction",
 ];
 
 /// Installs the UIS and CAS member functions and the handler-call helper.
@@ -672,6 +676,35 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         })?,
     );
     methods.insert(
+        "GetImageForKeyCode",
+        lua.create_function(|_, args: Variadic<Value>| {
+            let (this, args) = self_args(args, "GetImageForKeyCode")?;
+            let host = instance_host(&this, "UserInputService")?;
+            let _ = key_code_arg(&args, 0, "GetImageForKeyCode")?;
+            let _ = provider_of(&host)?;
+            Ok(String::new())
+        })?,
+    );
+    methods.insert(
+        "GetPlatform",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            let (this, _) = self_args(args, "GetPlatform")?;
+            let host = instance_host(&this, "UserInputService")?;
+            let platform = if cfg!(target_os = "macos") {
+                1
+            } else if cfg!(target_os = "linux") {
+                13
+            } else if cfg!(target_os = "android") {
+                3
+            } else if cfg!(target_os = "ios") {
+                2
+            } else {
+                0
+            };
+            Ok(enum_item_value(lua, &host, "Platform", platform)?)
+        })?,
+    );
+    methods.insert(
         "GetStringForKeyCode",
         lua.create_function(|_, args: Variadic<Value>| {
             let (this, args) = self_args(args, "GetStringForKeyCode")?;
@@ -762,6 +795,26 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         })?,
     );
     methods.insert(
+        "BindCoreAction",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            bind_action_common(lua, args, BindKind::Core)
+        })?,
+    );
+    methods.insert(
+        "UnbindCoreAction",
+        lua.create_function(|_, args: Variadic<Value>| {
+            let (this, args) = self_args(args, "UnbindCoreAction")?;
+            let host = instance_host(&this, "ContextActionService")?;
+            if !host.borrow().is_core_script_current() {
+                return Err(mlua::Error::RuntimeError(
+                    "BindCoreAction is restricted to core scripts".to_owned(),
+                ));
+            }
+            let name = string_arg(&args, 0, "UnbindCoreAction")?;
+            queue_or_apply(&host, PendingInputOp::Unbind { name })
+        })?,
+    );
+    methods.insert(
         "UnbindAction",
         lua.create_function(|_, args: Variadic<Value>| {
             let (this, args) = self_args(args, "UnbindAction")?;
@@ -830,6 +883,8 @@ enum BindKind {
     Default,
     /// An explicit integer priority after the touch-button flag.
     AtPriority,
+    /// A core binding, reserved above the place band.
+    Core,
 }
 
 fn bind_action_common(lua: &Lua, args: Variadic<Value>, kind: BindKind) -> mlua::Result<()> {
@@ -850,6 +905,14 @@ fn bind_action_common(lua: &Lua, args: Variadic<Value>, kind: BindKind) -> mlua:
                 4,
             )
         }
+        BindKind::Core => {
+            if !host.borrow().is_core_script_current() {
+                return Err(mlua::Error::RuntimeError(
+                    "BindCoreAction is restricted to core scripts".to_owned(),
+                ));
+            }
+            (CORE_ACTION_PRIORITY, 3)
+        }
     };
     let core = host.borrow().is_core_script_current();
     let priority = if core {
@@ -862,7 +925,7 @@ fn bind_action_common(lua: &Lua, args: Variadic<Value>, kind: BindKind) -> mlua:
     let handler_lua = lua.clone();
     let handler_host = Rc::clone(&host);
     let handler: InputActionHandler = Box::new(move |call: &ActionCallView| {
-        invoke_action_handler(&handler_lua, &handler_host, &function, call)
+        invoke_action_handler(&handler_lua, &handler_host, &function, call, core)
     });
     queue_or_apply(
         &host,
@@ -1493,6 +1556,7 @@ fn invoke_action_handler(
     host: &Rc<RefCell<HostState>>,
     function: &Function,
     call: &ActionCallView,
+    core: bool,
 ) -> bool {
     let helper = host.borrow().functions.input_action_helper.clone();
     let Some(helper) = helper else {
@@ -1525,6 +1589,9 @@ fn invoke_action_handler(
     else {
         return false;
     };
+    if core && let Some(record) = host.borrow_mut().threads.get_mut(&thread) {
+        record.core = true;
+    }
     if host::resume_thread(lua, host, thread, mlua::MultiValue::new(), None).is_err() {
         return false;
     }

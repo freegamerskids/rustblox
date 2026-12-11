@@ -179,7 +179,7 @@ impl UserData for SignalData {
             {
                 return Ok(Value::Function(function));
             }
-            if key == "Wait"
+            if matches!(key.as_str(), "Wait" | "wait")
                 && let Some(function) = this.host.borrow().signal_wait_method.clone()
             {
                 return Ok(Value::Function(function));
@@ -718,16 +718,28 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         Ok(())
     })?;
     let mut state = host.borrow_mut();
-    state.functions.signal_methods.insert("Connect", connect);
+    state
+        .functions
+        .signal_methods
+        .insert("Connect", connect.clone());
+    state.functions.signal_methods.insert("connect", connect);
     state.functions.signal_methods.insert("Once", once);
     state
         .functions
         .signal_methods
-        .insert("ConnectParallel", connect_parallel);
+        .insert("ConnectParallel", connect_parallel.clone());
+    state
+        .functions
+        .signal_methods
+        .insert("connectParallel", connect_parallel);
     state
         .functions
         .connection_methods
-        .insert("Disconnect", disconnect_function);
+        .insert("Disconnect", disconnect_function.clone());
+    state
+        .functions
+        .connection_methods
+        .insert("disconnect", disconnect_function);
     state.functions.signal_wait_begin = Some(wait_begin_function);
     Ok(())
 }

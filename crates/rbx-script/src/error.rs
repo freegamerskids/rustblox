@@ -25,6 +25,13 @@ pub enum ScriptError {
     },
     /// A property is not readable or writable from a game script.
     ReadOnlyProperty(String),
+    /// The current script identity may not access the member.
+    NotPermitted {
+        /// The instance's class.
+        class: String,
+        /// The member that was requested.
+        member: String,
+    },
     /// A property write has the wrong value type.
     InvalidPropertyType {
         /// Property name.
@@ -83,6 +90,12 @@ impl fmt::Display for ScriptError {
             }
             Self::ReadOnlyProperty(property) => {
                 write!(formatter, "property {property} is read-only here")
+            }
+            Self::NotPermitted { class, member } => {
+                write!(
+                    formatter,
+                    "The current thread cannot access '{member}' (lacking capability) on {class}"
+                )
             }
             Self::InvalidPropertyType { property, expected } => {
                 write!(formatter, "property {property} expects {expected}")

@@ -98,6 +98,20 @@ pub(crate) fn lua_to_variant(
                 other.type_name()
             ))),
         },
+        Some(VariantType::String) => match value {
+            Value::String(text) => Ok(Variant::String(
+                text.to_str()
+                    .map_err(|error| ScriptError::Lua(error.to_string()))?
+                    .to_string(),
+            )),
+            Value::Integer(number) => Ok(Variant::String(number.to_string())),
+            Value::Number(number) => Ok(Variant::String(number.to_string())),
+            Value::Boolean(value) => Ok(Variant::String(value.to_string())),
+            other => Err(ScriptError::UnsupportedValue(format!(
+                "{} for a string property",
+                other.type_name()
+            ))),
+        },
         Some(expected) => datatypes::lua_to_variant(value, expected)
             .map_err(|error| ScriptError::Lua(error.to_string())),
         None => match value {
@@ -105,6 +119,11 @@ pub(crate) fn lua_to_variant(
             Value::Boolean(value) => Ok(Variant::Bool(*value)),
             Value::Integer(value) => Ok(Variant::Float64(*value as f64)),
             Value::Number(value) => Ok(Variant::Float64(*value)),
+            Value::Vector(vector) => Ok(Variant::Vector3(rbx_math::Vector3::new(
+                vector.x(),
+                vector.y(),
+                vector.z(),
+            ))),
             Value::String(value) => Ok(Variant::String(
                 value
                     .to_str()

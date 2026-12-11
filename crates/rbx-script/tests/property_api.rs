@@ -115,7 +115,7 @@ impl ScriptMetadata for ApiMetadata {
     }
 
     fn has_event(&self, class: &str, event: &str) -> bool {
-        class == "Widget" && event == "Pinged"
+        (class == "Widget" && event == "Pinged") || (class == "BindableEvent" && event == "Event")
     }
 
     fn has_function(&self, class: &str, function: &str) -> bool {

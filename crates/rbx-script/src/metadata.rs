@@ -23,6 +23,23 @@ pub struct PropertySpec {
     pub value_type: Option<VariantType>,
 }
 
+/// The security label a reflected member requires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberSecurity {
+    /// Any script may access the member.
+    None,
+    /// Only a plugin may access the member.
+    Plugin,
+    /// Only a local-user or core script may access the member.
+    LocalUser,
+    /// Only a core (Roblox) script may access the member.
+    RobloxScript,
+    /// Only engine code may access the member.
+    RobloxEngine,
+    /// No script identity may access the member.
+    NotAccessible,
+}
+
 /// Class and enum facts supplied by the integration layer.
 ///
 /// `rbx-script` cannot depend on `rbx-reflection`, so the host takes this
@@ -104,6 +121,33 @@ pub trait ScriptMetadata: ClassRegistry {
     /// is a function.
     fn has_callback(&self, _class: &str, _callback: &str) -> bool {
         false
+    }
+
+    /// The read and write security of a property.
+    ///
+    /// `None` means the class does not declare the property, in which case the
+    /// host keeps its permissive stored-value behaviour.
+    fn property_security(
+        &self,
+        _class: &str,
+        _property: &str,
+    ) -> Option<(MemberSecurity, MemberSecurity)> {
+        None
+    }
+
+    /// The security of a function member.
+    fn function_security(&self, _class: &str, _function: &str) -> Option<MemberSecurity> {
+        None
+    }
+
+    /// The security of an event member.
+    fn event_security(&self, _class: &str, _event: &str) -> Option<MemberSecurity> {
+        None
+    }
+
+    /// The security of a callback member.
+    fn callback_security(&self, _class: &str, _callback: &str) -> Option<MemberSecurity> {
+        None
     }
 
     /// The engine version reported by the `version()` global.

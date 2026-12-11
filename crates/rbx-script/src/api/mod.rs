@@ -637,6 +637,12 @@ pub(crate) fn write_callback(
         let metadata = host.borrow().metadata.clone();
         metadata.has_callback(class, name)
     };
+    if std::env::var_os("RUSTBLOX_DEBUG_WRITE").is_some() {
+        eprintln!(
+            "[callback] {class}.{name} declared={declared} value={}",
+            value.type_name()
+        );
+    }
     if !declared {
         return Ok(false);
     }

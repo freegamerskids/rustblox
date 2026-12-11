@@ -1,0 +1,96 @@
+//! Core-script identity, flags and `AddCoreScriptLocal` vectors.
+
+mod support;
+
+use rbx_script::{CoreScriptSource, ScriptContextKind};
+use support::{context as new_context, make_script, service};
+
+#[test]
+fn core_scripts_use_flags_and_add_locals() {
+    let mut context = new_context(ScriptContextKind::Client);
+    let core_gui = service(&mut context, "CoreGui");
+    let roblox_gui = context
+        .new_instance("Folder", Some(&core_gui))
+        .expect("RobloxGui folder");
+    context
+        .set_property(
+            &roblox_gui,
+            "Name",
+            rbx_variant::Variant::String("RobloxGui".to_owned()),
+        )
+        .expect("RobloxGui name");
+    let module = make_script(
+        &mut context,
+        &core_gui,
+        "Module",
+        "ModuleScript",
+        "return { value = 41 }",
+    );
+    let _ = module;
+    context.set_core_script_registry([(
+        "CoreScripts/Helper".to_owned(),
+        CoreScriptSource::text("print(\"helper started\")"),
+    )]);
+    let script = make_script(
+        &mut context,
+        &core_gui,
+        "Starter",
+        "LocalScript",
+        r#"
+local ScriptContext = game:GetService("ScriptContext")
+local CoreGui = game:GetService("CoreGui")
+local added = ScriptContext:AddCoreScriptLocal("CoreScripts/Helper", CoreGui.RobloxGui)
+print("added", added ~= nil, added and added.ClassName, added and added.Parent == CoreGui.RobloxGui)
+print("flag", game:DefineFastFlag("CoreA", false), game:GetFastFlag("CoreA"))
+print("int", game:DefineFastInt("CoreInt", 3), game:GetFastInt("CoreInt"))
+print("string", game:DefineFastString("CoreStr", "x"), game:GetFastString("CoreStr"))
+print("feature", game:GetEngineFeature("EngineX"))
+print("sfflags", game.IsSFFlagsLoaded)
+local m = require(script.Parent.Module)
+print("require", m.value)
+local m2 = require(script.Parent.Module)
+print("cached", m == m2)
+"#,
+    );
+    context.mark_core_script(&script);
+    context.boot();
+
+    assert_eq!(
+        context.printed_lines(),
+        vec![
+            "helper started",
+            "added true ModuleScript true",
+            "flag false false",
+            "int 3 3",
+            "string x x",
+            "feature false",
+            "sfflags false",
+            "require 41",
+            "cached true",
+        ]
+    );
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+}
+
+#[test]
+fn place_scripts_are_rejected_by_core_members() {
+    let mut context = new_context(ScriptContextKind::Server);
+    let sss = service(&mut context, "ServerScriptService");
+    make_script(
+        &mut context,
+        &sss,
+        "Place",
+        "Script",
+        r#"
+local ok_flag = pcall(function() return game:GetFastFlag("X") end)
+local ok_define = pcall(function() return game:DefineFastFlag("X", true) end)
+local ok_local = pcall(function()
+    return game:GetService("ScriptContext"):AddCoreScriptLocal("CoreScripts/X", game:GetService("ScriptContext"))
+end)
+print("blocked", ok_flag, ok_define, ok_local)
+"#,
+    );
+    context.boot();
+    assert_eq!(context.printed_lines(), vec!["blocked false false false"]);
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+}

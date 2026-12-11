@@ -8,10 +8,13 @@ pub(crate) mod animation;
 mod cframe;
 mod color;
 mod convert;
+mod datetime;
 mod font;
 mod geometry;
 pub(crate) mod input_object;
+mod path;
 pub(crate) mod query;
+mod random;
 mod sequences;
 pub(crate) mod terrain_region;
 pub(crate) mod tween;
@@ -40,6 +43,12 @@ impl<T> std::ops::Deref for LuaType<T> {
 
     fn deref(&self) -> &T {
         &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for LuaType<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
     }
 }
 
@@ -157,8 +166,11 @@ pub(crate) fn register(lua: &Lua) -> mlua::Result<()> {
     vectors::register(lua)?;
     cframe::register(lua)?;
     color::register(lua)?;
+    datetime::register(lua)?;
     ui::register(lua)?;
     geometry::register(lua)?;
+    path::register(lua)?;
+    random::register(lua)?;
     query::register(lua)?;
     sequences::register(lua)?;
     font::register(lua)?;
@@ -234,6 +246,21 @@ pub(crate) fn userdata<T: Clone + 'static>(
             .borrow::<LuaType<T>>()
             .map(|value| value.0.clone())
             .map_err(|error| DatatypeError::InvalidArgument(error.to_string())),
+        // Compiled application modules carry constants as Luau's native
+        // `vector` type; accept them wherever a `Vector3` is expected.
+        Value::Vector(vector)
+            if std::any::TypeId::of::<T>() == std::any::TypeId::of::<rbx_math::Vector3>() =>
+        {
+            let vector = rbx_math::Vector3::new(vector.x(), vector.y(), vector.z());
+            let boxed: Box<dyn std::any::Any> = Box::new(vector);
+            match boxed.downcast::<T>() {
+                Ok(value) => Ok(*value),
+                Err(_) => Err(DatatypeError::UnexpectedUserData {
+                    expected,
+                    found: "vector".to_owned(),
+                }),
+            }
+        }
         other => Err(DatatypeError::UnexpectedUserData {
             expected,
             found: describe(other),

@@ -386,6 +386,10 @@ pub(crate) fn write_property(
     name: &str,
     value: &Value,
 ) -> Result<bool, ScriptError> {
+    let class = instance.class_name();
+    if class != "Sound" && class != "SoundGroup" && class != "Wire" && !class.starts_with("Audio") {
+        return Ok(false);
+    }
     let Some(service) = service(host) else {
         return Ok(false);
     };

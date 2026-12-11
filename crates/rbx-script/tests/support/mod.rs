@@ -17,6 +17,7 @@ const SERVICES: &[&str] = &[
     "ReplicatedStorage",
     "ServerStorage",
     "ScriptContext",
+    "CoreGui",
     "RunService",
     "Players",
     "CollectionService",

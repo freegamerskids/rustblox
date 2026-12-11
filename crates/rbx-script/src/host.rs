@@ -60,6 +60,8 @@ pub(crate) struct HostThread {
     pub(crate) require_stack: Vec<Ref>,
     /// Whether this is a script's main thread.
     pub(crate) main: bool,
+    /// Whether this thread runs with core (Roblox script) identity.
+    pub(crate) core: bool,
     /// Whether the thread body is the host's error-capturing wrapper.
     pub(crate) wrapped: bool,
     /// Arguments for the first resume of a not-yet-started thread.
@@ -125,6 +127,8 @@ pub(crate) struct Timer {
 pub(crate) enum DeferredJob {
     /// Start an eligible enabled script.
     StartScript { script: Ref, epoch: u64 },
+    /// Start an engine-owned core `ModuleScript`.
+    StartCoreScript { script: Ref },
     /// Resume a thread through the deferred queue.
     RunThread { thread: u64, args: Vec<Value> },
     /// Invoke one connection handler.
@@ -345,6 +349,34 @@ pub(crate) struct HostState {
     pub(crate) core_gui: Option<Rc<dyn crate::CoreGuiService>>,
     /// Scripts that belong to the protected core UI set.
     pub(crate) core_scripts: HashSet<Ref>,
+    /// Scripts (and the modules they require) that run with core identity.
+    pub(crate) script_core: HashSet<Ref>,
+    /// The engine-held core-script registry, keyed by patch-relative name.
+    pub(crate) core_script_sources: HashMap<String, crate::corescript::CoreScriptSource>,
+    /// Compiled module sources, keyed by instance.
+    pub(crate) module_bytecode: HashMap<Ref, Vec<u8>>,
+    /// Core scripts the engine has asked to start at the next boot drain.
+    pub(crate) pending_core_starts: Vec<Ref>,
+    /// SessionService sessions, keyed by structural identifier name.
+    pub(crate) sessions: HashMap<String, HashMap<String, String>>,
+    /// The SessionService root session id.
+    pub(crate) session_root: String,
+    /// The SessionService session tag.
+    pub(crate) session_tag: String,
+    /// Fast flags, engine features and their engine-supplied overrides.
+    pub(crate) flags: crate::flags::FastFlags,
+    /// Whether the core UI reports keyboard focus.
+    pub(crate) gui_focused: bool,
+    /// `AppStorageService`/`LocalStorageService` items.
+    pub(crate) local_storage: HashMap<String, String>,
+    /// `MemStorageService` items.
+    pub(crate) mem_storage: HashMap<String, String>,
+    /// Localization entries by `LocalizationTable` instance.
+    pub(crate) localization_tables: HashMap<Ref, Vec<crate::corescript_api::LocalizationEntry>>,
+    /// `StarterGui:RegisterGetCore` callbacks.
+    pub(crate) get_core_callbacks: HashMap<String, Function>,
+    /// `StarterGui:RegisterSetCore` callbacks.
+    pub(crate) set_core_callbacks: HashMap<String, Function>,
     /// Instances only core scripts may delete or reparent.
     pub(crate) protected_instances: HashSet<Ref>,
     /// Script-assigned callback members, keyed by instance and member name.
@@ -441,6 +473,34 @@ impl HostState {
             selected_object: None,
             core_gui: None,
             core_scripts: HashSet::new(),
+            script_core: HashSet::new(),
+            core_script_sources: HashMap::new(),
+            module_bytecode: HashMap::new(),
+            pending_core_starts: Vec::new(),
+            sessions: HashMap::new(),
+            session_root: "RustbloxSession".to_owned(),
+            session_tag: "RustbloxSessionTag".to_owned(),
+            flags: {
+                let mut flags = crate::flags::FastFlags::default();
+                flags.set_override(
+                    "InGameGlobalGuiInset".to_owned(),
+                    crate::flags::FlagValue::String("0".to_owned()),
+                );
+                // The voice manager requires the avatar-chat service handle
+                // whenever avatar chat is enabled; the client's platform flags
+                // turn both on together.
+                flags.set_override(
+                    "VoiceChatServiceManagerUseAvatarChat".to_owned(),
+                    crate::flags::FlagValue::Bool(true),
+                );
+                flags
+            },
+            gui_focused: false,
+            local_storage: HashMap::new(),
+            mem_storage: HashMap::new(),
+            localization_tables: HashMap::new(),
+            get_core_callbacks: HashMap::new(),
+            set_core_callbacks: HashMap::new(),
             protected_instances: HashSet::new(),
             callback_values: HashMap::new(),
             unimplemented_methods: HashMap::new(),
@@ -476,10 +536,25 @@ impl HostState {
             .and_then(|thread| thread.script)
     }
 
-    /// Whether the currently running chunk belongs to a core UI script.
+    /// Whether the currently running chunk belongs to a core script.
     pub(crate) fn is_core_script_current(&self) -> bool {
+        if let Some(thread) = self
+            .active
+            .last()
+            .and_then(|thread| self.threads.get(thread))
+        {
+            return thread.core;
+        }
         self.current_script()
-            .is_some_and(|script| self.core_scripts.contains(&script))
+            .is_some_and(|script| self.script_core.contains(&script))
+    }
+
+    /// The stored source of a core module, preferring compiled bytes.
+    pub(crate) fn source_for(&self, instance: &Instance) -> crate::corescript::CoreScriptSource {
+        match self.module_bytecode.get(&instance.referent()) {
+            Some(bytes) => crate::corescript::CoreScriptSource::Bytecode(bytes.clone()),
+            None => crate::corescript::CoreScriptSource::Text(self.source_of(instance)),
+        }
     }
 
     /// Whether `instance` or any ancestor is protected from place scripts.
@@ -925,10 +1000,56 @@ impl ScriptContext {
     /// actions above the public priority band, may delete or reparent protected
     /// instances, and may call `GuiService:SetTopbarInset`.
     pub fn mark_core_script(&mut self, script: &Instance) {
+        let mut state = self.state.borrow_mut();
+        state.core_scripts.insert(script.referent());
+        state.script_core.insert(script.referent());
+    }
+
+    /// Supplies the engine-held core-script registry.
+    pub fn set_core_script_registry<I>(&mut self, sources: I)
+    where
+        I: IntoIterator<Item = (String, crate::corescript::CoreScriptSource)>,
+    {
+        crate::corescript::install_registry(&self.state, sources.into_iter().collect());
+    }
+
+    /// Registers compiled Luau bytes for a module instance.
+    pub fn set_module_bytecode(&mut self, module: &Instance, bytes: Vec<u8>) {
         self.state
             .borrow_mut()
-            .core_scripts
-            .insert(script.referent());
+            .module_bytecode
+            .insert(module.referent(), bytes);
+    }
+
+    /// Queues an engine-owned core `ModuleScript` to start at the next boot.
+    pub fn queue_core_script_start(&mut self, script: &Instance) {
+        let mut state = self.state.borrow_mut();
+        state.core_scripts.insert(script.referent());
+        state.script_core.insert(script.referent());
+        state.pending_core_starts.push(script.referent());
+    }
+
+    /// Sets a fast-flag override from engine settings.
+    pub fn set_flag_override(&mut self, name: &str, value: rbx_variant::Variant) {
+        if let Some(value) = crate::flags::FlagValue::from_variant(&value) {
+            self.state
+                .borrow_mut()
+                .flags
+                .set_override(name.to_owned(), value);
+        }
+    }
+
+    /// Sets an engine feature gate.
+    pub fn set_engine_feature(&mut self, name: &str, enabled: bool) {
+        self.state
+            .borrow_mut()
+            .flags
+            .set_engine_feature(name.to_owned(), enabled);
+    }
+
+    /// Marks the local client settings as applied, for `IsSFFlagsLoaded`.
+    pub fn set_sfflags_loaded(&mut self, loaded: bool) {
+        self.state.borrow_mut().flags.set_loaded(loaded);
     }
 
     /// Protects an instance and its descendants from place-script deletion
@@ -1023,6 +1144,10 @@ impl ScriptContext {
                 return;
             }
             host.booted = true;
+            for script in std::mem::take(&mut host.pending_core_starts) {
+                host.deferred
+                    .push_back(DeferredJob::StartCoreScript { script });
+            }
             let mut scripts = initial_scripts(&host);
             // Core UI modules start before every place script. The sort is
             // stable, so each group keeps its tree order.
@@ -1238,6 +1363,13 @@ fn run_deferred_job(
 ) -> Result<(), ScriptError> {
     match job {
         DeferredJob::StartScript { script, epoch } => run_start_job(lua, host, script, epoch),
+        DeferredJob::StartCoreScript { script } => {
+            let instance = host.borrow().instance(script);
+            if let Some(instance) = instance {
+                crate::corescript::start_core_script(lua, host, &instance)?;
+            }
+            Ok(())
+        }
         DeferredJob::RunThread { thread, args } => {
             resume_thread(lua, host, thread, MultiValue::from_vec(args), None)
         }
@@ -1295,6 +1427,12 @@ pub(crate) fn create_function_thread(
     let mut state = host.borrow_mut();
     let id = state.next_thread;
     state.next_thread += 1;
+    let core = script.is_some_and(|script| state.script_core.contains(&script))
+        || state
+            .active
+            .last()
+            .and_then(|active| state.threads.get(active))
+            .is_some_and(|thread| thread.core);
     state.thread_keys.insert(key, id);
     state.threads.insert(
         id,
@@ -1308,6 +1446,7 @@ pub(crate) fn create_function_thread(
             module,
             require_stack,
             main,
+            core,
             wrapped: true,
             pending_start: Some(std::mem::take(&mut start)),
             suppress_error_signal: false,
@@ -1333,6 +1472,12 @@ pub(crate) fn register_raw_thread(
     }
     let id = state.next_thread;
     state.next_thread += 1;
+    let core = script.is_some_and(|script| state.script_core.contains(&script))
+        || state
+            .active
+            .last()
+            .and_then(|active| state.threads.get(active))
+            .is_some_and(|thread| thread.core);
     state.thread_keys.insert(key, id);
     state.threads.insert(
         id,
@@ -1346,6 +1491,7 @@ pub(crate) fn register_raw_thread(
             module: None,
             require_stack: Vec::new(),
             main: false,
+            core,
             wrapped: false,
             pending_start: None,
             suppress_error_signal: false,
@@ -1467,6 +1613,11 @@ fn interpret_wrapped_result(
     module: Option<Ref>,
 ) -> Result<(), ScriptError> {
     let values: Vec<Value> = values.into_iter().collect();
+    if values.is_empty() {
+        // A thread resumed after its body already ended yields no values and
+        // carries no error; treat it as a normal completion.
+        return finish_thread(host, id);
+    }
     let ok = matches!(values.first(), Some(Value::Boolean(true)));
     let response = host
         .borrow()

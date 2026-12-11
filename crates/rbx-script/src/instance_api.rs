@@ -11,6 +11,7 @@ use crate::convert::{lua_to_variant, variant_to_lua};
 use crate::enum_api::EnumItemData;
 use crate::error::{IntoLuaResult, ScriptError};
 use crate::host::{self, HostState, flush, is_a};
+use crate::metadata::MemberSecurity;
 use crate::signal_api::{self, HostSignal};
 
 /// One `Instance` userdata.
@@ -100,6 +101,7 @@ fn instance_self(this: &AnyUserData) -> mlua::Result<(rbx_dom::Instance, Rc<RefC
 /// Reads a script-visible member of an instance.
 fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value> {
     let class = this.instance.class_name();
+    check_member_security(&this.host, &class, key, MemberAccess::Read)?;
     let property = crate::api::property_access(&this.host, &class, key);
     if let Some(spec) = property
         && !spec.readable
@@ -151,6 +153,11 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     if let Some(function) = crate::content::member_function(lua, &this.host, &this.instance, key) {
         return Ok(Value::Function(function));
     }
+    if let Some(function) =
+        crate::corescript_api::member_function(lua, &this.host, &this.instance, key)
+    {
+        return Ok(Value::Function(function));
+    }
     if let Some(function) = crate::services_api::member_function(&this.host, &this.instance, key) {
         return Ok(Value::Function(function));
     }
@@ -179,6 +186,15 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     if let Some(signal) = instance_signal(this, key) {
         let signal = signal_api::signal_value(lua, &this.host, signal)?;
         return Ok(Value::UserData(signal));
+    }
+    if let Some(function) = this
+        .host
+        .borrow()
+        .callback_values
+        .get(&(this.instance.referent(), key.to_owned()))
+        .cloned()
+    {
+        return Ok(Value::Function(function));
     }
     if let Some(value) = stored_property(lua, this, key)? {
         return Ok(value);
@@ -308,6 +324,16 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
     {
         return Ok(Some(value));
     }
+    if class == "DataModel" && key == "Workspace" {
+        let workspace = host.borrow().workspace.clone();
+        return Ok(Some(match workspace {
+            Some(workspace) => Value::UserData(instance_value(lua, host, &workspace)?),
+            None => Value::Nil,
+        }));
+    }
+    if let Some(value) = crate::corescript_api::property(lua, host, instance, key)? {
+        return Ok(Some(value));
+    }
     if let Some(value) = crate::services_api::property(lua, host, instance, key)? {
         return Ok(Some(value));
     }
@@ -330,8 +356,8 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
         }));
     }
     match key {
-        "Name" => return Ok(Some(Value::String(lua.create_string(instance.name())?))),
-        "Parent" => {
+        "Name" | "name" => return Ok(Some(Value::String(lua.create_string(instance.name())?))),
+        "Parent" | "parent" => {
             return Ok(Some(match instance.parent() {
                 Some(parent) => Value::UserData(instance_value(lua, host, &parent)?),
                 None => Value::Nil,
@@ -381,6 +407,53 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
         _ => {}
     }
     Ok(None)
+}
+
+/// Which direction of a member a script is using.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberAccess {
+    Read,
+    Write,
+}
+
+/// Rejects a reflected member the current identity may not use.
+fn check_member_security(
+    host: &Rc<RefCell<HostState>>,
+    class: &str,
+    member: &str,
+    access: MemberAccess,
+) -> Result<(), ScriptError> {
+    let metadata = host.borrow().metadata.clone();
+    let required = match access {
+        MemberAccess::Read => metadata
+            .property_security(class, member)
+            .map(|(read, _)| read)
+            .or_else(|| metadata.function_security(class, member))
+            .or_else(|| metadata.event_security(class, member))
+            .or_else(|| metadata.callback_security(class, member)),
+        MemberAccess::Write => metadata
+            .property_security(class, member)
+            .map(|(_, write)| write)
+            .or_else(|| metadata.callback_security(class, member)),
+    };
+    let Some(required) = required else {
+        return Ok(());
+    };
+    let state = host.borrow();
+    let allowed = match required {
+        MemberSecurity::None => true,
+        MemberSecurity::LocalUser | MemberSecurity::RobloxScript => state.is_core_script_current(),
+        MemberSecurity::Plugin => state.kind == crate::ScriptContextKind::Plugin,
+        MemberSecurity::RobloxEngine | MemberSecurity::NotAccessible => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(ScriptError::NotPermitted {
+            class: class.to_owned(),
+            member: member.to_owned(),
+        })
+    }
 }
 
 fn unknown_member(class: &str, member: &str) -> mlua::Error {
@@ -444,6 +517,12 @@ pub(crate) fn write_property(
     from_script: bool,
 ) -> Result<(), ScriptError> {
     let class = instance.class_name();
+    if std::env::var_os("RUSTBLOX_DEBUG_WRITE").is_some() && matches!(value, Value::Function(_)) {
+        eprintln!("[write-fn] {class}.{name} from_script={from_script}");
+    }
+    if from_script {
+        check_member_security(host, &class, name, MemberAccess::Write)?;
+    }
     if class == "Player" && name == "PlayerGui" {
         return Err(ScriptError::ReadOnlyProperty(name.to_owned()));
     }
@@ -509,8 +588,21 @@ pub(crate) fn write_property(
             flush(lua, host)?;
             Ok(())
         }
-        "Name" => {
-            let text = expect_string(&value, "Name")?;
+        "Name" | "name" => {
+            let text = match &value {
+                Value::String(text) => text
+                    .to_str()
+                    .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?
+                    .to_string(),
+                Value::Integer(value) => value.to_string(),
+                Value::Number(value) => value.to_string(),
+                _other => {
+                    return Err(ScriptError::InvalidPropertyType {
+                        property: "Name".to_owned(),
+                        expected: "string",
+                    });
+                }
+            };
             instance.set_name(&text)?;
             flush(lua, host)?;
             Ok(())
@@ -567,6 +659,9 @@ fn write_fallback(
     name: &str,
     value: Value,
 ) -> Result<(), ScriptError> {
+    if std::env::var_os("RUSTBLOX_DEBUG_WRITE").is_some() && matches!(value, Value::Function(_)) {
+        eprintln!("[fallback] {class}.{name}");
+    }
     if crate::api::write_transform_property(lua, host, instance, class, name, &value)? {
         flush(lua, host)?;
         notify_written_part(lua, host, instance, class, "CFrame")?;
@@ -574,6 +669,15 @@ fn write_fallback(
     }
     if crate::api::write_callback(host, instance, class, name, &value)? {
         return Ok(());
+    }
+    if std::env::var_os("RUSTBLOX_DEBUG_WRITE").is_some() {
+        let meta = host.borrow().metadata.clone();
+        eprintln!(
+            "[write] {class}.{name} callback={} function={} property={:?}",
+            meta.has_callback(class, name),
+            meta.has_function(class, name),
+            meta.property_spec(class, name).is_some()
+        );
     }
     if crate::api::write_property(lua, host, instance, class, name, &value)? {
         notify_written_part(lua, host, instance, class, name)?;
@@ -585,6 +689,12 @@ fn write_fallback(
         || metadata.default_property(class, name).is_some()
         || metadata.property_type(class, name).is_some();
     if !known {
+        if let Value::Function(function) = &value {
+            host.borrow_mut()
+                .callback_values
+                .insert((instance.referent(), name.to_owned()), function.clone());
+            return Ok(());
+        }
         if metatable_newindex(lua, host, instance, name, &value)? {
             return Ok(());
         }
@@ -1028,6 +1138,24 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         let (instance, _) = instance_self(&this)?;
         Ok(instance.is_a(&class))
     });
+    method!(state, "IsDescendantOf", |_,
+                                      (this, ancestor): (
+        AnyUserData,
+        AnyUserData
+    )| {
+        let (instance, _) = instance_self(&this)?;
+        let (ancestor, _) = instance_self(&ancestor)?;
+        Ok(instance.is_descendant_of(&ancestor))
+    });
+    method!(state, "IsAncestorOf", |_,
+                                    (this, descendant): (
+        AnyUserData,
+        AnyUserData
+    )| {
+        let (instance, _) = instance_self(&this)?;
+        let (descendant, _) = instance_self(&descendant)?;
+        Ok(instance.is_ancestor_of(&descendant))
+    });
     method!(state, "GetAttribute", |lua,
                                     (this, name): (
         AnyUserData,
@@ -1147,6 +1275,12 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         }
         let service = instance.get_service(&class).lua()?;
         flush(lua, &host)?;
+        if std::env::var_os("RUSTBLOX_DEBUG_WRITE").is_some() && class == "Workspace" {
+            eprintln!(
+                "[getservice] Workspace -> {:?}",
+                service.as_ref().map(|service| service.get_full_name())
+            );
+        }
         match service {
             Some(service) => Ok(Value::UserData(instance_value(lua, &host, &service)?)),
             None => Err(mlua::Error::RuntimeError(format!(

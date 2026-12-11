@@ -2270,6 +2270,8 @@ dependencies = [
 name = "rbx-coregui"
 version = "0.1.0"
 dependencies = [
+ "rbx-bytecode",
+ "rbx-clientpack",
  "rbx-corescripts",
  "rbx-dom",
  "rbx-math",
@@ -2406,7 +2408,9 @@ dependencies = [
  "mlua",
  "rbx-dom",
  "rbx-math",
+ "rbx-services",
  "rbx-variant",
+ "serde_json",
 ]
 
 [[package]]
