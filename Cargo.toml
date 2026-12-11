@@ -68,3 +68,18 @@ all = { level = "warn", priority = -1 }
 dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
+
+# Debuginfo dominates artifact size for this dependency graph (wgpu, winit,
+# vendored Luau). Line tables keep backtraces useful at a fraction of the disk;
+# dependencies carry no debuginfo at all.
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = 1
+
+[profile.test.package."*"]
+debug = false
