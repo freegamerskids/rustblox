@@ -467,6 +467,13 @@ fn operand3(value: &Value) -> DataTypeResult<VectorOperand3> {
         Value::UserData(userdata) if userdata.is::<LuaType<Vector3>>() => Ok(
             VectorOperand3::Vector(super::userdata::<Vector3>(value, "Vector3")?),
         ),
+        // Compiled application modules carry constants as Luau's native
+        // `vector` type; arithmetic accepts them as Vector3.
+        Value::Vector(vector) => Ok(VectorOperand3::Vector(Vector3::new(
+            vector.x(),
+            vector.y(),
+            vector.z(),
+        ))),
         Value::Number(_) | Value::Integer(_) => Ok(VectorOperand3::Scalar(number(value)?)),
         other => Err(DatatypeError::UnsupportedOperand {
             operation: "Vector3 arithmetic",

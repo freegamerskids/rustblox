@@ -521,13 +521,11 @@ impl HostState {
                 );
                 // The desktop client ships with avatar chat enabled (the
                 // service exists and answers, even though an offline user is
-                // not voice-eligible). The voice manager requires the
-                // avatar-chat service handle whenever this flag is on, and the
-                // settings service supplies the manager flag itself.
-                flags.set_override(
-                    "AvatarChatServiceEnabled".to_owned(),
-                    crate::flags::FlagValue::Bool(true),
-                );
+                // not voice-eligible). `GetFFlagAvatarChatServiceEnabled` is
+                // `game:GetEngineFeature("AvatarChatServiceEnabled")`, not a
+                // fast flag, and `GetFFlagVoiceChatServiceManagerUseAvatarChat`
+                // selects the manager that consumes the service handle.
+                flags.set_engine_feature("AvatarChatServiceEnabled".to_owned(), true);
                 flags.set_override(
                     "VoiceChatServiceManagerUseAvatarChat".to_owned(),
                     crate::flags::FlagValue::Bool(true),

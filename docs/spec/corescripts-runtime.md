@@ -956,11 +956,12 @@ non-voice-enabled desktop state: `ClientFeatures=0`,
 `GetClientFeaturesAsync`/`GetServerFeaturesAsync`/`Poll*` return `0`,
 `IsEnabled(mask, feature)` is a bit test against the mask,
 `IsPlaceEnabled`/`IsUniverseEnabled`/`EnableVoice`/`deviceMeetsRequirementsForFeature`
-are `false` and `DebugCounterGet` is `0`. The engine-default flag
-`AvatarChatServiceEnabled` is `true` (the desktop client supports voice when
-the account and place allow it), which keeps the voice manager from indexing a
-nil service handle. `VoiceChatService:IsVoiceEnabledForUserIdAsync` returns
-`false` offline.
+are `false` and `DebugCounterGet` is `0`. The engine feature `AvatarChatServiceEnabled` is on — the desktop client
+supports voice when the account and place allow it, and
+`GetFFlagAvatarChatServiceEnabled` is that engine feature, not a fast flag —
+so the voice manager holds a real service handle instead of indexing nil when
+the menu opens. `VoiceChatService:IsVoiceEnabledForUserIdAsync` returns `false`
+offline.
 
 **Text measurement.** `TextService:GetTextSize` and `GetTextBoundsAsync` are
 public members measured by the renderer's font engine

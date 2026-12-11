@@ -24,7 +24,7 @@ use crate::world::{
 };
 
 /// The `Workspace` query functions and the `BasePart:GetMass` method.
-const WORLD_METHODS: [&str; 8] = [
+const WORLD_METHODS: [&str; 9] = [
     "Raycast",
     "Blockcast",
     "Spherecast",
@@ -33,6 +33,7 @@ const WORLD_METHODS: [&str; 8] = [
     "GetPartBoundsInBox",
     "GetPartBoundsInRadius",
     "GetMass",
+    "GetServerTimeNow",
 ];
 
 /// The `BasePart` methods answered by the provider.
