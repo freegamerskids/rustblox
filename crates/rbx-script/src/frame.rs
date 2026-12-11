@@ -176,6 +176,7 @@ fn apply_physics_output(
             instance.set_parent(None).map_err(ScriptError::Dom)?;
         }
     }
+    crate::character_api::fire_emissions(lua, host, &output.blast_signals)?;
     for touch in &output.touches {
         if host.borrow().instance(touch.part).is_none() {
             continue;

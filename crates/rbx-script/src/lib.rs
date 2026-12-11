@@ -19,6 +19,7 @@ mod character_api;
 mod content;
 mod convert;
 mod datatypes;
+mod effects;
 mod enum_api;
 mod error;
 mod frame;
@@ -49,6 +50,7 @@ pub use audio::{
 };
 pub use character::{CharacterError, CharacterService, PropertyOutcome, PropertyWrite};
 pub use content::{ContentEvent, ContentKind, ContentService, ContentStatus};
+pub use effects::{EffectApiError, EffectService};
 pub use error::{ErrorRecord, OutputKind, OutputRecord, ScriptError};
 pub use gui_api::{GuiInputEvent, GuiInteraction, GuiMouseEvent, GuiSignal};
 pub use host::{ScriptContext, ScriptContextKind};

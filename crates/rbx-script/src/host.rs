@@ -279,6 +279,8 @@ pub(crate) struct HostState {
     pub(crate) network: Option<Rc<RefCell<dyn crate::NetworkService>>>,
     /// The audio service installed by the integration layer.
     pub(crate) audio: Option<Rc<RefCell<dyn crate::AudioService>>>,
+    /// The effect methods installed by the integration layer.
+    pub(crate) effects: Option<Rc<RefCell<dyn crate::EffectService>>>,
     /// The content service installed by the integration layer.
     pub(crate) content: Option<Rc<RefCell<dyn crate::ContentService>>>,
     /// Calls parked until their content phase snapshot is terminal.
@@ -372,6 +374,7 @@ impl HostState {
             physics_output: crate::PhysicsStepOutput::default(),
             network: None,
             audio: None,
+            effects: None,
             content: None,
             content_waits: Vec::new(),
             on_server_invoke: HashMap::new(),
@@ -694,6 +697,20 @@ impl ScriptContext {
     /// Removes the audio service.
     pub fn clear_audio_service(&mut self) {
         self.state.borrow_mut().audio = None;
+    }
+
+    /// Installs or replaces the effect-method backend used by
+    /// `ParticleEmitter:Emit`/`Clear`, `Beam:SetTextureOffset` and
+    /// `Trail:Clear`.
+    ///
+    /// Without one, those members are absent from the effect instances.
+    pub fn set_effect_service(&mut self, service: Rc<RefCell<dyn crate::EffectService>>) {
+        self.state.borrow_mut().effects = Some(service);
+    }
+
+    /// Removes the effect-method backend.
+    pub fn clear_effect_service(&mut self) {
+        self.state.borrow_mut().effects = None;
     }
 
     /// Installs or replaces the content backend used by `ContentProvider` and

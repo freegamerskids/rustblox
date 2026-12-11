@@ -248,6 +248,11 @@ pub struct PhysicsStepOutput {
     pub removed: Vec<Ref>,
     /// Touch transitions, in dispatch order.
     pub touches: Vec<TouchTransition>,
+    /// Script signals to raise before the touch transitions.
+    ///
+    /// The blast phase raises `Explosion.Hit` here so an immediate handler
+    /// observes the post-blast velocities and runs before `Touched`.
+    pub blast_signals: Vec<SignalEmission>,
     /// Script signals to raise after the writes, removals and touches.
     pub signals: Vec<SignalEmission>,
 }
@@ -258,6 +263,7 @@ impl PhysicsStepOutput {
         self.writes.clear();
         self.removed.clear();
         self.touches.clear();
+        self.blast_signals.clear();
         self.signals.clear();
     }
 }
