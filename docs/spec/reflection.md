@@ -941,7 +941,7 @@ encoding is independent of input order:
 
 The crate embeds the file with `include_bytes!` and decodes it once per process behind a
 `LazyLock`. There is no runtime file access, no environment-dependent path and no network
-access. The current file is 655,019 bytes (about 640 KiB) for the whole pinned API surface,
+access. The current file is 655,370 bytes (about 640 KiB) for the whole pinned API surface,
 including the curated default sources.
 
 `format_version` is `3`. Adding, removing or reinterpreting a wire field or enum variant
@@ -949,8 +949,8 @@ means bumping it, regenerating the database and updating this spec.
 
 ### 4.5 Defaults coverage
 
-The database stores 2,753 explicit default overrides. Of these, 2,670 remain from the
-dump's own `Default` fields and 83 come from the curated file
+The database stores 2,757 explicit default overrides. Of these, 2,670 remain from the
+dump's own `Default` fields and 87 come from the curated file
 `crates/rbx-reflection/data/default_overrides.json`; 10 curated entries replace a dump
 entry for the same class and property so the source is more specific. The dump publishes a
 default only on the class that declares a property, and only for classes Studio could
@@ -997,6 +997,13 @@ Coverage now includes:
   `UIGradient` `Color` default to a constant white `ColorSequence`.
 - **Script and Camera.** `Script.Enabled = true`, `Camera.FieldOfView = 70` and
   `Camera.CameraType = Fixed`.
+- **Players and StarterPlayer.** `Players.CharacterAutoLoads = true`,
+  `Players.RespawnTime = 5`, `Players.MaxPlayers = 12` (from the fixture's serialized
+  `MaxPlayersInternal`), and `Players.UseStrafingAnimations = false`. The same dump already
+  publishes the `StarterPlayer` character defaults (`CharacterWalkSpeed = 16`,
+  `CharacterJumpPower = 50`, `CharacterJumpHeight = 7.2`, `CharacterMaxSlopeAngle = 89`,
+  `CharacterUseJumpPower = true`, etc.) and the `Humanoid` movement/health defaults, so no
+  curated entry is needed for them.
 
 Runtime resolution is:
 
@@ -1013,11 +1020,15 @@ empty references, zero velocities, font faces and several constraint/streaming v
 still placeholders until a source is recorded.
 
 The audit test in `crates/rbx-reflection/tests/defaults_audit.rs` covers the rendering,
-GUI, lighting, light, sound, physics, Humanoid and Camera areas. It counts properties
-declared on a class in those areas, excluding read-only, hidden, not-scriptable, write-only
-and deprecated declarations, and records **113** remaining zero fallbacks. The list is
-printed when the recorded number changes; it is a coverage metric, not a claim that all 113
-are wrong (many are legitimately nil, empty or zero).
+GUI, lighting, light, sound, physics, Humanoid, Camera, Players and StarterPlayer areas. It
+counts properties declared on a class in those areas, excluding read-only, hidden,
+not-scriptable, write-only and deprecated declarations, and records **115** remaining zero
+fallbacks. The list is printed when the recorded number changes; it is a coverage metric,
+not a claim that all 115 are wrong (many are legitimately nil, empty or zero).
+
+The player-side materialization patches for `Workspace` physics and `Players` were deleted
+once these curated values landed: the DOM materialises the defaults directly, and the
+physics world reads the already-materialised `Workspace` values.
 
 Decisions and derivations:
 
@@ -1037,6 +1048,10 @@ Two values need their derivation stated even though they are facts:
 - **`Workspace.AirDensity = 0.001225`.** The Workspace page says the default is realistic
   sea-level density; the exact RMU/stud³ value is the one recorded in the project's physics
   units reference. The JSON number is finite in single precision.
+- **`Players.MaxPlayers = 12`.** The visible property is read-only and the Creator
+  Documentation does not print its default. Both official fixtures serialize
+  `Players.MaxPlayersInternal = 12`, the backing value the engine presents through
+  `MaxPlayers`; the entry cites that fixture.
 - **GUI interaction defaults.** `GuiObject.Interactable = true`,
   `GuiButton.AutoButtonColor = true`, `GuiObject.InputSink = None`,
   `GuiButton.InputSink = Activate`, `LayerCollector.Enabled`/`ResetOnSpawn = true` and
@@ -1130,14 +1145,14 @@ database by hand.
   authoring workflow, and a committed generated database as the artefact. `NOTICE.md` now
   carries the tracker, creator-docs and fixture attributions.
 - **D4 - Defaults policy.** The documented physics, Workspace physics, GUI, lighting,
-  local-light, post-effect, sound-effect and gradient defaults are curated with public
-  citations. The area audit records 113 remaining script-visible zero fallbacks; expanding
-  or deliberately accepting that list is ongoing, with the exact scope documented in 4.5.
-  Two entries are project decisions rather than verbatim published defaults:
-  `GuiObject.Size = (0, 100, 0, 100)` and the choice to prefer the Creator Documentation's
-  lighting values over the older dump/fixture values. A service instance name
-  (`RunService` -> `Run Service`) is still not curated, and enum defaults outside the list
-  still return `None` rather than a guessed item.
+  local-light, post-effect, sound-effect, gradient and Players lifecycle defaults are
+  curated with public citations. The area audit records 115 remaining script-visible zero
+  fallbacks; expanding or deliberately accepting that list is ongoing, with the exact scope
+  documented in 4.5. Two entries are project decisions rather than verbatim published
+  defaults: `GuiObject.Size = (0, 100, 0, 100)` and the choice to prefer the Creator
+  Documentation's lighting values over the older dump/fixture values. A service instance
+  name (`RunService` -> `Run Service`) is still not curated, and enum defaults outside the
+  list still return `None` rather than a guessed item.
 - **D5 - Value representation.** Defaults are typed `DefaultValue` values in
   `rbx-reflection` and convert to `rbx_variant::Variant`; property types use
   `rbx_variant::VariantType` where one exists. Keeping the value layer in `rbx-variant`
@@ -1409,11 +1424,11 @@ must not be filled by guessing.
    Every new alias needed by file I/O should be added as a reviewed entry.
 5. **Default values.** The dump publishes defaults only on declarations of creatable
    classes: 2,680 dump defaults are converted, ten are replaced by curated entries for the
-   same class/property, and the database ends with 2,670 dump-sourced plus 83 curated
+   same class/property, and the database ends with 2,670 dump-sourced plus 87 curated
    overrides. Declarations on non-creatable classes carry a sentinel. Six dump spellings
    (`ColorSequence`, `TweenInfo`) are not parsed; the five colour-sequence values are
    supplied by curated entries and `TweenInfo` remains unsupported. The area audit still
-   records 113 script-visible zero fallbacks; expanding coverage is D4.
+   records 115 script-visible zero fallbacks; expanding coverage is D4.
 6. **`Instance.new` vs Studio insertion defaults.** The ModuleScript fixture's non-empty
    source is the concrete case; constructor defaults and editor templates can differ.
    Which one the engine models is D4.
