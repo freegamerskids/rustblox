@@ -23,4 +23,6 @@ pub mod overlay;
 mod runner;
 pub mod timing;
 
-pub use runner::{PlayError, PlayOptions, run_play, run_play_with_image_resolver};
+pub use runner::{
+    PlayError, PlayOptions, run_play, run_play_with_image_resolver, run_play_with_services,
+};

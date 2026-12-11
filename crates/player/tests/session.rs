@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use player::engine::{self, Session};
+use player::engine::{self, ServicesConfig, ServicesHost, Session};
 use rbx_dom::{Dom, Instance};
 use rbx_variant::{ProtectedString, Variant};
 
@@ -509,4 +509,61 @@ remote:FireServer("hello")
             "[client1] client got pong",
         ]
     );
+}
+
+/// A uniquely named temporary data root, removed on drop.
+struct TempRoot {
+    path: PathBuf,
+}
+
+impl TempRoot {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rustblox-session-services-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("temp root");
+        Self { path }
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn session_installs_services_before_server_boot() {
+    let root = TempRoot::new();
+    let dom = place(
+        "RemoteEvent",
+        r#"
+local ds = game:GetService("DataStoreService"):GetDataStore("Boot")
+local version = ds:SetAsync("k", "v")
+local value = ds:GetAsync("k")
+print("boot", version, value)
+"#,
+        "",
+    );
+    let config = ServicesConfig {
+        data_dir: root.path.join("data"),
+        test_mode: true,
+        ..ServicesConfig::default()
+    };
+    let services = ServicesHost::new(config).expect("services");
+    let mut session = Session::with_content_and_setup(dom, 1, DT, None, |server| {
+        server.install_services(services);
+    })
+    .expect("session");
+    let output = run_collect(&mut session, 0);
+    assert!(
+        output
+            .iter()
+            .any(|line| { line == "[server] boot v0000000000000001-1735689600000 v" }),
+        "boot output missing: {output:?}"
+    );
+    assert_no_errors(&mut session);
 }

@@ -47,7 +47,8 @@ use super::overlay::{
 };
 use super::timing::{FrameCap, FrameClock};
 use crate::engine::{
-    self, ContentConfig, ContentHost, Engine, EngineError, SceneSettings, Session, SessionError,
+    self, ContentConfig, ContentHost, Engine, EngineError, SceneSettings, ServicesConfig,
+    ServicesHost, Session, SessionError,
 };
 
 /// The simulated delta stored in the [`Session`] while it is built.
@@ -121,6 +122,8 @@ pub enum PlayError {
     Output(io::Error),
     /// The content directory or manifest could not be opened.
     Content(crate::engine::ContentError),
+    /// The local service backends could not be opened.
+    Service(rbx_services::ServiceError),
 }
 
 impl fmt::Display for PlayError {
@@ -140,6 +143,7 @@ impl fmt::Display for PlayError {
             Self::Dom(error) => write!(formatter, "instance tree error: {error}"),
             Self::Output(error) => write!(formatter, "writing host output failed: {error}"),
             Self::Content(error) => write!(formatter, "{error}"),
+            Self::Service(error) => write!(formatter, "service backend error: {error}"),
         }
     }
 }
@@ -159,6 +163,7 @@ impl std::error::Error for PlayError {
             Self::Dom(error) => Some(error),
             Self::Output(error) => Some(error),
             Self::Content(error) => Some(error),
+            Self::Service(error) => Some(error),
         }
     }
 }
@@ -205,6 +210,12 @@ impl From<crate::engine::ContentError> for PlayError {
     }
 }
 
+impl From<rbx_services::ServiceError> for PlayError {
+    fn from(error: rbx_services::ServiceError) -> Self {
+        Self::Service(error)
+    }
+}
+
 /// Runs `player play`: loads the place, builds the in-process session and
 /// opens the window.
 ///
@@ -214,15 +225,35 @@ pub fn run_play(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), PlayError> {
+    run_play_with_services(options, None, stdout, stderr)
+}
+
+/// Runs `player play` with local server services installed before boot.
+///
+/// The service host is built before the [`Session`] constructor boots server
+/// scripts, so a script can reach `DataStoreService` and friends at its first
+/// resumption point.
+pub fn run_play_with_services(
+    options: PlayOptions,
+    services: Option<ServicesConfig>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<(), PlayError> {
     options.validate()?;
     let loaded = engine::load_place_file(&options.place)?;
     let config = ContentConfig::resolve(&options.place, options.content_dir.clone())?;
     let content = Rc::new(RefCell::new(ContentHost::new(&config)?));
-    let session = Session::with_content(
+    let services = services.map(ServicesHost::new).transpose()?;
+    let session = Session::with_content_and_setup(
         loaded.dom,
         options.session_clients,
         SESSION_DELTA,
         Some(Rc::clone(&content)),
+        |server| {
+            if let Some(services) = services {
+                server.install_services(services);
+            }
+        },
     )?;
     let resolver: Box<dyn ImageAssetResolver> = Box::new(StoreImageResolver::new(content));
     run_session(options, session, Some(resolver), stdout, stderr, None)

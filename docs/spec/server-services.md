@@ -3538,11 +3538,17 @@ synchronously; a callback that yields is reported and the receipt stays open
 rather than suspending for the server lifetime (a deliberate local
 limitation of the single-threaded host).
 
-**CLI.** `player run` and `player session` accept `--data-dir` (default
-`./rbx-data`), `--data-reset`, `--test-mode`, `--seed` (decimal or `0x` hex),
-`--clock-epoch-ms`, `--budget-policy enforce|off`,
+**CLI.** `player run`, `player session` and `player play` accept `--data-dir`
+(default `./rbx-data`), `--data-reset`, `--test-mode`, `--seed` (decimal or
+`0x` hex), `--clock-epoch-ms`, `--budget-policy enforce|off`,
 `--memorystore-quota enforce|off`, `--http-allow`, `--http-enabled`,
 `--teleport-policy deny|local`, `--marketplace-policy deny|local`,
 `--places-manifest`, `--marketplace-catalog`, `--shutdown-timeout` and
 `--exit-on-empty`. `--data-reset` deletes only the rustblox-owned directories
-of 4.5. The windowed `play` command keeps its existing option surface.
+of 4.5.
+
+**Pre-boot installation.** `Session::with_content_and_setup` runs an additive
+setup callback after the server `Engine` is built but before the server's
+first resumption point. `player session` and `player play` build their
+`ServicesHost` first and install it through that hook, so a server script can
+call `DataStoreService` and the other services while it is still booting.

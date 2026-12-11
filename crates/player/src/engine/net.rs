@@ -194,6 +194,21 @@ impl Session {
         dt: f64,
         content: Option<super::SharedContentHost>,
     ) -> Result<Self, SessionError> {
+        Self::with_content_and_setup(dom, clients, dt, content, |_| {})
+    }
+
+    /// Builds a session and configures the server engine before it boots.
+    ///
+    /// `setup` runs after the server [`Engine`] exists but before any server
+    /// script starts, so integration hosts can install providers whose
+    /// services must be reachable from a script's first resumption point.
+    pub fn with_content_and_setup(
+        dom: Dom,
+        clients: usize,
+        dt: f64,
+        content: Option<super::SharedContentHost>,
+        setup: impl FnOnce(&mut Engine),
+    ) -> Result<Self, SessionError> {
         if !dt.is_finite() || dt < 0.0 {
             return Err(SessionError::InvalidConfig(
                 "the frame delta must be finite and non-negative",
@@ -207,6 +222,7 @@ impl Session {
             content.clone(),
         )
         .map_err(SessionError::Engine)?;
+        setup(&mut server);
         let server_dom = server.context().dom();
         let players =
             server

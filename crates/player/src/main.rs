@@ -93,6 +93,21 @@ Play options:
                      Client contexts to join; at least 1 (default 1)
   --mute             Mute the system audio output
   --content-dir <DIR>  Local content directory (default <place-directory>/content)
+  --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
+  --data-reset       Delete rustblox-owned service state before start
+  --test-mode        Deterministic service clock and seeded randomness
+  --seed <N>         Deterministic RNG seed (decimal or 0x hex)
+  --clock-epoch-ms <N>  Service-time origin
+  --budget-policy <enforce|off>  DataStore budget policy (default enforce)
+  --memorystore-quota <enforce|off>  MemoryStore quotas (default off)
+  --http-allow       Permit real sockets (default off)
+  --http-enabled     Initial HttpService.HttpEnabled (default off)
+  --teleport-policy <deny|local>  Teleport offline policy (default deny)
+  --marketplace-policy <deny|local>  Marketplace offline policy (default deny)
+  --places-manifest <FILE>  Local place catalogue for teleports
+  --marketplace-catalog <FILE>  Local product catalogue
+  --shutdown-timeout <SECONDS>  BindToClose wait budget (default 30)
+  --exit-on-empty    Close with ServerEmpty when the last player leaves
   -h, --help         Print this help
 ";
 
@@ -144,7 +159,7 @@ enum Invocation {
     /// Run one server and its clients in-process.
     Session(SessionOptions),
     /// Open a window over an in-process client session.
-    Play(PlayOptions),
+    Play(PlayOptions, ServiceOptions),
 }
 
 /// Options for one headless run.
@@ -240,7 +255,7 @@ fn dispatch(
         }
         Invocation::Run(options) => execute(options, stdout, stderr),
         Invocation::Session(options) => execute_session(options, stdout, stderr),
-        Invocation::Play(options) => execute_play(options, stdout, stderr),
+        Invocation::Play(options, services) => execute_play(options, services, stdout, stderr),
     }
 }
 
@@ -381,9 +396,6 @@ fn execute_session(
             writeln!(stderr, "content: {warning}").map_err(CliError::Output)?;
         }
     }
-    let mut session = Session::with_content(loaded.dom, options.clients, options.dt, Some(content))
-        .map_err(EngineError::from)
-        .map_err(CliError::Engine)?;
     let service_config = options.services.config();
     if options.services.data_reset {
         engine::reset_data_root(&service_config.data_dir)
@@ -393,7 +405,15 @@ fn execute_session(
     let services = ServicesHost::new(service_config)
         .map_err(EngineError::from)
         .map_err(CliError::Engine)?;
-    session.server_mut().install_services(services);
+    let mut session = Session::with_content_and_setup(
+        loaded.dom,
+        options.clients,
+        options.dt,
+        Some(content),
+        |server| server.install_services(services),
+    )
+    .map_err(EngineError::from)
+    .map_err(CliError::Engine)?;
     let mut uncaught = emit_session(&mut session, stdout, stderr)?;
     for _ in 0..options.frames {
         session.advance();
@@ -454,10 +474,18 @@ fn emit_session(
 /// Opens a window over an in-process client session and runs until it closes.
 fn execute_play(
     options: PlayOptions,
+    services: ServiceOptions,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<ExitCode, CliError> {
-    client::run_play(options, stdout, stderr).map_err(CliError::Play)?;
+    let service_config = services.config();
+    if services.data_reset {
+        engine::reset_data_root(&service_config.data_dir)
+            .map_err(EngineError::from)
+            .map_err(CliError::Engine)?;
+    }
+    client::run_play_with_services(options, Some(service_config), stdout, stderr)
+        .map_err(CliError::Play)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -524,9 +552,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                     Some((name, value)) => (name, Some(value.to_owned())),
                     None => (rest, None),
                 };
-                if command == Command::Play && service_option(name) {
-                    return Err(format!("--{name} is not valid for `play`"));
-                }
                 match name {
                     "frames" => {
                         if command == Command::Play {
@@ -812,38 +837,19 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             strict,
             verbose,
         }),
-        Command::Play => Invocation::Play(PlayOptions {
-            place,
-            width,
-            height,
-            fps_cap,
-            session_clients,
-            content_dir,
-            mute,
-        }),
+        Command::Play => Invocation::Play(
+            PlayOptions {
+                place,
+                width,
+                height,
+                fps_cap,
+                session_clients,
+                content_dir,
+                mute,
+            },
+            services,
+        ),
     })
-}
-
-/// Whether an option configures the server data services.
-fn service_option(name: &str) -> bool {
-    matches!(
-        name,
-        "data-dir"
-            | "data-reset"
-            | "test-mode"
-            | "seed"
-            | "clock-epoch-ms"
-            | "budget-policy"
-            | "memorystore-quota"
-            | "http-allow"
-            | "http-enabled"
-            | "teleport-policy"
-            | "marketplace-policy"
-            | "places-manifest"
-            | "marketplace-catalog"
-            | "shutdown-timeout"
-            | "exit-on-empty"
-    )
 }
 
 /// A path option value.
@@ -966,7 +972,7 @@ mod tests {
 
     #[test]
     fn play_options_parse() {
-        let Invocation::Play(options) = parse_args(&[
+        let Invocation::Play(options, _) = parse_args(&[
             "play",
             "place.rbxl",
             "--width",
@@ -991,7 +997,8 @@ mod tests {
 
     #[test]
     fn play_defaults_and_rejections() {
-        let Invocation::Play(options) = parse_args(&["play", "place.rbxl"]).expect("parse") else {
+        let Invocation::Play(options, _) = parse_args(&["play", "place.rbxl"]).expect("parse")
+        else {
             panic!("expected a play");
         };
         assert_eq!(options.width, DEFAULT_WIDTH);
@@ -1028,7 +1035,7 @@ mod tests {
             panic!("expected a session");
         };
         assert_eq!(options.content_dir, Some(PathBuf::from("store")));
-        let Invocation::Play(options) =
+        let Invocation::Play(options, _) =
             parse_args(&["play", "place.rbxlx", "--content-dir", "store"]).expect("parse")
         else {
             panic!("expected a play");
@@ -1111,6 +1118,15 @@ mod tests {
             panic!("expected a session");
         };
         assert_eq!(options.services.data_dir, Some(PathBuf::from("state")));
+
+        let Invocation::Play(options, services) =
+            parse_args(&["play", "place.rbxl", "--data-dir=state", "--http-allow"]).expect("parse")
+        else {
+            panic!("expected a play");
+        };
+        assert_eq!(options.place, PathBuf::from("place.rbxl"));
+        assert_eq!(services.data_dir, Some(PathBuf::from("state")));
+        assert!(services.http_allow);
     }
 
     #[test]
@@ -1123,8 +1139,9 @@ mod tests {
         assert!(parse_args(&["run", "a.rbxl", "--shutdown-timeout", "-1"]).is_err());
         assert!(parse_args(&["run", "a.rbxl", "--data-reset=1"]).is_err());
         assert!(parse_args(&["run", "a.rbxl", "--data-dir"]).is_err());
-        assert!(parse_args(&["play", "a.rbxl", "--data-dir", "state"]).is_err());
-        assert!(parse_args(&["play", "a.rbxl", "--http-allow"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--seed", "nope"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--data-dir", "state"]).is_ok());
+        assert!(parse_args(&["play", "a.rbxl", "--http-allow"]).is_ok());
     }
 
     #[test]
