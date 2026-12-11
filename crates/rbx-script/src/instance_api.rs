@@ -8,7 +8,7 @@ use mlua::{AnyUserData, Lua, MetaMethod, Table, UserData, UserDataFields, UserDa
 use rbx_variant::{EnumValue, ProtectedString, Variant, VariantType};
 
 use crate::convert::{lua_to_variant, variant_to_lua};
-use crate::enum_api::{self, EnumItemData};
+use crate::enum_api::EnumItemData;
 use crate::error::{IntoLuaResult, ScriptError};
 use crate::host::{self, HostState, flush, is_a};
 use crate::signal_api::{self, HostSignal};
@@ -38,7 +38,19 @@ impl UserData for InstanceData {
                     .map_err(mlua::Error::from)
             },
         );
-        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+        methods.add_meta_method(MetaMethod::ToString, |lua, this, ()| {
+            let metatable = this
+                .host
+                .borrow()
+                .instance_metatables
+                .get(&this.instance.referent())
+                .cloned();
+            if let Some(metatable) = metatable
+                && let Value::Function(function) = metatable.raw_get::<Value>("__tostring")?
+            {
+                let owner = instance_value(lua, &this.host, &this.instance)?;
+                return function.call::<String>(Value::UserData(owner));
+            }
             Ok(this.instance.get_full_name())
         });
     }
@@ -87,6 +99,13 @@ fn instance_self(this: &AnyUserData) -> mlua::Result<(rbx_dom::Instance, Rc<RefC
 
 /// Reads a script-visible member of an instance.
 fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value> {
+    let class = this.instance.class_name();
+    let property = crate::api::property_access(&this.host, &class, key);
+    if let Some(spec) = property
+        && !spec.readable
+    {
+        return Err(unknown_member(&class, key));
+    }
     if let Some(value) = special_property(lua, this, key)? {
         return Ok(value);
     }
@@ -132,10 +151,6 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     if let Some(function) = crate::terrain_api::member_function(&this.host, &this.instance, key) {
         return Ok(Value::Function(function));
     }
-    if let Some(signal) = instance_signal(this, key) {
-        let signal = signal_api::signal_value(lua, &this.host, signal)?;
-        return Ok(Value::UserData(signal));
-    }
     if let Some(function) = this
         .host
         .borrow()
@@ -146,16 +161,84 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     {
         return Ok(Value::Function(function));
     }
+    if let Some(value) =
+        crate::api::generic_member_function(lua, &this.host, &this.instance, &class, key)
+            .map_err(mlua::Error::from)?
+    {
+        return Ok(value);
+    }
+    if let Some(signal) = instance_signal(this, key) {
+        let signal = signal_api::signal_value(lua, &this.host, signal)?;
+        return Ok(Value::UserData(signal));
+    }
     if let Some(value) = stored_property(lua, this, key)? {
         return Ok(value);
+    }
+    if let Some(spec) = property {
+        return crate::api::default_property_value(lua, &this.host, &class, key, spec)
+            .map_err(mlua::Error::from);
     }
     if let Some(child) = this.instance.find_first_child(key, false) {
         return Ok(Value::UserData(instance_value(lua, &this.host, &child)?));
     }
-    Err(mlua::Error::RuntimeError(format!(
-        "{key} is not a valid member of {}",
-        this.instance.class_name()
-    )))
+    if let Some(value) = metatable_index(lua, this, key)? {
+        return Ok(value);
+    }
+    Err(unknown_member(&class, key))
+}
+
+/// Calls the per-instance `__index` metatable hook, when one is installed.
+fn metatable_index(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Option<Value>> {
+    let metatable = this
+        .host
+        .borrow()
+        .instance_metatables
+        .get(&this.instance.referent())
+        .cloned();
+    let Some(metatable) = metatable else {
+        return Ok(None);
+    };
+    match metatable.raw_get::<Value>("__index")? {
+        Value::Function(function) => {
+            let owner = instance_value(lua, &this.host, &this.instance)?;
+            let value = function.call::<Value>((Value::UserData(owner), key.to_owned()))?;
+            // A custom `__index` answers the lookup; a nil result is the
+            // member's value, exactly as in ordinary Lua table access.
+            Ok(Some(value))
+        }
+        Value::Table(table) => Ok(Some(table.raw_get::<Value>(key)?)),
+        _ => Ok(None),
+    }
+}
+
+/// Calls the per-instance `__newindex` metatable hook for an unknown member.
+fn metatable_newindex(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+    key: &str,
+    value: &Value,
+) -> Result<bool, ScriptError> {
+    let metatable = host
+        .borrow()
+        .instance_metatables
+        .get(&instance.referent())
+        .cloned();
+    let Some(metatable) = metatable else {
+        return Ok(false);
+    };
+    match metatable.raw_get::<Value>("__newindex")? {
+        Value::Function(function) => {
+            let owner = instance_value(lua, host, instance)?;
+            function.call::<()>((Value::UserData(owner), key.to_owned(), value.clone()))?;
+            Ok(true)
+        }
+        Value::Table(table) => {
+            table.raw_set(key, value.clone())?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Special-case properties the host owns rather than the tree.
@@ -239,7 +322,9 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
         }
         "Source" => {
             let metadata = host.borrow().metadata.clone();
-            if is_a(metadata.as_ref(), &class, "LuaSourceContainer") {
+            if is_a(metadata.as_ref(), &class, "LuaSourceContainer")
+                && metadata.property_spec(&class, "Source").is_some()
+            {
                 return Err(mlua::Error::RuntimeError(
                     "Source is not accessible from a game script".to_owned(),
                 ));
@@ -251,7 +336,7 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
             let is_local = is_a(metadata.as_ref(), &class, "LocalScript") || class == "LocalScript";
             let is_script = is_a(metadata.as_ref(), &class, "Script") && !is_local;
             if !is_script && !is_local {
-                return Err(unknown_member(&class, key));
+                return Ok(None);
             }
             let value = if is_local {
                 0
@@ -263,29 +348,13 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
                 .metadata
                 .property_enum(&class, "RunContext")
                 .unwrap_or_else(|| "RunContext".to_owned());
-            return Ok(Some(enum_value_for(lua, host, &enum_name, value)?));
+            return Ok(Some(crate::api::enum_value_for(
+                lua, host, &enum_name, value,
+            )?));
         }
         _ => {}
     }
     Ok(None)
-}
-
-fn enum_value_for(
-    lua: &Lua,
-    host: &Rc<RefCell<HostState>>,
-    enum_name: &str,
-    value: u32,
-) -> mlua::Result<Value> {
-    let items = host
-        .borrow()
-        .metadata
-        .enum_items(enum_name)
-        .unwrap_or_default();
-    if let Some((name, _)) = items.iter().find(|(_, item)| *item == value) {
-        let item = enum_api::item_value(lua, host, enum_name, name)?;
-        return Ok(Value::UserData(item));
-    }
-    Ok(Value::Integer(i64::from(value)))
 }
 
 fn unknown_member(class: &str, member: &str) -> mlua::Error {
@@ -324,29 +393,17 @@ fn stored_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Op
     let instance = &this.instance;
     let class = instance.class_name();
     if let Some(value) = instance.get_property(key) {
-        return Ok(Some(property_value(lua, &this.host, &class, key, &value)?));
+        return Ok(Some(crate::api::property_value(
+            lua, &this.host, &class, key, &value,
+        )?));
     }
     let metadata = this.host.borrow().metadata.clone();
     let Some(value) = metadata.default_property(&class, key) else {
         return Ok(None);
     };
-    Ok(Some(property_value(lua, &this.host, &class, key, &value)?))
-}
-
-fn property_value(
-    lua: &Lua,
-    host: &Rc<RefCell<HostState>>,
-    class: &str,
-    key: &str,
-    value: &Variant,
-) -> mlua::Result<Value> {
-    if let Variant::Enum(EnumValue(number)) = value {
-        let enum_name = host.borrow().metadata.property_enum(class, key);
-        if let Some(enum_name) = enum_name {
-            return enum_value_for(lua, host, &enum_name, *number);
-        }
-    }
-    variant_to_lua(lua, host, value).map_err(mlua::Error::from)
+    Ok(Some(crate::api::property_value(
+        lua, &this.host, &class, key, &value,
+    )?))
 }
 
 /// Writes a property, applying host-owned rules, then flushes occurrences.
@@ -434,6 +491,12 @@ pub(crate) fn write_property(
         }
         "ClassName" => Err(ScriptError::ReadOnlyProperty(name.to_owned())),
         "Source" => {
+            let metadata = host.borrow().metadata.clone();
+            if !is_a(metadata.as_ref(), &class, "LuaSourceContainer")
+                || metadata.property_spec(&class, "Source").is_none()
+            {
+                return write_fallback(lua, host, instance, &class, name, value);
+            }
             if from_script {
                 return Err(ScriptError::ReadOnlyProperty(name.to_owned()));
             }
@@ -455,38 +518,75 @@ pub(crate) fn write_property(
             let enabled = if name == "Enabled" { written } else { !written };
             write_enabled(lua, host, instance, name, enabled)
         }
-        "RunContext" => write_run_context(lua, host, instance, &class, name, &value),
-        _ => {
-            let expected = property_expected(host, instance, &class, name);
+        "RunContext" => {
             let metadata = host.borrow().metadata.clone();
-            let known = instance.get_property(name).is_some()
-                || metadata.default_property(&class, name).is_some()
-                || metadata.property_type(&class, name).is_some();
-            if !known {
-                return Err(ScriptError::UnknownMember {
-                    class,
-                    member: name.to_owned(),
-                });
+            let is_local = is_a(metadata.as_ref(), &class, "LocalScript") || class == "LocalScript";
+            let is_script = is_a(metadata.as_ref(), &class, "Script") && !is_local;
+            if !is_script && !is_local {
+                return write_fallback(lua, host, instance, &class, name, value);
             }
-            let variant = lua_to_variant(lua, host, &value, expected)?;
-            let variant = crate::terrain_api::clamp_property_write(&class, name, variant)?;
-            instance.set_property(name, variant)?;
-            flush(lua, host)?;
-            if name == "CFrame" {
-                let metadata = host.borrow().metadata.clone();
-                let base_part = is_a(metadata.as_ref(), &class, "BasePart") || class == "BasePart";
-                if base_part {
-                    crate::character_api::notify_part_written(
-                        lua,
-                        host,
-                        instance.referent(),
-                        name,
-                    )?;
-                }
-            }
-            Ok(())
+            write_run_context(lua, host, instance, &class, name, &value)
         }
+        _ => write_fallback(lua, host, instance, &class, name, value),
     }
+}
+
+/// Writes a property through the reflection declaration, falling back to the
+/// permissive stored-value path when the metadata fixture declares nothing.
+fn write_fallback(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+    class: &str,
+    name: &str,
+    value: Value,
+) -> Result<(), ScriptError> {
+    if crate::api::write_callback(host, instance, class, name, &value)? {
+        return Ok(());
+    }
+    if crate::api::write_property(lua, host, instance, class, name, &value)? {
+        notify_written_part(lua, host, instance, class, name)?;
+        return Ok(());
+    }
+    let expected = property_expected(host, instance, class, name);
+    let metadata = host.borrow().metadata.clone();
+    let known = instance.get_property(name).is_some()
+        || metadata.default_property(class, name).is_some()
+        || metadata.property_type(class, name).is_some();
+    if !known {
+        if metatable_newindex(lua, host, instance, name, &value)? {
+            return Ok(());
+        }
+        return Err(ScriptError::UnknownMember {
+            class: class.to_owned(),
+            member: name.to_owned(),
+        });
+    }
+    let variant = lua_to_variant(lua, host, &value, expected)?;
+    let variant = crate::terrain_api::clamp_property_write(class, name, variant)?;
+    instance.set_property(name, variant)?;
+    flush(lua, host)?;
+    notify_written_part(lua, host, instance, class, name)?;
+    Ok(())
+}
+
+/// Notifies the character system when a part's `CFrame` is written.
+fn notify_written_part(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+    class: &str,
+    name: &str,
+) -> Result<(), ScriptError> {
+    if name != "CFrame" {
+        return Ok(());
+    }
+    let metadata = host.borrow().metadata.clone();
+    let base_part = is_a(metadata.as_ref(), class, "BasePart") || class == "BasePart";
+    if base_part {
+        crate::character_api::notify_part_written(lua, host, instance.referent(), name)?;
+    }
+    Ok(())
 }
 
 /// The declared variant type of a property, used to convert a script value.
@@ -1033,7 +1133,83 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     )?;
     state.functions.wait_for_child_begin = Some(wait_for_child_begin);
     drop(state);
+    install_metatable_globals(lua, host)?;
     crate::frame::install_run_service(lua, host)?;
+    Ok(())
+}
+
+/// Replaces `getmetatable` and `setmetatable` so an instance's metatable is a
+/// script-owned hook table.
+///
+/// The instance userdata keeps its Rust metatable for `__index`,
+/// `__newindex` and `__tostring`; `getmetatable(instance)` returns a per-instance
+/// table that scripts may mutate, and `setmetatable(instance, table)` replaces
+/// it. `__index`, `__newindex` and `__tostring` entries in that table are
+/// consulted after ordinary member lookup. Every other value keeps Luau's own
+/// behaviour.
+fn install_metatable_globals(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
+    let globals = lua.globals();
+    let raw_get: mlua::Function = globals.get("getmetatable")?;
+    let raw_set: mlua::Function = globals.get("setmetatable")?;
+    let get_host = Rc::clone(host);
+    let get = lua.create_function(move |lua, value: Value| {
+        if let Value::UserData(userdata) = &value
+            && userdata.is::<InstanceData>()
+        {
+            let referent = {
+                let data = userdata.borrow::<InstanceData>()?;
+                data.instance.referent()
+            };
+            if let Some(metatable) = get_host
+                .borrow()
+                .instance_metatables
+                .get(&referent)
+                .cloned()
+            {
+                return Ok(Value::Table(metatable));
+            }
+            let metatable = lua.create_table()?;
+            metatable.set("__type", "Instance")?;
+            get_host
+                .borrow_mut()
+                .instance_metatables
+                .insert(referent, metatable.clone());
+            return Ok(Value::Table(metatable));
+        }
+        raw_get.call::<Value>(value)
+    })?;
+    let set_host = Rc::clone(host);
+    let set = lua.create_function(move |_, (value, metatable): (Value, Value)| {
+        if let Value::UserData(userdata) = &value
+            && userdata.is::<InstanceData>()
+        {
+            let referent = {
+                let data = userdata.borrow::<InstanceData>()?;
+                data.instance.referent()
+            };
+            match metatable {
+                Value::Nil => {
+                    set_host.borrow_mut().instance_metatables.remove(&referent);
+                }
+                Value::Table(table) => {
+                    set_host
+                        .borrow_mut()
+                        .instance_metatables
+                        .insert(referent, table);
+                }
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "setmetatable expects a table or nil, got {}",
+                        other.type_name()
+                    )));
+                }
+            }
+            return Ok(value);
+        }
+        raw_set.call::<Value>((value, metatable))
+    })?;
+    globals.set("getmetatable", get)?;
+    globals.set("setmetatable", set)?;
     Ok(())
 }
 

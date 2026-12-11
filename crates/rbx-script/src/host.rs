@@ -344,6 +344,15 @@ pub(crate) struct HostState {
     pub(crate) core_scripts: HashSet<Ref>,
     /// Instances only core scripts may delete or reparent.
     pub(crate) protected_instances: HashSet<Ref>,
+    /// Script-assigned callback members, keyed by instance and member name.
+    pub(crate) callback_values: HashMap<(Ref, String), Function>,
+    /// The generic not-implemented function answered for a reflected method
+    /// that has no dedicated implementation, keyed by class and member name.
+    pub(crate) unimplemented_methods: HashMap<(String, String), Function>,
+    /// Per-instance script metatables installed with `setmetatable` (or
+    /// created lazily by `getmetatable`), consulted after ordinary member
+    /// lookup.
+    pub(crate) instance_metatables: HashMap<Ref, Table>,
 }
 
 impl HostState {
@@ -426,6 +435,9 @@ impl HostState {
             core_gui: None,
             core_scripts: HashSet::new(),
             protected_instances: HashSet::new(),
+            callback_values: HashMap::new(),
+            unimplemented_methods: HashMap::new(),
+            instance_metatables: HashMap::new(),
         })
     }
 
@@ -630,6 +642,17 @@ impl ScriptContext {
     /// The context kind.
     pub fn kind(&self) -> ScriptContextKind {
         self.state.borrow().kind
+    }
+
+    /// Whether `class`.`member` resolves to the generic not-implemented
+    /// placeholder rather than a dedicated implementation.
+    ///
+    /// The answer becomes definitive once a script has looked the member up;
+    /// the placeholder is created lazily. Coverage tooling uses this after
+    /// walking the reflection database to report how much of the script API
+    /// has real behaviour behind it.
+    pub fn member_unimplemented(&self, class: &str, member: &str) -> bool {
+        crate::api::member_unimplemented(&self.state, class, member)
     }
 
     /// The client's local player, as reported by the installed network

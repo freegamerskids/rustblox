@@ -2266,10 +2266,9 @@ pub(crate) fn property(
         }
         ("MarketplaceService", "ProcessReceipt") => {
             let callback = host.borrow().service_host.process_receipt.clone();
-            Ok(Some(match callback {
-                Some(callback) => Value::Function(callback),
-                None => Value::Nil,
-            }))
+            // An unassigned callback falls through to the generic member
+            // path, which keeps the declared callback present as a function.
+            Ok(callback.map(Value::Function))
         }
         ("DataStoreService", "AutomaticRetry" | "LegacyNamingScheme") => {
             Ok(Some(Value::Boolean(false)))

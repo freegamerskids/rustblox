@@ -211,15 +211,14 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     globals.set("shared", shared)?;
 
     let tick_host = Rc::clone(host);
-    let tick = lua.create_function(move |_, ()| Ok(tick_host.borrow().time))?;
+    let tick =
+        lua.create_function(move |_, ()| Ok(SIMULATED_EPOCH_SECONDS + tick_host.borrow().time))?;
     let time_host = Rc::clone(host);
     let time = lua.create_function(move |_, ()| Ok(time_host.borrow().time))?;
     globals.set("tick", tick)?;
     globals.set("time", time)?;
-    let os: Table = globals.get("os")?;
-    let clock_host = Rc::clone(host);
-    let clock = lua.create_function(move |_, ()| Ok(clock_host.borrow().time))?;
-    os.set("clock", clock)?;
+    install_clock_globals(lua, host)?;
+    install_global_extras(lua, host)?;
 
     let require_begin = require::install(lua, host)?;
     let wait_begin = host
@@ -378,6 +377,345 @@ fn legacy_globals(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Script
     globals.set("spawn", spawn)?;
     globals.set("delay", delay)?;
     Ok(())
+}
+
+/// The Unix time that simulated second zero corresponds to.
+///
+/// The host never reads a wall clock. `os.time` and `os.date` are defined
+/// against this fixed epoch plus the simulated clock so a test run is
+/// reproducible. The value is 2026-12-11T00:00:00Z, the pinned reflection
+/// client's date.
+const SIMULATED_EPOCH_SECONDS: f64 = 1_796_947_200.0;
+
+/// Installs `os.time`, `os.date` and `os.clock` on the simulated clock.
+fn install_clock_globals(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
+    let globals = lua.globals();
+    let os: Table = globals.get("os")?;
+    let clock_host = Rc::clone(host);
+    let clock = lua.create_function(move |_, ()| Ok(clock_host.borrow().time))?;
+    os.set("clock", clock)?;
+    let time_host = Rc::clone(host);
+    os.set(
+        "time",
+        lua.create_function(move |_, value: Value| {
+            match value {
+                Value::Nil => {}
+                Value::Table(table) => {
+                    let stamp = table_time(&table)?;
+                    return Ok(stamp.floor() as i64);
+                }
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #1 to 'time' (table expected, got {})",
+                        other.type_name()
+                    )));
+                }
+            }
+            let now = SIMULATED_EPOCH_SECONDS + time_host.borrow().time;
+            Ok(now.floor() as i64)
+        })?,
+    )?;
+    let date_host = Rc::clone(host);
+    os.set(
+        "date",
+        lua.create_function(move |lua, args: MultiValue| {
+            let mut format = String::from("%c");
+            let mut stamp = None;
+            for value in args {
+                match value {
+                    Value::Nil => {}
+                    Value::String(text) => {
+                        format = text
+                            .to_str()
+                            .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?
+                            .to_string();
+                    }
+                    Value::Integer(value) => stamp = Some(value as f64),
+                    Value::Number(value) => stamp = Some(value),
+                    other => {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "invalid argument to 'date' (string or number expected, got {})",
+                            other.type_name()
+                        )));
+                    }
+                }
+            }
+            let seconds =
+                stamp.unwrap_or_else(|| SIMULATED_EPOCH_SECONDS + date_host.borrow().time);
+            let fields = date_fields(seconds.floor() as i64);
+            if format == "*t" || format == "!*t" {
+                return Ok(Value::Table(date_table(lua, &fields)?));
+            }
+            let format = format.strip_prefix('!').unwrap_or(&format);
+            Ok(Value::String(
+                lua.create_string(format_date(format, &fields))?,
+            ))
+        })?,
+    )?;
+    Ok(())
+}
+
+/// Installs the remaining Roblox globals that Luau does not provide.
+fn install_global_extras(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
+    let globals = lua.globals();
+    let elapsed_host = Rc::clone(host);
+    globals.set(
+        "elapsedTime",
+        lua.create_function(move |_, ()| Ok(elapsed_host.borrow().time))?,
+    )?;
+    let ypcall: Function = lua
+        .load("return function(...) return pcall(...) end")
+        .eval()?;
+    globals.set("ypcall", ypcall)?;
+    let version = host
+        .borrow()
+        .metadata
+        .version()
+        .unwrap_or_else(|| "0.0.0".to_owned());
+    globals.set(
+        "version",
+        lua.create_function(move |_, ()| Ok(version.clone()))?,
+    )?;
+    let settings = settings_object(lua)?;
+    globals.set(
+        "settings",
+        lua.create_function(move |_, ()| Ok(settings.clone()))?,
+    )?;
+    let user_settings = settings_object(lua)?;
+    globals.set(
+        "UserSettings",
+        lua.create_function(move |_, ()| Ok(user_settings.clone()))?,
+    )?;
+    Ok(())
+}
+
+/// Builds a minimal settings object: `GetService(name)` returns a stable,
+/// writable table for that service.
+fn settings_object(lua: &Lua) -> Result<Table, ScriptError> {
+    let object = lua.create_table()?;
+    let services = lua.create_table()?;
+    let cache = services.clone();
+    object.set(
+        "GetService",
+        lua.create_function(move |lua, args: MultiValue| {
+            let name = args
+                .iter()
+                .rev()
+                .find_map(|value| match value {
+                    Value::String(text) => text.to_str().ok().map(|text| text.to_string()),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    mlua::Error::RuntimeError("GetService expects a service name string".to_owned())
+                })?;
+            if let Some(service) = cache.get::<Option<Table>>(name.as_str())? {
+                return Ok(Value::Table(service));
+            }
+            let service = lua.create_table()?;
+            cache.set(name.as_str(), service.clone())?;
+            Ok(Value::Table(service))
+        })?,
+    )?;
+    Ok(object)
+}
+
+/// One broken-down UTC timestamp.
+struct DateFields {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    min: i64,
+    sec: i64,
+    wday: i64,
+    yday: i64,
+}
+
+/// Splits a Unix timestamp into UTC calendar fields.
+fn date_fields(seconds: i64) -> DateFields {
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let january_first = days_from_civil(year, 1, 1);
+    DateFields {
+        year,
+        month,
+        day,
+        hour: day_seconds / 3_600,
+        min: (day_seconds % 3_600) / 60,
+        sec: day_seconds % 60,
+        wday: (days + 4).rem_euclid(7) + 1,
+        yday: days - january_first + 1,
+    }
+}
+
+/// Builds the `*t` table for `os.date`.
+fn date_table(lua: &Lua, fields: &DateFields) -> Result<Table, ScriptError> {
+    let table = lua.create_table()?;
+    table.set("year", fields.year)?;
+    table.set("month", fields.month)?;
+    table.set("day", fields.day)?;
+    table.set("hour", fields.hour)?;
+    table.set("min", fields.min)?;
+    table.set("sec", fields.sec)?;
+    table.set("wday", fields.wday)?;
+    table.set("yday", fields.yday)?;
+    table.set("isdst", false)?;
+    Ok(table)
+}
+
+/// Reads an `os.time` argument table and returns seconds since the Unix epoch.
+fn table_time(table: &Table) -> mlua::Result<f64> {
+    let field = |name: &str| -> mlua::Result<Option<i64>> {
+        Ok(match table.get::<Value>(name)? {
+            Value::Integer(value) => Some(value),
+            Value::Number(value) => Some(value.floor() as i64),
+            Value::Nil => None,
+            other => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "field '{name}' is not a number (got {})",
+                    other.type_name()
+                )));
+            }
+        })
+    };
+    let year = field("year")?.ok_or_else(|| {
+        mlua::Error::RuntimeError("field 'year' missing in date table".to_owned())
+    })?;
+    let month = field("month")?.ok_or_else(|| {
+        mlua::Error::RuntimeError("field 'month' missing in date table".to_owned())
+    })?;
+    let day = field("day")?
+        .ok_or_else(|| mlua::Error::RuntimeError("field 'day' missing in date table".to_owned()))?;
+    let hour = field("hour")?.unwrap_or(12);
+    let min = field("min")?.unwrap_or(0);
+    let sec = field("sec")?.unwrap_or(0);
+    let days = days_from_civil(year, month, day);
+    Ok((days * 86_400 + hour * 3_600 + min * 60 + sec) as f64)
+}
+
+/// Formats a timestamp with the C-style directives Lua supports.
+fn format_date(format: &str, fields: &DateFields) -> String {
+    const WEEKDAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let weekday = (fields.wday - 1).clamp(0, 6) as usize;
+    let month = (fields.month - 1).clamp(0, 11) as usize;
+    let hour12 = match fields.hour % 12 {
+        0 => 12,
+        value => value,
+    };
+    let mut out = String::new();
+    let mut chars = format.chars();
+    while let Some(character) = chars.next() {
+        if character != '%' {
+            out.push(character);
+            continue;
+        }
+        let Some(directive) = chars.next() else {
+            out.push('%');
+            break;
+        };
+        match directive {
+            'Y' => out.push_str(&format!("{:04}", fields.year)),
+            'y' => out.push_str(&format!("{:02}", fields.year.rem_euclid(100))),
+            'm' => out.push_str(&format!("{:02}", fields.month)),
+            'd' => out.push_str(&format!("{:02}", fields.day)),
+            'e' => out.push_str(&format!("{:2}", fields.day)),
+            'H' => out.push_str(&format!("{:02}", fields.hour)),
+            'I' => out.push_str(&format!("{hour12:02}")),
+            'M' => out.push_str(&format!("{:02}", fields.min)),
+            'S' => out.push_str(&format!("{:02}", fields.sec)),
+            'p' => out.push_str(if fields.hour < 12 { "AM" } else { "PM" }),
+            'A' => out.push_str(WEEKDAYS[weekday]),
+            'a' => out.push_str(&WEEKDAYS[weekday][..3]),
+            'B' => out.push_str(MONTHS[month]),
+            'b' => out.push_str(&MONTHS[month][..3]),
+            'j' => out.push_str(&format!("{:03}", fields.yday)),
+            'w' => out.push_str(&format!("{}", fields.wday - 1)),
+            'c' => out.push_str(&format!(
+                "{} {} {:2} {:02}:{:02}:{:02} {:04}",
+                &WEEKDAYS[weekday][..3],
+                &MONTHS[month][..3],
+                fields.day,
+                fields.hour,
+                fields.min,
+                fields.sec,
+                fields.year
+            )),
+            'x' => out.push_str(&format!(
+                "{:02}/{:02}/{:02}",
+                fields.month,
+                fields.day,
+                fields.year.rem_euclid(100)
+            )),
+            'X' => out.push_str(&format!(
+                "{:02}:{:02}:{:02}",
+                fields.hour, fields.min, fields.sec
+            )),
+            'Z' => out.push_str("UTC"),
+            'z' => out.push_str("+0000"),
+            '%' => out.push('%'),
+            other => {
+                out.push('%');
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+/// Days from 1970-01-01 to the given calendar date.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let shifted_month = (month + 9) % 12;
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The calendar date for a count of days since 1970-01-01.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    if month <= 2 {
+        year += 1;
+    }
+    (year, month, day)
 }
 
 fn make_output(

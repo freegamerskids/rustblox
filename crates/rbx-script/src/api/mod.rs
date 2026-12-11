@@ -1,0 +1,451 @@
+//! Generic, reflection-driven member access.
+//!
+//! Every class member declared by the metadata database is reachable through
+//! script syntax even when its engine behaviour is not implemented:
+//!
+//! - a readable property reads its stored value, the declaration's default,
+//!   or a declared-type fallback;
+//! - a writable property accepts a value of its declared type and lets the
+//!   instance tree validate and coerce it;
+//! - a function or callback resolves to a Luau function, and a function with
+//!   no dedicated implementation raises `<Class>.<Name> is not implemented`
+//!   when called;
+//! - an event resolves to an `RBXScriptSignal`.
+//!
+//! The module also owns the value bridge used by the ordinary property path,
+//! so a declared type without a Luau representation reads as `nil` instead of
+//! failing the access.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use mlua::{Lua, MultiValue, Value};
+use rbx_variant::{
+    Attributes, Axes, BrickColor, CFrame, Color3, Color3uint8, ColorSequence, Content, ContentId,
+    EnumValue, Faces, Font, NumberRange, NumberSequence, ProtectedString, Ray, Rect, Region3,
+    Region3int16, SecurityCapabilities, SharedString, Tags, UDim, UDim2, UniqueId, Variant,
+    VariantType, Vector2, Vector2int16, Vector3, Vector3int16,
+};
+
+use crate::convert::{lua_to_variant, variant_to_lua};
+use crate::enum_api;
+use crate::error::ScriptError;
+use crate::host::{self, HostState, flush};
+use crate::metadata::PropertySpec;
+
+/// The script access rules of a reflected property.
+pub(crate) fn property_access(
+    host: &Rc<RefCell<HostState>>,
+    class: &str,
+    name: &str,
+) -> Option<PropertySpec> {
+    let metadata = host.borrow().metadata.clone();
+    metadata.property_spec(class, name)
+}
+
+/// Whether a variant type has a Luau representation.
+///
+/// A declared type without one (for example `UniqueId` or the internal tag
+/// and asset blobs) reads as `nil`. This keeps every reflected property
+/// readable without inventing a value the Luau API does not define.
+fn has_script_bridge(ty: VariantType) -> bool {
+    matches!(
+        ty,
+        VariantType::Bool
+            | VariantType::Int32
+            | VariantType::Int64
+            | VariantType::Float32
+            | VariantType::Float64
+            | VariantType::String
+            | VariantType::BinaryString
+            | VariantType::ProtectedString
+            | VariantType::Content
+            | VariantType::ContentId
+            | VariantType::Axes
+            | VariantType::Faces
+            | VariantType::BrickColor
+            | VariantType::CFrame
+            | VariantType::OptionalCFrame
+            | VariantType::Color3
+            | VariantType::Color3uint8
+            | VariantType::ColorSequence
+            | VariantType::NumberSequence
+            | VariantType::NumberRange
+            | VariantType::Enum
+            | VariantType::Font
+            | VariantType::PhysicalProperties
+            | VariantType::Ray
+            | VariantType::Rect
+            | VariantType::Ref
+            | VariantType::Region3
+            | VariantType::Region3int16
+            | VariantType::SharedString
+            | VariantType::UDim
+            | VariantType::UDim2
+            | VariantType::Vector2
+            | VariantType::Vector2int16
+            | VariantType::Vector3
+            | VariantType::Vector3int16
+            | VariantType::SecurityCapabilities
+    )
+}
+
+/// The Lua value of an enum item with numeric value `number`.
+pub(crate) fn enum_value_for(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    enum_name: &str,
+    number: u32,
+) -> mlua::Result<Value> {
+    let items = host
+        .borrow()
+        .metadata
+        .enum_items(enum_name)
+        .unwrap_or_default();
+    if let Some((name, _)) = items.iter().find(|(_, item)| *item == number) {
+        let item = enum_api::item_value(lua, host, enum_name, name)?;
+        return Ok(Value::UserData(item));
+    }
+    Ok(Value::Integer(i64::from(number)))
+}
+
+/// Converts a stored property value into the script-visible value.
+///
+/// Enum values are mapped through the property's declared enumeration, and a
+/// type the Luau bridge does not define reads as `nil`.
+pub(crate) fn property_value(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    class: &str,
+    key: &str,
+    value: &Variant,
+) -> mlua::Result<Value> {
+    if let Variant::Enum(EnumValue(number)) = value {
+        let enum_name = host.borrow().metadata.property_enum(class, key);
+        if let Some(enum_name) = enum_name {
+            return enum_value_for(lua, host, &enum_name, *number);
+        }
+    }
+    if !has_script_bridge(value.ty()) || matches!(value, Variant::Content(Content::Object(_))) {
+        return Ok(Value::Nil);
+    }
+    variant_to_lua(lua, host, value).map_err(mlua::Error::from)
+}
+
+/// Reads a reflected property that has no stored value.
+///
+/// Order: the declaration's default override, the enum's default item (or its
+/// lowest item when no default is recorded), then the declared type's zero
+/// value. A property whose declaration has no value type reads as `nil`.
+pub(crate) fn default_property_value(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    class: &str,
+    key: &str,
+    spec: PropertySpec,
+) -> Result<Value, ScriptError> {
+    let metadata = host.borrow().metadata.clone();
+    if let Some(value) = metadata.default_property(class, key) {
+        return property_value(lua, host, class, key, &value).map_err(ScriptError::from);
+    }
+    let Some(value_type) = spec.value_type else {
+        return Ok(Value::Nil);
+    };
+    if value_type == VariantType::Enum {
+        if let Some(enum_name) = metadata.property_enum(class, key) {
+            return default_enum_item(lua, host, &enum_name).map_err(ScriptError::from);
+        }
+        return Ok(Value::Nil);
+    }
+    let Some(zero) = zero_variant(value_type) else {
+        return Ok(Value::Nil);
+    };
+    property_value(lua, host, class, key, &zero).map_err(ScriptError::from)
+}
+
+/// The default item of an enumeration: value zero when declared, otherwise
+/// the lowest declared value.
+fn default_enum_item(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    enum_name: &str,
+) -> mlua::Result<Value> {
+    let items = host
+        .borrow()
+        .metadata
+        .enum_items(enum_name)
+        .unwrap_or_default();
+    let item = items
+        .iter()
+        .find(|(_, value)| *value == 0)
+        .or_else(|| items.iter().min_by_key(|(_, value)| *value));
+    match item {
+        Some((name, _)) => {
+            let value = enum_api::item_value(lua, host, enum_name, name)?;
+            Ok(Value::UserData(value))
+        }
+        None => Ok(Value::Nil),
+    }
+}
+
+/// A zero value for a declared property type, when the type defines one.
+fn zero_variant(ty: VariantType) -> Option<Variant> {
+    Some(match ty {
+        VariantType::Bool => Variant::Bool(false),
+        VariantType::Int32 => Variant::Int32(0),
+        VariantType::Int64 => Variant::Int64(0),
+        VariantType::Float32 => Variant::Float32(0.0),
+        VariantType::Float64 => Variant::Float64(0.0),
+        VariantType::String => Variant::String(String::new()),
+        VariantType::BinaryString => Variant::BinaryString(Vec::new()),
+        VariantType::ProtectedString => Variant::ProtectedString(ProtectedString(String::new())),
+        VariantType::Content => Variant::Content(Content::None),
+        VariantType::ContentId => Variant::ContentId(ContentId(String::new())),
+        VariantType::Axes => Variant::Axes(Axes::default()),
+        VariantType::Faces => Variant::Faces(Faces::default()),
+        VariantType::BrickColor => Variant::BrickColor(BrickColor::DEFAULT),
+        VariantType::CFrame => Variant::CFrame(CFrame::IDENTITY),
+        VariantType::OptionalCFrame => Variant::OptionalCFrame(None),
+        VariantType::Color3 => Variant::Color3(Color3::new(0.0, 0.0, 0.0)),
+        VariantType::Color3uint8 => Variant::Color3uint8(Color3uint8::default()),
+        VariantType::ColorSequence => {
+            Variant::ColorSequence(ColorSequence::constant(Color3::new(0.0, 0.0, 0.0)).ok()?)
+        }
+        VariantType::NumberSequence => Variant::NumberSequence(NumberSequence::constant(0.0)),
+        VariantType::NumberRange => Variant::NumberRange(NumberRange::new(0.0)),
+        VariantType::Font => Variant::Font(Font::default()),
+        VariantType::PhysicalProperties => Variant::PhysicalProperties(None),
+        VariantType::Ray => Variant::Ray(Ray::default()),
+        VariantType::Rect => Variant::Rect(Rect::from_corners(0.0, 0.0, 0.0, 0.0)),
+        VariantType::Ref => Variant::Ref(None),
+        VariantType::Region3 => Variant::Region3(Region3::new(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(0.0, 0.0, 0.0),
+        )),
+        VariantType::Region3int16 => Variant::Region3int16(Region3int16::new(
+            Vector3int16::new(0, 0, 0),
+            Vector3int16::new(0, 0, 0),
+        )),
+        VariantType::SharedString => Variant::SharedString(SharedString::new(Vec::<u8>::new())),
+        VariantType::UDim => Variant::UDim(UDim::new(0.0, 0.0)),
+        VariantType::UDim2 => Variant::UDim2(UDim2::new(0.0, 0.0, 0.0, 0.0)),
+        VariantType::UniqueId => Variant::UniqueId(UniqueId::default()),
+        VariantType::Vector2 => Variant::Vector2(Vector2::new(0.0, 0.0)),
+        VariantType::Vector2int16 => Variant::Vector2int16(Vector2int16::new(0, 0)),
+        VariantType::Vector3 => Variant::Vector3(Vector3::new(0.0, 0.0, 0.0)),
+        VariantType::Vector3int16 => Variant::Vector3int16(Vector3int16::new(0, 0, 0)),
+        VariantType::SecurityCapabilities => Variant::SecurityCapabilities(SecurityCapabilities(0)),
+        VariantType::Tags => Variant::Tags(Tags(Vec::new())),
+        VariantType::Attributes => Variant::Attributes(Attributes::new()),
+        VariantType::Enum => return None,
+        VariantType::NetAssetRef | VariantType::AssetContentMap => return None,
+        _ => return None,
+    })
+}
+
+/// Writes a reflected property, applying its access rules and declared type.
+///
+/// Returns `Ok(false)` when the class does not declare the property, so the
+/// caller can keep the permissive stored-value path for a minimal metadata
+/// fixture. A declared property that is not writable produces a typed error:
+/// `NotScriptable` hides the name from script syntax, while `ReadOnly` reports
+/// the read-only property.
+pub(crate) fn write_property(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+    class: &str,
+    name: &str,
+    value: &Value,
+) -> Result<bool, ScriptError> {
+    let spec = {
+        let metadata = host.borrow().metadata.clone();
+        metadata.property_spec(class, name)
+    };
+    let Some(spec) = spec else {
+        return Ok(false);
+    };
+    if !spec.writable {
+        if spec.not_scriptable {
+            return Err(ScriptError::UnknownMember {
+                class: class.to_owned(),
+                member: name.to_owned(),
+            });
+        }
+        return Err(ScriptError::ReadOnlyProperty(name.to_owned()));
+    }
+    let Some(expected) = spec.value_type else {
+        return Err(ScriptError::UnsupportedValue(format!(
+            "property {name} has no script value type"
+        )));
+    };
+    let variant = lua_to_variant(lua, host, value, Some(expected))?;
+    let variant = crate::terrain_api::clamp_property_write(class, name, variant)?;
+    validate_enum_value(host, class, name, &variant)?;
+    validate_reference(host, class, name, &variant)?;
+    instance.set_property(name, variant)?;
+    flush(lua, host)?;
+    Ok(true)
+}
+
+/// Rejects an enum item that the property's enumeration does not declare.
+fn validate_enum_value(
+    host: &Rc<RefCell<HostState>>,
+    class: &str,
+    name: &str,
+    variant: &Variant,
+) -> Result<(), ScriptError> {
+    let Variant::Enum(EnumValue(number)) = variant else {
+        return Ok(());
+    };
+    let metadata = host.borrow().metadata.clone();
+    let Some(enum_name) = metadata.property_enum(class, name) else {
+        return Ok(());
+    };
+    let Some(items) = metadata.enum_items(&enum_name) else {
+        return Ok(());
+    };
+    if items.iter().any(|(_, value)| value == number) {
+        return Ok(());
+    }
+    Err(ScriptError::InvalidPropertyType {
+        property: name.to_owned(),
+        expected: "a declared enum item",
+    })
+}
+
+/// Rejects a reference whose class is not the property's declared class.
+fn validate_reference(
+    host: &Rc<RefCell<HostState>>,
+    class: &str,
+    name: &str,
+    variant: &Variant,
+) -> Result<(), ScriptError> {
+    let Variant::Ref(Some(referent)) = variant else {
+        return Ok(());
+    };
+    let metadata = host.borrow().metadata.clone();
+    let Some(expected) = metadata.property_class(class, name) else {
+        return Ok(());
+    };
+    let Some(target) = host.borrow().instance(*referent) else {
+        return Err(ScriptError::UnsupportedValue(format!(
+            "property {name} names an instance outside this tree"
+        )));
+    };
+    if host::is_a(metadata.as_ref(), &target.class_name(), &expected) {
+        return Ok(());
+    }
+    Err(ScriptError::InvalidPropertyType {
+        property: name.to_owned(),
+        expected: "an instance of the declared class",
+    })
+}
+
+/// Resolves a reflected function or callback to a Luau function value.
+///
+/// A dedicated implementation is returned by the caller before this
+/// fallback. Without one the member is still present: it is a function that
+/// raises `<Class>.<Name> is not implemented` when called. An assigned
+/// callback value takes precedence over the placeholder.
+pub(crate) fn generic_member_function(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+    class: &str,
+    name: &str,
+) -> Result<Option<Value>, ScriptError> {
+    let (function, callback) = {
+        let metadata = host.borrow().metadata.clone();
+        (
+            metadata.has_function(class, name),
+            metadata.has_callback(class, name),
+        )
+    };
+    if !function && !callback {
+        return Ok(None);
+    }
+    let referent = instance.referent();
+    if callback
+        && let Some(value) = host
+            .borrow()
+            .callback_values
+            .get(&(referent, name.to_owned()))
+            .cloned()
+    {
+        return Ok(Some(Value::Function(value)));
+    }
+    let key = (class.to_owned(), name.to_owned());
+    if let Some(value) = host.borrow().unimplemented_methods.get(&key).cloned() {
+        return Ok(Some(Value::Function(value)));
+    }
+    let message = format!("{class}.{name} is not implemented");
+    let value = lua.create_function(move |_, _: MultiValue| -> mlua::Result<()> {
+        Err(mlua::Error::RuntimeError(message.clone()))
+    })?;
+    host.borrow_mut()
+        .unimplemented_methods
+        .insert(key, value.clone());
+    Ok(Some(Value::Function(value)))
+}
+
+/// Whether the host answered `class`.`member` with the generic
+/// not-implemented placeholder.
+///
+/// The coverage harness consults this after looking every reflected method
+/// up, so it can report how many methods have dedicated behaviour.
+pub(crate) fn member_unimplemented(
+    host: &Rc<RefCell<HostState>>,
+    class: &str,
+    member: &str,
+) -> bool {
+    host.borrow()
+        .unimplemented_methods
+        .contains_key(&(class.to_owned(), member.to_owned()))
+}
+
+/// Writes a reflected callback member.
+///
+/// Returns `Ok(false)` when the name is not a declared callback. A callback
+/// accepts a function or `nil`; an assigned function is what the member reads
+/// back as.
+pub(crate) fn write_callback(
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+    class: &str,
+    name: &str,
+    value: &Value,
+) -> Result<bool, ScriptError> {
+    let declared = {
+        let metadata = host.borrow().metadata.clone();
+        metadata.has_callback(class, name)
+    };
+    if !declared {
+        return Ok(false);
+    }
+    let referent = instance.referent();
+    let key = (referent, name.to_owned());
+    match value {
+        Value::Nil => {
+            host.borrow_mut().callback_values.remove(&key);
+            Ok(true)
+        }
+        Value::Function(function) => {
+            host.borrow_mut()
+                .callback_values
+                .insert(key, function.clone());
+            Ok(true)
+        }
+        _ => Err(ScriptError::InvalidPropertyType {
+            property: name.to_owned(),
+            expected: "a function or nil",
+        }),
+    }
+}
+
+/// Drops callback values owned by a destroyed instance.
+pub(crate) fn instance_destroyed(host: &Rc<RefCell<HostState>>, referent: rbx_variant::Ref) {
+    host.borrow_mut()
+        .callback_values
+        .retain(|(owner, _), _| *owner != referent);
+}

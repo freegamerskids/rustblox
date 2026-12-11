@@ -733,10 +733,9 @@ pub(crate) fn special_property(
                 state.on_client_invoke.get(&referent).cloned()
             }
         };
-        return Ok(Some(match callback {
-            Some(callback) => Value::Function(callback),
-            None => Value::Nil,
-        }));
+        // An unassigned callback falls through to the generic member path,
+        // which keeps the declared callback present as a function.
+        return Ok(callback.map(Value::Function));
     }
     Ok(None)
 }

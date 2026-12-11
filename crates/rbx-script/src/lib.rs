@@ -13,6 +13,7 @@
 
 mod anim;
 mod anim_api;
+mod api;
 mod audio;
 mod character;
 mod character_api;
@@ -62,7 +63,7 @@ pub use input::{
     InputEventSink, InputEventView, InputObjectView, InputProperty, InputProvider,
     InputProviderError, PLACE_ACTION_PRIORITY_LIMIT,
 };
-pub use metadata::ScriptMetadata;
+pub use metadata::{PropertySpec, ScriptMetadata};
 pub use net::{
     MAX_REMOTE_TABLE_DEPTH, NetworkError, NetworkEvent, NetworkService, RemoteArgs, RemoteCall,
     RemoteGraph, RemoteTable, RemoteTableId, RemoteValue,

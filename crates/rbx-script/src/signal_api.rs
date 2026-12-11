@@ -508,6 +508,8 @@ pub(crate) fn dispatch_dom_event(
         host.borrow_mut().destroyed.insert(referent);
         disconnect_instance(host, referent)?;
         crate::net::instance_destroyed(host, referent);
+        crate::api::instance_destroyed(host, referent);
+        host.borrow_mut().instance_metatables.remove(&referent);
         cancel_script(lua, host, referent)?;
         crate::require::destroy_module(lua, host, referent)?;
     }

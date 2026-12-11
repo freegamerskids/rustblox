@@ -1,0 +1,291 @@
+//! Generic property access: defaults, access tags, declared-type conversion,
+//! reference rules and the not-implemented member placeholders.
+
+use std::rc::Rc;
+
+use rbx_dom::ClassRegistry;
+use rbx_script::{PropertySpec, ScriptContext, ScriptContextKind, ScriptMetadata};
+use rbx_variant::{Color3uint8, EnumValue, Variant, VariantType, Vector3};
+
+/// Metadata for the synthetic `Widget` class.
+#[derive(Debug, Clone, Copy, Default)]
+struct ApiMetadata;
+
+impl ClassRegistry for ApiMetadata {
+    fn is_known(&self, _class: &str) -> bool {
+        true
+    }
+
+    fn inherits(&self, class: &str, base: &str) -> bool {
+        if base == "Instance" || base == "Object" {
+            return true;
+        }
+        if class == "Widget" {
+            return base == "Instance";
+        }
+        match class {
+            "Script" => matches!(base, "BaseScript" | "LuaSourceContainer" | "Instance"),
+            "BaseScript" | "ModuleScript" => matches!(base, "LuaSourceContainer" | "Instance"),
+            _ => false,
+        }
+    }
+
+    fn is_creatable(&self, class: &str) -> bool {
+        class != "DataModel"
+    }
+
+    fn is_service(&self, class: &str) -> bool {
+        matches!(class, "Workspace" | "ServerScriptService")
+    }
+}
+
+fn spec(readable: bool, writable: bool, not_scriptable: bool, ty: VariantType) -> PropertySpec {
+    PropertySpec {
+        readable,
+        writable,
+        not_scriptable,
+        value_type: Some(ty),
+    }
+}
+
+impl ScriptMetadata for ApiMetadata {
+    fn default_property(&self, class: &str, property: &str) -> Option<Variant> {
+        match (class, property) {
+            ("Widget", "Number") => Some(Variant::Float32(1.5)),
+            ("Widget", "Flag") => Some(Variant::Bool(true)),
+            ("Widget", "Label") => Some(Variant::String("label".to_owned())),
+            ("Widget", "Tint") => Some(Variant::Color3(rbx_variant::Color3::new(0.0, 0.5, 0.0))),
+            ("Widget", "Target") => Some(Variant::Ref(None)),
+            ("Widget", "Kind") => Some(Variant::Enum(EnumValue(0))),
+            ("Widget", "Secret") => Some(Variant::String("secret".to_owned())),
+            ("Widget", "HiddenThing") => Some(Variant::Vector3(Vector3::ZERO)),
+            ("Widget", "Packed") => Some(Variant::Color3uint8(Color3uint8::default())),
+            ("Script", "Source") => Some(Variant::ProtectedString(rbx_variant::ProtectedString(
+                String::new(),
+            ))),
+            _ => None,
+        }
+    }
+
+    fn property_spec(&self, class: &str, property: &str) -> Option<PropertySpec> {
+        match (class, property) {
+            ("Widget", "Number") => Some(spec(true, true, false, VariantType::Float32)),
+            ("Widget", "Flag") => Some(spec(true, true, false, VariantType::Bool)),
+            ("Widget", "Label") => Some(spec(true, false, false, VariantType::String)),
+            ("Widget", "Tint") => Some(spec(true, true, false, VariantType::Color3)),
+            ("Widget", "Target") => Some(spec(true, true, false, VariantType::Ref)),
+            ("Widget", "Kind") => Some(spec(true, true, false, VariantType::Enum)),
+            ("Widget", "Secret") => Some(spec(false, false, true, VariantType::String)),
+            ("Widget", "HiddenThing") => Some(spec(false, true, false, VariantType::Vector3)),
+            ("Widget", "Packed") => Some(spec(true, true, false, VariantType::Color3uint8)),
+            ("Script", "Source") => Some(spec(true, false, false, VariantType::ProtectedString)),
+            _ => None,
+        }
+    }
+
+    fn property_class(&self, class: &str, property: &str) -> Option<String> {
+        match (class, property) {
+            ("Widget", "Target") => Some("Widget".to_owned()),
+            _ => None,
+        }
+    }
+
+    fn property_enum(&self, class: &str, property: &str) -> Option<String> {
+        match (class, property) {
+            ("Widget", "Kind") => Some("WidgetKind".to_owned()),
+            _ => None,
+        }
+    }
+
+    fn enum_items(&self, enumeration: &str) -> Option<Vec<(String, u32)>> {
+        (enumeration == "WidgetKind")
+            .then(|| vec![("First".to_owned(), 0), ("Second".to_owned(), 1)])
+    }
+
+    fn has_event(&self, class: &str, event: &str) -> bool {
+        class == "Widget" && event == "Pinged"
+    }
+
+    fn has_function(&self, class: &str, function: &str) -> bool {
+        class == "Widget" && function == "AbsentMethod"
+    }
+
+    fn has_callback(&self, class: &str, callback: &str) -> bool {
+        class == "Widget" && callback == "Callback"
+    }
+
+    fn version(&self) -> Option<String> {
+        Some("test-version".to_owned())
+    }
+}
+
+fn context() -> ScriptContext {
+    ScriptContext::with_metadata(ScriptContextKind::Server, Rc::new(ApiMetadata))
+        .expect("context setup")
+}
+
+fn run(source: &str) -> Vec<String> {
+    let mut context = context();
+    let sss = context
+        .get_service("ServerScriptService")
+        .expect("service")
+        .expect("ServerScriptService");
+    let script = context.new_instance("Script", Some(&sss)).expect("script");
+    context
+        .set_property(
+            &script,
+            "Source",
+            Variant::String(format!("local w = Instance.new(\"Widget\")\n{source}")),
+        )
+        .expect("source");
+    context.boot();
+    context.advance(0.0);
+    let printed = context.printed_lines();
+    assert!(
+        context.errors().is_empty(),
+        "uncaught error: {:?}; printed: {printed:?}",
+        context.errors()
+    );
+    printed
+}
+
+fn expect(lines: &[String], expected: &[&str]) {
+    for line in expected {
+        assert!(
+            lines.iter().any(|candidate| candidate == line),
+            "missing {line:?} in {lines:?}"
+        );
+    }
+}
+
+#[test]
+fn reads_defaults_and_declared_types() {
+    let lines = run(r#"
+print("number", w.Number == 1.5)
+print("flag", w.Flag == true)
+print("label", w.Label == "label")
+print("tint", math.abs(w.Tint.G - 0.5) < 1e-6)
+print("target", w.Target == nil)
+print("kind", w.Kind == Enum.WidgetKind.First)
+print("name", w.Name == "Widget", w.ClassName == "Widget")
+local copy = w.Tint
+w.Tint = Color3.new(1, 0, 0)
+print("copy", math.abs(copy.R) < 1e-6, math.abs(w.Tint.R - 1) < 1e-6)
+w.Packed = Color3.new(1, 0, 0)
+local packed = w.Packed
+print("packed", math.abs(packed.R - 1) < 1e-6, packed.G == 0)
+"#);
+    expect(
+        &lines,
+        &[
+            "number true",
+            "flag true",
+            "label true",
+            "tint true",
+            "target true",
+            "kind true",
+            "name true true",
+            "copy true true",
+            "packed true true",
+        ],
+    );
+}
+
+#[test]
+fn access_tags_and_unknown_members_follow_the_rules() {
+    let lines = run(r#"
+local ok, err = pcall(function() return w.NoSuchMember end)
+print("unknown", not ok, string.find(tostring(err), "NoSuchMember is not a valid member of Widget", 1, true) ~= nil)
+local ok_label = pcall(function() w.Label = "x" end)
+print("readonly", not ok_label)
+local ok_secret_read = pcall(function() return w.Secret end)
+local ok_secret_write = pcall(function() w.Secret = "x" end)
+print("notscriptable", not ok_secret_read, not ok_secret_write)
+local ok_hidden_read = pcall(function() return w.HiddenThing end)
+print("writeonly-read", not ok_hidden_read)
+local ok_hidden_write = pcall(function() w.HiddenThing = Vector3.new(1, 2, 3) end)
+print("writeonly-write", ok_hidden_write)
+local ok_read_after = pcall(function() return w.HiddenThing end)
+print("writeonly-still-hidden", not ok_read_after)
+"#);
+    expect(
+        &lines,
+        &[
+            "unknown true true",
+            "readonly true",
+            "notscriptable true true",
+            "writeonly-read true",
+            "writeonly-write true",
+            "writeonly-still-hidden true",
+        ],
+    );
+}
+
+#[test]
+fn converts_values_and_validates_enums_and_references() {
+    let lines = run(r#"
+w.Number = 2
+print("number", w.Number == 2)
+w.Flag = false
+print("flag", w.Flag == false)
+w.Kind = Enum.WidgetKind.Second
+print("enum", w.Kind == Enum.WidgetKind.Second)
+local ok_enum, err_enum = pcall(function() w.Kind = 5 end)
+print("enum-invalid", not ok_enum)
+local other = Instance.new("Widget")
+w.Target = other
+print("ref", w.Target == other)
+local ok_ref, err_ref = pcall(function() w.Target = Instance.new("Folder") end)
+print("ref-class", not ok_ref)
+w.Target = nil
+print("ref-nil", w.Target == nil)
+"#);
+    expect(
+        &lines,
+        &[
+            "number true",
+            "flag true",
+            "enum true",
+            "enum-invalid true",
+            "ref true",
+            "ref-class true",
+            "ref-nil true",
+        ],
+    );
+}
+
+#[test]
+fn functions_and_callbacks_are_present() {
+    let lines = run(r#"
+print("function", type(w.AbsentMethod) == "function")
+local ok, err = pcall(function() w:AbsentMethod() end)
+print("not-implemented", not ok, string.find(tostring(err), "Widget.AbsentMethod is not implemented", 1, true) ~= nil)
+print("callback", type(w.Callback) == "function")
+w.Callback = function() return 7 end
+print("callback-value", w.Callback() == 7)
+w.Callback = nil
+print("callback-reset", type(w.Callback) == "function")
+local ok_reset, err_reset = pcall(function() w.Callback() end)
+print("callback-placeholder", not ok_reset,
+    string.find(tostring(err_reset), "Widget.Callback is not implemented", 1, true) ~= nil)
+print("event", typeof(w.Pinged) == "RBXScriptSignal")
+local connection = w.Pinged:Connect(function() end)
+print("connect", connection.Connected)
+connection:Disconnect()
+print("property-signal", typeof(w:GetPropertyChangedSignal("Number")) == "RBXScriptSignal")
+"#);
+    expect(
+        &lines,
+        &[
+            "function true",
+            "not-implemented true true",
+            "callback true",
+            "callback-value true",
+            "callback-reset true",
+            "callback-placeholder true true",
+            "event true",
+            "connect true",
+            "property-signal true",
+        ],
+    );
+}

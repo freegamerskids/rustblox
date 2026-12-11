@@ -326,41 +326,30 @@ pub(crate) fn derived_property(
     }
     let referent = instance.referent();
     let provider = provider(host)?;
-    let missing = || {
-        ScriptError::WorldQuery(WorldQueryError::InvalidArgument(format!(
-            "{} is not in the physics world",
-            instance.get_full_name()
-        )))
-    };
+    // A part or Terrain instance outside the simulated world has no assembly.
+    // Reading one of these declared read-only properties still succeeds: mass
+    // values read zero, the centre of mass reads the zero vector and the root
+    // part reads nil.
     let value = match key {
         "AssemblyMass" => Value::Number(f64::from(
-            provider
-                .borrow_mut()
-                .assembly_mass(referent)
-                .ok_or_else(missing)?,
+            provider.borrow_mut().assembly_mass(referent).unwrap_or(0.0),
         )),
         "AssemblyCenterOfMass" => Value::UserData(datatypes::create_userdata(
             lua,
             provider
                 .borrow_mut()
                 .assembly_center_of_mass(referent)
-                .ok_or_else(missing)?,
+                .unwrap_or_default(),
         )?),
-        "AssemblyRootPart" => {
-            let root = provider
-                .borrow_mut()
-                .assembly_root_part(referent)
-                .ok_or_else(missing)?;
-            match host.borrow().instance(root) {
+        "AssemblyRootPart" => match provider.borrow_mut().assembly_root_part(referent) {
+            Some(root) => match host.borrow().instance(root) {
                 Some(root) => Value::UserData(instance_api::instance_value(lua, host, &root)?),
-                None => return Err(missing()),
-            }
-        }
+                None => Value::Nil,
+            },
+            None => Value::Nil,
+        },
         "Mass" => Value::Number(f64::from(
-            provider
-                .borrow_mut()
-                .part_mass(referent)
-                .ok_or_else(missing)?,
+            provider.borrow_mut().part_mass(referent).unwrap_or(0.0),
         )),
         _ => Value::Nil,
     };
