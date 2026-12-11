@@ -39,6 +39,8 @@ If a task would require breaking these rules, stop and report it. Do not work ar
 | `rbx-input` | input pipeline (plain structs, dom-independent) | math |
 | `rbx-gui` | 2D GUI layout, paint order, hit testing (plain nodes, dom-independent) | math |
 | `rbx-anim` | tween timelines, easing, keyframe pose evaluation and blending (dom-independent) | math |
+| `rbx-assets` | local content store, URI resolution, open-format decoding (dom-independent) | math |
+| `rbx-services` | local DataStore/MemoryStore/Messaging/teleport/marketplace backends (dom-independent) | math |
 | `player` | engine wiring: maps the dom onto subsystems, implements rbx-script's service traits, CLI | all |
 
 - Never add an edge that goes up a row or between peer subsystems. If two subsystems need to talk, put the shared type in a lower crate or connect them in `player`.

@@ -25,6 +25,8 @@ rbx-audio = { path = "crates/rbx-audio" }
 rbx-input = { path = "crates/rbx-input" }
 rbx-gui = { path = "crates/rbx-gui" }
 rbx-anim = { path = "crates/rbx-anim" }
+rbx-assets = { path = "crates/rbx-assets" }
+rbx-services = { path = "crates/rbx-services" }
 
 # External crates: declare versions here only, reference with `.workspace = true`.
 ab_glyph = "0.2"

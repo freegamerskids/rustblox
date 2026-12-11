@@ -1654,6 +1654,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rbx-assets"
+version = "0.1.0"
+dependencies = [
+ "rbx-math",
+]
+
+[[package]]
 name = "rbx-audio"
 version = "0.1.0"
 dependencies = [
@@ -1760,6 +1767,13 @@ dependencies = [
  "rbx-dom",
  "rbx-math",
  "rbx-variant",
+]
+
+[[package]]
+name = "rbx-services"
+version = "0.1.0"
+dependencies = [
+ "rbx-math",
 ]
 
 [[package]]
