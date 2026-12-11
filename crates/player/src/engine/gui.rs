@@ -34,9 +34,10 @@ use rbx_gui::{
     TextTruncate, TextXAlignment, TextYAlignment, TileMode, UIFlexAlignment, UIFlexMode,
     VerticalAlignment, Viewport, ZIndexBehavior,
 };
-use rbx_input::{GuiDelivery, GuiHitTest, GuiPointer, GuiTarget, GuiTargetId};
+use rbx_input::{GuiDelivery, GuiHitTest, GuiPointer, GuiTarget, GuiTargetId, InputSink};
 use rbx_math::{Color3, Vector2};
-use rbx_variant::{FontStyle, Variant};
+use rbx_script::ScriptMetadata;
+use rbx_variant::{EnumValue, FontStyle, Variant};
 
 use super::scene::{
     bool_property, color_sequence_property, color3_property, enum_property, f32_property,
@@ -216,6 +217,70 @@ impl GuiScene {
     pub fn hit_tester(&self, layout: rbx_gui::GuiLayout) -> PlayerGuiHitTest {
         PlayerGuiHitTest::new(layout, self.targets.clone())
     }
+
+    /// Builds a hit tester with reflection class defaults applied.
+    ///
+    /// The scene mapper reads stored enum values only, so a `GuiButton` that
+    /// never assigned `InputSink` maps as `None` while the class default is
+    /// `Activate`. The windowed host uses this constructor so a plain button
+    /// still sinks its primary press under the real-font layout.
+    pub fn hit_tester_with_defaults(
+        &self,
+        layout: rbx_gui::GuiLayout,
+        metadata: &dyn ScriptMetadata,
+    ) -> PlayerGuiHitTest {
+        self.hit_tester_with_defaults_at(layout, metadata, Vector2::ZERO)
+    }
+
+    /// Builds a hit tester with defaults applied and a GUI-space inset.
+    ///
+    /// `inset` translates the GUI-space pointer the input layer supplies into
+    /// the layer coordinates of a layout built with that same inset.
+    pub fn hit_tester_with_defaults_at(
+        &self,
+        layout: rbx_gui::GuiLayout,
+        metadata: &dyn ScriptMetadata,
+        inset: Vector2,
+    ) -> PlayerGuiHitTest {
+        let mut targets = self.targets.clone();
+        for (id, target) in &mut targets {
+            let Some(instance) = self.instances.get(id) else {
+                continue;
+            };
+            if target.input_sink != InputSink::None || instance.get_property("InputSink").is_some()
+            {
+                continue;
+            }
+            if let Some(Variant::Enum(EnumValue(value))) =
+                metadata.default_property(&instance.class_name(), "InputSink")
+            {
+                target.input_sink = input_sink_from_value(value);
+            }
+        }
+        PlayerGuiHitTest::with_inset(layout, targets, inset)
+    }
+}
+
+impl super::Engine {
+    /// Installs a host-built GUI hit tester for subsequent input batches.
+    ///
+    /// The first installation disables the input runtime's built-in monospace
+    /// rebuild, so a window that lays the GUI out with real font metrics keeps
+    /// its tester across every input batch.
+    pub fn set_gui_hit_test(&mut self, test: PlayerGuiHitTest) {
+        if let Some(input) = &self.input {
+            input.set_gui_test(Box::new(test));
+        }
+    }
+}
+
+/// Maps an `InputSink` enum value to its host representation.
+fn input_sink_from_value(value: u32) -> InputSink {
+    match value {
+        1 => InputSink::Activate,
+        100 => InputSink::All,
+        _ => InputSink::None,
+    }
 }
 
 /// A deterministic monospace advance provider for hosts without font tables.
@@ -292,15 +357,27 @@ pub struct PlayerGuiHitTest {
     layout: rbx_gui::GuiLayout,
     targets: HashMap<NodeId, GuiTarget>,
     deliveries: Vec<DeliveredGuiAction>,
+    /// Added to a GUI-space pointer before the layout hit test.
+    inset: Vector2,
 }
 
 impl PlayerGuiHitTest {
     /// Builds a hit tester from a completed layout and its target map.
     pub fn new(layout: rbx_gui::GuiLayout, targets: HashMap<NodeId, GuiTarget>) -> Self {
+        Self::with_inset(layout, targets, Vector2::ZERO)
+    }
+
+    /// Builds a hit tester whose layout includes a top-left GUI inset.
+    pub fn with_inset(
+        layout: rbx_gui::GuiLayout,
+        targets: HashMap<NodeId, GuiTarget>,
+        inset: Vector2,
+    ) -> Self {
         Self {
             layout,
             targets,
             deliveries: Vec::new(),
+            inset,
         }
     }
 
@@ -327,7 +404,7 @@ impl PlayerGuiHitTest {
 impl GuiHitTest for PlayerGuiHitTest {
     fn hit_test(&mut self, pointer: GuiPointer) -> Vec<GuiTarget> {
         self.layout
-            .hit_ids(pointer.position)
+            .hit_ids(pointer.position + self.inset)
             .into_iter()
             .filter_map(|id| self.targets.get(&id).cloned())
             .collect()

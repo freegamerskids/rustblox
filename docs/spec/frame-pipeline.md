@@ -1183,10 +1183,14 @@ window. It adds no events and changes no ordering.
   dispatched at row 10 of the client table, after `Heartbeat` and replication
   send, exactly once per client frame. Additional session clients receive no
   window input.
-- **Render rows.** The host builds the immutable render snapshot after all
-  advances of the frame, so `PreRender`, `RenderStepped` and
-  `BindToRenderStep` writes are visible to the presented image. Rows 10-13 run
-  inside the client `advance`; the GPU present follows the scheduler frame.
+- **Render rows.** After all advances of the frame the host rebuilds client
+  1's GUI layout at the logical viewport with system-font metrics, syncs the
+  computed `Absolute*` properties, installs the layout's hit tester for the
+  next input batch and converts the draw list into the 2D overlay. It then
+  builds the immutable render snapshot, so `PreRender`, `RenderStepped` and
+  `BindToRenderStep` writes and the same frame's GUI script writes are visible
+  to the presented image. Rows 10-13 run inside the client `advance`; the
+  combined 3D-plus-GUI present follows the scheduler frame.
 - **Resize.** A resize is not a scheduler event. The host reconfigures the
   surface, writes the new logical size to client input layout and to
   `Camera.ViewportSize`, and lets the next capped frame use the new viewport.

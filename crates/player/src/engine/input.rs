@@ -14,9 +14,9 @@ use std::rc::{Rc, Weak};
 use rbx_dom::Dom;
 use rbx_gui::{Insets, Viewport};
 use rbx_input::{
-    ActionCall, ActionHandler, ActionInput, ContextActionResult, DeviceCapabilities, GuiTarget,
-    HostEvent, InputEvent, InputObject, InputObjectProperty, InputSink, KeyCode, MouseBehavior,
-    PreferredInput, UserInputService, UserInputState, UserInputType,
+    ActionCall, ActionHandler, ActionInput, ContextActionResult, DeviceCapabilities, GuiHitTest,
+    GuiTarget, HostEvent, InputEvent, InputObject, InputObjectProperty, InputSink, KeyCode,
+    MouseBehavior, PreferredInput, UserInputService, UserInputState, UserInputType,
 };
 use rbx_math::{Vector2, Vector3};
 use rbx_script::{
@@ -44,6 +44,9 @@ pub(crate) struct InputRuntime {
     pending_mutations: RefCell<Vec<ServiceMutation>>,
     client_size: Cell<Vector2>,
     gui_inset: Cell<Vector2>,
+    /// True once the host installed its own GUI hit tester. The built-in
+    /// monospace rebuild must then leave it alone on every input batch.
+    gui_override: Cell<bool>,
     mouse_icon_enabled: Cell<bool>,
     touch_screen: bool,
     metadata: Rc<dyn ScriptMetadata>,
@@ -132,6 +135,7 @@ impl InputRuntime {
             pending_mutations: RefCell::new(Vec::new()),
             client_size: Cell::new(DEFAULT_CLIENT_SIZE),
             gui_inset: Cell::new(Vector2::ZERO),
+            gui_override: Cell::new(false),
             mouse_icon_enabled: Cell::new(true),
             touch_screen: true,
             metadata,
@@ -155,6 +159,16 @@ impl InputRuntime {
     pub(crate) fn set_gui_inset(&self, inset: Vector2) {
         self.gui_inset.set(inset);
         self.service.borrow_mut().set_gui_inset(inset);
+    }
+
+    /// Installs a host-built GUI hit tester.
+    ///
+    /// The first installation also disables the built-in monospace rebuild, so
+    /// a host that lays the GUI out with real font metrics keeps its tester
+    /// across every input batch.
+    pub(crate) fn set_gui_test(&self, test: Box<dyn GuiHitTest>) {
+        self.service.borrow_mut().set_gui(test);
+        self.gui_override.set(true);
     }
 
     /// The client area size in pixels.
@@ -192,7 +206,14 @@ impl InputRuntime {
     }
 
     /// Rebuilds the GUI hit tester from the current DOM and layout.
+    ///
+    /// A host that installed its own tester keeps it: the windowed client
+    /// builds the layout once per frame with system font metrics and must not
+    /// have it replaced by the deterministic monospace fallback mid-frame.
     fn install_gui(&self) {
+        if self.gui_override.get() {
+            return;
+        }
         let scene = GuiScene::from_dom(&self.dom);
         // `rbx-input` hands the hit tester GUI-space points, so the layout
         // viewport has no inset of its own.
@@ -1006,4 +1027,58 @@ fn mouse_behavior_from_value(value: u32) -> Option<MouseBehavior> {
         2 => MouseBehavior::LockCurrentPosition,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use rbx_dom::Dom;
+    use rbx_input::{
+        GuiDelivery, GuiHitTest, GuiPointer, GuiTarget, HostButtonState, HostEvent, HostMouseButton,
+    };
+    use rbx_script::InputProvider;
+
+    use super::InputRuntime;
+    use crate::engine::{PlaceClasses, ReflectionMetadata};
+
+    /// A host-supplied tester that records every query the input layer makes.
+    #[derive(Debug)]
+    struct CountingGui {
+        queries: Rc<Cell<usize>>,
+    }
+
+    impl GuiHitTest for CountingGui {
+        fn hit_test(&mut self, _pointer: GuiPointer) -> Vec<GuiTarget> {
+            self.queries.set(self.queries.get() + 1);
+            Vec::new()
+        }
+
+        fn deliver(&mut self, _delivery: GuiDelivery<'_>) {}
+
+        fn core_ui_consumes(&mut self, _input: &rbx_input::InputObject) -> bool {
+            self.queries.set(self.queries.get() + 1);
+            false
+        }
+    }
+
+    #[test]
+    fn a_host_gui_override_survives_an_input_batch() {
+        let dom = Dom::new(PlaceClasses::default());
+        let runtime = InputRuntime::new(dom.into(), Rc::new(ReflectionMetadata::default()));
+        let queries = Rc::new(Cell::new(0));
+        runtime.set_gui_test(Box::new(CountingGui {
+            queries: Rc::clone(&queries),
+        }));
+        runtime.push([HostEvent::MouseButton {
+            button: HostMouseButton::Left,
+            state: HostButtonState::Down,
+        }]);
+        assert!(runtime.dispatch_frame(0.0).expect("dispatch"));
+        assert!(
+            queries.get() > 0,
+            "the built-in monospace rebuild replaced the host GUI tester"
+        );
+    }
 }

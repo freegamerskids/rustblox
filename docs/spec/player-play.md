@@ -23,7 +23,7 @@ This spec covers:
   write on resize;
 - the per-frame render hand-off: `engine::scene`, `rbx_render`'s wgpu backend
   and the window surface;
-- the GUI overlay seam and how a later `rbx-render` overlay backend plugs in;
+- the GUI overlay pipeline: layout, real font metrics, `Absolute*` sync, hit-tester installation, draw-list conversion and image resolution;
 - graceful behaviour when no window system or no GPU adapter is available;
 - the host output stream and the smoke test.
 
@@ -35,8 +35,9 @@ Out of scope:
   `InputObject`s, signals, GUI sinking and context actions;
 - rendering internals, shaders, post effects and the render snapshot fields:
   see `docs/spec/rendering.md`;
-- GUI layout and GUI drawing: `docs/spec/gui-layout.md` and the overlay work in
-  `rbx-render` own those;
+- GUI layout algorithms, text shaping and overlay rasterisation: these belong
+  to `docs/spec/gui-layout.md`, `rbx-gui` and `rbx-render`; this host maps the
+  client tree onto them and submits the result;
 - the place loader, script boot and headless commands: see
   `docs/spec/player-run.md`;
 - replication: `docs/spec/net-replication.md` owns the wire behaviour;
@@ -50,6 +51,8 @@ Out of scope:
 | R2 | `docs/spec/player-run.md` | place loading, script contexts, output policy and exit-status conventions |
 | R3 | `docs/spec/rendering.md` | the immutable render snapshot and viewport rules |
 | R4 | `docs/spec/input.md` | host event semantics, DPI-scaled client pixels, physical key names |
+| R5 | `docs/spec/gui-layout.md` | `GuiScene` mapping, layout, `Absolute*` sync and hit testing |
+| R6 | `docs/spec/rendering.md` | the 2D overlay pass, `OverlayDrawList`/`OverlayFrame` preparation and composited present |
 | W1 | winit 0.30 documentation, <https://docs.rs/winit/0.30.13> | window creation, `ApplicationHandler`, redraw scheduling, DPI events, input event fields |
 | W2 | wgpu 31 documentation, <https://docs.rs/wgpu/31.0.1> | instance, adapter, device, surface configuration and `Surface::configure` |
 | W3 | Roblox Creator Hub, `Camera` reference, <https://create.roblox.com/docs/reference/engine/classes/Camera> | `ViewportSize` is a read-only `Vector2` of the device-safe viewport |
@@ -242,41 +245,96 @@ line-based devices never use it.
 - A zero-sized resize (minimised window) is ignored; the host keeps the last
   configured size and runs no frame until a non-zero size returns.
 
-### 3.6 Rendering hand-off and GUI seam
+### 3.6 Rendering hand-off and GUI overlay
 
 The renderer is `rbx_render::gpu::GpuRenderer`, created on the adapter and
 device that were selected with the window surface as `compatible_surface`. The
-host owns the wgpu instance, adapter, device, queue, surface configuration and
-renderer for the life of the window.
+host owns the wgpu instance, adapter, device, queue, surface configuration,
+renderer and GUI overlay for the life of the window.
 
-Each frame with a snapshot calls `GpuRenderer::render_to_surface`. If the
-surface reports that its texture could not be acquired, the host reconfigures
-the surface once and retries the present once; a second failure or any other
+#### 3.6.1 GUI layout and input hit testing
+
+Client 1's `PlayerGui` is rebuilt after every scheduler advance and before the
+frame is presented:
+
+1. `GuiScene::from_dom` maps the client tree (preferring `PlayerGui`, falling
+   back to `StarterGui`) onto `rbx_gui::Gui`.
+2. The scene is laid out at the current logical viewport. The layout font is
+   `SystemFontMetrics`, a `rbx_gui::FontMetrics` adapter over
+   `rbx_render::text::TextMetrics`; a platform with no system font set falls
+   back to `MonospaceFontMetrics` and prints one warning. The fallback keeps
+   the deterministic tests and a usable window on a fontless host, but it does
+   not draw glyphs.
+3. `GuiScene::sync_absolute_properties` writes `AbsolutePosition`,
+   `AbsoluteSize`, `AbsoluteRotation`, `TextBounds` and
+   `AbsoluteCanvasSize` back to the tree as engine-side updates.
+4. The layout's `PlayerGuiHitTest` is built with the reflected `InputSink`
+   defaults applied and is installed on client 1 with
+   `Engine::set_gui_hit_test`. The first installation disables the input
+   runtime's built-in monospace rebuild, so later input batches keep the
+   real-metric tester. The tester adds the top-left GUI inset back to the
+   GUI-space pointer before the layout hit test.
+5. The layout's draw list is converted command by command into
+   `rbx_render::gpu::OverlayDrawList`: rectangles, gradients, images, text runs
+   and stroke bands keep paint order, clip regions, rounded corners, rotation,
+   colours, gradients and z-order. Logical layout pixels are multiplied by the
+   window scale factor so the overlay lands on physical target pixels.
+6. `OverlayFrame::prepare` builds the GPU-ready geometry and packs needed
+   glyphs into the glyph atlas.
+
+**Decision:** the hit tester installed for a frame describes the same layout
+the player saw at the end of the previous frame. Input is dispatched inside
+`Engine::advance`, before that frame's post-advance layout exists. This gives
+hit testing a one-frame-old layout, matching the displayed frame, instead of a
+layout that has already consumed this frame's script writes. The window
+creation path installs the first tester before the first advance, and a resize
+rebuilds it immediately.
+
+**Decision:** the host inset is zero in this revision. The code carries a
+top-left inset through the layout and the hit tester so a future top bar can
+set one; a non-zero inset with `IgnoreGuiInset` layers is not yet exercised.
+
+#### 3.6.2 Draw-list conversion and the overlay present
+
+The command conversion is a field-for-field copy plus the GUI inset scale:
+
+- rects and gradient fills carry their rotated rectangle, corner radii, fill
+  colour/transparency, gradient parameters and z-index;
+- image commands carry the resolved texture handle and its pixel size; `Crop`,
+  `Fit`, `Slice` and `Tile` are already resolved into placements by `rbx-gui`;
+- text commands carry shaped runs, style, per-run stroke/mark, line rotation and
+  the glyph cache used to prepare them;
+- stroke bands carry both quads, join, border position, rounded corners and an
+  optional gradient;
+- clips become `OverlayClip` regions; a clip command replaces the active
+  region.
+
+`GpuRenderer::render_to_surface_with_overlay` receives the scene snapshot and
+the prepared `OverlaySubmission` in one surface acquisition, so the GUI
+composites after tonemap/colour correction and before the final blit or
+readback. If the surface texture cannot be acquired, the host reconfigures the
+surface once and retries the whole present once; a second failure or any other
 GPU error is fatal.
-
-`GpuRenderer::render_to_surface` is wrapped in a named GUI seam:
-
-- `GuiOverlayFrame` carries the frame counter, real delta, logical viewport and
-  device scale.
-- `GuiOverlayRenderer::present_frame` receives the renderer, the immutable
-  scene snapshot, the surface, the surface configuration and the frame data.
-  It owns the whole present so a GUI layer can be composited before the surface
-  texture is presented.
-- `run_play_with_gui_overlay` installs an overlay. `player play` installs none,
-  and `present_frame` then calls the scene present directly.
-- The overlay backend is `rbx_render::gpu`'s 2D pass: an implementation builds
-  an `OverlayDrawList`, prepares an `OverlayFrame` and encodes it with
-  `OverlayPass` before presenting. Supplying the GUI draw list from
-  `engine::GuiScene` belongs to that backend; this host passes only the frame
-  data.
-
-**Decision:** this host contains no GUI drawing. The trait is the only
-insertion point and the only place a frame reaches the window surface, so the
-overlay cannot accidentally present a second time.
 
 **Decision:** the scene snapshot is built for every presented scheduler frame,
 even when the scene contains no parts. The renderer owns the procedural sky,
-the clear and the post chain, so an empty place still produces a defined image.
+the clear and the post chain, so an empty place still produces a defined image
+and the GUI paints over it.
+
+#### 3.6.3 Image content
+
+`ImageAssetResolver` is the only image content seam. It maps an `Image` content
+id to `ImageAsset` (`width`, `height`, tightly packed RGBA8). The host caches
+one `ImageHandle` per id, uploads new textures before the first present and
+reuses the handle afterwards. The default `NullImageResolver` resolves nothing,
+so an image command is dropped: an unresolved image draws no pixels, not a
+placeholder, a network request or a Roblox asset. A resolved asset with zero
+dimensions or a byte count that does not match `width * height * 4` is treated
+as unresolved.
+
+`run_play` installs `NullImageResolver`; `run_play_with_image_resolver`
+installs a host-supplied resolver. The CLI has no resolver flag because a
+decoder is a library seam, not a command-line resource.
 
 ### 3.7 Failure behaviour
 
@@ -291,6 +349,8 @@ prints `error: <message>` to stderr and exits with status 1.
 | window creation refused | `could not create the client window:` | 1 |
 | surface creation refused | `could not create the window surface:` | 1 |
 | no matching adapter, device request failure, render failure | `GPU setup or rendering failed:` | 1 |
+| system font set or glyph atlas creation failure | `GUI font setup failed:` | 1 |
+| draw-list conversion or overlay preparation failure | `GUI overlay failed:` | 1 |
 | camera viewport write failure | `instance tree error:` | 1 |
 | writing stdout/stderr failed | `writing host output failed:` | 1 |
 
@@ -319,9 +379,9 @@ using the session's context tags:
 reports it. Records are drained in session order: server first, then clients in
 connection order.
 
-**Decision:** the GUI overlay and the window present no output of their own;
-all script output keeps the session tags so a windowed run can be compared with
-its headless equivalent.
+**Decision:** the window and the GUI pipeline produce no output of their own.
+The one font-fallback warning goes to stderr; all script output keeps the
+session tags so a windowed run can be compared with its headless equivalent.
 
 ### 3.9 Testing
 
@@ -333,6 +393,14 @@ its headless equivalent.
   `Instant` values; no wall-clock assertion is made.
 - The `Camera.ViewportSize` write is a unit test over a headless `Dom` and a
   client `Engine`.
+- The overlay adapter is unit-tested without a GPU: field-by-field draw-list
+  conversion and scale, unresolved/resolved image caching, image-owner order,
+  `Absolute*` sync, hit-tester construction and the system-metric adapter.
+- The input-runtime override is tested by dispatching a real input batch and
+  observing that the host's tester (not the monospace rebuild) receives it.
+- `a_screen_gui_renders_through_the_overlay` is `#[ignore]`d and needs a GPU
+  adapter. It renders a red `ScreenGui.Frame` plus a `TextLabel` through
+  `render_to_rgba_with_overlay` and checks the composited pixels.
 - `windowed_client_opens_and_presents_one_frame` is `#[ignore]`d. It needs an
   X11 or Wayland display and a GPU adapter. When `cargo test` runs it on Linux,
   it uses the X11/Wayland `any_thread` extension because the test harness runs
@@ -417,3 +485,34 @@ read-only property error.
 | `play missing.rbxl` | `error:` on stderr, status 1 |
 | `play place.rbxl` with no display | `error: could not open a window system: …`, status 1 |
 | `play place.rbxl` with no GPU adapter | `error: GPU setup or rendering failed: …`, status 1 |
+
+### V8. Draw-list conversion
+
+A `DrawList` with a clip, a red `Rect`, a radial `Gradient`, an unresolved
+`Image`, one text run and a miter `Stroke` converts at scale `2.0` to:
+
+- the same number of commands, minus the unresolved image;
+- rect centre and half-size multiplied by two, corner radii multiplied by two;
+- the gradient kind, tile mode, rotation, offset and scale unchanged;
+- text run position and width multiplied by two, run size `2 * size`, and a
+  context stroke thickness multiplied by two;
+- stroke quads multiplied by two with the join and border position preserved;
+- clip shapes multiplied by two.
+
+### V9. Images
+
+| Situation | Result |
+|:----------|:-------|
+| resolver returns `None` | image command dropped; no placeholder |
+| zero width or height | treated as unresolved |
+| RGBA byte count not `width * height * 4` | treated as unresolved |
+| resolver returns a valid 1×1 image | one `OverlayImage` with texture size `(1, 1)` |
+| the same id on a later frame | the same `ImageHandle`, no second resolve/upload |
+| one ImageLabel with two placements | two image commands with the same owner id |
+
+### V10. GUI render
+
+An ignored GPU test builds a `ScreenGui` with a red 32×32 `Frame` at the
+origin and a `TextLabel`, prepares the overlay at 64×64 and renders through
+`render_to_rgba_with_overlay`. Pixel `(4, 4)` is red with alpha 255, proving the
+2D overlay composited over the 3D display pass.

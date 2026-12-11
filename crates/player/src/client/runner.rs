@@ -7,14 +7,15 @@
 //! 2. advances the server and then every client by that delta, which runs the
 //!    scheduler order of `docs/spec/frame-pipeline.md`;
 //! 3. queues the window's translated input for client 1 before its frame;
-//! 4. builds the immutable render snapshot with
-//!    [`crate::engine::build_snapshot`] and presents it through
-//!    `rbx-render`'s wgpu backend.
+//! 4. builds client 1's `PlayerGui` at the logical viewport, runs layout with
+//!    real system-font metrics, syncs the computed `Absolute*` properties and
+//!    installs the resulting hit tester on the client input runtime;
+//! 5. builds the immutable render snapshot with
+//!    [`crate::engine::build_snapshot`] and presents the scene plus the
+//!    prepared `rbx-gui` overlay through `rbx-render`'s wgpu backend.
 //!
-//! The host contains no GUI drawing. [`GuiOverlayRenderer`] is the single seam
-//! where the 2D overlay pass in [`rbx_render::gpu`] (`OverlayDrawList`,
-//! `OverlayFrame` and `OverlayPass`) can be composited before the surface is
-//! presented; without an installed overlay the scene pass presents alone.
+//! Image content is resolved through [`ImageAssetResolver`]; the default
+//! [`NullImageResolver`] draws no image pixels.
 
 use std::fmt;
 use std::io::{self, Write};
@@ -23,8 +24,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rbx_dom::DomError;
+use rbx_gui::{Insets, Viewport as GuiViewport};
 use rbx_math::Vector2;
-use rbx_render::gpu::{GpuError, GpuRenderer, configure_surface};
+use rbx_render::gpu::{GpuError, GpuRenderer, OverlayError, configure_surface};
+use rbx_render::text::TextError;
 use rbx_render::{QualityLevel, RenderSnapshot, Viewport};
 use rbx_script::OutputKind;
 use rbx_variant::Variant;
@@ -36,6 +39,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use super::input::InputTranslator;
+use super::overlay::{GuiFrame, GuiOverlay, ImageAssetResolver, NullImageResolver};
 use super::timing::{FrameCap, FrameClock};
 use crate::engine::{self, Engine, EngineError, SceneSettings, Session, SessionError};
 
@@ -95,6 +99,10 @@ pub enum PlayError {
     Surface(wgpu::CreateSurfaceError),
     /// GPU setup, a render target or the surface failed.
     Gpu(GpuError),
+    /// The system font set or glyph atlas could not be created.
+    Text(TextError),
+    /// GUI draw-list conversion or overlay preparation failed.
+    Overlay(OverlayError),
     /// Writing the client viewport back to the tree failed.
     Dom(DomError),
     /// Writing host output failed.
@@ -113,6 +121,8 @@ impl fmt::Display for PlayError {
                 write!(formatter, "could not create the window surface: {error}")
             }
             Self::Gpu(error) => write!(formatter, "GPU setup or rendering failed: {error}"),
+            Self::Text(error) => write!(formatter, "GUI font setup failed: {error}"),
+            Self::Overlay(error) => write!(formatter, "GUI overlay failed: {error}"),
             Self::Dom(error) => write!(formatter, "instance tree error: {error}"),
             Self::Output(error) => write!(formatter, "writing host output failed: {error}"),
         }
@@ -129,6 +139,8 @@ impl std::error::Error for PlayError {
             Self::Window(error) => Some(error),
             Self::Surface(error) => Some(error),
             Self::Gpu(error) => Some(error),
+            Self::Text(error) => Some(error),
+            Self::Overlay(error) => Some(error),
             Self::Dom(error) => Some(error),
             Self::Output(error) => Some(error),
         }
@@ -159,82 +171,41 @@ impl From<DomError> for PlayError {
     }
 }
 
-/// One frame's inputs for a GUI overlay pass.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GuiOverlayFrame {
-    /// Monotonic client render counter.
-    pub frame_index: u64,
-    /// Real inter-frame seconds.
-    pub frame_delta: f32,
-    /// Client viewport in logical pixels.
-    pub viewport: Vector2,
-    /// Physical pixels per logical pixel.
-    pub device_scale: f64,
+impl From<TextError> for PlayError {
+    fn from(error: TextError) -> Self {
+        Self::Text(error)
+    }
 }
 
-/// The GUI overlay pass seam.
-///
-/// The window host draws no GUI itself. A backend that builds an
-/// [`rbx_render::gpu::OverlayDrawList`] and encodes it with
-/// [`rbx_render::gpu::OverlayPass`] implements this trait and is installed
-/// through [`run_play_with_gui_overlay`]. The host calls it from the single
-/// call site where a frame reaches the window surface, so the scene and
-/// overlay share one surface acquisition and present.
-pub trait GuiOverlayRenderer: fmt::Debug {
-    /// Presents the scene and the GUI layer for one frame.
-    ///
-    /// Implementations own the whole present so the overlay is composited
-    /// before the surface texture is presented.
-    fn present_frame(
-        &mut self,
-        renderer: &mut GpuRenderer,
-        snapshot: &RenderSnapshot,
-        surface: &wgpu::Surface<'_>,
-        config: &wgpu::SurfaceConfiguration,
-        frame: &GuiOverlayFrame,
-    ) -> Result<(), GpuError>;
-}
-
-/// Presents one frame, with or without the GUI overlay.
-///
-/// This is the GUI seam's only call site. Without an installed overlay the
-/// scene snapshot is presented directly, which is the complete current
-/// behaviour.
-fn present_frame(
-    renderer: &mut GpuRenderer,
-    overlay: Option<&mut (dyn GuiOverlayRenderer + 'static)>,
-    snapshot: &RenderSnapshot,
-    surface: &wgpu::Surface<'_>,
-    config: &wgpu::SurfaceConfiguration,
-    frame: &GuiOverlayFrame,
-) -> Result<(), GpuError> {
-    match overlay {
-        Some(overlay) => overlay.present_frame(renderer, snapshot, surface, config, frame),
-        None => renderer.render_to_surface(snapshot, surface, config),
+impl From<OverlayError> for PlayError {
+    fn from(error: OverlayError) -> Self {
+        Self::Overlay(error)
     }
 }
 
 /// Runs `player play`: loads the place, builds the in-process session and
 /// opens the window.
+///
+/// Image content uses [`NullImageResolver`], so image labels draw no pixels.
 pub fn run_play(
     options: PlayOptions,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), PlayError> {
-    run_play_with_gui_overlay(options, None, stdout, stderr)
+    run_play_with_image_resolver(options, Box::new(NullImageResolver), stdout, stderr)
 }
 
-/// Runs `player play` with an installed GUI overlay backend.
-pub fn run_play_with_gui_overlay(
+/// Runs `player play` with an installed image content resolver.
+pub fn run_play_with_image_resolver(
     options: PlayOptions,
-    overlay: Option<Box<dyn GuiOverlayRenderer>>,
+    resolver: Box<dyn ImageAssetResolver>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), PlayError> {
     options.validate()?;
     let loaded = engine::load_place_file(&options.place)?;
     let session = Session::new(loaded.dom, options.session_clients, SESSION_DELTA)?;
-    run_session(options, session, overlay, stdout, stderr, None)
+    run_session(options, session, Some(resolver), stdout, stderr, None)
 }
 
 /// The GPU resources owned by one live window.
@@ -244,6 +215,7 @@ struct WindowState {
     adapter: wgpu::Adapter,
     config: wgpu::SurfaceConfiguration,
     renderer: GpuRenderer,
+    gui: GuiOverlay,
     scale_factor: f64,
     viewport: Vector2,
 }
@@ -267,7 +239,9 @@ struct WindowApp<'a> {
     clock: FrameClock,
     pending: Vec<rbx_input::HostEvent>,
     state: Option<WindowState>,
-    overlay: Option<Box<dyn GuiOverlayRenderer>>,
+    image_resolver: Option<Box<dyn ImageAssetResolver>>,
+    /// Top-left GUI inset in logical pixels.
+    gui_inset: Vector2,
     stdout: &'a mut dyn Write,
     stderr: &'a mut dyn Write,
     frame_index: u64,
@@ -280,7 +254,7 @@ impl<'a> WindowApp<'a> {
     fn new(
         options: PlayOptions,
         session: Session,
-        overlay: Option<Box<dyn GuiOverlayRenderer>>,
+        image_resolver: Option<Box<dyn ImageAssetResolver>>,
         stdout: &'a mut dyn Write,
         stderr: &'a mut dyn Write,
         max_frames: Option<u64>,
@@ -293,7 +267,8 @@ impl<'a> WindowApp<'a> {
             clock,
             pending: Vec::new(),
             state: None,
-            overlay,
+            image_resolver,
+            gui_inset: Vector2::ZERO,
             stdout,
             stderr,
             frame_index: 0,
@@ -353,6 +328,18 @@ impl<'a> WindowApp<'a> {
         .map_err(|error| PlayError::Gpu(GpuError::Device(error.to_string())))?;
         let config = configure_surface(&surface, &adapter, &device, width, height)?;
         let renderer = GpuRenderer::new(device, queue);
+        let resolver = self
+            .image_resolver
+            .take()
+            .unwrap_or_else(|| Box::new(NullImageResolver));
+        let gui = GuiOverlay::new(resolver)?;
+        if let Some(reason) = gui.fallback_reason() {
+            writeln!(
+                self.stderr,
+                "warning: {reason}; GUI text uses fallback metrics without glyph drawing"
+            )
+            .map_err(PlayError::Output)?;
+        }
         self.translator = InputTranslator::new(scale_factor);
         let scale_factor = self.translator.scale_factor();
         let logical = physical.to_logical::<f32>(scale_factor);
@@ -362,10 +349,12 @@ impl<'a> WindowApp<'a> {
             adapter,
             config,
             renderer,
+            gui,
             scale_factor,
             viewport: Vector2::new(logical.width.max(1.0), logical.height.max(1.0)),
         });
-        self.apply_client_size()
+        self.apply_client_size()?;
+        self.refresh_gui()
     }
 
     /// Reconfigures the surface for a new physical size and refreshes the
@@ -394,7 +383,7 @@ impl<'a> WindowApp<'a> {
                 return;
             }
         }
-        if let Err(error) = self.apply_client_size() {
+        if let Err(error) = self.apply_client_size().and_then(|()| self.refresh_gui()) {
             self.fail(event_loop, error);
         }
     }
@@ -417,6 +406,45 @@ impl<'a> WindowApp<'a> {
         }
         if let Some(client) = self.session.client(0) {
             write_camera_viewport(client, size)?;
+        }
+        Ok(())
+    }
+
+    /// Rebuilds client 1's GUI layout, installs its hit tester and prepares the
+    /// overlay for the current viewport.
+    fn refresh_gui(&mut self) -> Result<(), PlayError> {
+        let Some(state) = self.state.as_mut() else {
+            return Ok(());
+        };
+        let viewport = GuiViewport::new(
+            state.viewport,
+            Insets {
+                top_left: self.gui_inset,
+                bottom_right: Vector2::ZERO,
+            },
+        );
+        let Some(client) = self.session.client(0) else {
+            return Ok(());
+        };
+        let dom = client.context().dom();
+        let font = state.gui.font();
+        let gui_frame = GuiFrame::build(&dom, font, &viewport, self.gui_inset)?;
+        let GuiFrame {
+            draw_list,
+            hit_test,
+            image_owners,
+        } = gui_frame;
+        let physical = Vector2::new(state.config.width as f32, state.config.height as f32);
+        state.gui.prepare(
+            &draw_list,
+            &image_owners,
+            state.scale_factor as f32,
+            physical,
+        )?;
+        state.gui.upload_images(&mut state.renderer)?;
+        if let Some(client) = self.session.client_mut(0) {
+            client.set_gui_inset(self.gui_inset);
+            client.set_gui_hit_test(hit_test);
         }
         Ok(())
     }
@@ -447,6 +475,11 @@ impl<'a> WindowApp<'a> {
             }
         }
 
+        if let Err(error) = self.refresh_gui() {
+            self.fail(event_loop, error);
+            return;
+        }
+
         let frame_index = self.frame_index;
         let presented = {
             let Some(state) = self.state.as_mut() else {
@@ -463,15 +496,7 @@ impl<'a> WindowApp<'a> {
                 .client(0)
                 .and_then(|client| engine::build_snapshot(&client.context().dom(), &settings));
             match snapshot {
-                Some(snapshot) => {
-                    let frame = GuiOverlayFrame {
-                        frame_index,
-                        frame_delta,
-                        viewport: state.viewport,
-                        device_scale: state.scale_factor,
-                    };
-                    present_scene(state, self.overlay.as_deref_mut(), &snapshot, &frame)
-                }
+                Some(snapshot) => present_scene(state, &snapshot),
                 None => Ok(()),
             }
         };
@@ -595,20 +620,15 @@ impl ApplicationHandler for WindowApp<'_> {
     }
 }
 
-/// Presents one snapshot, retrying once after a lost surface.
-fn present_scene(
-    state: &mut WindowState,
-    mut overlay: Option<&mut (dyn GuiOverlayRenderer + 'static)>,
-    snapshot: &RenderSnapshot,
-    frame: &GuiOverlayFrame,
-) -> Result<(), PlayError> {
-    let first = present_frame(
-        &mut state.renderer,
-        overlay.as_deref_mut(),
+/// Presents the scene and prepared GUI overlay, retrying once after a lost
+/// surface.
+fn present_scene(state: &mut WindowState, snapshot: &RenderSnapshot) -> Result<(), PlayError> {
+    let overlay = state.gui.submission();
+    let first = state.renderer.render_to_surface_with_overlay(
         snapshot,
         &state.surface,
         &state.config,
-        frame,
+        Some(overlay),
     );
     match first {
         Ok(()) => Ok(()),
@@ -624,15 +644,15 @@ fn present_scene(
                 size.width,
                 size.height,
             )?;
-            present_frame(
-                &mut state.renderer,
-                overlay,
-                snapshot,
-                &state.surface,
-                &state.config,
-                frame,
-            )
-            .map_err(PlayError::Gpu)
+            state
+                .renderer
+                .render_to_surface_with_overlay(
+                    snapshot,
+                    &state.surface,
+                    &state.config,
+                    Some(overlay),
+                )
+                .map_err(PlayError::Gpu)
         }
         Err(error) => Err(PlayError::Gpu(error)),
     }
@@ -668,12 +688,12 @@ fn write_camera_viewport(engine: &Engine, size: Vector2) -> Result<(), PlayError
 fn run_session(
     options: PlayOptions,
     session: Session,
-    overlay: Option<Box<dyn GuiOverlayRenderer>>,
+    image_resolver: Option<Box<dyn ImageAssetResolver>>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
     max_frames: Option<u64>,
 ) -> Result<(), PlayError> {
-    let mut app = WindowApp::new(options, session, overlay, stdout, stderr, max_frames);
+    let mut app = WindowApp::new(options, session, image_resolver, stdout, stderr, max_frames);
     // Boot output predates the first frame; stream it before the window loop
     // so an immediate close or a display failure loses nothing.
     app.drain_output()?;

@@ -11,16 +11,13 @@
 //! - [`input`] translates winit keyboard, mouse, wheel, text and focus events
 //!   into `rbx-input` host events;
 //! - [`timing`] implements the frame-rate cap and the real-time delta;
+//! - [`overlay`] maps the client GUI onto `rbx-render`'s overlay pass, lays it
+//!   out with system-font metrics and resolves image content;
 //! - the runner module owns the window, the wgpu surface and the session.
-//!
-//! GUI drawing is not part of this module. [`GuiOverlayRenderer`] is the seam
-//! where the overlay pass being built in `rbx-render` plugs into the frame.
 
 pub mod input;
+pub mod overlay;
 mod runner;
 pub mod timing;
 
-pub use runner::{
-    GuiOverlayFrame, GuiOverlayRenderer, PlayError, PlayOptions, run_play,
-    run_play_with_gui_overlay,
-};
+pub use runner::{PlayError, PlayOptions, run_play, run_play_with_image_resolver};
