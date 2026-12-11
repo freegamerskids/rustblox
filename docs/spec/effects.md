@@ -1944,3 +1944,72 @@ behaviour above.
   warp textures; the procedural defaults are selected before any store lookup
   for the empty/default content cases. `TextureContent` and `Texture` remain
   aliases as described in §3.3.2.
+
+## 8. Implementation notes (`rbx-effects`)
+
+These notes record the crate's entry points and the concrete readings the
+implementation uses where §3 leaves a free choice. They do not change any
+vector above.
+
+- **Phases.** `Effects::blast_phase(frame_delta, &BlastWorld)` implements the
+  row-5 blast work and returns ordered `BlastEvent` records; the host applies
+  impulses, joint removal, craters and unparenting. `Effects::step(frame_delta,
+  &SceneInput)` is the single client visual phase and returns `FrameEffects` in
+  registry insertion order, with queued explosion bursts last. Both take an
+  `f64` delta so the analytic motion vectors are not limited by `f32` time
+  precision; effect properties stay `f32`.
+- **Host inputs.** An emitter or legacy instance receives an `EmitterAnchor`
+  (active flag, parent world CFrame, optional part size, parent velocity at the
+  emitter). Beams and trails receive `AttachmentPair`s with distinct ids and a
+  Workspace flag. The host owns the Workspace-descendant checks that are not
+  representable in these records; removing an instance calls `Effects::remove`.
+- **Immediate local calls.** A local `Emit(n)` spawns immediately and
+  `Clear()` removes immediately, which makes a subsequent phase observe the
+  result. A replicated request is queued by the host and delivered before its
+  next visual phase. `FastForward(n)` runs `n` steps of `1/60` effect-scaled
+  seconds with no output.
+- **Shape sampling.** Box volume draws are uniform in `[-h, h]` per axis.
+  Box surface uses the NormalId face order `Right, Top, Back, Left, Bottom,
+  Front` and area-proportional selection. Sphere/cylinder north is the signed
+  `EmissionDirection` axis; the two remaining axes are taken in cyclic order
+  `X→(Y,Z)`, `Y→(Z,X)`, `Z→(X,Y)`. Cylinder cap selection uses the elliptical
+  area approximation `π·h_b·h_c` with the mean-radius slant for the lateral
+  area. A disc normal is the signed axis. An `InAndOut` sign draw is made for
+  point (attachment) emitters too; it is a direction draw, not a shape draw.
+- **Sequence changes.** A changed `NumberSequence` redraws offsets slot-major:
+  slots in the §3.2.2 order, and within one slot in particle emission order.
+  Unchanged slots keep their offsets even when another slot's keypoint count
+  shifts the flattened buffer.
+- **Lifetimes.** Particle ages accumulate per step; the removal test allows a
+  `1e-9` boundary tolerance so an exact `1/60 × N` lifetime is not kept one
+  frame too long. Trail ages use `now - birth` and an exact `>= Lifetime`
+  test, which reproduces V8's frame-7 count.
+- **Trail `MinLength`.** The recorded cross-section remains the comparison
+  origin until a new cross-section is recorded. V8 requires this: it reports a
+  `0.10` stud segment when 0.05 stud steps are accumulated over two frames. The
+  alternative sentence in §3.8.1 (moving the newest recorded positions on
+  every under-threshold update) would measure only the last 0.05 step and
+  cannot produce V8's segment lengths. Static-mode `stored_s` is therefore set
+  when a cross-section is recorded.
+- **Random flipbooks.** Frame changes happen during the phase, so they cannot
+  use the emitter's main stream without making later emission draws depend on
+  frame rate. Each particle gets a private SplitMix64 stream seeded from the
+  effect seed and its emission serial; the main stream still performs exactly
+  the §3.2.2 draws, including the `FlipbookStartRandom` draw.
+- **Legacy draw order.** Each legacy spawn consumes `Lifetime`, `Speed`,
+  `SpreadAngle.X`, `SpreadAngle.Y`, `Rotation`, `RotSpeed`, then the
+  profile's extra draws: Sparkles adds a size sample, a twinkle phase and, for
+  a `BasePart` parent, three volume-position draws, in that order.
+- **Explosion timing.** The cleanup timer also advances on the detonation
+  frame, with a `1e-9` comparison tolerance; V10's 5.5 s at `TimeScale = 0.5`
+  therefore unparents after 330 frames. A burst is a separate queued visual,
+  so removing the `Explosion` between the blast and visual phases does not
+  cancel it. The burst reads `TimeScale` and `LocalTransparencyModifier` live
+  from the explosion while it exists and keeps its last values afterwards.
+- **Textures.** Content strings resolve through `TextureSet`; the tracker's
+  sparkle URI always resolves to the procedural sparkle. An empty or unknown
+  base content is a solid colour (`None` texture in the output). Enabled
+  detail/warp layers with empty content use `detail_cloud`/`warp_noise`; an
+  explicitly unresolved layer is skipped. `sample_layered_texture` exposes
+  the §3.6.6 compositing for a renderer, with per-particle `ParticleLayers`
+  carrying sampled sizes, rotations and integrated scroll offsets.
