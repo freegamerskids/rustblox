@@ -1939,3 +1939,122 @@ when implementation starts, is:
 No code is added by this document. The test vectors of section 4 are the
 acceptance set for a future implementation; the serialisation vectors are
 conditional on the codec being enabled (S2/S3/S10).
+
+## 7. Implementation notes (rustblox)
+
+This section records how the dom-independent core is implemented in
+`crates/rbx-terrain`. The crate is now listed in the layering table of
+`AGENTS.md`; section 6 above predates that integration change and the split it
+guessed at is superseded by the following.
+
+### 7.1 Modules and values
+
+| Module | Owns |
+|:-------|:-----|
+| `grid` | `CELL_SIZE = 4`, `MIN_CELL`/`MAX_CELL`/`MAX_EXTENTS`, world/cell conversions and the sparse 32³-chunk map |
+| `voxel` | `Voxel`, occupancy encode/decode and the solid/liquid capacity rule |
+| `material` | The 45 `Enum.Material` names and enum values, the 21-entry palette order and the six-bit blob index |
+| `fill` | `FillBlock`, `FillBall`, `FillCylinder`, `FillWedge`, `FillRegion` |
+| `range` | Aligned-region validation, candidate ranges and the two cell limits |
+| `region` | `ReadVoxels`/`WriteVoxels`, the four channels, `ReplaceMaterial`, copy/paste and `TerrainRegion` |
+| `colors` | The 69-byte `MaterialColors` codec |
+| `water` | Water properties, the trilinear liquid field, `WaterAt`/`WaterSurfaceY`, buoyancy |
+| `mesh` | Surface Nets for the solid and liquid fields, per 16³ render chunk and globally |
+| `query` | Raycasts, block/sphere casts, mesh/volume overlap and `QueryOptions` |
+| `serial` | The `SmoothGrid` framing and the `TerrainSerialized` container |
+| `terrain` | The `Terrain` value and the coordinate/preference methods |
+
+A cell stores the solid material, one occupancy byte, an optional liquid byte
+and an optional slot index. A solid material always carries an occupancy of at
+least `1/256`; the zero state is `Air` with no stored byte. Empty cells are not
+stored. `Material` is a self-contained enum because the crate may depend on
+`rbx-math` only: later integration maps the reflection enum onto it by name or
+number.
+
+### 7.2 `SmoothGrid` framing (rustblox choice)
+
+The public `SmoothGrid` byte layout is unspecified (open question 21). This
+build reads and writes its own version-1 framing, identified by the four-byte
+magic `RBTG`:
+
+- one version byte (`1`), then a big-endian `u32` chunk count;
+- chunks in ascending `(X, Y, Z)` order, each starting with the interleaved
+  big-endian `i32` byte planes of its delta from the previous chunk coordinate;
+- a big-endian `u32` record count, then run records over the 32³ cells in
+  X-fastest, then Z, then Y order;
+- each record is a material-index byte, a flags byte (bit 0 solid occupancy,
+  bit 1 run length, bit 2 liquid, bit 3 slot), and the optional occupancy,
+  liquid, slot and `length - 1` bytes in that order. Runs hold at most 256
+  cells.
+
+The frame is deliberately distinct from the proprietary blob. A `SmoothGrid`
+that is not this framing, or whose version, records or material indices do not
+validate, is opaque: it loads as empty terrain, is preserved byte-for-byte on
+save and refuses voxel edits with `TerrainError::OpaqueStorage` and a
+diagnostic. A zero-length blob is an empty terrain; an empty editable save
+emits the header with zero chunks.
+
+`PhysicsGrid` is never parsed. An editable save writes it empty; an opaque
+terrain preserves the loaded bytes. `MaterialColors` preserves a non-69-byte
+blob until a colour is assigned, and palette reads on such a blob use the
+default palette (3.4.2).
+
+The serialisation test vectors S2/S3 go through `TerrainSerialized` and this
+codec (S10 is copy/paste and does not touch the blob); the actual
+`.rbxl`/`.rbxm` property encoding stays in `rbx-formats`.
+
+### 7.3 Water and buoyancy
+
+`WaterAt` uses the trilinear field of `liquid_occupancy` sampled at cell
+centres with the inclusive `>= 0.5` threshold of 3.8.2. Points outside
+`MaxExtents` return `false`. `WaterSurfaceY` scans the column top-down over
+four-stud sample segments and returns the highest threshold crossing, which is
+the cell's top face for a full cell under air.
+
+**Decision:** the buoyancy volume integral samples the shape on an axis grid
+of at most 16³ points and weights each sample by the liquid occupancy of the
+cell containing it. A shape wholly inside full water cells therefore reports a
+submerged fraction of exactly `1.0`, which the F8 vector requires for a
+4×4×4 block occupying one full water cell. The strict trilinear isosurface
+would round the cell corners and under-count that block, so it is used for the
+water sensor and surface height, not for the submerged volume. `Buoyancy`
+still takes the two part predicates (`CanCollide` and the collision-group
+pair) as booleans supplied by the integration layer.
+
+### 7.4 Meshing and queries
+
+Surface Nets follows 3.11. Every lattice edge whose samples straddle `0.5`
+owns one quad; a stored cell emits an edge when the other endpoint is not
+stored or is lexicographically later, so global and chunk meshes never emit a
+quad twice. Render chunks are 16³ cells and a chunk mesh may duplicate vertices
+on its boundary; positions are computed from the same samples, so there are no
+cracks. Vertices carry the normalised material weights of the solid corners on
+the solid side. Vertex normals are the negated normalised field gradient, so
+they point out of the solid/water in the same direction as triangle winding;
+degenerate gradients fall back to area-weighted triangle normals.
+
+`solid_mesh`/`water_mesh` cover the whole terrain; `solid_chunk_mesh`/
+`water_chunk_mesh` take a 16³ render chunk coordinate. The water mesh is
+separate and its triangles carry `Water`. Raycasts use Möller–Trumbore and the
+direction's length as the travel limit; only front-facing triangles are
+candidates. Block casts sweep the oriented box with a separating-axis interval
+test; sphere casts locate the closest approach of the moving centre to each
+triangle (the squared distance is convex) and bisect the entry. `IgnoreWater`
+removes the water mesh only. The overlap helpers test mesh triangles and also
+report a region wholly inside the solid or water body.
+
+Instance-level query filtering is not owned here. `QueryOptions` carries the
+already-resolved `CanQuery`/`CanCollide`/`RespectCanCollide`/`BruteForceAllSlow`
+booleans, the collision-group predicate and an `included` flag computed from
+the include/exclude lists; `raycast_with_options` and siblings apply
+`QueryOptions::permits_terrain` before testing geometry.
+
+### 7.5 Tests
+
+`crates/rbx-terrain/src/fill.rs` checks the L4/L5 candidate-volume boundary
+without building 35 million cells. The integration vectors live in
+`crates/rbx-terrain/tests/spec_vectors.rs` (coordinates, fills, region I/O,
+channels, replacement, copy/paste, colours, water properties and buoyancy) and
+`crates/rbx-terrain/tests/queries_serialization.rs` (meshing, casts, overlap,
+serialisation and opaque preservation). The collision/touch vectors X1–X9 are
+physics/dom integration and are not exercised by this crate.

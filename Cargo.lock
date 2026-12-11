@@ -1780,6 +1780,7 @@ dependencies = [
 name = "rbx-terrain"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "rbx-math",
 ]
 

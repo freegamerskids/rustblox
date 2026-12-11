@@ -12,3 +12,6 @@ workspace = true
 
 [dependencies]
 rbx-math.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
