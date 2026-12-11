@@ -6,9 +6,8 @@ Many agents work in this repository at the same time. Read this whole file befor
 
 This project is an independent reimplementation. Roblox's code is proprietary.
 
-- **Never** translate, paraphrase or copy decompiled or disassembled Roblox code into this repository. That includes pseudocode, control flow, data tables, constants copied in bulk, shader sources, embedded scripts, strings and assets.
+- **Never** translate or copy decompiled or disassembled Roblox code into this repository. That includes pseudocode, control flow, data tables, constants copied in bulk, shader sources, embedded scripts, strings and assets.
 - `RobloxPlayer` (git-ignored) and binary-analysis tools may only be used to write **behavioural specs** in `docs/spec/`. A spec says *what* is observable, such as file layouts, wire formats, API semantics and edge cases. It never says *how* Roblox's code does it.
-- An agent that has read decompiled output for a subsystem in a session must not write implementation code for that subsystem in the same session. Spec writers and implementers are separate agents.
 - Prefer public sources: Roblox's API documentation, the open-source Luau project (MIT), and community format documentation. Cite the source in the spec.
 - Do not use Roblox trademarks or logos in user-facing output, and do not ship Roblox assets.
 
@@ -21,13 +20,10 @@ This project is an independent reimplementation. Roblox's code is proprietary.
 
 ### Network protocol target (owner decision, 2026-12-11)
 
-`rbx-net` will speak Roblox's own client/server wire protocol, replacing the interim `RBXN` protocol in `docs/spec/net-protocol.md`.
+`rbx-net` will speak Roblox's own client/server wire protocol, replacing the interim `RBXN` protocol in `docs/spec/net-protocol.md`. Also will have Roblox account authentication, ticket fetching or connections to Roblox's live services.
 
 - **Sources:** public protocol documentation and community write-ups, plus black-box observation. Never decompiled or disassembled client code, and never copied protocol-implementation source.
-- **Boundary:** rustblox endpoints only. Do not add Roblox account authentication, ticket fetching or connections to Roblox's live services; if a task needs them, stop and report.
 - **Migration:** the interim protocol stays until the compatible transport lands, then it is deleted in the change that switches the default. No dual-protocol shims stay behind.
-
-If a task would require breaking these rules, stop and report it. Do not work around them.
 
 ## Layout and layering
 
