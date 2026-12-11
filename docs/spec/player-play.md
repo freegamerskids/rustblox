@@ -295,9 +295,10 @@ layout that has already consumed this frame's script writes. The window
 creation path installs the first tester before the first advance, and a resize
 rebuilds it immediately.
 
-**Decision:** the host inset is zero in this revision. The code carries a
-top-left inset through the layout and the hit tester so a future top bar can
-set one; a non-zero inset with `IgnoreGuiInset` layers is not yet exercised.
+**Decision:** the host inset is the core topbar height (default 40 px, reported
+by the topbar core script through `GuiService:SetTopbarInset`). The frame driver
+passes the same inset to ScreenGui layout, pointer conversion and the hit
+tester, so `IgnoreGuiInset` layers and the topbar agree.
 
 #### 3.6.2 Draw-list conversion and the overlay present
 
