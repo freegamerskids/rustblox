@@ -408,7 +408,8 @@ impl RemoteSource for UreqRemoteSource {
 
     fn fetch_thumbnail(&self, request: &ThumbnailRequest) -> Result<RemoteResponse, RemoteError> {
         let api_url = thumbnail_api_url(request)?;
-        let api = self.get(&api_url, DEFAULT_USER_AGENT, None)?;
+        // The JSON document is parsed here, so ask for it uncompressed.
+        let api = self.get_encoded(&api_url, DEFAULT_USER_AGENT, None, "identity")?;
         if api.status != RemoteStatus::Ok {
             return Ok(api);
         }
@@ -445,6 +446,16 @@ impl UreqRemoteSource {
         user_agent: &str,
         etag: Option<&str>,
     ) -> Result<RemoteResponse, RemoteError> {
+        self.get_encoded(url, user_agent, etag, ACCEPT_ENCODING)
+    }
+
+    fn get_encoded(
+        &self,
+        url: &str,
+        user_agent: &str,
+        etag: Option<&str>,
+        accept_encoding: &str,
+    ) -> Result<RemoteResponse, RemoteError> {
         let mut url = url.to_owned();
         for _ in 0..=MAX_REDIRECTS {
             let mut call = self
@@ -452,7 +463,7 @@ impl UreqRemoteSource {
                 .get(&url)
                 .set("User-Agent", user_agent)
                 .set("Accept", "*/*")
-                .set("Accept-Encoding", ACCEPT_ENCODING);
+                .set("Accept-Encoding", accept_encoding);
             if let Some(etag) = etag {
                 call = call.set("If-None-Match", etag);
             }
@@ -1569,6 +1580,34 @@ mod tests {
             let error = redirect_target(target).expect_err("refused");
             assert_eq!(error.kind(), RemoteErrorKind::RedirectRefused, "{target}");
         }
+    }
+
+    #[test]
+    fn thumbnail_urls_name_the_public_families() {
+        let request = |kind: ThumbnailType| {
+            thumbnail_api_url(&ThumbnailRequest::new(kind, 42, 150, 150)).expect("supported")
+        };
+        assert_eq!(
+            request(ThumbnailType::AvatarHeadShot),
+            "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=42&size=150x150&format=Png&isCircular=false"
+        );
+        assert_eq!(
+            request(ThumbnailType::Avatar),
+            "https://thumbnails.roblox.com/v1/users/avatar?userIds=42&size=150x150&format=Png&isCircular=false"
+        );
+        assert_eq!(
+            request(ThumbnailType::AvatarBust),
+            "https://thumbnails.roblox.com/v1/users/avatar-bust?userIds=42&size=150x150&format=Png&isCircular=false"
+        );
+        assert_eq!(
+            request(ThumbnailType::Asset),
+            "https://thumbnails.roblox.com/v1/assets?assetIds=42&size=150x150&format=Png"
+        );
+        assert!(
+            thumbnail_api_url(&ThumbnailRequest::new(ThumbnailType::FontFamily, 42, 150, 150))
+                .is_err(),
+            "an unsupported family is a typed refusal"
+        );
     }
 
     #[test]

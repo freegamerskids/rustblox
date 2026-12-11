@@ -51,10 +51,34 @@ fn find(instance: &Instance, name: &str) -> Option<Instance> {
         .find(|candidate| candidate.name() == name)
 }
 
+/// A source session with the desktop client-settings bucket applied before
+/// the client boots.
+///
+/// The player list's initial visibility depends on the
+/// `FFlagPlayerListPersistVisibility` setting turning on only when the
+/// `AddPlayerListVisibleSettings` engine feature is also present, so a test
+/// of the desktop hiding behaviour needs both halves of the desktop
+/// environment.
+fn desktop_session() -> Session {
+    source_session_with_settings(true)
+}
+
 fn source_session() -> Session {
+    source_session_with_settings(false)
+}
+
+fn source_session_with_settings(desktop: bool) -> Session {
     let Some(root) = source_root() else {
         panic!("no CoreScripts source tree; run `player corescripts fetch-source`");
     };
+    let settings = desktop.then(|| {
+        let cache = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../rbx-corescripts-cache/0.750.0.7502041/cache/client-settings");
+        rbx_script::ClientSettings::load(
+            &rbx_script::SettingsOptions::new(cache, rbx_script::PC_DESKTOP_CLIENT),
+            None,
+        )
+    });
     let dom = Dom::new(PlaceClasses::default());
     let workspace = dom
         .root()
@@ -72,7 +96,12 @@ fn source_session() -> Session {
         DT,
         None,
         |_| {},
-        |client| client.set_core_scripts_source(Some(root.clone())),
+        |client| {
+            client.set_core_scripts_source(Some(root.clone()));
+            if let Some(settings) = &settings {
+                client.context_mut().apply_client_settings(settings);
+            }
+        },
     )
     .expect("session");
     session
@@ -111,7 +140,7 @@ fn boots_roblox_core_scripts_without_errors() {
 #[test]
 #[ignore = "needs Roblox CoreScripts in rbx-corescripts-cache"]
 fn player_list_starts_hidden_and_tab_shows_it() {
-    let mut session = source_session();
+    let mut session = desktop_session();
     for _ in 0..200 {
         session.advance();
     }
