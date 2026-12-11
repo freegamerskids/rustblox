@@ -110,6 +110,8 @@ impl Targets {
 pub(crate) struct Samplers {
     pub color: wgpu::Sampler,
     pub depth: wgpu::Sampler,
+    /// Linear repeat sampler for beam, trail and particle textures.
+    pub effects: wgpu::Sampler,
 }
 
 impl Samplers {
@@ -136,7 +138,21 @@ impl Samplers {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        Self { color, depth }
+        let effects = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("rbx-render effects sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        Self {
+            color,
+            depth,
+            effects,
+        }
     }
 }
 

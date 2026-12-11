@@ -9,7 +9,7 @@ use wgpu::{
     ShaderModule, StencilState, TextureFormat, VertexBufferLayout, VertexState,
 };
 
-use super::mesh_cache::{terrain_vertex_layout, vertex_layout};
+use super::mesh_cache::{effect_vertex_layout, terrain_vertex_layout, vertex_layout};
 use super::shaders;
 
 /// The HDR scene and post-effect format.
@@ -61,6 +61,7 @@ pub(crate) struct PassLayouts {
     pub fullscreen: BindGroupLayout,
     pub sun_rays: BindGroupLayout,
     pub tonemap: BindGroupLayout,
+    pub effects: BindGroupLayout,
 }
 
 impl PassLayouts {
@@ -95,6 +96,10 @@ impl PassLayouts {
             device,
             shaders::shader("tonemap"),
         ));
+        let mut effects =
+            shaders::create_bind_group_layouts(device, shaders::shader("effects")).into_iter();
+        let _effects_frame = effects.next().expect("effects shader has a frame group");
+        let effects_layout = effects.next().expect("effects shader has a draw group");
         Self {
             frame,
             draw,
@@ -105,6 +110,7 @@ impl PassLayouts {
             fullscreen,
             sun_rays,
             tonemap,
+            effects: effects_layout,
         }
     }
 }
@@ -140,6 +146,7 @@ pub(crate) struct Pipelines {
     pub fullscreen_add: RenderPipeline,
     pub sun_rays: RenderPipeline,
     pub tonemap: RenderPipeline,
+    pub effects: RenderPipeline,
     fullscreen_layout: PipelineLayout,
     final_pipelines: HashMap<TextureFormat, RenderPipeline>,
 }
@@ -284,6 +291,7 @@ impl Pipelines {
         let fullscreen_module = shaders::create_module(device, shaders::shader("fullscreen"));
         let sun_rays_module = shaders::create_module(device, shaders::shader("sun_rays"));
         let tonemap_module = shaders::create_module(device, shaders::shader("tonemap"));
+        let effects_module = shaders::create_module(device, shaders::shader("effects"));
         let scene_layout = pipeline_layout(
             device,
             "rbx-render scene",
@@ -327,6 +335,15 @@ impl Pipelines {
             device,
             "rbx-render tonemap",
             std::slice::from_ref(&layouts.tonemap),
+        );
+        let effects_pipeline_layout = pipeline_layout(
+            device,
+            "rbx-render effects",
+            &[
+                layouts.frame.clone(),
+                layouts.effects.clone(),
+                layouts.texture.clone(),
+            ],
         );
         let scene = ScenePipelines {
             opaque: mesh_pipeline(
@@ -523,6 +540,24 @@ impl Pipelines {
             FINAL_FORMAT,
             None,
         );
+        let effects = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render effects",
+                layout: &effects_pipeline_layout,
+                vertex: &effects_module,
+                fragment: Some(&effects_module),
+                buffers: &[Some(effect_vertex_layout())],
+                depth: Some(depth_state(
+                    false,
+                    CompareFunction::Less,
+                    DepthBiasState::default(),
+                )),
+                blend: Some(premultiplied_blend()),
+                format: HDR_FORMAT,
+                cull: None,
+            },
+        );
         Self {
             scene,
             terrain_solid,
@@ -534,6 +569,7 @@ impl Pipelines {
             fullscreen_add,
             sun_rays,
             tonemap,
+            effects,
             fullscreen_layout,
             final_pipelines,
         }

@@ -15,6 +15,7 @@
 
 mod camera;
 mod decal;
+mod effects;
 mod lighting;
 mod local_light;
 mod material;
@@ -42,6 +43,7 @@ pub use decal::{
     face_coordinates, face_corners, face_normal_direction, texture_st, texture_uv,
     texture_uv_wrapped,
 };
+pub use effects::{EffectDraw, EffectVertex};
 pub use lighting::{
     Atmosphere, Celestial, Fog, LightAttenuationMode, Lighting, LightingSnapshot, ambient_colour,
     ambient_irradiance, colour_shift, moon_direction, sun_direction, sun_moon,

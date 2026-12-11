@@ -71,6 +71,83 @@ pub(crate) fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
+/// The vertex layout consumed by `effects.wgsl`.
+///
+/// `position(3) normal(3) uv(2) color(4) params(4) uv_next(2) blend(1)`,
+/// packed tightly in that order.
+pub(crate) fn effect_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 7] = [
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 0,
+            shader_location: 0,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 12,
+            shader_location: 1,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x2,
+            offset: 24,
+            shader_location: 2,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 32,
+            shader_location: 3,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 48,
+            shader_location: 4,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x2,
+            offset: 64,
+            shader_location: 5,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32,
+            offset: 72,
+            shader_location: 6,
+        },
+    ];
+    wgpu::VertexBufferLayout {
+        array_stride: 76,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &ATTRIBUTES,
+    }
+}
+
+/// One packed GPU effect vertex; mirrors [`effect_vertex_layout`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct GpuEffectVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+    pub params: [f32; 4],
+    pub uv_next: [f32; 2],
+    pub blend: f32,
+}
+
+impl GpuEffectVertex {
+    /// Packs one snapshot vertex.
+    pub fn from_vertex(vertex: &crate::effects::EffectVertex) -> Self {
+        Self {
+            position: [vertex.position.x, vertex.position.y, vertex.position.z],
+            normal: [vertex.normal.x, vertex.normal.y, vertex.normal.z],
+            uv: [vertex.uv.x, vertex.uv.y],
+            color: vertex.color,
+            params: vertex.params,
+            uv_next: [vertex.uv_next.x, vertex.uv_next.y],
+            blend: vertex.blend,
+        }
+    }
+}
+
 /// One uploaded mesh.
 #[derive(Debug)]
 pub(crate) struct GpuMesh {

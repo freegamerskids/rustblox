@@ -430,6 +430,9 @@ pub struct Scene {
     /// Highlights in depth-first order; the first [`MAX_HIGHLIGHTS`] consume
     /// slots even when disabled.
     pub highlights: Vec<Highlight>,
+    /// Particle billboards and beam/trail ribbon geometry from the effects
+    /// phase.
+    pub effects: Vec<crate::effects::EffectDraw>,
 }
 
 /// One decal or texture ready for drawing.
@@ -720,6 +723,7 @@ impl FrameInput {
             terrain: terrain.into_iter().map(|(_, _, draw)| draw).collect(),
             lights,
             highlights,
+            effects: self.scene.effects.clone(),
             post_effects,
         })
     }
@@ -761,6 +765,8 @@ pub struct RenderSnapshot {
     pub lights: Vec<LocalLight>,
     /// Enabled highlights, at most [`MAX_HIGHLIGHTS`] slots.
     pub highlights: Vec<Highlight>,
+    /// Particle billboards and beam/trail ribbon geometry, in registry order.
+    pub effects: Vec<crate::effects::EffectDraw>,
     /// Enabled post effects in canonical pass order.
     pub post_effects: Vec<PostEffect>,
 }
@@ -779,6 +785,16 @@ impl RenderSnapshot {
     /// The total number of part draw items.
     pub fn draw_item_count(&self) -> usize {
         self.opaque.len() + self.transparent.len()
+    }
+
+    /// The number of non-empty effect draw items.
+    pub fn effect_draw_item_count(&self) -> usize {
+        crate::effects::non_empty_count(&self.effects)
+    }
+
+    /// The total number of effect vertices.
+    pub fn effect_vertex_count(&self) -> usize {
+        self.effects.iter().map(|draw| draw.vertices.len()).sum()
     }
 
     /// Whether there is no scene geometry to draw.

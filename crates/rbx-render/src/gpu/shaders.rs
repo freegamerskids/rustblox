@@ -96,6 +96,21 @@ const TERRAIN_BINDINGS: &[BindingSpec] = &[
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
 ];
 
+const EFFECTS_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
+    binding(0, 1, BindingKind::StorageRead, ShaderStages::FRAGMENT),
+    binding(0, 2, BindingKind::DepthTexture, ShaderStages::FRAGMENT),
+    binding(
+        0,
+        3,
+        BindingKind::NonFilteringSampler,
+        ShaderStages::FRAGMENT,
+    ),
+    binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
+    binding(2, 0, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(2, 1, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+];
+
 const SHADOW_BINDINGS: &[BindingSpec] = &[
     binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX),
@@ -148,6 +163,11 @@ pub(crate) const SHADERS: &[ShaderDef] = &[
         name: "terrain",
         body: include_str!("../../shaders/terrain.wgsl"),
         bindings: TERRAIN_BINDINGS,
+    },
+    ShaderDef {
+        name: "effects",
+        body: include_str!("../../shaders/effects.wgsl"),
+        bindings: EFFECTS_BINDINGS,
     },
     ShaderDef {
         name: "shadow",
@@ -283,8 +303,9 @@ mod tests {
 
     use super::{BindingKind, COMMON, SHADERS, ShaderDef, source};
     use crate::gpu::uniforms::{
-        BloomUniforms, BlurUniforms, CorrectionUniform, DrawUniforms, FrameUniforms,
-        FullscreenUniforms, LightUniform, ShadowUniforms, SunRaysUniforms, TonemapUniforms,
+        BloomUniforms, BlurUniforms, CorrectionUniform, DrawUniforms, EffectUniforms,
+        FrameUniforms, FullscreenUniforms, LightUniform, ShadowUniforms, SunRaysUniforms,
+        TonemapUniforms,
     };
 
     fn validate(def: &ShaderDef) {
@@ -396,6 +417,7 @@ mod tests {
     #[test]
     fn uniform_structs_match_the_wgsl_sizes() {
         assert_eq!(std::mem::size_of::<FrameUniforms>(), 496);
+        assert_eq!(std::mem::size_of::<EffectUniforms>(), 160);
         assert_eq!(std::mem::size_of::<DrawUniforms>(), 176);
         assert_eq!(std::mem::size_of::<LightUniform>(), 112);
         assert_eq!(std::mem::size_of::<ShadowUniforms>(), 64);

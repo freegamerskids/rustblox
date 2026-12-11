@@ -70,6 +70,39 @@ pub(crate) struct FrameUniforms {
     pub sky_params: [f32; 4],
 }
 
+/// Per-frame uniforms for the effects pass, mirroring `EffectUniforms` in
+/// `effects.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct EffectUniforms {
+    pub view: [[f32; 4]; 4],
+    pub proj: [[f32; 4]; 4],
+    pub camera_position: [f32; 4],
+    pub near_far: [f32; 4],
+}
+
+/// Packs the view and projection separately so the effects vertex shader can
+/// subtract `ZOffset` in camera space.
+pub(crate) fn effect_uniforms(snapshot: &RenderSnapshot) -> EffectUniforms {
+    let view_proj = view_projection(
+        snapshot.render_cframe,
+        snapshot.projection,
+        snapshot.camera.near_plane_z,
+    );
+    let view = Mat4::from_cframe(snapshot.render_cframe)
+        .inverse()
+        .unwrap_or(Mat4::IDENTITY);
+    let proj = view_proj.mul(view.inverse().unwrap_or(Mat4::IDENTITY));
+    let position = snapshot.camera_position();
+    let near = (-snapshot.camera.near_plane_z).max(0.001);
+    EffectUniforms {
+        view: view.columns,
+        proj: proj.columns,
+        camera_position: [position.x, position.y, position.z, 0.0],
+        near_far: [near, super::math::FAR_PLANE, 0.0, 0.0],
+    }
+}
+
 /// Per-draw uniforms, mirroring `DrawUniforms` in `scene.wgsl` and
 /// `shadow.wgsl`.
 #[repr(C)]

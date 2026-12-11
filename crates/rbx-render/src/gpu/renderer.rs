@@ -13,14 +13,14 @@ use crate::scene::{Appearance, DecalDraw, DrawItem, Geometry, RenderSnapshot, Te
 
 use super::GpuError;
 use super::math::Mat4;
-use super::mesh_cache::{GpuMesh, MeshCache};
+use super::mesh_cache::{GpuEffectVertex, GpuMesh, MeshCache};
 use super::overlay::{ImageHandle, OverlayPass, OverlaySubmission, OverlayTextures};
 use super::pipelines::{FINAL_FORMAT, PassLayouts, Pipelines, ScenePipelines};
 use super::targets::{Samplers, Targets, TextureWithView, placeholder_shadow, shadow_texture};
 use super::texture_cache::{GpuTexture, TextureCache};
 use super::uniforms::{
-    self, BloomUniforms, FrameUniforms, FullscreenUniforms, LightUniform, MAX_LIGHTS,
-    ShadowUniforms, SunRaysUniforms,
+    self, BloomUniforms, EffectUniforms, FrameUniforms, FullscreenUniforms, LightUniform,
+    MAX_LIGHTS, ShadowUniforms, SunRaysUniforms,
 };
 
 const BLACK: wgpu::Color = wgpu::Color {
@@ -59,6 +59,14 @@ struct PreparedTerrain {
     bind_group: wgpu::BindGroup,
     _uniform: wgpu::Buffer,
     water: bool,
+}
+
+/// One effect draw item's geometry and texture binding.
+struct PreparedEffect {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+    bind_group: wgpu::BindGroup,
 }
 
 /// The wgpu-backed renderer for an immutable [`RenderSnapshot`].
@@ -308,6 +316,7 @@ impl GpuRenderer {
                 .write_buffer(&self.light_buffer, 0, bytemuck::cast_slice(&lights));
         }
         let (opaque, transparent, terrain) = self.prepare_draws(snapshot);
+        let (effect_uniforms, effects) = self.prepare_effects(snapshot);
         let final_pipeline =
             target.map(|(_, format)| self.pipelines.final_pipeline(&self.device, format));
         let shadow_uniform = ShadowUniforms {
@@ -338,6 +347,9 @@ impl GpuRenderer {
             self.encode_shadow(&mut encoder, &shadow_bind_group, &opaque, &transparent);
         }
         self.encode_scene(&mut encoder, targets, &opaque, &transparent, &terrain);
+        if let Some(effect_uniforms) = &effect_uniforms {
+            self.encode_effects(&mut encoder, targets, effect_uniforms, &effects);
+        }
         let view_proj = Mat4 {
             columns: frame.view_proj,
         };
@@ -426,6 +438,72 @@ impl GpuRenderer {
             }
         }
         (opaque, transparent, terrain)
+    }
+
+    /// Uploads every non-empty effect draw item and builds its texture
+    /// binding, plus the frame's view/projection uniform.
+    fn prepare_effects(
+        &mut self,
+        snapshot: &RenderSnapshot,
+    ) -> (Option<wgpu::BindGroup>, Vec<PreparedEffect>) {
+        if snapshot.effects.iter().all(|draw| draw.is_empty()) {
+            return (None, Vec::new());
+        }
+        let uniforms: EffectUniforms = uniforms::effect_uniforms(snapshot);
+        let buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("rbx-render effects uniform"),
+                contents: bytes_of(&uniforms),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let uniform_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rbx-render effects uniform"),
+            layout: &self.layouts.effects,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        let mut prepared = Vec::with_capacity(snapshot.effects.len());
+        for draw in &snapshot.effects {
+            if draw.is_empty() {
+                continue;
+            }
+            let vertices: Vec<GpuEffectVertex> = draw
+                .vertices
+                .iter()
+                .map(GpuEffectVertex::from_vertex)
+                .collect();
+            let vertex_buffer = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("rbx-render effects vertices"),
+                    contents: bytemuck::cast_slice(&vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+            let index_buffer = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("rbx-render effects indices"),
+                    contents: bytemuck::cast_slice(&draw.indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+            let texture = self.textures.get(
+                &self.device,
+                &self.queue,
+                &self.layouts.texture,
+                &self.samplers.effects,
+                draw.texture.as_ref(),
+            );
+            prepared.push(PreparedEffect {
+                vertex_buffer,
+                index_buffer,
+                index_count: draw.indices.len() as u32,
+                bind_group: texture.bind_group.clone(),
+            });
+        }
+        (Some(uniform_bind_group), prepared)
     }
 
     fn prepare_terrain(&mut self, draw: &TerrainDraw) -> Option<PreparedTerrain> {
@@ -676,6 +754,45 @@ impl GpuRenderer {
             pass.set_pipeline(&self.pipelines.terrain_water);
             pass.set_bind_group(1, &draw.bind_group, &[]);
             set_terrain_mesh(&mut pass, draw);
+        }
+    }
+
+    fn encode_effects(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &Targets,
+        uniform_bind_group: &wgpu::BindGroup,
+        effects: &[PreparedEffect],
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("rbx-render effects"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &targets.scene.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &targets.depth.view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipelines.effects);
+        pass.set_bind_group(0, &self.frame_bind_group, &[]);
+        pass.set_bind_group(1, uniform_bind_group, &[]);
+        for effect in effects {
+            pass.set_bind_group(2, &effect.bind_group, &[]);
+            pass.set_vertex_buffer(0, effect.vertex_buffer.slice(..));
+            pass.set_index_buffer(effect.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..effect.index_count, 0, 0..1);
         }
     }
 
@@ -1062,6 +1179,7 @@ mod tests {
     fn every_compiled_shader_is_in_the_registry() {
         for name in [
             "scene",
+            "effects",
             "shadow",
             "sky",
             "blur",
