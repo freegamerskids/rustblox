@@ -196,6 +196,7 @@ pub(crate) struct HostFunctions {
     pub(crate) connection_methods: HashMap<&'static str, Function>,
     pub(crate) enum_methods: HashMap<&'static str, Function>,
     pub(crate) world_methods: HashMap<&'static str, Function>,
+    pub(crate) anim_methods: HashMap<&'static str, Function>,
     pub(crate) net_methods: HashMap<&'static str, Function>,
     pub(crate) instance_new: Option<Function>,
     pub(crate) instance_from_existing: Option<Function>,
@@ -251,6 +252,10 @@ pub(crate) struct HostState {
     pub(crate) world: Option<Rc<RefCell<dyn WorldQueries>>>,
     /// The physics step hook installed by the integration layer.
     pub(crate) physics: Option<Rc<RefCell<dyn crate::PhysicsStep>>>,
+    /// The tween and animation provider installed by the integration layer.
+    pub(crate) anim: Option<Rc<RefCell<dyn crate::AnimProvider>>>,
+    /// The cached `AnimationTrack` userdata, keyed by provider handle.
+    pub(crate) animation_tracks: HashMap<u64, AnyUserData>,
     /// Reused output buffer for the physics step.
     pub(crate) physics_output: crate::PhysicsStepOutput,
     /// The network service installed by the integration layer.
@@ -318,6 +323,8 @@ impl HostState {
             signal_wait_method: None,
             world: None,
             physics: None,
+            anim: None,
+            animation_tracks: HashMap::new(),
             physics_output: crate::PhysicsStepOutput::default(),
             network: None,
             on_server_invoke: HashMap::new(),
@@ -550,6 +557,21 @@ impl ScriptContext {
     /// Removes the physics step hook.
     pub fn clear_physics_step(&mut self) {
         self.state.borrow_mut().physics = None;
+    }
+
+    /// Installs or replaces the tween and animation provider used by
+    /// `TweenService` and `Animator`.
+    ///
+    /// Without a provider those members raise the typed
+    /// [`crate::AnimError::NoProvider`] error and animation updates are
+    /// skipped.
+    pub fn set_anim_provider(&mut self, provider: Rc<RefCell<dyn crate::AnimProvider>>) {
+        self.state.borrow_mut().anim = Some(provider);
+    }
+
+    /// Removes the tween and animation provider.
+    pub fn clear_anim_provider(&mut self) {
+        self.state.borrow_mut().anim = None;
     }
 
     /// Installs or replaces the network service used by remote members and the

@@ -98,6 +98,11 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     {
         return Ok(Value::Function(function));
     }
+    if let Some(function) =
+        crate::anim_api::member_function(&this.host, &this.instance.class_name(), key)
+    {
+        return Ok(Value::Function(function));
+    }
     if let Some(signal) = instance_signal(this, key) {
         let signal = signal_api::signal_value(lua, &this.host, signal)?;
         return Ok(Value::UserData(signal));

@@ -4,6 +4,7 @@
 //! module owns. Values round-trip between [`rbx_variant::Variant`] and Lua
 //! through [`variant_to_lua`] and [`lua_to_variant`].
 
+pub(crate) mod animation;
 mod cframe;
 mod color;
 mod convert;
@@ -11,6 +12,7 @@ mod font;
 mod geometry;
 pub(crate) mod query;
 mod sequences;
+pub(crate) mod tween;
 mod ui;
 mod vectors;
 
@@ -158,6 +160,7 @@ pub(crate) fn register(lua: &Lua) -> mlua::Result<()> {
     query::register(lua)?;
     sequences::register(lua)?;
     font::register(lua)?;
+    tween::register(lua)?;
     Ok(())
 }
 

@@ -11,6 +11,8 @@
 //! caller supplies the instance tree. The Luau-facing environment follows
 //! `docs/spec/script-host.md`.
 
+mod anim;
+mod anim_api;
 mod convert;
 mod datatypes;
 mod enum_api;
@@ -27,6 +29,10 @@ mod task;
 mod world;
 mod world_api;
 
+pub use anim::{
+    AnimError, AnimProvider, AnimWrite, AnimationAdvance, AnimationEvent, PlaybackState,
+    TrackHandle, TrackInfo, TweenAdvance, TweenEvent, TweenHandle, TweenInfoSpec,
+};
 pub use error::{ErrorRecord, OutputKind, OutputRecord, ScriptError};
 pub use host::{ScriptContext, ScriptContextKind};
 pub use metadata::ScriptMetadata;

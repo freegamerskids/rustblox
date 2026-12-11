@@ -46,6 +46,7 @@ pub(crate) fn run_frame(
         )?;
     }
     drain_workpoint(lua, host)?;
+    crate::anim_api::advance_animations(lua, host, sim_delta)?;
     if let Some(run_service) = run_service {
         fire(
             lua,
@@ -63,6 +64,7 @@ pub(crate) fn run_frame(
         )?;
     }
     drain_workpoint(lua, host)?;
+    crate::anim_api::apply_animation_transforms(host)?;
     run_physics(lua, host, sim_delta)?;
     if let Some(run_service) = run_service {
         fire(
@@ -84,6 +86,7 @@ pub(crate) fn run_frame(
         }
     }
 
+    crate::anim_api::advance_tweens(lua, host, frame_delta)?;
     if let Some(run_service) = run_service {
         fire(
             lua,

@@ -24,6 +24,8 @@ pub(crate) enum HostSignal {
     Dom(Signal),
     /// A named class event (for example `BindableEvent.Event`).
     Named { instance: Ref, name: String },
+    /// An event or marker signal of a host-owned object such as a `Tween`.
+    Object { domain: u16, id: u64, name: String },
 }
 
 impl PartialEq for HostSignal {
@@ -42,6 +44,18 @@ impl PartialEq for HostSignal {
                     name: right_name,
                 },
             ) => left_instance == right_instance && left_name == right_name,
+            (
+                Self::Object {
+                    domain: left_domain,
+                    id: left_id,
+                    name: left_name,
+                },
+                Self::Object {
+                    domain: right_domain,
+                    id: right_id,
+                    name: right_name,
+                },
+            ) => left_domain == right_domain && left_id == right_id && left_name == right_name,
             _ => false,
         }
     }
@@ -60,6 +74,12 @@ impl std::hash::Hash for HostSignal {
             Self::Named { instance, name } => {
                 1u8.hash(state);
                 instance.hash(state);
+                name.hash(state);
+            }
+            Self::Object { domain, id, name } => {
+                2u8.hash(state);
+                domain.hash(state);
+                id.hash(state);
                 name.hash(state);
             }
         }
@@ -565,6 +585,7 @@ fn signal_owner(signal: &HostSignal) -> Option<Ref> {
             SignalTarget::CollectionService { .. } => None,
         },
         HostSignal::Named { instance, .. } => Some(*instance),
+        HostSignal::Object { .. } => None,
     }
 }
 
