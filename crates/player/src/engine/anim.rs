@@ -538,8 +538,8 @@ impl PropertySource for DomProperties<'_> {
         let class = instance.class_name();
         let value_type = self.metadata.property_type(&class, property);
         let enumeration = self.metadata.property_enum(&class, property);
-        let variant = instance
-            .get_property(property)
+        let variant = rbx_script::transform_property(self.metadata.as_ref(), &instance, property)
+            .or_else(|| instance.get_property(property))
             .or_else(|| self.metadata.default_property(&class, property))
             .or_else(|| value_type.and_then(default_variant))?;
         property_value(&variant, enumeration.as_deref())
