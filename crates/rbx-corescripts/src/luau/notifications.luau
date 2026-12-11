@@ -1,17 +1,13 @@
 -- rustblox core UI: transient notifications.
 --
 -- StarterGui:SetCore("SendNotification", table) queues a notification in the
--- host registry. This module drains one per poll and shows a stacked toast
--- for its duration. This is an original design; the palette and measurements
--- are rustblox choices.
+-- host registry. This module drains one per poll and shows a stacked toast in
+-- the top-right, below the topbar. This is an original design; the tokens live
+-- in theme.luau and the contract in docs/spec/ui-design.md.
 
 local StarterGui = game:GetService("StarterGui")
 local CoreGui = game:GetService("CoreGui")
 
-local PANEL = Color3.fromRGB(30, 34, 44)
-local EDGE = Color3.fromRGB(86, 156, 255)
-local TEXT = Color3.fromRGB(235, 238, 245)
-local MUTED = Color3.fromRGB(170, 179, 198)
 local DEFAULT_DURATION = 5
 
 local screen = Instance.new("ScreenGui")
@@ -24,8 +20,8 @@ screen.Parent = CoreGui
 local stack = Instance.new("Frame")
 stack.Name = "Stack"
 stack.AnchorPoint = Vector2.new(1, 0)
-stack.Position = UDim2.new(1, -16, 0, 56)
-stack.Size = UDim2.fromOffset(320, 440)
+stack.Position = UDim2.new(1, -Theme.space.lg, 0, 56)
+stack.Size = UDim2.fromOffset(300, 440)
 stack.BackgroundTransparency = 1
 stack.BorderSizePixel = 0
 stack.Parent = screen
@@ -33,7 +29,7 @@ stack.Parent = screen
 local layout = Instance.new("UIListLayout")
 layout.FillDirection = Enum.FillDirection.Vertical
 layout.SortOrder = Enum.SortOrder.LayoutOrder
-layout.Padding = UDim.new(0, 8)
+layout.Padding = UDim.new(0, Theme.space.sm)
 layout.Parent = stack
 
 local active = 0
@@ -54,48 +50,14 @@ end
 
 local function addToast(note)
     nextOrder = nextOrder + 1
-    local toast = Instance.new("Frame")
-    toast.Name = "Toast"
-    toast.LayoutOrder = nextOrder
-    toast.Size = UDim2.fromOffset(320, 72)
-    toast.BackgroundColor3 = PANEL
-    toast.BackgroundTransparency = 0.05
-    toast.BorderSizePixel = 0
-    toast.Parent = stack
-
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 8)
-    corner.Parent = toast
-
-    local stroke = Instance.new("UIStroke")
-    stroke.Color = EDGE
-    stroke.Thickness = 1
-    stroke.Transparency = 0.25
-    stroke.Parent = toast
-
-    local title = Instance.new("TextLabel")
-    title.Name = "Title"
-    title.Position = UDim2.fromOffset(12, 8)
-    title.Size = UDim2.new(1, -24, 0, 18)
-    title.BackgroundTransparency = 1
-    title.Text = note.Title ~= nil and note.Title ~= "" and note.Title or "Notification"
-    title.TextColor3 = TEXT
-    title.TextSize = 14
-    title.TextXAlignment = Enum.TextXAlignment.Left
-    title.Parent = toast
-
-    local body = Instance.new("TextLabel")
-    body.Name = "Body"
-    body.Position = UDim2.fromOffset(12, 28)
-    body.Size = UDim2.new(1, -24, 0, 36)
-    body.BackgroundTransparency = 1
-    body.Text = note.Text or ""
-    body.TextColor3 = MUTED
-    body.TextSize = 12
-    body.TextWrapped = true
-    body.TextXAlignment = Enum.TextXAlignment.Left
-    body.TextYAlignment = Enum.TextYAlignment.Top
-    body.Parent = toast
+    local toast = UI.Toast(stack, {
+        order = nextOrder,
+        width = 300,
+        height = 64,
+        title = note.Title ~= nil and note.Title ~= "" and note.Title or "Notification",
+        body = note.Text or "",
+        tone = "accent",
+    })
 
     local duration = note.Duration
     if type(duration) ~= "number" or duration <= 0 then

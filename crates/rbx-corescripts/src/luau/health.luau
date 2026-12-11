@@ -1,18 +1,13 @@
 -- rustblox core UI: health display.
 --
--- A compact bar above the hotbar, fed by the local character's Humanoid. It
--- hides when the local player has no character or CoreGuiType.Health is
--- disabled. This is an original design; the palette and measurements are
--- rustblox choices.
+-- A slim bar above the hotbar with a numeric label, fed by the local
+-- character's Humanoid. It hides when the local player has no character or
+-- CoreGuiType.Health is disabled. This is an original design; the tokens live
+-- in theme.luau and the contract in docs/spec/ui-design.md.
 
 local Players = game:GetService("Players")
 local StarterGui = game:GetService("StarterGui")
 local CoreGui = game:GetService("CoreGui")
-
-local TRACK = Color3.fromRGB(22, 25, 32)
-local HEALTHY = Color3.fromRGB(92, 214, 132)
-local LOW = Color3.fromRGB(235, 162, 72)
-local TEXT = Color3.fromRGB(235, 238, 245)
 
 local screen = Instance.new("ScreenGui")
 screen.Name = "CoreHealth"
@@ -24,27 +19,29 @@ screen.Parent = CoreGui
 local root = Instance.new("Frame")
 root.Name = "Health"
 root.AnchorPoint = Vector2.new(0, 1)
-root.Position = UDim2.new(0, 14, 1, -80)
-root.Size = UDim2.fromOffset(180, 32)
+root.Position = UDim2.new(0, Theme.space.lg, 1, -88)
+root.Size = UDim2.fromOffset(196, 22)
 root.BackgroundTransparency = 1
 root.BorderSizePixel = 0
 root.Parent = screen
 
 local label = Instance.new("TextLabel")
 label.Name = "Label"
-label.Size = UDim2.fromOffset(180, 16)
+label.Size = UDim2.new(1, 0, 0, 14)
 label.BackgroundTransparency = 1
+label.BorderSizePixel = 0
 label.Text = "Health"
-label.TextColor3 = TEXT
-label.TextSize = 13
+label.TextColor3 = Theme.color("textMuted")
+label.TextSize = Theme.type.caption
 label.TextXAlignment = Enum.TextXAlignment.Left
 label.Parent = root
 
 local track = Instance.new("Frame")
 track.Name = "Track"
-track.Position = UDim2.fromOffset(0, 20)
-track.Size = UDim2.fromOffset(180, 8)
-track.BackgroundColor3 = TRACK
+track.AnchorPoint = Vector2.new(0, 1)
+track.Position = UDim2.new(0, 0, 1, 0)
+track.Size = UDim2.new(1, 0, 0, 4)
+track.BackgroundColor3 = Theme.color("raised")
 track.BackgroundTransparency = 0
 track.BorderSizePixel = 0
 track.Parent = root
@@ -56,7 +53,7 @@ trackCorner.Parent = track
 local fill = Instance.new("Frame")
 fill.Name = "Fill"
 fill.Size = UDim2.new(1, 0, 1, 0)
-fill.BackgroundColor3 = HEALTHY
+fill.BackgroundColor3 = Theme.color("success")
 fill.BackgroundTransparency = 0
 fill.BorderSizePixel = 0
 fill.Parent = track
@@ -75,6 +72,15 @@ local function localHumanoid()
         return nil
     end
     return character:FindFirstChildOfClass("Humanoid")
+end
+
+local function tone(ratio)
+    if ratio < 0.2 then
+        return Theme.color("danger")
+    elseif ratio < 0.5 then
+        return Theme.color("warning")
+    end
+    return Theme.color("success")
 end
 
 local function sync()
@@ -97,8 +103,12 @@ local function sync()
         ratio = 1
     end
     fill.Size = UDim2.new(ratio, 0, 1, 0)
-    fill.BackgroundColor3 = ratio < 0.3 and LOW or HEALTHY
-    label.Text = string.format("Health %d / %d", math.floor(health + 0.5), math.floor(maxHealth + 0.5))
+    fill.BackgroundColor3 = tone(ratio)
+    label.Text = string.format(
+        "Health %d / %d",
+        math.floor(health + 0.5),
+        math.floor(maxHealth + 0.5)
+    )
 end
 
 while true do

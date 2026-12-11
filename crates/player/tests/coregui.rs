@@ -172,7 +172,7 @@ fn booting_a_client_creates_the_core_gui_and_topbar() {
     assert!(find(&topbar, "MenuButton").is_some());
 
     let scripts = find_direct(&core, "CoreScripts").expect("core script folder");
-    assert_eq!(scripts.children().len(), 7);
+    assert_eq!(scripts.children().len(), rbx_corescripts::BOOT_ORDER.len());
     assert!(engine.core_gui_warnings().is_empty());
     assert_eq!(engine.gui_inset(), Vector2::new(0.0, 40.0));
     assert_eq!(

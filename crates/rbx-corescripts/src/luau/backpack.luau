@@ -1,25 +1,19 @@
 -- rustblox core UI: backpack hotbar.
 --
--- Ten slots are always laid out; the selected slot is highlighted with an
--- accent stroke. Tool names come from the local player's Backpack children.
--- Tool activation is not implemented by the host yet, so selecting a slot
--- only records the selection. This is an original design; the palette and
--- measurements are rustblox choices.
+-- Ten squared slots are always laid out; the selected slot gets an accent
+-- edge and a lighter surface. Tool names come from the local player's Backpack
+-- children. Tool activation is not implemented by the host yet, so selecting a
+-- slot only records the selection. This is an original design; the tokens live
+-- in theme.luau and the contract in docs/spec/ui-design.md.
 
 local Players = game:GetService("Players")
 local StarterGui = game:GetService("StarterGui")
 local UserInputService = game:GetService("UserInputService")
 local CoreGui = game:GetService("CoreGui")
 
-local SLOT_COUNT = 10
-local SLOT_SIZE = 52
-local SLOT_GAP = 6
-local SLOT = Color3.fromRGB(34, 38, 49)
-local SLOT_SELECTED = Color3.fromRGB(48, 78, 122)
-local EDGE = Color3.fromRGB(74, 84, 106)
-local ACCENT = Color3.fromRGB(86, 156, 255)
-local TEXT = Color3.fromRGB(235, 238, 245)
-local MUTED = Color3.fromRGB(150, 160, 180)
+local SLOT_COUNT = Theme.hotbar.count
+local SLOT_SIZE = Theme.hotbar.slot
+local SLOT_GAP = Theme.hotbar.gap
 
 local screen = Instance.new("ScreenGui")
 screen.Name = "CoreBackpack"
@@ -31,8 +25,11 @@ screen.Parent = CoreGui
 local hotbar = Instance.new("Frame")
 hotbar.Name = "Hotbar"
 hotbar.AnchorPoint = Vector2.new(0.5, 1)
-hotbar.Position = UDim2.new(0.5, 0, 1, -12)
-hotbar.Size = UDim2.fromOffset(SLOT_COUNT * SLOT_SIZE + (SLOT_COUNT - 1) * SLOT_GAP, SLOT_SIZE)
+hotbar.Position = UDim2.new(0.5, 0, 1, -Theme.hotbar.margin)
+hotbar.Size = UDim2.fromOffset(
+    SLOT_COUNT * SLOT_SIZE + (SLOT_COUNT - 1) * SLOT_GAP,
+    SLOT_SIZE
+)
 hotbar.BackgroundTransparency = 1
 hotbar.BorderSizePixel = 0
 hotbar.Parent = screen
@@ -44,18 +41,17 @@ layout.Padding = UDim.new(0, SLOT_GAP)
 layout.Parent = hotbar
 
 local slots = {}
+local numbers = {}
+local selections = {}
 local toolLabels = {}
-local strokes = {}
 local selected = 1
 
 local function paintSelection()
     for index, slot in ipairs(slots) do
         local chosen = index == selected
-        slot.BackgroundColor3 = chosen and SLOT_SELECTED or SLOT
-        local stroke = strokes[index]
-        stroke.Color = chosen and ACCENT or EDGE
-        stroke.Transparency = chosen and 0 or 0.6
-        stroke.Thickness = chosen and 2 or 1
+        slot.BackgroundColor3 = chosen and Theme.color("raised") or Theme.color("surface")
+        selections[index].Visible = chosen
+        numbers[index].TextColor3 = chosen and Theme.color("accent") or Theme.color("textMuted")
     end
 end
 
@@ -68,43 +64,51 @@ local function select(index)
 end
 
 for index = 1, SLOT_COUNT do
-    local slot = Instance.new("TextButton")
-    slot.Name = "Slot" .. tostring(index)
-    slot.LayoutOrder = index
-    slot.Size = UDim2.fromOffset(SLOT_SIZE, SLOT_SIZE)
-    slot.BackgroundColor3 = SLOT
-    slot.BackgroundTransparency = 0.05
-    slot.BorderSizePixel = 0
-    slot.AutoButtonColor = false
-    slot.Text = tostring(index)
-    slot.TextColor3 = MUTED
-    slot.TextSize = 11
-    slot.TextXAlignment = Enum.TextXAlignment.Left
-    slot.TextYAlignment = Enum.TextYAlignment.Top
-    slot.Parent = hotbar
+    local slot = UI.Button(hotbar, {
+        name = "Slot" .. tostring(index),
+        variant = "secondary",
+        order = index,
+        size = UDim2.fromOffset(SLOT_SIZE, SLOT_SIZE),
+        radius = Theme.radius.sm,
+    })
 
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 7)
-    corner.Parent = slot
+    local number = Instance.new("TextLabel")
+    number.Name = "Number"
+    number.Position = UDim2.fromOffset(6, 4)
+    number.Size = UDim2.fromOffset(20, 12)
+    number.BackgroundTransparency = 1
+    number.BorderSizePixel = 0
+    number.Text = tostring(index)
+    number.TextColor3 = Theme.color("textSubtle")
+    number.TextSize = Theme.type.micro
+    number.TextXAlignment = Enum.TextXAlignment.Left
+    number.ZIndex = 2
+    number.Parent = slot
 
-    local stroke = Instance.new("UIStroke")
-    stroke.Color = EDGE
-    stroke.Thickness = 1
-    stroke.Transparency = 0.6
-    stroke.Parent = slot
+    local selection = Instance.new("Frame")
+    selection.Name = "Selection"
+    selection.Position = UDim2.fromOffset(0, 0)
+    selection.Size = UDim2.new(0, 2, 1, 0)
+    selection.BackgroundColor3 = Theme.color("accent")
+    selection.BorderSizePixel = 0
+    selection.Visible = false
+    selection.ZIndex = 3
+    selection.Parent = slot
 
     local tool = Instance.new("TextLabel")
     tool.Name = "ToolName"
-    tool.Position = UDim2.fromOffset(4, 20)
-    tool.Size = UDim2.fromOffset(SLOT_SIZE - 8, SLOT_SIZE - 24)
+    tool.Position = UDim2.fromOffset(6, 22)
+    tool.Size = UDim2.new(1, -12, 1, -28)
     tool.BackgroundTransparency = 1
+    tool.BorderSizePixel = 0
     tool.Text = ""
-    tool.TextColor3 = TEXT
-    tool.TextSize = 11
+    tool.TextColor3 = Theme.color("textMuted")
+    tool.TextSize = 9
     tool.TextWrapped = true
     tool.TextTruncate = Enum.TextTruncate.AtEnd
     tool.TextXAlignment = Enum.TextXAlignment.Left
     tool.TextYAlignment = Enum.TextYAlignment.Top
+    tool.ZIndex = 2
     tool.Parent = slot
 
     slot.Activated:Connect(function()
@@ -112,8 +116,9 @@ for index = 1, SLOT_COUNT do
     end)
 
     slots[index] = slot
+    numbers[index] = number
+    selections[index] = selection
     toolLabels[index] = tool
-    strokes[index] = stroke
 end
 
 local function isVisible()

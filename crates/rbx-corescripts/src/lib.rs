@@ -5,13 +5,14 @@
 //! are not representations of Roblox's proprietary CoreScripts. Each module
 //! creates its own `ScreenGui` under the client-only `CoreGui` service and uses
 //! the same `Instance`, GUI, input and `StarterGui`/`GuiService` APIs a place
-//! script uses. The observable contract is `docs/spec/coregui.md`.
+//! script uses. The observable contract is `docs/spec/coregui.md`; the visual
+//! identity is `docs/spec/ui-design.md`.
 //!
-//! `luau/player_module.luau` and `luau/player_scripts_loader.luau` are the
-//! default `PlayerModule` pair. They are not core scripts: the host copies them
-//! into `PlayerScripts` and they use the same public API a place script uses.
-//! See [`player_module_source`], [`player_scripts_loader_source`] and
-//! `docs/spec/client-app.md`.
+//! `luau/theme.luau` holds the design tokens and `luau/components.luau` the
+//! shared widgets. They are source fragments, not separate scripts: each
+//! embedded module is assembled with them inside one local IIFE, so the module
+//! set still has no shared Lua state and every module can be loaded alone.
+//! [`ui_prelude_source`] exposes the same prelude to tests.
 //!
 //! The fixed [`BOOT_ORDER`] starts the topbar first: it reports the topbar
 //! inset and creates the toggles the other modules react to. A host may replace
@@ -26,13 +27,27 @@ pub struct CoreScript {
     pub source: &'static str,
 }
 
+/// Assembles a module body with the shared design system in a local scope.
+macro_rules! with_ui {
+    ($body:literal) => {
+        concat!(
+            "local Theme, UI = (function()\n",
+            include_str!("luau/theme.luau"),
+            "\n",
+            include_str!("luau/components.luau"),
+            "\nreturn Theme, UI\nend)()\n",
+            include_str!($body),
+        )
+    };
+}
+
 /// The canonical boot order of the embedded modules.
 ///
 /// A client starts these modules before any place script. A module later in the
 /// list may rely on the topbar created by [`Self`]'s first entry; the modules
 /// otherwise communicate through attributes on `CoreGui`, never through
 /// sharing Lua state.
-pub const BOOT_ORDER: [&str; 7] = [
+pub const BOOT_ORDER: [&str; 8] = [
     "Topbar",
     "PlayerList",
     "Backpack",
@@ -40,44 +55,62 @@ pub const BOOT_ORDER: [&str; 7] = [
     "Health",
     "Notifications",
     "EscapeMenu",
+    "Loading",
 ];
 
 /// The embedded modules, in [`BOOT_ORDER`].
-static SCRIPTS: [CoreScript; 7] = [
+static SCRIPTS: [CoreScript; 8] = [
     CoreScript {
         name: "Topbar",
-        source: include_str!("luau/topbar.luau"),
+        source: with_ui!("luau/topbar.luau"),
     },
     CoreScript {
         name: "PlayerList",
-        source: include_str!("luau/player_list.luau"),
+        source: with_ui!("luau/player_list.luau"),
     },
     CoreScript {
         name: "Backpack",
-        source: include_str!("luau/backpack.luau"),
+        source: with_ui!("luau/backpack.luau"),
     },
     CoreScript {
         name: "Chat",
-        source: include_str!("luau/chat.luau"),
+        source: with_ui!("luau/chat.luau"),
     },
     CoreScript {
         name: "Health",
-        source: include_str!("luau/health.luau"),
+        source: with_ui!("luau/health.luau"),
     },
     CoreScript {
         name: "Notifications",
-        source: include_str!("luau/notifications.luau"),
+        source: with_ui!("luau/notifications.luau"),
     },
     CoreScript {
         name: "EscapeMenu",
-        source: include_str!("luau/escape_menu.luau"),
+        source: with_ui!("luau/escape_menu.luau"),
+    },
+    CoreScript {
+        name: "Loading",
+        source: with_ui!("luau/loading.luau"),
     },
 ];
 
 /// The instance name the host gives the default `PlayerModule` ModuleScript.
 pub const PLAYER_MODULE_NAME: &str = "PlayerModule";
-/// The instance name the host gives the `PlayerModule` loader LocalScript.
+/// The instance name the host gives the `PlayerScriptsLoader` LocalScript.
 pub const PLAYER_SCRIPTS_LOADER_NAME: &str = "PlayerScriptsLoader";
+
+/// The design-system prelude `theme.luau` and `components.luau` produce.
+///
+/// It defines `Theme` and `UI` locals and can be prepended to a test chunk.
+pub fn ui_prelude_source() -> &'static str {
+    concat!(
+        "local Theme, UI = (function()\n",
+        include_str!("luau/theme.luau"),
+        "\n",
+        include_str!("luau/components.luau"),
+        "\nreturn Theme, UI\nend)()\n",
+    )
+}
 
 /// The original Luau source of the default `PlayerModule`.
 ///

@@ -34,7 +34,8 @@ This spec covers:
   configuration), their manifest/order rules, compile failure handling and
   fallback;
 - the embedded modules: topbar, player list, backpack/hotbar, chat, escape
-  menu, notifications and health display.
+  menu, notifications, health display and the loading overlay. Their visual
+  language is specified separately in `docs/spec/ui-design.md`.
 
 Out of scope:
 
@@ -105,6 +106,7 @@ per module. The embedded boot order is fixed:
 5. `Health`
 6. `Notifications`
 7. `EscapeMenu`
+8. `Loading`
 
 `ScriptContext::boot` starts marked core scripts before every place script,
 then drains the normal deferred/resumption work. A core module created later
@@ -148,6 +150,7 @@ The embedded modules use these display orders (rustblox choice):
 
 | Module | `ScreenGui` name | `DisplayOrder` |
 |:-------|:-----------------|---------------:|
+| Loading | `CoreLoading` | 5 |
 | Topbar | `CoreTopbar` | 10 |
 | Player list | `CorePlayerList` | 20 |
 | Chat | `CoreChat` | 30 |
@@ -320,49 +323,50 @@ with a negative GUI-space Y.
 
 ## 7. Embedded modules and visuals
 
-All measurements and colours in this section are **rustblox choices**. The
-palette is a flat translucent dark theme with one blue accent and one red alert
-colour:
+The visual identity is rustblox's own. The full token table, type, spacing and
+radius scales, elevation, interaction states and component inventory are in
+`docs/spec/ui-design.md`. In short: opaque neutral surfaces with a one-pixel
+border, one rust-orange accent, semantic success/warning/danger used only for
+status, the system font, radii from 4/8/12 and spacing from the 2–32 scale.
+Every icon is drawn as GuiObjects by `components.luau`; no image assets are
+loaded.
 
-| Role | RGB |
-|:-----|:----|
-| Topbar/panel base | `(24, 27, 34)` |
-| Raised panel | `(33, 37, 48)` |
-| Border | `(62, 70, 90)` |
-| Text | `(235, 238, 245)` |
-| Muted text | `(150, 160, 180)` |
-| Accent | `(86, 156, 255)` |
-| Alert | `(235, 92, 92)` |
-
-Text uses the engine's default system font at 10–22 px. Rounded corners use
-`UICorner` radii 6–12, borders use one-pixel `UIStroke` bands.
+Each module is assembled from `theme.luau` and `components.luau` inside one
+local scope (`rbx_corescripts::ui_prelude_source` is the same prelude). The
+fragments are not separate scripts: modules still share no Lua state and
+communicate only through `CoreGui` attributes.
 
 ### 7.1 `Topbar`
 
-A 40-pixel strip with a vertical `UIGradient`. A left `UIListLayout` holds
-four 74×28 text buttons in order: `Menu`, `Chat`, `Players`, `Bag`. The buttons
-flip `CoreGui` attributes (`RustbloxMenu`, `RustbloxChat`,
+A 40-pixel `surface` strip with a one-pixel bottom hairline. From the left: an
+icon-only hamburger with the hover label `Menu (Esc)`, a `VersionBadge` (the
+geometric rustblox mark plus `v<version>` from `GetCore("Version")`), a
+hairline, then icon-only `Chat`, `Players` and `Bag` buttons with hover labels.
+The buttons flip `CoreGui` attributes (`RustbloxMenu`, `RustbloxChat`,
 `RustbloxPlayerList`, `RustbloxBackpack`); they do not open panels directly.
-The right edge has a small "rustblox" label and an 18-pixel round badge that
-shows the active notification count from `RustbloxNotifications`. The script
-reports `TopbarInset` and hides the three panel toggles (and closes their
-panels) when the matching `CoreGuiType` is disabled.
+The right edge has an 18-pixel round `warning` badge showing the active
+notification count from `RustbloxNotifications`. The script reports
+`TopbarInset` and hides the three panel toggles (and closes their panels) when
+the matching `CoreGuiType` is disabled.
 
 ### 7.2 `PlayerList`
 
-A 300×380 panel at the top-right, below the topbar, with one text row per
-`Player` child of `Players`. A row shows the display name, `@name`, the team
-name when `Player.Team` is set, and the literal ping placeholder `ping --`
-(the participant/ping API is not implemented). The ping column is an explicit
-placeholder, not a measurement. Rows are rebuilt every 0.25 s while open.
+A 292×360 `surface` panel at the top-right, below the topbar. The header has a
+left `Players` title and a muted `Tab` hint over a hairline. Rows are 32 pixels
+with a left display name and right metadata: `@name`, the team name when
+`Player.Team` is set, and the literal ping placeholder `ping --` (the
+participant/ping API is not implemented). The local player's row uses the
+accent and a 2-pixel accent edge. Rows are rebuilt every 0.25 s while open.
 
 ### 7.3 `Backpack`
 
-Ten 52×52 slots in a bottom-centred horizontal `UIListLayout`. The selected
-slot uses an accent stroke and a lighter fill. Each slot shows its number and
-the name of the corresponding `Tool` child of `LocalPlayer.Backpack`, in child
-order. Clicking a slot or pressing its number key records the selection. **Tool
-activation is not implemented**: no `Tool` is equipped or unequipped.
+Ten 48×48 squared slots in a bottom-centred horizontal `UIListLayout`, 4 pixels
+apart and 12 pixels above the bottom edge. Every slot shows its number in the
+top-left and the name of the corresponding `Tool` child of
+`LocalPlayer.Backpack` below it. The selected slot uses a lighter surface, an
+accent number and a 2-pixel accent edge. Clicking a slot or pressing its number
+key records the selection. **Tool activation is not implemented**: no `Tool` is
+equipped or unequipped.
 
 ### 7.4 `Chat`
 
@@ -374,30 +378,47 @@ to this module. There are no channels, whispers, filtering or moderation hooks.
 
 ### 7.5 `EscapeMenu`
 
-A centred 360×340 panel over a dimming full-screen scrim (`Active = true`). The
-main page has `Resume`, `Settings` and `Leave`. Settings is a documented stub:
-it shows a `Sound: On/Off` toggle writing `RustbloxMuted` (the player zeroes
-the audio mix while true) and a note that the remaining settings are not
-implemented. `Resume` closes the panel. `Leave` sets `RustbloxLeave`, which the
-window host turns into a close of the session; the headless engine exposes the
-request through `Engine::core_gui_leave_requested`.
+A centred 380×360 modal over a dimming full-screen scrim (`Active = true`). The
+header is left-aligned: a `Menu` title, a `rustblox core UI` subtitle, a
+hairline and a top-right icon-only close button. The main page has three
+40-pixel, left-aligned rows — `Resume`, `Settings` and `Leave` — with muted
+shortcut/detail text on the right. Only `Leave` uses the danger surface,
+danger text and danger border. A footer holds the version badge and an
+`Esc to close` hint. Settings is a documented stub: it shows a `Sound: On/Off`
+row writing `RustbloxMuted` (the player zeroes the audio mix while true), a
+`Back` row and a note that the remaining settings are not implemented.
+`Resume` closes the panel. `Leave` sets `RustbloxLeave`, which the window host
+turns into a close of the session; the headless engine exposes the request
+through `Engine::core_gui_leave_requested`.
 
 ### 7.6 `Notifications`
 
-A top-right stack of 320×72 toasts. The module polls
-`StarterGui:GetCore("Notification")`; a received payload becomes a toast with
-its title and body, and a `task.delay` destroys it after its duration. The
-module maintains the active-toast count in `RustbloxNotifications`; the topbar
-badge reads that attribute. `Icon` is accepted by the registry but not drawn:
-the embedded UI uses no external art.
+A right-aligned 300-pixel stack 16 pixels below the topbar, holding 64-pixel
+toasts. The module polls `StarterGui:GetCore("Notification")`; a received
+payload becomes a raised toast with a 2-pixel accent tone edge, its title and
+its body, and a `task.delay` destroys it after its duration. The module
+maintains the active-toast count in `RustbloxNotifications`; the topbar badge
+reads that attribute. `Icon` is accepted by the registry but not drawn: the
+embedded UI uses no external art.
 
 ### 7.7 `Health`
 
-A bottom-left 180×32 bar above the hotbar. It finds the local player's
+A bottom-left 196×22 block above the hotbar. It finds the local player's
 `Humanoid` through `LocalPlayer.Character:FindFirstChildOfClass("Humanoid")`
-and sets the label to `Health <n> / <max>` and the fill width to
-`health / maxHealth` within 0–1. It hides when there is no local humanoid or
-`CoreGuiType.Health` is disabled.
+and sets a single numeric label `Health <n> / <max>` above a 4-pixel rounded
+status bar whose fill is `health / maxHealth` within 0–1. The fill is `success`
+above 50%, `warning` from 20% to 50% and `danger` below 20%. It hides when
+there is no local humanoid or `CoreGuiType.Health` is disabled.
+
+### 7.8 `Loading`
+
+A full-screen opaque `canvas` layer at `DisplayOrder` 5. It is hidden by
+default and appears only while `CoreGui:GetAttribute("RustbloxLoading")` is
+true; the optional string attribute `RustbloxLoadingText` replaces the
+`Loading` caption. It draws the geometric rustblox mark, the product name, the
+caption and a 160×2 accent progress bar that cycles while visible. The overlay
+and its text attribute are rustblox extensions, not public Roblox API, and are
+documented in `docs/spec/ui-design.md`.
 
 ## 8. User-supplied core scripts
 
@@ -457,10 +478,16 @@ Default tests (no GPU/display/network):
   scripts, broken-file warnings and the embedded fallback.
 - `crates/player/tests/gui_signals.rs` exercises a place button below the
   topbar with the real core inset.
+- `crates/player/tests/ui_design.rs` snapshots the token table and the
+  component instance properties, proves no visible label is clipped,
+  ellipsised, dropped or outside its clip at 1280x720 with the player list and
+  escape menu open, and carries the ignored design screenshot.
 
-The ignored `gpu_screenshots_the_topbar_and_escape_menu` test renders the
-topbar and open escape menu through the window overlay pass and writes
-`<temp>/rustblox-coregui.png`; it requires a GPU adapter.
+The ignored `gpu_screenshots_the_ui_design` test renders the topbar, hotbar,
+open player list and open escape menu through the window overlay pass and
+writes `target/ui-design.png`; it requires a GPU adapter. The older ignored
+`gpu_screenshots_the_topbar_and_escape_menu` test still writes a temporary
+frame.
 
 ## 10. What remains
 

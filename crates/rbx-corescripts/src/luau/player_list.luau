@@ -1,20 +1,16 @@
 -- rustblox core UI: player list.
 --
--- Toggled with Tab or the topbar button. Rows are rebuilt from the Players
--- service; the ping column is a documented placeholder because the public
--- participant API is not implemented by the host. This is an original design;
--- the palette and measurements are rustblox choices.
+-- Toggled with Tab or the topbar Players button. Rows are rebuilt from the
+-- Players service; the ping column is a documented placeholder because the
+-- public participant API is not implemented by the host. This is an original
+-- design; the tokens live in theme.luau and the contract in
+-- docs/spec/ui-design.md.
 
 local Players = game:GetService("Players")
 local StarterGui = game:GetService("StarterGui")
 local ContextActionService = game:GetService("ContextActionService")
 local CoreGui = game:GetService("CoreGui")
 
-local PANEL = Color3.fromRGB(26, 29, 37)
-local EDGE = Color3.fromRGB(62, 70, 90)
-local TEXT = Color3.fromRGB(235, 238, 245)
-local MUTED = Color3.fromRGB(155, 164, 184)
-local ACCENT = Color3.fromRGB(86, 156, 255)
 local PING = "ping --"
 
 local screen = Instance.new("ScreenGui")
@@ -25,54 +21,51 @@ screen.ResetOnSpawn = false
 screen.Enabled = false
 screen.Parent = CoreGui
 
-local panel = Instance.new("Frame")
-panel.Name = "Panel"
-panel.AnchorPoint = Vector2.new(1, 0)
-panel.Position = UDim2.new(1, -16, 0, 56)
-panel.Size = UDim2.fromOffset(300, 380)
-panel.BackgroundColor3 = PANEL
-panel.BackgroundTransparency = 0.05
-panel.BorderSizePixel = 0
-panel.ClipsDescendants = true
-panel.Parent = screen
-
-local corner = Instance.new("UICorner")
-corner.CornerRadius = UDim.new(0, 10)
-corner.Parent = panel
-
-local stroke = Instance.new("UIStroke")
-stroke.Color = EDGE
-stroke.Thickness = 1
-stroke.Transparency = 0.35
-stroke.Parent = panel
+local panel = UI.Panel(screen, {
+    name = "Panel",
+    anchor = Vector2.new(1, 0),
+    position = UDim2.new(1, -16, 0, 56),
+    size = UDim2.fromOffset(292, 360),
+    variant = "surface",
+    radius = Theme.radius.lg,
+    clip = true,
+})
 
 local title = Instance.new("TextLabel")
 title.Name = "Title"
-title.Position = UDim2.fromOffset(14, 10)
-title.Size = UDim2.new(1, -28, 0, 24)
+title.Position = UDim2.fromOffset(Theme.space.lg, 14)
+title.Size = UDim2.new(1, -32, 0, 22)
 title.BackgroundTransparency = 1
+title.BorderSizePixel = 0
 title.Text = "Players"
-title.TextColor3 = TEXT
-title.TextSize = 18
+title.TextColor3 = Theme.color("text")
+title.TextSize = Theme.type.subhead
 title.TextXAlignment = Enum.TextXAlignment.Left
 title.Parent = panel
 
 local hint = Instance.new("TextLabel")
 hint.Name = "Hint"
 hint.AnchorPoint = Vector2.new(1, 0)
-hint.Position = UDim2.new(1, -14, 0, 14)
-hint.Size = UDim2.fromOffset(120, 16)
+hint.Position = UDim2.new(1, -Theme.space.lg, 0, 17)
+hint.Size = UDim2.fromOffset(48, 14)
 hint.BackgroundTransparency = 1
-hint.Text = "Tab to close"
-hint.TextColor3 = MUTED
-hint.TextSize = 11
+hint.BorderSizePixel = 0
+hint.Text = "Tab"
+hint.TextColor3 = Theme.color("textSubtle")
+hint.TextSize = Theme.type.caption
 hint.TextXAlignment = Enum.TextXAlignment.Right
 hint.Parent = panel
 
+UI.Divider(panel, {
+    name = "HeaderDivider",
+    position = UDim2.fromOffset(Theme.space.lg, 44),
+    size = UDim2.new(1, -Theme.space.lg * 2, 0, 1),
+})
+
 local list = Instance.new("Frame")
 list.Name = "Rows"
-list.Position = UDim2.fromOffset(10, 44)
-list.Size = UDim2.new(1, -20, 1, -54)
+list.Position = UDim2.fromOffset(10, 52)
+list.Size = UDim2.new(1, -20, 1, -60)
 list.BackgroundTransparency = 1
 list.BorderSizePixel = 0
 list.ClipsDescendants = true
@@ -81,7 +74,7 @@ list.Parent = panel
 local layout = Instance.new("UIListLayout")
 layout.FillDirection = Enum.FillDirection.Vertical
 layout.SortOrder = Enum.SortOrder.LayoutOrder
-layout.Padding = UDim.new(0, 4)
+layout.Padding = UDim.new(0, 2)
 layout.Parent = list
 
 local function isOpen()
@@ -97,29 +90,28 @@ local function displayName(player)
 end
 
 local function rowFor(player, order)
-    local row = Instance.new("TextLabel")
-    row.Name = "Player"
-    row.LayoutOrder = order
-    row.Size = UDim2.new(1, 0, 0, 22)
-    row.BackgroundTransparency = 1
-    row.TextSize = 14
-    row.TextColor3 = player == Players.LocalPlayer and ACCENT or TEXT
-    row.TextXAlignment = Enum.TextXAlignment.Left
-    row.TextTruncate = Enum.TextTruncate.AtEnd
-
+    local line = "@" .. player.Name
     local team = player.Team
-    local line = displayName(player) .. "  @" .. player.Name
     if team ~= nil then
-        line = line .. "  [" .. team.Name .. "]"
+        line = line .. " / " .. team.Name
     end
     line = line .. "  " .. PING
-    row.Text = line
-    return row
+    local localPlayer = player == Players.LocalPlayer
+    return UI.ListRow(list, {
+        name = "Player",
+        order = order,
+        label = displayName(player),
+        detail = line,
+        accent = localPlayer,
+        color = localPlayer and Theme.color("accent") or Theme.color("text"),
+        detailWidth = 132,
+        detailSize = Theme.type.micro,
+    })
 end
 
 local function rebuild()
     for _, child in ipairs(list:GetChildren()) do
-        if child:IsA("TextLabel") then
+        if child:IsA("Frame") then
             child:Destroy()
         end
     end
@@ -133,14 +125,12 @@ local function rebuild()
         end
     end
     if shown == 0 then
-        local empty = Instance.new("TextLabel")
-        empty.Name = "Empty"
-        empty.Size = UDim2.new(1, 0, 0, 22)
-        empty.BackgroundTransparency = 1
-        empty.Text = "No other players"
-        empty.TextColor3 = MUTED
-        empty.TextSize = 13
-        empty.TextXAlignment = Enum.TextXAlignment.Left
+        local empty = UI.ListRow(list, {
+            name = "Empty",
+            label = "No other players",
+            detail = "",
+            color = Theme.color("textMuted"),
+        })
         empty.Parent = list
     end
 end
