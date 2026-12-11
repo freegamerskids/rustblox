@@ -47,8 +47,8 @@ use super::overlay::{
 };
 use super::timing::{FrameCap, FrameClock};
 use crate::engine::{
-    self, ContentConfig, ContentHost, Engine, EngineError, SceneSettings, ServicesConfig,
-    ServicesHost, Session, SessionError,
+    self, ContentConfig, ContentHost, Engine, EngineError, RemoteConfig, SceneSettings,
+    ServicesConfig, ServicesHost, Session, SessionError,
 };
 
 /// The simulated delta stored in the [`Session`] while it is built.
@@ -74,6 +74,10 @@ pub struct PlayOptions {
     /// Explicit local content directory; `None` uses
     /// `<place-directory>/content`.
     pub content_dir: Option<PathBuf>,
+    /// Whether public assets may be fetched from Roblox.
+    pub fetch_assets: bool,
+    /// On-disk cache directory for fetched assets.
+    pub asset_cache_dir: PathBuf,
     /// Mute the system audio output instead of opening a device.
     pub mute: bool,
 }
@@ -241,7 +245,9 @@ pub fn run_play_with_services(
 ) -> Result<(), PlayError> {
     options.validate()?;
     let loaded = engine::load_place_file(&options.place)?;
-    let config = ContentConfig::resolve(&options.place, options.content_dir.clone())?;
+    let config = ContentConfig::resolve(&options.place, options.content_dir.clone())?.with_remote(
+        RemoteConfig::new(options.fetch_assets, options.asset_cache_dir.clone()),
+    );
     let content = Rc::new(RefCell::new(ContentHost::new(&config)?));
     let services = services.map(ServicesHost::new).transpose()?;
     let session = Session::with_content_and_setup(
@@ -868,6 +874,8 @@ mod tests {
             fps_cap: 0,
             session_clients: 1,
             content_dir: None,
+            fetch_assets: false,
+            asset_cache_dir: "rbx-assets-cache".into(),
             mute: true,
         };
         let session = Session::new(camera_place(), 1, 1.0 / 60.0).expect("session");
@@ -938,6 +946,8 @@ mod tests {
             fps_cap: 60,
             session_clients: 1,
             content_dir: None,
+            fetch_assets: false,
+            asset_cache_dir: "rbx-assets-cache".into(),
             mute: true,
         };
         assert!(base.validate().is_ok());

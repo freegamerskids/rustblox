@@ -18,13 +18,17 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rbx_assets::{
-    AssetBytes, AssetContainer, AssetKind, ContentProvider, ContentRef, ContentStore, LoadError,
-    LoadErrorKind, ManifestError,
+    AssetBytes, AssetContainer, AssetKind, ContentProvider, ContentRef, ContentStore, DiskCache,
+    FetchManager, FetchPolicy, LoadError, LoadErrorKind, MAX_REMOTE_ASSET_BYTES, ManifestError,
+    RemoteError, RemoteErrorKind, RemoteRequest, RemoteResponse, RemoteSource, RemoteStatus,
+    Sleeper,
 };
 use rbx_dom::{Dom, Instance};
 use rbx_formats::Tree;
@@ -56,6 +60,13 @@ pub enum ContentError {
         /// The reader's reason.
         reason: String,
     },
+    /// The asset cache directory cannot be opened.
+    Cache {
+        /// The cache path.
+        path: PathBuf,
+        /// The reason.
+        reason: String,
+    },
     /// A model or animation container could not be parsed.
     Container(String),
 }
@@ -78,6 +89,13 @@ impl fmt::Display for ContentError {
             Self::Manifest { path, reason } => {
                 write!(formatter, "content manifest {}: {reason}", path.display())
             }
+            Self::Cache { path, reason } => {
+                write!(
+                    formatter,
+                    "asset cache directory {}: {reason}",
+                    path.display()
+                )
+            }
             Self::Container(message) => formatter.write_str(message),
         }
     }
@@ -91,11 +109,52 @@ impl From<ContentError> for rbx_script::ScriptError {
     }
 }
 
+/// Remote fetching settings for one run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteConfig {
+    enabled: bool,
+    cache_dir: PathBuf,
+    policy: FetchPolicy,
+}
+
+impl RemoteConfig {
+    /// Builds a remote config with the default policy.
+    pub fn new(enabled: bool, cache_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            enabled,
+            cache_dir: cache_dir.into(),
+            policy: FetchPolicy::default(),
+        }
+    }
+
+    /// Whether network fetching is enabled.
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// The cache directory.
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    /// The fetch policy.
+    pub fn policy(&self) -> &FetchPolicy {
+        &self.policy
+    }
+
+    /// Replaces the policy.
+    pub fn with_policy(mut self, policy: FetchPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+}
+
 /// The resolved content directory and project root of one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContentConfig {
     directory: Option<PathBuf>,
     project_root: PathBuf,
+    remote: Option<RemoteConfig>,
     note: Option<String>,
 }
 
@@ -121,6 +180,7 @@ impl ContentConfig {
                 Ok(Self {
                     directory: Some(directory),
                     project_root,
+                    remote: None,
                     note: None,
                 })
             }
@@ -130,6 +190,7 @@ impl ContentConfig {
                     Ok(Self {
                         directory: Some(directory),
                         project_root,
+                        remote: None,
                         note: None,
                     })
                 } else {
@@ -142,6 +203,7 @@ impl ContentConfig {
                     Ok(Self {
                         directory: None,
                         project_root,
+                        remote: None,
                         note,
                     })
                 }
@@ -154,6 +216,7 @@ impl ContentConfig {
         Self {
             directory: None,
             project_root: project_root.into(),
+            remote: None,
             note: None,
         }
     }
@@ -173,6 +236,17 @@ impl ContentConfig {
         self.note.as_deref()
     }
 
+    /// Installs the remote fetching settings.
+    pub fn with_remote(mut self, remote: RemoteConfig) -> Self {
+        self.remote = Some(remote);
+        self
+    }
+
+    /// The remote fetching settings, when installed.
+    pub fn remote(&self) -> Option<&RemoteConfig> {
+        self.remote.as_ref()
+    }
+
     /// Opens the store this config describes.
     pub fn open(&self) -> Result<ContentStore, ContentError> {
         let path = self
@@ -186,6 +260,178 @@ impl ContentConfig {
             }
         })
     }
+}
+
+/// The production HTTP transport for public asset delivery.
+///
+/// The agent has a 30 second request timeout, no cookie jar and no automatic
+/// redirects: its `fetch` follows at most five redirects itself and only
+/// to `https` URLs on `rbxcdn.com` or its subdomains.
+pub struct UreqRemoteSource {
+    agent: ureq::Agent,
+}
+
+impl fmt::Debug for UreqRemoteSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UreqRemoteSource")
+            .field("endpoint", &ASSET_DELIVERY_ENDPOINT)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for UreqRemoteSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+const ASSET_DELIVERY_ENDPOINT: &str = "https://assetdelivery.roblox.com/v1/asset?id=";
+const MAX_REDIRECTS: usize = 5;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl UreqRemoteSource {
+    /// Builds the production transport.
+    pub fn new() -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(REQUEST_TIMEOUT)
+            .redirects(0)
+            .build();
+        Self { agent }
+    }
+}
+
+impl RemoteSource for UreqRemoteSource {
+    fn fetch(&self, request: &RemoteRequest) -> Result<RemoteResponse, RemoteError> {
+        let mut url = format!("{ASSET_DELIVERY_ENDPOINT}{}", request.asset_id());
+        for _ in 0..=MAX_REDIRECTS {
+            let mut call = self
+                .agent
+                .get(&url)
+                .set("User-Agent", request.user_agent())
+                .set("Accept", "*/*");
+            if let Some(etag) = request.if_none_match() {
+                call = call.set("If-None-Match", etag);
+            }
+            let response = match call.call() {
+                Ok(response) => response,
+                Err(ureq::Error::Status(code, response)) => {
+                    return Ok(remote_status_response(code, &response));
+                }
+                Err(ureq::Error::Transport(error)) => return Err(transport_error(error)),
+            };
+            if is_redirect(response.status()) {
+                let Some(location) = response.header("Location") else {
+                    return Err(RemoteError::new(
+                        RemoteErrorKind::RedirectRefused,
+                        "redirect response has no Location header",
+                    ));
+                };
+                url = redirect_target(location)?;
+                continue;
+            }
+            return read_response(response);
+        }
+        Err(RemoteError::new(
+            RemoteErrorKind::TooManyRedirects,
+            format!("more than {MAX_REDIRECTS} redirects"),
+        ))
+    }
+}
+
+fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn redirect_target(location: &str) -> Result<String, RemoteError> {
+    let Some((scheme, rest)) = location.split_once("://") else {
+        return Err(RemoteError::new(
+            RemoteErrorKind::RedirectRefused,
+            format!("redirect target `{location}` is not absolute"),
+        ));
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err(RemoteError::new(
+            RemoteErrorKind::RedirectRefused,
+            format!("redirect target `{location}` is not HTTPS"),
+        ));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(RemoteError::new(
+            RemoteErrorKind::RedirectRefused,
+            format!("redirect target `{location}` has no plain host"),
+        ));
+    }
+    let host = authority
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .map(|(host, _)| host)
+        .unwrap_or_else(|| authority.split(':').next().unwrap_or_default());
+    let host = host.to_ascii_lowercase();
+    let is_cdn = host == "rbxcdn.com" || host.ends_with(".rbxcdn.com");
+    if !is_cdn {
+        return Err(RemoteError::new(
+            RemoteErrorKind::RedirectRefused,
+            format!("redirect target `{location}` is not an rbxcdn.com host"),
+        ));
+    }
+    Ok(location.to_owned())
+}
+
+fn remote_status_response(code: u16, response: &ureq::Response) -> RemoteResponse {
+    RemoteResponse {
+        status: RemoteStatus::from_code(code),
+        bytes: Vec::new(),
+        content_type: response.header("Content-Type").map(str::to_owned),
+        etag: response.header("ETag").map(str::to_owned),
+    }
+}
+
+fn read_response(response: ureq::Response) -> Result<RemoteResponse, RemoteError> {
+    let status = RemoteStatus::from_code(response.status());
+    let content_type = response.header("Content-Type").map(str::to_owned);
+    let etag = response.header("ETag").map(str::to_owned);
+    if status == RemoteStatus::NotModified {
+        return Ok(RemoteResponse {
+            status,
+            bytes: Vec::new(),
+            content_type,
+            etag,
+        });
+    }
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(MAX_REMOTE_ASSET_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| RemoteError::new(RemoteErrorKind::Transport, error.to_string()))?;
+    if bytes.len() as u64 > MAX_REMOTE_ASSET_BYTES {
+        return Err(RemoteError::new(
+            RemoteErrorKind::TooLarge,
+            format!("body is larger than {} bytes", MAX_REMOTE_ASSET_BYTES),
+        ));
+    }
+    Ok(RemoteResponse {
+        status,
+        bytes,
+        content_type,
+        etag,
+    })
+}
+
+fn transport_error(error: ureq::Transport) -> RemoteError {
+    let message = error
+        .message()
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    let lowered = message.to_ascii_lowercase();
+    let kind = if lowered.contains("timed out") || lowered.contains("timeout") {
+        RemoteErrorKind::Timeout
+    } else {
+        RemoteErrorKind::Transport
+    };
+    RemoteError::new(kind, message)
 }
 
 /// The engine's content backend for one run or one shared session.
@@ -222,14 +468,63 @@ impl fmt::Debug for ContentHost {
 impl ContentHost {
     /// Opens a content directory described by `config`.
     pub fn new(config: &ContentConfig) -> Result<Self, ContentError> {
+        Self::build(config, None, None)
+    }
+
+    /// Opens a host with an injected remote transport.
+    ///
+    /// This is the test and embedding seam: the production transport is
+    /// [`UreqRemoteSource`], installed by [`ContentHost::new`].
+    pub fn with_remote_source(
+        config: &ContentConfig,
+        source: Box<dyn RemoteSource>,
+    ) -> Result<Self, ContentError> {
+        Self::build(config, Some(source), None)
+    }
+
+    /// Opens a host with an injected remote transport and retry sleeper.
+    pub fn with_remote_source_and_sleeper(
+        config: &ContentConfig,
+        source: Box<dyn RemoteSource>,
+        sleeper: Box<dyn Sleeper>,
+    ) -> Result<Self, ContentError> {
+        Self::build(config, Some(source), Some(sleeper))
+    }
+
+    fn build(
+        config: &ContentConfig,
+        source: Option<Box<dyn RemoteSource>>,
+        sleeper: Option<Box<dyn Sleeper>>,
+    ) -> Result<Self, ContentError> {
         let store = config.open()?;
         let warnings = store
             .warnings()
             .iter()
             .map(|warning| warning.message().to_owned())
             .collect();
+        let provider = match config.remote() {
+            Some(remote) => {
+                let cache =
+                    DiskCache::open(remote.cache_dir(), remote.enabled()).map_err(|error| {
+                        ContentError::Cache {
+                            path: error.path().to_path_buf(),
+                            reason: error.message().to_owned(),
+                        }
+                    })?;
+                let source = source.unwrap_or_else(|| Box::new(UreqRemoteSource::new()));
+                let mut manager = match sleeper {
+                    Some(sleeper) => {
+                        FetchManager::with_sleeper(source, cache, remote.policy().clone(), sleeper)
+                    }
+                    None => FetchManager::new(source, cache, remote.policy().clone()),
+                };
+                manager.set_network_enabled(remote.enabled());
+                ContentProvider::with_remote(store, manager)
+            }
+            None => ContentProvider::new(store),
+        };
         Ok(Self {
-            provider: ContentProvider::new(store),
+            provider,
             events: VecDeque::new(),
             next_event: 0,
             cursors: Vec::new(),
@@ -262,7 +557,7 @@ impl ContentHost {
     /// Requests made here are queued before the first frame, so the first
     /// content phase makes them terminal, as section 9.1 requires.
     pub fn prime(&mut self, dom: &Dom) {
-        if self.provider.store().content_dir().is_none() {
+        if self.provider.store().content_dir().is_none() && !self.provider.has_remote() {
             return;
         }
         let root = dom.root();
@@ -949,6 +1244,30 @@ mod tests {
         let message = config.unwrap_err().to_string();
         assert!(message.starts_with("content directory "));
         assert!(message.ends_with(" does not exist"));
+    }
+
+    #[test]
+    fn redirects_are_limited_to_https_rbxcdn_hosts() {
+        let accepted = [
+            "https://sc2.rbxcdn.com/abc?__token__=x",
+            "https://rbxcdn.com/abc",
+            "https://SC5.RBXCDN.COM/abc",
+        ];
+        for target in accepted {
+            assert_eq!(redirect_target(target).expect("accepted"), target);
+        }
+        let refused = [
+            "http://sc2.rbxcdn.com/abc",
+            "https://evil.invalid/abc",
+            "https://rbxcdn.com.evil.invalid/abc",
+            "https://user@sc2.rbxcdn.com/abc",
+            "//sc2.rbxcdn.com/abc",
+            "https://assetdelivery.roblox.com/abc",
+        ];
+        for target in refused {
+            let error = redirect_target(target).expect_err("refused");
+            assert_eq!(error.kind(), RemoteErrorKind::RedirectRefused, "{target}");
+        }
     }
 
     #[test]

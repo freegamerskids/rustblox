@@ -11,7 +11,8 @@ use std::rc::Rc;
 
 use player::client::{self, PlayError, PlayOptions};
 use player::engine::{
-    self, ContentConfig, ContentHost, Engine, EngineError, ServicesConfig, ServicesHost, Session,
+    self, ContentConfig, ContentHost, Engine, EngineError, RemoteConfig, ServicesConfig,
+    ServicesHost, Session,
 };
 use rbx_script::{OutputKind, ScriptContextKind};
 use rbx_services::{BudgetPolicy, MarketplacePolicy, TeleportPolicy};
@@ -42,6 +43,8 @@ Run options:
   --dt <SECONDS>     Simulated seconds per frame (default 1/60)
   --context <KIND>   Script context: server or client (default server)
   --content-dir <DIR>  Local content directory (default <place-directory>/content)
+  --fetch-assets <on|off>  Fetch public assets from Roblox (default on for play, off otherwise)
+  --asset-cache-dir <DIR>  Asset cache directory (default ./rbx-assets-cache)
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
   --test-mode        Deterministic service clock and seeded randomness
@@ -66,6 +69,8 @@ Session options:
   --frames <N>       Frames to advance (default 60)
   --dt <SECONDS>     Simulated seconds per frame (default 1/60)
   --content-dir <DIR>  Local content directory (default <place-directory>/content)
+  --fetch-assets <on|off>  Fetch public assets from Roblox (default on for play, off otherwise)
+  --asset-cache-dir <DIR>  Asset cache directory (default ./rbx-assets-cache)
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
   --test-mode        Deterministic service clock and seeded randomness
@@ -93,6 +98,8 @@ Play options:
                      Client contexts to join; at least 1 (default 1)
   --mute             Mute the system audio output
   --content-dir <DIR>  Local content directory (default <place-directory>/content)
+  --fetch-assets <on|off>  Fetch public assets from Roblox (default on for play, off otherwise)
+  --asset-cache-dir <DIR>  Asset cache directory (default ./rbx-assets-cache)
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
   --test-mode        Deterministic service clock and seeded randomness
@@ -170,6 +177,8 @@ struct RunOptions {
     dt: f64,
     kind: ScriptContextKind,
     content_dir: Option<PathBuf>,
+    fetch_assets: bool,
+    asset_cache_dir: PathBuf,
     services: ServiceOptions,
     strict: bool,
     verbose: bool,
@@ -236,6 +245,8 @@ struct SessionOptions {
     frames: u64,
     dt: f64,
     content_dir: Option<PathBuf>,
+    fetch_assets: bool,
+    asset_cache_dir: PathBuf,
     services: ServiceOptions,
     strict: bool,
     verbose: bool,
@@ -278,7 +289,11 @@ fn execute(
 
     let config = ContentConfig::resolve(&options.place, options.content_dir.clone())
         .map_err(EngineError::from)
-        .map_err(CliError::Engine)?;
+        .map_err(CliError::Engine)?
+        .with_remote(RemoteConfig::new(
+            options.fetch_assets,
+            options.asset_cache_dir.clone(),
+        ));
     if options.verbose
         && let Some(note) = config.note()
     {
@@ -380,7 +395,11 @@ fn execute_session(
 
     let config = ContentConfig::resolve(&options.place, options.content_dir.clone())
         .map_err(EngineError::from)
-        .map_err(CliError::Engine)?;
+        .map_err(CliError::Engine)?
+        .with_remote(RemoteConfig::new(
+            options.fetch_assets,
+            options.asset_cache_dir.clone(),
+        ));
     if options.verbose
         && let Some(note) = config.note()
     {
@@ -535,6 +554,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut session_clients = DEFAULT_SESSION_CLIENTS;
     let mut mute = false;
     let mut content_dir: Option<PathBuf> = None;
+    let mut fetch_assets: Option<bool> = None;
+    let mut asset_cache_dir: Option<PathBuf> = None;
     let mut services = ServiceOptions::default();
     let mut positional_only = false;
 
@@ -670,6 +691,22 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                             },
                         };
                         content_dir = Some(PathBuf::from(value));
+                    }
+                    "fetch-assets" => {
+                        let value = option_value(&mut args, inline, "--fetch-assets")?;
+                        fetch_assets = Some(match value.to_ascii_lowercase().as_str() {
+                            "on" => true,
+                            "off" => false,
+                            other => {
+                                return Err(format!(
+                                    "--fetch-assets expects `on` or `off`, got `{other}`"
+                                ));
+                            }
+                        });
+                    }
+                    "asset-cache-dir" => {
+                        asset_cache_dir =
+                            Some(path_option(&mut args, inline, "--asset-cache-dir")?);
                     }
                     "data-dir" => {
                         services.data_dir = Some(path_option(&mut args, inline, "--data-dir")?);
@@ -816,6 +853,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     }
 
     let place = place.ok_or_else(|| "missing place file".to_owned())?;
+    let fetch_assets = fetch_assets.unwrap_or(command == Command::Play);
+    let asset_cache_dir = asset_cache_dir.unwrap_or_else(|| PathBuf::from("rbx-assets-cache"));
     Ok(match command {
         Command::Run => Invocation::Run(RunOptions {
             place,
@@ -823,6 +862,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             dt,
             kind,
             content_dir,
+            fetch_assets,
+            asset_cache_dir,
             services,
             strict,
             verbose,
@@ -833,6 +874,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             frames,
             dt,
             content_dir,
+            fetch_assets,
+            asset_cache_dir,
             services,
             strict,
             verbose,
@@ -845,6 +888,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 fps_cap,
                 session_clients,
                 content_dir,
+                fetch_assets,
+                asset_cache_dir,
                 mute,
             },
             services,
@@ -916,6 +961,8 @@ mod tests {
         assert!(!options.strict);
         assert!(!options.verbose);
         assert!(options.content_dir.is_none());
+        assert!(!options.fetch_assets);
+        assert_eq!(options.asset_cache_dir, PathBuf::from("rbx-assets-cache"));
     }
 
     #[test]
@@ -1006,6 +1053,8 @@ mod tests {
         assert_eq!(options.fps_cap, DEFAULT_FPS_CAP);
         assert_eq!(options.session_clients, DEFAULT_SESSION_CLIENTS);
         assert!(!options.mute);
+        assert!(options.fetch_assets);
+        assert_eq!(options.asset_cache_dir, PathBuf::from("rbx-assets-cache"));
         assert!(matches!(
             parse_args(&["play", "a.rbxl", "--help"]).expect("parse"),
             Invocation::Help
@@ -1044,6 +1093,46 @@ mod tests {
         assert!(parse_args(&["run", "place.rbxlx", "--content-dir"]).is_err());
         assert!(parse_args(&["run", "place.rbxlx", "--content-dir="]).is_err());
         assert!(HELP.contains("--content-dir <DIR>"));
+    }
+
+    #[test]
+    fn fetch_assets_flags_parse_and_default_per_command() {
+        let Invocation::Run(options) = parse_args(&[
+            "run",
+            "place.rbxlx",
+            "--fetch-assets",
+            "on",
+            "--asset-cache-dir",
+            "cache",
+        ])
+        .expect("parse") else {
+            panic!("expected a run");
+        };
+        assert!(options.fetch_assets);
+        assert_eq!(options.asset_cache_dir, PathBuf::from("cache"));
+
+        let Invocation::Session(options) =
+            parse_args(&["session", "place.rbxlx", "--fetch-assets=OFF"]).expect("parse")
+        else {
+            panic!("expected a session");
+        };
+        assert!(!options.fetch_assets);
+        assert_eq!(options.asset_cache_dir, PathBuf::from("rbx-assets-cache"));
+
+        let Invocation::Play(options, _) =
+            parse_args(&["play", "place.rbxlx", "--asset-cache-dir=cache"]).expect("parse")
+        else {
+            panic!("expected a play");
+        };
+        assert!(options.fetch_assets);
+        assert_eq!(options.asset_cache_dir, PathBuf::from("cache"));
+
+        assert!(parse_args(&["run", "a.rbxl", "--fetch-assets", "maybe"]).is_err());
+        assert!(parse_args(&["run", "a.rbxl", "--fetch-assets"]).is_err());
+        assert!(parse_args(&["run", "a.rbxl", "--asset-cache-dir="]).is_err());
+        assert!(parse_args(&["run", "a.rbxl", "--asset-cache-dir"]).is_err());
+        assert!(HELP.contains("--fetch-assets <on|off>"));
+        assert!(HELP.contains("--asset-cache-dir <DIR>"));
     }
 
     #[test]

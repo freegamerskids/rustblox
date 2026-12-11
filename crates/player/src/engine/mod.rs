@@ -29,7 +29,8 @@ mod services;
 mod terrain;
 
 pub use assets::{
-    ContentConfig, ContentError, ContentHost, ContextContentService, SharedContentHost, open_shared,
+    ContentConfig, ContentError, ContentHost, ContextContentService, RemoteConfig,
+    SharedContentHost, UreqRemoteSource, open_shared,
 };
 pub use audio::{
     AudioHost, CHANNELS as AUDIO_CHANNELS, SAMPLE_RATE as AUDIO_SAMPLE_RATE,
