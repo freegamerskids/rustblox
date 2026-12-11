@@ -303,6 +303,8 @@ pub enum Error {
     Physics(crate::roblox::physics::PhysicsError),
     /// A specialised visual or network-state property update was invalid.
     Visual(crate::roblox::visual::VisualError),
+    /// A remote event or remote function message was invalid.
+    Remote(crate::roblox::remote::RemoteError),
 }
 
 impl From<DecodeError> for Error {
@@ -341,6 +343,12 @@ impl From<crate::roblox::visual::VisualError> for Error {
     }
 }
 
+impl From<crate::roblox::remote::RemoteError> for Error {
+    fn from(error: crate::roblox::remote::RemoteError) -> Self {
+        Self::Remote(error)
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -357,6 +365,7 @@ impl fmt::Display for Error {
             Self::Join(error) => write!(formatter, "join data error: {error}"),
             Self::Physics(error) => write!(formatter, "physics error: {error}"),
             Self::Visual(error) => write!(formatter, "specialised property error: {error}"),
+            Self::Remote(error) => write!(formatter, "remote error: {error}"),
         }
     }
 }

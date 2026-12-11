@@ -2611,3 +2611,192 @@ property tags, the enum/value encodings, coalescing and the server-to-client
 direction are documented. `NetworkOwnerV3 == 0` for the server is the
 application spec's own low-confidence reading and is marked `[INFERENCE]` in
 `visual/network.rs`.
+
+## 20. Implementation notes: remote events and functions in `rbx-net` (2026-12-11)
+
+The remote layer is `crates/rbx-net/src/roblox/remote/`. It is additive: the
+session layer still hands every non-remote chain item to the opaque
+`ApplicationHandler`, and `0x07` items reach the remote decoder only after a
+session's `enable_remotes` installed a decoded join schema and an instance map.
+
+### 20.1 Wire shape and schema ids
+
+`remote::codec` writes and reads one `ID_REPLIC_EVENT` (`0x07`) body:
+
+```text
+referent                       // peer varuint + u32LE instance, or one 0x00
+u16LE global event index       // the peer schema's, not a fixed constant
+<the schema event's arguments> // no element tags at this level
+[deferred shared-string records]
+```
+
+The schema event selects the operation. `RemoteEvent` and
+`UnreliableRemoteEvent` declare `OnRemoteServerEvent(Tuple)` and
+`OnClientEvent(Tuple)`; `RemoteFunction` declares
+`RemoteOnInvokeServer(Int, Instance, Tuple)`,
+`RemoteOnInvokeClient(Int, Tuple)`, `RemoteOnInvokeSuccess(Int, Tuple)` and
+`RemoteOnInvokeError(Int, String)`. This name/signature mapping is
+`[INFERENCE]` from section 10.1's hidden-member table; the event ids are the
+schema's first-occurrence global event indices.
+
+A reflection-built schema has empty event lists, so
+`remote::schema::with_remote_events` (and the `remote_schema` shorthand)
+appends these declarations to the remote classes a schema already contains.
+Adding `OnRemoteServerEvent`/`OnClientEvent` to both event classes is
+harmless: `JoinSchema::rebuild` indexes global events by first occurrence of
+the name. A schema without a class is left alone, and an existing declaration
+with the same name is kept (the codec reports `SchemaMismatch` if its
+argument list differs).
+
+The call id is a signed 32-bit integer written as `varsint` (zigzag LEB128),
+because the declared parameter type is `Int`. The client writes its local
+`Player` referent into `RemoteOnInvokeServer`'s `player` argument; the server
+ignores that referent and uses the connection's verified player id. Whether
+the stock client sends the argument is open (Q16); rustblox writes it, and a
+server accepts a null referent too.
+
+### 20.2 Argument tuple elements
+
+Tuple elements use the section 9 tags directly. The encoder writes:
+
+| Script value | Tag | Body |
+|:-------------|:---:|:-----|
+| `nil` | `0x00` | none |
+| boolean | `0x09` | `u8` |
+| number | `0x0C` | `f64BE` |
+| string | `0x02` | `varuint` length + bytes |
+| buffer | `0x08` | `varuint` length + bytes |
+| `EnumItem` | `0x07` | `u16BE` schema enum id + `varuint` value |
+| `Instance` | `0x1C` | referent; an unmapped instance becomes `nil` |
+| array table | `0x1E` | `varuint` count + tagged elements |
+| non-array table | `0x20` | `varuint` count + `{varstring key, tagged value}` |
+| datatype | its section 9 tag | section 9 body |
+| function, thread, userdata, unsupported datatype | `0x00` | none |
+
+The string form is `StringNoCache` for every tuple element, which section 10.2
+permits for a remote encoder. A schema-declared `String` argument (the
+`RemoteOnInvokeError` message) uses the cached form instead, because the
+declaration says `String`; the 127-slot cache is per direction and lives in
+the codec state.
+
+Tables are copied, never aliased. The published tuple/dictionary layout has no
+key-type byte and no back-reference tag (section 9.5, Q12), so three choices
+are forced and marked `[INFERENCE]`:
+
+- a table whose keys are exactly `1..=n` in insertion order uses the array
+  tag; every other table uses the map tag;
+- map keys are strings on the wire. A string key is written byte-for-byte; a
+  numeric key uses its decimal form and any other key uses a stable type name.
+  Scripts must not rely on the text (section 3.10.3). The receiver gets a
+  string key, so a numeric map key does not survive as a number;
+- two references to one graph table are encoded as two independent copies and
+  decode as two tables. The layout cannot express sharing.
+
+Cyclic graphs are rejected before encoding. Nesting is limited to
+`RemoteLimits::max_table_depth` (128) and element counts to
+`max_table_entries` (65,536). Nil table entries are omitted by the sender and
+by the receiver, matching Lua table semantics. A trailing `nil` in the
+top-level tuple is preserved because the tuple carries a count.
+
+The deferred-string list may follow the last argument. Rustblox reads it to
+the end of the body, and tolerates one trailing `0x00` because the transport's
+`0x83` chain walk cannot delimit a `0x07` body and returns it as a
+`ChainRemainder` together with the chain terminator. A `0x16` compressed batch
+is scanned the same way before the opaque handler sees it, so a remote item
+carried inside a batch still reaches the remote decoder.
+
+### 20.3 Lanes, ordering and limits
+
+| Concern | Choice |
+|:--------|:-------|
+| reliable events | one FIFO for every `RemoteEvent` instance, sent as `Reliability::ReliableOrdered` on channel 0 |
+| remote functions | a second FIFO for invocations and responses; no order relative to events |
+| unreliable events | sent as `Reliability::Unreliable`; no queue and no order |
+| client-to-server rate | one token bucket per remote family: 500 messages/s, burst 500 |
+| reliable excess | left at the head of its FIFO and sent at a later frame |
+| unreliable excess | dropped and logged |
+| server-to-client rate | no documented cap, so never delayed |
+| unreliable payload | 1,000 bytes of encoded `0x07` body; rejected before queueing |
+| reliable payload | 65,536 bytes of encoded body; rejected before queueing |
+| missing-handler queue | 256 messages or 1 MiB per `(remote instance, sender)`; newest dropped and logged |
+
+The rate buckets apply only to a client's outgoing events and `InvokeServer`
+requests. A response to `InvokeClient` is not a request and is never delayed,
+so a client cannot deadlock a server callback behind an exhausted bucket. The
+server role has no buckets. `take_outgoing` visits the event FIFO, then the
+function FIFO, then the unreliable FIFO; relative order between the reliable
+families is not promised by section 3.9.4.
+
+A reliable event or invocation that arrives with no handler is queued, not
+delivered, and a handler connection (`set_event_handler`) or callback
+assignment (`set_function_ready`) drains the matching queues in arrival order.
+Unreliable events are dropped immediately when no handler is connected.
+Overflow drops the newest item and records a `RemoteWarning`; the canonical
+reliable text is `Remote event invocation discarded`. Queue keys follow the
+section 3.8.3 decision: per remote instance and direction, with the sender's
+player id on the server.
+
+The unreliable ceiling is a typed `RemoteError::PayloadTooLarge` at the host
+boundary even though section 3.8.4 says the sender raises no *script* error:
+the adapter is expected to log or ignore it and never raise into the script
+thread. The typed error is what makes the drop testable and prevents an
+oversized body from entering a queue. The reliable ceiling is raised on the
+sender for events, invocations and return tuples; an oversized return tuple is
+answered with a `RemoteOnInvokeError` so the caller's thread errors instead of
+hanging.
+
+### 20.4 Host boundary and session integration
+
+`remote::RemoteBoundary` is the script-facing trait: `fire_server`,
+`fire_client`, `fire_all_clients`, `invoke_server`, `invoke_client`,
+`respond`, `set_event_handler`, `set_function_ready`, `take_events` and
+`take_warnings`. Every parameter and event is a `RemoteArgs`/`RemoteValue`
+graph, a `Ref`, a `RemoteCall` token or an error string; no wire tag, referent
+or encoded body crosses the boundary. `RemoteService` implements it and
+`RemoteInstances` isolates the referent-to-tree-handle mapping (the default
+identity map writes one peer namespace, packs another peer's id into the high
+32 bits, and maps an unmapped instance to `nil`).
+
+A `RemoteDelivery` is `Event`, `Invocation` or `Result`. `Invocation` carries
+a `RemoteCall` token that `respond` consumes; `Result` carries the caller's
+original token and either the return tuple or the callback's error text.
+`RemoteService::disconnect` turns every pending caller token into an error
+result so a parked script thread does not hang after the transport closes.
+
+`ClientSession` and `ServerSession` own a `RemoteService`, install it with
+`enable_remotes(schema, instances, local_player)`, route received `0x07`
+chain items to it during `poll`, and send the queued bodies with
+`send_remotes(now_ms)` at the frame's send point (after the `Heartbeat` drain,
+per `script-host.md` section 14.7). The server derives the sender from the
+verified identity; the client has no sender. `send_remotes` wraps each body in
+its own `0x83` chain, so two reliable events fired in order stay in order on
+the reliable-ordered lane.
+
+### 20.5 Tests and remaining `[INFERENCE]`
+
+`crates/rbx-net/tests/roblox_remote.rs` covers both event directions with
+every element tag (including invalid UTF-8 strings, buffers, enum items,
+datatypes, arrays, maps and an unmapped instance), the unreliable lane, a
+synchronous and a yielding server callback, an `InvokeClient` round trip, a
+missing event handler and a missing function callback queued then drained,
+handler errors reaching the caller, unreliable overflow and the 65,537-byte
+reliable rejection, cyclic tables, ordering across two `RemoteEvent`
+instances, wrong-context calls and the T6/T7 byte vectors. The service unit
+tests pin the 256-message queue bound and the rate buckets. Session tests use
+the in-memory transport only.
+
+Everything marked `[INFERENCE]` is isolated:
+
+- the hidden event names, argument lists and the client-sent `player`
+  referent (`remote::schema`, `remote::codec::event_for`, and the
+  `remote::codec` module docs);
+- the array/map tag choice, key stringification and duplicated aliasing
+  (`RemoteCodec::encode_table` and `key_bytes`);
+- the choice to return a typed error for an oversized unreliable body
+  (`RemoteService::encode_and_queue`) while the script adapter suppresses the
+  raise;
+- the queue keys and capacities, which section 3.11 marks `Decision`s
+  (`RemoteLimits` and `RemoteService::deliver_event`).
+
+The section 11 attribute and tag carriers are a different channel and remain
+out of scope for this layer.

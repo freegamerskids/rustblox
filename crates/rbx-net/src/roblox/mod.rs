@@ -38,6 +38,7 @@ pub mod error;
 pub mod join;
 pub mod messages;
 pub mod physics;
+pub mod remote;
 pub mod session;
 pub mod transport;
 pub mod visual;
@@ -64,6 +65,14 @@ pub use physics::{
     Motor, NetworkStateTracker, NetworkStateUpdate, PhysicsApplyReport, PhysicsDirection,
     PhysicsError, PhysicsFrame, PhysicsLimits, PhysicsMessage, PhysicsPacket, PhysicsReplica,
     PhysicsSnapshot, PhysicsTimestamp, ServerBody, broadcast_physics,
+};
+pub use remote::{
+    DecodedRemote, DefaultInstanceMap, DiscardReason, EVENT_ON_CLIENT, EVENT_ON_INVOKE_CLIENT,
+    EVENT_ON_INVOKE_ERROR, EVENT_ON_INVOKE_SERVER, EVENT_ON_INVOKE_SUCCESS, EVENT_ON_REMOTE_SERVER,
+    ID_REPLIC_EVENT, OutgoingRemote, RemoteArgs, RemoteBoundary, RemoteCall, RemoteCodec,
+    RemoteDelivery, RemoteError, RemoteGraph, RemoteInstance, RemoteInstances, RemoteKind,
+    RemoteLane, RemoteLimits, RemotePayload, RemoteRole, RemoteService, RemoteTable, RemoteTableId,
+    RemoteValue, RemoteWarning, remote_schema, with_remote_events,
 };
 pub use session::{
     ChallengePolicy, ClientConfig, ClientEvent, ClientJoinInfo, ClientSession, REJECT_LINGER_MS,

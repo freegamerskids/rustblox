@@ -13,11 +13,14 @@
 //! here with the same codecs (`ruzstd` for Zstd, `lz4_flex` for raw LZ4 blocks)
 //! because `rbx-raknet` is decode-only.
 
+use rbx_raknet::Reliability;
 use rbx_raknet::roblox::{
-    BatchData, ChainTrailer, CompressedBatch, decode_compressed_packet, decode_data_message,
+    BatchData, ChainTrailer, CompressedBatch, decode_chain_body, decode_compressed_packet,
+    decode_data_message,
 };
 
 use crate::roblox::error::{DecodeError, Error};
+use crate::roblox::remote::ID_REPLIC_EVENT;
 
 /// The replication container message id.
 pub const ID_DATA: u8 = 0x83;
@@ -123,25 +126,42 @@ where
     }
 }
 
-/// Validates and dispatches one application message.
-///
-/// A top-level `0x83` is walked with `rbx-raknet`'s chain decoder and every
-/// `0x16` item is decompressed. A top-level `0xA9` is decompressed and its
-/// inner message is dispatched recursively. Anything else reaches the handler
-/// as [`ApplicationMessage::Message`].
-pub(crate) fn dispatch<'a>(
+/// The callback a session installs to receive `0x07` chain bodies.
+pub(crate) type RemoteSink<'a> = &'a mut dyn FnMut(Reliability, &[u8]) -> Result<(), Error>;
+
+/// Mutable state threaded through one application dispatch.
+struct DispatchContext<'a> {
     handler: Option<&'a mut (dyn ApplicationHandler + 'static)>,
+    remote: Option<RemoteSink<'a>>,
+    join_data: Option<&'a mut Vec<Vec<u8>>>,
+    reliability: Reliability,
+}
+
+/// Validates and dispatches one application message, routing `0x07` chain
+/// items to `remote` instead of the opaque handler.
+///
+/// The remote sink exists only when the session has remote support enabled;
+/// without it a `0x07` item stays an ordinary [`ApplicationMessage::ChainItem`]
+/// for the handler.
+pub(crate) fn dispatch_with_remote<'a>(
+    handler: Option<&'a mut (dyn ApplicationHandler + 'static)>,
+    remote: Option<RemoteSink<'a>>,
+    join_data: Option<&'a mut Vec<Vec<u8>>>,
+    reliability: Reliability,
     message: &[u8],
     limits: &rbx_raknet::Limits,
 ) -> Result<(), Error> {
-    dispatch_capturing(handler, None, message, limits)
+    let mut context = DispatchContext {
+        handler,
+        remote,
+        join_data,
+        reliability,
+    };
+    dispatch_message(&mut context, message, limits)
 }
 
-/// Validates and dispatches one application message, also copying every
-/// `0x0B` join-data item body into `join_data` when a sink is supplied.
-pub(crate) fn dispatch_capturing<'a>(
-    handler: Option<&'a mut (dyn ApplicationHandler + 'static)>,
-    join_data: Option<&mut Vec<Vec<u8>>>,
+fn dispatch_message(
+    context: &mut DispatchContext<'_>,
     message: &[u8],
     limits: &rbx_raknet::Limits,
 ) -> Result<(), Error> {
@@ -152,7 +172,7 @@ pub(crate) fn dispatch_capturing<'a>(
         }));
     };
     match id {
-        ID_DATA => dispatch_chain(handler, join_data, message, limits),
+        ID_DATA => dispatch_chain(context, message, limits),
         ID_COMPRESSED_PACKET => {
             let packet = decode_compressed_packet(message, limits).map_err(DecodeError::from)?;
             let bytes = match packet.data {
@@ -166,10 +186,10 @@ pub(crate) fn dispatch_capturing<'a>(
                     "empty compressed packet",
                 )));
             }
-            dispatch_capturing(handler, join_data, bytes.as_ref(), limits)
+            dispatch_message(context, bytes.as_ref(), limits)
         }
         _ => {
-            if let Some(handler) = handler {
+            if let Some(handler) = context.handler.as_deref_mut() {
                 handler.on_application(ApplicationMessage::Message { id, body });
             }
             Ok(())
@@ -177,16 +197,15 @@ pub(crate) fn dispatch_capturing<'a>(
     }
 }
 
-fn dispatch_chain<'a>(
-    mut handler: Option<&'a mut (dyn ApplicationHandler + 'static)>,
-    mut join_data: Option<&mut Vec<Vec<u8>>>,
+fn dispatch_chain(
+    context: &mut DispatchContext<'_>,
     message: &[u8],
     limits: &rbx_raknet::Limits,
 ) -> Result<(), Error> {
     let chain = decode_data_message(message, limits).map_err(DecodeError::from)?;
     for item in chain.items {
         if item.id == crate::roblox::join::ID_REPLIC_JOIN_DATA
-            && let Some(sink) = join_data.as_deref_mut()
+            && let Some(sink) = context.join_data.as_deref_mut()
         {
             sink.push(item.body.to_vec());
         }
@@ -204,20 +223,68 @@ fn dispatch_chain<'a>(
                     "empty compressed batch",
                 )));
             }
-            if let Some(sink) = handler.as_deref_mut() {
+            if let Some(sink) = context.remote.as_deref_mut() {
+                dispatch_remote_batch(sink, context.reliability, bytes, limits)?;
+            }
+            if let Some(sink) = context.handler.as_deref_mut() {
                 sink.on_application(ApplicationMessage::CompressedBatch { bytes });
             }
-        } else if let Some(sink) = handler.as_deref_mut() {
+            continue;
+        }
+        if item.id == ID_REPLIC_EVENT
+            && let Some(sink) = context.remote.as_deref_mut()
+        {
+            sink(context.reliability, item.body)?;
+            continue;
+        }
+        if let Some(sink) = context.handler.as_deref_mut() {
             sink.on_application(ApplicationMessage::ChainItem {
                 id: item.id,
                 body: item.body,
             });
         }
     }
-    if let ChainTrailer::Unknown { id, rest } = chain.trailer
-        && let Some(sink) = handler
+    if let ChainTrailer::Unknown { id, rest } = chain.trailer {
+        // `0x07` has no self-delimited body, so the transport leaves it and
+        // the chain terminator as the trailer. The remote decoder accepts the
+        // trailing `0x00` as the chain end.
+        if id == ID_REPLIC_EVENT
+            && let Some(sink) = context.remote.as_deref_mut()
+        {
+            sink(context.reliability, rest)?;
+            return Ok(());
+        }
+        if let Some(sink) = context.handler.as_deref_mut() {
+            sink.on_application(ApplicationMessage::ChainRemainder { id, rest });
+        }
+    }
+    Ok(())
+}
+
+/// Routes a `0x07` item out of a decompressed batch to the remote decoder.
+///
+/// A batch is a chain-item stream without the `0x83` id and without a
+/// terminator, so the `0x07` body is the batch's trailing unknown item, just
+/// as it is in a plain chain. A batch whose parse fails is left entirely to
+/// the opaque handler.
+fn dispatch_remote_batch<F>(
+    sink: &mut F,
+    reliability: Reliability,
+    bytes: &[u8],
+    limits: &rbx_raknet::Limits,
+) -> Result<(), Error>
+where
+    F: FnMut(Reliability, &[u8]) -> Result<(), Error> + ?Sized,
+{
+    let Ok(chain) = decode_chain_body(bytes, limits) else {
+        return Ok(());
+    };
+    if let ChainTrailer::Unknown {
+        id: ID_REPLIC_EVENT,
+        rest,
+    } = chain.trailer
     {
-        sink.on_application(ApplicationMessage::ChainRemainder { id, rest });
+        sink(reliability, rest)?;
     }
     Ok(())
 }
@@ -326,7 +393,15 @@ mod tests {
         ] {
             let message = encode_batch_message(algorithm, &payload, &LIMITS).unwrap();
             let mut recorder = Recorder::default();
-            dispatch(Some(&mut recorder), &message, &LIMITS).unwrap();
+            dispatch_with_remote(
+                Some(&mut recorder),
+                None,
+                None,
+                Reliability::ReliableOrdered,
+                &message,
+                &LIMITS,
+            )
+            .unwrap();
             assert_eq!(recorder.messages.len(), 1);
             assert_eq!(recorder.messages[0].0, 0x16);
             assert_eq!(recorder.messages[0].1, payload);
@@ -350,12 +425,28 @@ mod tests {
         let known = [0x10u8, 0x00, 0x00, 0x00, 0x0D];
         let message = encode_chain(&[(0x10, &known[1..])], &LIMITS).unwrap();
         let mut recorder = Recorder::default();
-        dispatch(Some(&mut recorder), &message, &LIMITS).unwrap();
+        dispatch_with_remote(
+            Some(&mut recorder),
+            None,
+            None,
+            Reliability::ReliableOrdered,
+            &message,
+            &LIMITS,
+        )
+        .unwrap();
         assert_eq!(recorder.messages, vec![(0x10, vec![0, 0, 0, 0x0D])]);
 
         let unknown = [ID_DATA, 0x02, 0xAA, 0xBB, 0xCC, 0x00];
         let mut recorder = Recorder::default();
-        dispatch(Some(&mut recorder), &unknown, &LIMITS).unwrap();
+        dispatch_with_remote(
+            Some(&mut recorder),
+            None,
+            None,
+            Reliability::ReliableOrdered,
+            &unknown,
+            &LIMITS,
+        )
+        .unwrap();
         assert_eq!(
             recorder.messages,
             vec![(0x02, vec![0xAA, 0xBB, 0xCC, 0x00])]
@@ -365,8 +456,42 @@ mod tests {
     #[test]
     fn empty_chains_are_keepalives() {
         let mut recorder = Recorder::default();
-        dispatch(Some(&mut recorder), &[ID_DATA, 0x00], &LIMITS).unwrap();
+        dispatch_with_remote(
+            Some(&mut recorder),
+            None,
+            None,
+            Reliability::ReliableOrdered,
+            &[ID_DATA, 0x00],
+            &LIMITS,
+        )
+        .unwrap();
         assert!(recorder.messages.is_empty());
+    }
+
+    #[test]
+    fn remote_items_inside_a_compressed_batch_reach_the_sink() {
+        let inner = [0x07u8, 0x01, 0x2A, 0x00, 0x00, 0x00];
+        let item = encode_batch_item(BatchCompression::Stored, &inner, &LIMITS).unwrap();
+        let message = encode_chain(&[(0x16, item.as_slice())], &LIMITS).unwrap();
+        let mut recorder = Recorder::default();
+        let mut bodies = Vec::new();
+        let mut sink = |_: Reliability, body: &[u8]| -> Result<(), Error> {
+            bodies.push(body.to_vec());
+            Ok(())
+        };
+        dispatch_with_remote(
+            Some(&mut recorder),
+            Some(&mut sink),
+            None,
+            Reliability::ReliableOrdered,
+            &message,
+            &LIMITS,
+        )
+        .unwrap();
+        assert_eq!(bodies, vec![vec![0x01, 0x2A, 0x00, 0x00, 0x00]]);
+        assert_eq!(recorder.messages.len(), 1);
+        assert_eq!(recorder.messages[0].0, 0x16);
+        assert_eq!(recorder.messages[0].1, inner);
     }
 
     #[test]
@@ -396,7 +521,17 @@ mod tests {
             vec![ID_DATA, 0x01],
             vec![ID_DATA, 0x01, 0x01],
         ] {
-            assert!(dispatch(Some(&mut recorder), &message, &LIMITS).is_err());
+            assert!(
+                dispatch_with_remote(
+                    Some(&mut recorder),
+                    None,
+                    None,
+                    Reliability::ReliableOrdered,
+                    &message,
+                    &LIMITS
+                )
+                .is_err()
+            );
         }
     }
 }

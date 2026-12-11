@@ -1,9 +1,10 @@
 //! The server join state machine and ticket boundary.
 
-use rbx_raknet::{DisconnectReason, Event as RakNetEvent};
+use rbx_raknet::{DisconnectReason, Event as RakNetEvent, Reliability};
 
 use crate::roblox::application::{
-    ApplicationHandler, BatchCompression, ID_DATA, ID_REPLIC_END, dispatch, encode_batch_message,
+    ApplicationHandler, BatchCompression, ID_DATA, ID_REPLIC_END, encode_batch_message,
+    encode_chain,
 };
 use crate::roblox::error::{DecodeError, Error, JoinRejection};
 use crate::roblox::join::{ID_REPLIC_JOIN_DATA, JoinData, JoinSchema, NetValueLimits};
@@ -14,6 +15,7 @@ use crate::roblox::messages::{
     encode_kick_message,
 };
 use crate::roblox::physics::{PhysicsLimits, PhysicsMessage, PhysicsPacket, PhysicsSnapshot};
+use crate::roblox::remote::{ID_REPLIC_EVENT, RemoteInstances, RemoteService};
 use crate::roblox::session::wire::Wire;
 use crate::roblox::session::{
     REJECT_LINGER_MS, SessionState, TicketRequest, TicketVerdict, TicketVerifier, VerifiedIdentity,
@@ -143,6 +145,7 @@ pub struct ServerSession {
     pending_close_ms: Option<u64>,
     kick_message: Option<String>,
     handler: Option<Box<dyn ApplicationHandler>>,
+    remote: RemoteService,
     last_app_sent_ms: u64,
 }
 
@@ -176,6 +179,10 @@ impl ServerSession {
             pending_close_ms: None,
             kick_message: None,
             handler: None,
+            remote: RemoteService::new(
+                crate::roblox::remote::RemoteRole::Server,
+                crate::roblox::remote::RemoteLimits::default(),
+            ),
             last_app_sent_ms: 0,
         }
     }
@@ -183,6 +190,68 @@ impl ServerSession {
     /// Registers the application payload sink. Replaces any previous handler.
     pub fn set_application_handler(&mut self, handler: Box<dyn ApplicationHandler>) {
         self.handler = Some(handler);
+    }
+
+    /// Installs the decoded join schema and instance map for remotes.
+    ///
+    /// Before this call, `0x07` chain items reach the application handler as
+    /// opaque payloads. The sender of an invocation or event is always this
+    /// connection's verified player, not the wire's `player` referent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-state error before the join completes.
+    pub fn enable_remotes(
+        &mut self,
+        schema: JoinSchema,
+        instances: Box<dyn RemoteInstances>,
+    ) -> Result<(), Error> {
+        self.require_joined()?;
+        self.remote.enable(schema, instances, None);
+        Ok(())
+    }
+
+    /// The remote service, for inspection.
+    pub fn remote(&self) -> &RemoteService {
+        &self.remote
+    }
+
+    /// The remote service, for the script-facing boundary calls.
+    pub fn remote_mut(&mut self) -> &mut RemoteService {
+        &mut self.remote
+    }
+
+    /// Sends the remote bodies the frame's send point releases.
+    ///
+    /// The session wraps each `0x07` body in a `0x83` chain. Reliable events
+    /// and function calls use the reliable-ordered lane; unreliable events use
+    /// the unreliable lane. Server-to-client traffic has no documented fixed
+    /// rate cap, so the service never delays it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-state error before the join completes or a chain
+    /// encoding error.
+    pub fn send_remotes(&mut self, now_ms: u64) -> Result<usize, Error> {
+        if !self.remote.is_enabled() {
+            return Ok(0);
+        }
+        self.require_joined()?;
+        let outgoing = self.remote.take_outgoing(now_ms);
+        let limits = self.config.raknet.limits;
+        let sent = outgoing.len();
+        for item in outgoing {
+            let message = encode_chain(&[(ID_REPLIC_EVENT, item.body.as_slice())], &limits)?;
+            if item.reliable {
+                self.wire.send(now_ms, &message)?;
+            } else {
+                self.wire.send_unreliable(now_ms, &message)?;
+            }
+        }
+        if sent > 0 {
+            self.last_app_sent_ms = now_ms;
+        }
+        Ok(sent)
     }
 
     /// The current high-level state.
@@ -567,7 +636,11 @@ impl ServerSession {
     ) -> Result<(), Error> {
         match event {
             RakNetEvent::Connected => self.handle_connected(now_ms, out),
-            RakNetEvent::Message { payload, .. } => self.handle_message(now_ms, &payload, out),
+            RakNetEvent::Message {
+                reliability,
+                payload,
+                ..
+            } => self.handle_message(now_ms, reliability, &payload, out),
             RakNetEvent::Ping { rtt_ms } => {
                 out.push(ServerEvent::Ping { rtt_ms });
                 Ok(())
@@ -589,6 +662,7 @@ impl ServerSession {
     fn handle_message(
         &mut self,
         now_ms: u64,
+        reliability: Reliability,
         payload: &[u8],
         out: &mut Vec<ServerEvent>,
     ) -> Result<(), Error> {
@@ -599,7 +673,6 @@ impl ServerSession {
             }));
         };
         let limits = self.config.limits;
-        let raknet_limits = self.config.raknet.limits;
         match id {
             ID_EARLY_DATA => {
                 let early = EarlyData::decode(payload, &limits)?;
@@ -666,15 +739,43 @@ impl ServerSession {
                 if self.state == SessionState::Rejecting {
                     return Ok(());
                 }
-                dispatch(self.handler.as_deref_mut(), payload, &raknet_limits)
+                self.dispatch_application(reliability, payload)
             }
             _ => {
                 if self.identity.is_none() {
                     return Ok(());
                 }
-                dispatch(self.handler.as_deref_mut(), payload, &raknet_limits)
+                self.dispatch_application(reliability, payload)
             }
         }
+    }
+
+    fn dispatch_application(
+        &mut self,
+        reliability: Reliability,
+        payload: &[u8],
+    ) -> Result<(), Error> {
+        let limits = self.config.raknet.limits;
+        let sender = self.identity.map(|identity| identity.player_id);
+        let enabled = self.remote.is_enabled();
+        let ServerSession {
+            handler, remote, ..
+        } = self;
+        let mut sink = |reliability: Reliability, body: &[u8]| -> Result<(), Error> {
+            remote
+                .receive_item(reliability, sender, body)
+                .map_err(Error::from)
+        };
+        let sink: Option<crate::roblox::application::RemoteSink<'_>> =
+            if enabled { Some(&mut sink) } else { None };
+        crate::roblox::application::dispatch_with_remote(
+            handler.as_deref_mut(),
+            sink,
+            None,
+            reliability,
+            payload,
+            &limits,
+        )
     }
 
     fn handle_ticket(
