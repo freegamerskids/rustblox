@@ -78,7 +78,6 @@ pub(crate) struct PassLayouts {
     pub draw: BindGroupLayout,
     pub scene_texture: BindGroupLayout,
     pub effects_texture: BindGroupLayout,
-    pub highlight_mask: BindGroupLayout,
     pub highlight_dilate: BindGroupLayout,
     pub highlight_composite: BindGroupLayout,
     pub shadow: BindGroupLayout,
@@ -102,10 +101,6 @@ impl PassLayouts {
         let shadow = only_layout(shaders::create_bind_group_layouts(
             device,
             shaders::shader("shadow"),
-        ));
-        let highlight_mask = only_layout(shaders::create_bind_group_layouts(
-            device,
-            shaders::shader("highlight_mask"),
         ));
         let highlight_dilate = only_layout(shaders::create_bind_group_layouts(
             device,
@@ -145,7 +140,6 @@ impl PassLayouts {
             draw,
             scene_texture,
             effects_texture,
-            highlight_mask,
             highlight_dilate,
             highlight_composite,
             shadow,
@@ -407,7 +401,7 @@ impl Pipelines {
         let highlight_mask_layout = pipeline_layout(
             device,
             "rbx-render highlight mask",
-            std::slice::from_ref(&layouts.highlight_mask),
+            &[layouts.frame.clone(), layouts.draw.clone()],
         );
         let highlight_dilate_layout = pipeline_layout(
             device,
@@ -481,11 +475,16 @@ impl Pipelines {
                 None,
             ),
         };
+        let terrain_layout = pipeline_layout(
+            device,
+            "rbx-render terrain",
+            &[layouts.frame.clone(), layouts.draw.clone()],
+        );
         let terrain_solid = create_pipeline(
             device,
             PipelineRequest {
                 label: "rbx-render terrain solid",
-                layout: &scene_layout,
+                layout: &terrain_layout,
                 vertex: &terrain_module,
                 fragment: Some(&terrain_module),
                 buffers: &[Some(terrain_vertex_layout())],
@@ -503,7 +502,7 @@ impl Pipelines {
             device,
             PipelineRequest {
                 label: "rbx-render terrain water",
-                layout: &scene_layout,
+                layout: &terrain_layout,
                 vertex: &terrain_module,
                 fragment: Some(&terrain_module),
                 buffers: &[Some(terrain_vertex_layout())],

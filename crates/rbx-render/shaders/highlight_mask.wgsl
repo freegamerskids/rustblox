@@ -15,7 +15,12 @@ struct DrawUniforms {
     flags: vec4<u32>,
 };
 
-@group(0) @binding(0) var<uniform> draw: DrawUniforms;
+struct MaskFrame {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> frame: MaskFrame;
+@group(1) @binding(0) var<uniform> draw: DrawUniforms;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -23,7 +28,7 @@ struct VertexInput {
 
 @vertex
 fn vs_main(input: VertexInput) -> @builtin(position) vec4<f32> {
-    return draw.model * vec4<f32>(input.position, 1.0);
+    return frame.view_proj * draw.model * vec4<f32>(input.position, 1.0);
 }
 
 @fragment

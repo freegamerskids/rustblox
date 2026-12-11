@@ -15,6 +15,11 @@ struct DilateUniforms {
 @group(0) @binding(1) var mask_texture: texture_2d<f32>;
 @group(0) @binding(2) var mask_sampler: sampler;
 
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> FullscreenVertexOutput {
+    return fullscreen_vertex(fullscreen_corner(index));
+}
+
 @fragment
 fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) f32 {
     let uv = position.xy * dilate.texel.xy;

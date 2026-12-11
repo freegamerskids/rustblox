@@ -953,8 +953,9 @@ impl GpuRenderer {
                         &self.pipelines.highlight_mask_ontop
                     },
                 );
+                pass.set_bind_group(0, &self.frame_bind_group, &[]);
                 for draw in &draws {
-                    pass.set_bind_group(0, &draw.bind_group, &[]);
+                    pass.set_bind_group(1, &draw.bind_group, &[]);
                     pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
                     pass.set_index_buffer(
                         draw.mesh.index_buffer.slice(..),

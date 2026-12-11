@@ -136,8 +136,10 @@ const SHADOW_TRANSMIT_BINDINGS: &[BindingSpec] = &[
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX),
 ];
 
-const HIGHLIGHT_MASK_BINDINGS: &[BindingSpec] =
-    &[binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX)];
+const HIGHLIGHT_MASK_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX),
+    binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX),
+];
 
 const HIGHLIGHT_DILATE_BINDINGS: &[BindingSpec] = &[
     binding(0, 0, BindingKind::Uniform, ShaderStages::FRAGMENT),
