@@ -1015,7 +1015,7 @@ image is already loaded.
 snackbar, and the leaderboard is hidden. Tab shows it. The modern escape menu
 mounts the People page (sidebar + page panel) but the sidebar's page switching
 is blocked by the `Instance:GetStyled` gap above, so the Settings and Help
-pages have no capture yet. A synthetic `rbxthumb://type=AvatarHeadShot&#38;id=1&#38;w=150&#38;h=150`
+pages have no capture yet. A synthetic `rbxthumb://type=AvatarHeadShot&id=1&w=150&h=150`
 image resolves through the public API and draws; the local offline player has
 `UserId = 0`, so its People row correctly draws the fallback silhouette
 instead of a stranger's avatar.
