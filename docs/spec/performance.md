@@ -13,10 +13,15 @@ Measured on the development machine (12-core x86-64, Vulkan adapter, headless
 
 | Metric | Target | Result |
 |---|---|---|
-| Warm boot to first frame | < 3 s | 2.72-2.75 s |
-| Steady-state frame, release, excluding readback | < 8 ms CPU | 5.5-6.6 ms |
-| Debug steady state, relative to the 1 fps baseline | at least 10x faster | 29.3 ms/frame (34x) |
-| 120 frames + boot, wall clock | (baseline 25.9 s) | 3.9 s |
+| Warm boot to first frame | < 3 s | 2.81-2.87 s |
+| Steady-state frame, release, excluding readback | < 8 ms CPU | 7.3 ms |
+| Debug steady state, relative to the 1 fps baseline | at least 10x faster | 32.7 ms/frame (30x) |
+| 120 frames + boot, wall clock | (baseline 25.9 s) | 4.0 s |
+
+The steady and first-frame figures include the rbx-gui hidden-subtree paint
+fix from the layout owner (`rbx-gui: resolve hidden subtrees for geometry
+without paint work`); without it, the concurrent layout change described in
+Section 5 costs about 7 ms of every frame.
 
 The boot figure includes reading the place, constructing the in-process
 server/client session, installing the CoreScripts source tree, running the
@@ -265,9 +270,11 @@ Warm boot reads and decodes the ~108 MB cache in ~0.12 s instead of reading
 
 ### 4.6 GUI frame work
 
-- The engine-side layout and computed-property sync is skipped once the host
-  installs its own hit tester (both front ends do), so the GUI is mapped and
-  laid out once per frame, not twice.
+- The frame driver claims the GUI layout before the first advance, and the
+  engine-side layout and computed-property sync stays off from frame 0 on
+  (both front ends lay the tree out and install a hit tester in the same
+  frame). Without the claim, frame 0 mapped and laid the whole tree out
+  twice; that was 34 ms of its cost.
 - The style resolver is cached as described above.
 - The overlay still maps, lays out, flattens the draw list and installs a hit
   tester every frame; these are the remaining steady costs (Section 6).
@@ -276,46 +283,53 @@ Warm boot reads and decodes the ~108 MB cache in ~0.12 s instead of reading
 
 Warm release build, 1280x720 headless, CoreScripts from the version cache:
 
-| Metric | Before | After |
+| Metric | Before (c516021) | After |
 |---|---|---|
-| Boot (`--frames 0`) | 9.0 s | 1.99 s |
-| Boot to first frame (wall) | ~9.5 s | 2.72-2.75 s |
-| 120 frames + boot (wall) | 25.9 s | 3.9 s |
-| Steady frame (CPU, excl. readback) | ~136 ms | 5.5-6.6 ms |
-| Debug steady frame | ~1000 ms | 29.3 ms |
+| Boot (`--frames 0`) | 9.0 s | 2.13 s |
+| Boot to first frame (wall) | ~9.5 s | 2.81-2.87 s |
+| 120 frames + boot (wall) | 25.9 s | 3.97-4.08 s |
+| Steady frame (CPU, excl. readback) | ~136 ms | 7.3 ms |
+| Debug steady frame | ~1000 ms | 32.7 ms |
+
+The "after" column is this branch rebased onto `61cfe82` with the layout
+owner's `fe2da96` paint fix applied for the measurement. Without that fix the
+same branch measures 12.4 ms/frame: `61cfe82` had begun resolving every hidden
+subtree through the full paint pipeline, which is a layout regression owned by
+the rbx-gui layout work, not by this branch. With it, layout is 2.65 ms again
+and the total is below the target.
 
 Warm boot breakdown after the fixes:
 
 | Phase | Time |
 |---|---|
-| place load + import | 6 ms |
-| content host, flags, localizations, fonts | 38 ms |
-| session (both boots + join) | 1.94 s |
+| place load + import | 6-7 ms |
+| content host, flags, localizations, fonts | 38-46 ms |
+| session (both boots + join) | 2.08 s |
 | — server boot | < 1 ms |
-| — client core install | 0.63 s |
+| — client core install | 0.64 s |
 | — — source load (cached) | ~0.12 s |
 | — — tree install | ~0.51 s |
-| — client script boot | 1.27 s |
-| process/`main` overhead and frame 0 | remainder of 2.72 s |
+| — client script boot | 1.41 s |
+| process/`main` overhead and frame 0 | remainder of 2.81 s |
 
-Steady frame after the fixes (mean of frames 20-139, release):
+Steady frame after the fixes (mean of frames 20-139, release, 140-frame run):
 
 | Phase | ms/frame |
 |---|---|
-| total | 5.5-6.6 |
-| engine | 0.6 |
-| — signals | 0.36-0.38 |
-| — physics | 0.13-0.14 |
+| total | 7.3 |
+| engine | 0.66 |
+| — signals | 0.40 |
+| — physics | 0.14 |
 | — audio | ~0 |
-| — in-process server | 0.56-0.62 |
-| style resolution | 0.4 |
-| GUI mapping | 1.7-1.9 |
-| GUI layout | 1.7-2.4 |
-| computed-property sync | 0.05 |
-| hit tester + install | 0.17 |
+| — in-process server | 0.63 |
+| style resolution | 0.46 |
+| GUI mapping | 2.0 |
+| GUI layout | 2.65 |
+| computed-property sync | 0.22 |
+| hit tester + install | 0.21 |
 | scene + snapshot | 0.07 |
-| overlay preparation | 0.03 |
-| render submit | 0.29 |
+| overlay preparation | 0.04 |
+| render submit | 0.31 |
 
 The remaining steady costs are layout (text shaping, including rich-text
 parsing), mapping (about 3,100 GUI nodes with property reads and style
@@ -353,15 +367,18 @@ Verification performed:
   translations.
 - Headless captures are pixel-identical before and after the change. The
   escape-menu timeline (400 ms Escape press, mark at 500 ms, capture frame 30)
-  produced the same PNG (`sha256
-  fe4da6d675083b9fea9a594b7370713b7c4114829b8bd6e38ec0ce14794a4e78`) from the
-  baseline commit and the optimized build, at 27.4 s vs 3.7 s wall.
+  produced the same PNG from the unmodified `61cfe82` main and from this
+  branch with the layout fix applied (`sha256
+  045dd4a8bb43e89a21fcdb83e7194ad0674b52755d78c8fcc28d75e7a5bfa7da`), at
+  23.0 s vs 4.0-5.0 s wall; against `c516021` the same frame was also
+  identical (`sha256 fe4da6d6...4e78`) at 27.4 s vs 3.7 s.
 
 ## 7. Remaining work
 
-- GUI layout is the largest single steady cost. Rich-text parsing and text
-  shaping dominate it; caching shaped text by (text, font, size) and
-  flattening the layout tree are the next wins.
+- GUI layout is still the largest single steady cost (2.65 ms). Rich-text
+  parsing and text shaping dominate it; caching shaped text by (text, font,
+  size) and flattening the layout tree are the next wins, owned by the
+  rbx-gui layout work.
 - GUI mapping still reads every mapped property through `EffectiveProperties`
   and clones `Variant`s into plain nodes. A property-versioned map cache would
   cut the 1.7-1.9 ms.
