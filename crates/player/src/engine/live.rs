@@ -22,13 +22,15 @@
 mod net;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rbx_dom::{Dom, Instance};
+use rbx_assets::AssetKind;
+use rbx_dom::{Dom, EventArgs, EventObserver, Instance, SignalKind, SignalTarget};
 use rbx_formats::dom::ImportReport;
 use rbx_net::roblox::join::NetValueLimits;
 use rbx_net::roblox::{
@@ -37,10 +39,10 @@ use rbx_net::roblox::{
 };
 use rbx_raknet::{Address, DisconnectReason};
 use rbx_script::{ErrorRecord, NetworkError, NetworkService, OutputRecord, ScriptContextKind};
-use rbx_variant::{Ref, Variant};
+use rbx_variant::{Content, Ref, Variant};
 
 use super::auth::{PlaceJoin, PlaceTicket, live_join_config};
-use super::{Engine, EngineError, PlaceClasses};
+use super::{Engine, EngineError, PlaceClasses, SharedContentHost};
 use net::{LiveMessage, LiveNetwork, LiveNetworkSetup};
 
 /// The real-time budget for a command-line join, in milliseconds.
@@ -328,6 +330,23 @@ impl PendingJoin {
 
     /// Builds the replica and client script host from the completed join.
     pub fn finish(self) -> Result<LiveClient, LiveError> {
+        self.finish_with_optional_content(None)
+    }
+
+    /// Builds the replica with an installed content host.
+    ///
+    /// The host is primed from the imported snapshot before the client boots,
+    /// so place-loaded mesh, texture, image, sound, `SurfaceAppearance` and
+    /// animation references are already requested when the first content
+    /// phase runs.
+    pub fn finish_with_content(self, content: SharedContentHost) -> Result<LiveClient, LiveError> {
+        self.finish_with_optional_content(Some(content))
+    }
+
+    fn finish_with_optional_content(
+        self,
+        content: Option<SharedContentHost>,
+    ) -> Result<LiveClient, LiveError> {
         if !self.session.is_joined() {
             return Err(LiveError::NotJoined);
         }
@@ -370,7 +389,17 @@ impl PendingJoin {
             .collect();
         let local_player = find_local_player(&dom, self.player_id);
         copy_starter_player_scripts(&dom, local_player.as_ref())?;
-        let mut engine = Engine::new(dom, ScriptContextKind::Client)?;
+        if let Some(host) = &content {
+            prime_live_content(host, &dom);
+        }
+        let mut engine = match &content {
+            Some(host) => Engine::with_content(dom, ScriptContextKind::Client, Rc::clone(host))?,
+            None => Engine::new(dom, ScriptContextKind::Client)?,
+        };
+        let content_changes = content
+            .as_ref()
+            .filter(|host| content_host_active(host))
+            .map(|_| install_content_observer(&engine.context().dom()));
         let network = Rc::new(RefCell::new(
             LiveNetwork::new(
                 self.session,
@@ -408,6 +437,7 @@ impl PendingJoin {
             report,
             now_ms: self.now_ms,
             network_seen: 0,
+            content_changes,
         })
     }
 }
@@ -424,6 +454,7 @@ pub struct LiveClient {
     report: ImportReport,
     now_ms: u64,
     network_seen: usize,
+    content_changes: Option<Rc<RefCell<Vec<ContentChange>>>>,
 }
 
 impl fmt::Debug for LiveClient {
@@ -447,13 +478,33 @@ impl LiveClient {
     /// This is the command-line path. Tests should drive [`PendingJoin::poll`]
     /// and [`LiveClient::advance`] with their own clock instead.
     pub fn connect(ticket: &PlaceTicket) -> Result<Self, LiveError> {
+        Self::connect_with(ticket, None)
+    }
+
+    /// Performs a wall-clock join and builds the client over `content`.
+    ///
+    /// This is the command-line path for a windowed or headless live client:
+    /// the caller resolves the content directory and cache flags, then hands
+    /// the opened host to the join so the imported snapshot is primed before
+    /// the client boots.
+    pub fn connect_with_content(
+        ticket: &PlaceTicket,
+        content: SharedContentHost,
+    ) -> Result<Self, LiveError> {
+        Self::connect_with(ticket, Some(content))
+    }
+
+    fn connect_with(
+        ticket: &PlaceTicket,
+        content: Option<SharedContentHost>,
+    ) -> Result<Self, LiveError> {
         let mut pending = PendingJoin::connect(ticket)?;
         let start = Instant::now();
         loop {
             let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             let _ = pending.poll(now_ms)?;
             if pending.is_ready() {
-                return pending.finish();
+                return pending.finish_with_optional_content(content.clone());
             }
             if now_ms >= LIVE_JOIN_TIMEOUT_MS {
                 return Err(LiveError::Timeout);
@@ -474,6 +525,10 @@ impl LiveClient {
         };
         self.now_ms = self.now_ms.saturating_add(millis);
         self.network.borrow_mut().set_now_ms(self.now_ms);
+        if let (Some(changes), Some(content)) = (&self.content_changes, self.engine.content()) {
+            let dom = self.engine.context().dom();
+            drain_content_changes(changes, &dom, content);
+        }
         self.engine.advance(seconds);
     }
 
@@ -492,6 +547,17 @@ impl LiveClient {
     /// Mutable access to the client script host.
     pub fn engine_mut(&mut self) -> &mut Engine {
         &mut self.engine
+    }
+
+    /// The active content host installed on the client.
+    ///
+    /// The same host backs the scene builder, the GUI overlay resolver and
+    /// the audio resolver. A host with neither a local store nor a remote
+    /// manager is reported as absent so the window keeps the null resolver.
+    pub fn content(&self) -> Option<&SharedContentHost> {
+        self.engine
+            .content()
+            .filter(|host| content_host_active(host))
     }
 
     /// The requested place id.
@@ -565,6 +631,299 @@ impl LiveClient {
         self.network_seen = records.len();
         records[start..].to_vec()
     }
+}
+
+/// One content-bearing property change observed after the join.
+struct ContentChange {
+    instance: Ref,
+    /// The changed property, or `None` when a subtree was attached.
+    property: Option<String>,
+}
+
+/// One alias group that a class reads as a single asset.
+struct ContentGroup {
+    properties: &'static [&'static str],
+    kind: AssetKind,
+}
+
+/// The content alias groups of a class, in request order.
+///
+/// This mirrors `docs/spec/assets.md` section 8 and adds the
+/// `SurfaceAppearance` and `Animation` groups the live client primes before
+/// the first content phase. `SpecialMesh` is filtered separately because only
+/// `MeshType = FileMesh` reads its asset properties.
+fn content_groups(class: &str) -> &'static [ContentGroup] {
+    match class {
+        "ImageLabel" | "ImageButton" => &[ContentGroup {
+            properties: &["ImageContent", "Image"],
+            kind: AssetKind::Image,
+        }],
+        "Decal" | "Texture" => &[
+            ContentGroup {
+                properties: &["ColorMapContent", "TextureContent", "ColorMap", "Texture"],
+                kind: AssetKind::Image,
+            },
+            ContentGroup {
+                properties: &["NormalMapContent", "NormalMap"],
+                kind: AssetKind::Image,
+            },
+            ContentGroup {
+                properties: &["RoughnessMapContent", "RoughnessMap"],
+                kind: AssetKind::Image,
+            },
+            ContentGroup {
+                properties: &["MetalnessMapContent", "MetalnessMap"],
+                kind: AssetKind::Image,
+            },
+            ContentGroup {
+                properties: &["EmissiveMaskContent"],
+                kind: AssetKind::Image,
+            },
+        ],
+        "SurfaceAppearance" => &[
+            ContentGroup {
+                properties: &["ColorMapContent", "ColorMap"],
+                kind: AssetKind::Image,
+            },
+            ContentGroup {
+                properties: &["NormalMapContent", "NormalMap"],
+                kind: AssetKind::Image,
+            },
+            ContentGroup {
+                properties: &["RoughnessMapContent", "RoughnessMap"],
+                kind: AssetKind::Image,
+            },
+            ContentGroup {
+                properties: &["MetalnessMapContent", "MetalnessMap"],
+                kind: AssetKind::Image,
+            },
+            ContentGroup {
+                properties: &["EmissiveMaskContent"],
+                kind: AssetKind::Image,
+            },
+        ],
+        "MeshPart" => &[
+            ContentGroup {
+                properties: &["MeshContent", "MeshId"],
+                kind: AssetKind::Mesh,
+            },
+            ContentGroup {
+                properties: &["TextureContent", "TextureID"],
+                kind: AssetKind::Image,
+            },
+        ],
+        "SpecialMesh" => &[
+            ContentGroup {
+                properties: &["MeshContent", "MeshId"],
+                kind: AssetKind::Mesh,
+            },
+            ContentGroup {
+                properties: &["TextureContent", "TextureId"],
+                kind: AssetKind::Image,
+            },
+        ],
+        "Sound" => &[ContentGroup {
+            properties: &["AudioContent", "SoundId"],
+            kind: AssetKind::Audio,
+        }],
+        "Animation" => &[ContentGroup {
+            properties: &["AnimationContent", "AnimationId"],
+            kind: AssetKind::Animation,
+        }],
+        _ => &[],
+    }
+}
+
+/// Whether a property write can start a content request.
+///
+/// The list is deliberately name-only: the DOM emission observer cannot
+/// borrow the tree to ask for the class while the triggering operation is in
+/// progress. The class and alias group are resolved when the change is drained
+/// at the start of the next frame.
+fn tracked_content_property(property: &str) -> bool {
+    matches!(
+        property,
+        "ImageContent"
+            | "Image"
+            | "ColorMapContent"
+            | "TextureContent"
+            | "ColorMap"
+            | "Texture"
+            | "NormalMapContent"
+            | "NormalMap"
+            | "RoughnessMapContent"
+            | "RoughnessMap"
+            | "MetalnessMapContent"
+            | "MetalnessMap"
+            | "EmissiveMaskContent"
+            | "MeshContent"
+            | "MeshId"
+            | "TextureID"
+            | "TextureId"
+            | "AudioContent"
+            | "SoundId"
+            | "AnimationContent"
+            | "AnimationId"
+    )
+}
+
+/// Whether the host has a local store or a remote manager to answer requests.
+fn content_host_active(host: &SharedContentHost) -> bool {
+    let mut host = host.borrow_mut();
+    let provider = host.provider();
+    provider.store().content_dir().is_some() || provider.has_remote()
+}
+
+/// Requests every content alias group of the imported snapshot.
+///
+/// `ContentHost::prime` already covers the classes of assets section 9.3;
+/// this scan is the live client's superset, adding `SurfaceAppearance` maps,
+/// `Animation` containers and `ImageButton` hover/pressed images before the
+/// first content phase.
+fn prime_live_content(host: &SharedContentHost, dom: &Dom) {
+    if !content_host_active(host) {
+        return;
+    }
+    let mut host = host.borrow_mut();
+    let provider = host.provider();
+    request_content_subtree(provider, &dom.root());
+}
+
+/// Installs the live DOM observer that records content property writes.
+///
+/// The script host already owns a tree-level emission observer, so the live
+/// observer calls it first and then records the occurrence. Requests are made
+/// at the next frame start, which is the next content phase boundary.
+fn install_content_observer(dom: &Dom) -> Rc<RefCell<Vec<ContentChange>>> {
+    let pending = Rc::new(RefCell::new(Vec::new()));
+    let previous = dom.event_observer();
+    let weak = Rc::downgrade(&pending);
+    let observer: EventObserver = Rc::new(move |event| {
+        if let Some(previous) = &previous {
+            previous(event);
+        }
+        let Some(pending) = weak.upgrade() else {
+            return;
+        };
+        let SignalTarget::Instance { referent, .. } = *event.signal().target() else {
+            return;
+        };
+        match event.signal().kind() {
+            SignalKind::PropertyChanged(property) if tracked_content_property(property) => {
+                pending.borrow_mut().push(ContentChange {
+                    instance: referent,
+                    property: Some(property.clone()),
+                });
+            }
+            SignalKind::ChildAdded => {
+                if let EventArgs::Instance(child) = event.args() {
+                    pending.borrow_mut().push(ContentChange {
+                        instance: *child,
+                        property: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+    });
+    dom.set_event_observer(Some(observer));
+    pending
+}
+
+/// Requests the content of every change observed since the previous frame.
+fn drain_content_changes(
+    pending: &Rc<RefCell<Vec<ContentChange>>>,
+    dom: &Dom,
+    host: &SharedContentHost,
+) {
+    let changes = std::mem::take(&mut *pending.borrow_mut());
+    if changes.is_empty() || !content_host_active(host) {
+        return;
+    }
+    let root = dom.root();
+    let mut host = host.borrow_mut();
+    let provider = host.provider();
+    let mut seen = HashSet::new();
+    for change in changes {
+        if !seen.insert((change.instance, change.property.clone())) {
+            continue;
+        }
+        let Some(instance) = dom.instance(change.instance) else {
+            continue;
+        };
+        if !instance.is_descendant_of(&root) {
+            continue;
+        }
+        match change.property {
+            Some(property) => request_content_property(provider, &instance, &property),
+            None => request_content_subtree(provider, &instance),
+        }
+    }
+}
+
+/// Requests the group that `property` belongs to on `instance`.
+fn request_content_property(
+    provider: &mut rbx_assets::ContentProvider,
+    instance: &Instance,
+    property: &str,
+) {
+    let class = instance.class_name();
+    if class == "SpecialMesh" && !special_mesh_reads_assets(instance) {
+        return;
+    }
+    for group in content_groups(&class) {
+        if group.properties.contains(&property)
+            && let Some(asset) = effective_content_ref(instance, group.properties)
+        {
+            provider.request(&asset, group.kind);
+        }
+    }
+}
+
+/// Requests every content-bearing instance in a subtree.
+fn request_content_subtree(provider: &mut rbx_assets::ContentProvider, instance: &Instance) {
+    let mut stack = vec![instance.clone()];
+    while let Some(current) = stack.pop() {
+        let class = current.class_name();
+        if class != "SpecialMesh" || special_mesh_reads_assets(&current) {
+            for group in content_groups(&class) {
+                if let Some(asset) = effective_content_ref(&current, group.properties) {
+                    provider.request(&asset, group.kind);
+                }
+            }
+        }
+        stack.extend(current.children());
+    }
+}
+
+/// Whether a `SpecialMesh` is the `FileMesh` type that reads its asset fields.
+fn special_mesh_reads_assets(instance: &Instance) -> bool {
+    match instance.get_property("MeshType") {
+        Some(Variant::Enum(value)) => value.0 == 5,
+        Some(Variant::Int32(value)) => value == 5,
+        _ => false,
+    }
+}
+
+/// The first non-empty `Content` or `ContentId` alias of `instance`.
+fn effective_content_ref(instance: &Instance, properties: &[&str]) -> Option<String> {
+    for property in properties {
+        let Some(value) = instance.get_property(property) else {
+            continue;
+        };
+        match value {
+            Variant::Content(Content::None) => continue,
+            Variant::Content(Content::Object(_)) => return None,
+            Variant::Content(Content::Uri(uri)) if uri.is_empty() => continue,
+            Variant::Content(Content::Uri(uri)) => return Some(uri),
+            Variant::ContentId(content) if content.0.is_empty() => continue,
+            Variant::ContentId(content) => return Some(content.0),
+            Variant::String(text) if text.is_empty() => continue,
+            Variant::String(text) => return Some(text),
+            _ => continue,
+        }
+    }
+    None
 }
 
 /// Finds the local `Player` by its replicated `UserId`.

@@ -1725,6 +1725,12 @@ host, path (no query), status and attempt only.
   the landed `rbx-net` contract. The source bytes and the CSRF/assertion
   buffers are zeroized; the configuration copy is owned by the session until
   it drops.
+- Content fetching is a separate boundary from the ticket: the live client's
+  `ContentHost` never receives the ticket, cookie, CSRF token or assertion.
+  It requests public assets only, and a restricted asset's `401` or `403` is a
+  typed terminal failure. `play --join` builds the host from `--content-dir`,
+  `--fetch-assets` and `--asset-cache-dir`; a join by id defaults the local
+  store to `<asset-cache-dir>/content` and fetching to on.
 
 ### 14.5 Inference report
 
@@ -1759,10 +1765,10 @@ These notes extend section 14. The ticket boundary itself is unchanged.
   wall clock for at most 45 seconds; tests drive `PendingJoin::poll` with their
   own millisecond clock.
 - `player join <PLACE_ID>` (or `join --place <ID>`) and `--join <PLACE_ID>` on
-  `run`, `session` and `play` acquire a place ticket through the production
-  provider and then run the live client for `--frames` frames (default 60,
-  1/60 s each). `play --join` stays a headless invocation; the window host is
-  still bound to the in-process `Session`.
+  `run` and `session` acquire a place ticket through the production provider
+  and then run the live client for `--frames` frames (default 60, 1/60 s
+  each). `play --join` acquires the same ticket but opens the windowed host
+  over the joined replica, as `docs/spec/player-play.md` section 5 describes.
 - After the join the client decodes the server's `0x97` schema, decodes every
   received `0x0B` body, converts the snapshot to `rbx_formats::Tree`, and
   imports it with the `DataModel` root as the parent. Importing roots detached

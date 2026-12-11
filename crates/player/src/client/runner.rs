@@ -317,9 +317,9 @@ pub fn run_play_with_image_resolver(
 /// client.
 ///
 /// The caller acquires the ticket and joins before calling this; every join
-/// failure is therefore reported before a window exists. Image content uses
-/// [`NullImageResolver`] because the live replica has no content directory in
-/// this revision.
+/// failure is therefore reported before a window exists. A content host
+/// installed on the live client supplies image resolution, so the GUI overlay
+/// and the scene builder read the same decoded assets the join primed.
 pub fn run_play_live(
     client: LiveClient,
     options: PlayOptions,
@@ -327,7 +327,8 @@ pub fn run_play_live(
     stderr: &mut dyn Write,
 ) -> Result<(), PlayError> {
     validate_live_options(&options)?;
-    run_host(options, Box::new(client), None, stdout, stderr)
+    let resolver = live_image_resolver(&client);
+    run_host(options, Box::new(client), resolver, stdout, stderr)
 }
 
 /// Opens a windowed live client on a caller-supplied event loop.
@@ -345,7 +346,22 @@ pub fn run_play_live_with_event_loop(
     stderr: &mut dyn Write,
 ) -> Result<(), PlayError> {
     validate_live_options(&options)?;
-    run_host_on(options, Box::new(client), None, event_loop, stdout, stderr)
+    let resolver = live_image_resolver(&client);
+    run_host_on(
+        options,
+        Box::new(client),
+        resolver,
+        event_loop,
+        stdout,
+        stderr,
+    )
+}
+
+/// Wraps the live client's content host as the overlay's image resolver.
+fn live_image_resolver(client: &LiveClient) -> Option<Box<dyn ImageAssetResolver>> {
+    client
+        .content()
+        .map(|host| Box::new(StoreImageResolver::new(host.clone())) as Box<dyn ImageAssetResolver>)
 }
 
 /// Rejects options a live window cannot honour.

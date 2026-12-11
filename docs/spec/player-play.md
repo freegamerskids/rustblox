@@ -338,8 +338,10 @@ dimensions or a byte count that does not match `width * height * 4` is treated
 as unresolved.
 
 `run_play` installs `NullImageResolver`; `run_play_with_image_resolver`
-installs a host-supplied resolver. The CLI has no resolver flag because a
-decoder is a library seam, not a command-line resource.
+installs a host-supplied resolver, and `run_play_live` installs
+`StoreImageResolver` over the live client's active content host. The CLI has
+no resolver flag because a decoder is a library seam, not a command-line
+resource.
 
 ### 3.7 Failure behaviour
 
@@ -597,8 +599,9 @@ those of `docs/spec/player-run.md` section 5.
 ### 5.1 Command line
 
 - `play --join <ID>` accepts the play options `--width`, `--height`,
-  `--fps-cap` and `--mute`, plus the ticket options `--credential-file`,
-  `--job` and `--teleport`.
+  `--fps-cap`, `--mute`, `--content-dir`, `--fetch-assets` and
+  `--asset-cache-dir`, plus the ticket options `--credential-file`, `--job`
+  and `--teleport`. The content options select the host of section 5.4.
 - `--frames N` is valid only together with `--join` for `play`. It stops the
   window after `N` presented frames; without it the window runs until the
   user closes it. `--frames 0` closes after boot without presenting a frame.
@@ -671,13 +674,37 @@ image-resolution rules and the audio-output behaviour are the same as the
 in-process path. The replica's `Workspace.CurrentCamera` supplies the camera;
 the client controller creates a camera if the snapshot did not carry one.
 
-### 5.4 Limitations and open items
+### 5.4 Live content
 
-- The live replica is built by `LiveClient`, which uses the engine's empty
-  content host. `--content-dir`, `--fetch-assets` and `--asset-cache-dir`
-  therefore do not apply to a live window in this revision: image content
-  resolves through `NullImageResolver` and sound assets stay unloaded. The
-  options are accepted for command-line compatibility and ignored.
+A live window builds a `ContentHost` with the same rules as `player run`:
+
+- `--content-dir` selects the local store; it is relative to the process
+  working directory and must exist. A join by id has no place file, so the
+  default is `<asset-cache-dir>/content` and the cache directory is also the
+  `rbxlocal://` project root.
+- `--fetch-assets` defaults to on for `play --join` (and the headless `join`).
+  Disabling it still reads the on-disk cache but opens no socket.
+- `--asset-cache-dir` names the fetch cache, default `rbx-assets-cache`.
+
+After the join snapshot is imported, the host primes every content-bearing
+instance before the first frame: `MeshPart.MeshContent`/`MeshId` and
+`TextureContent`/`TextureID`, `SpecialMesh` `FileMesh` meshes and textures,
+`Decal`/`Texture` albedo and PBR maps, `SurfaceAppearance` maps,
+`ImageLabel`/`ImageButton` images, `Sound.SoundId`/`AudioContent`, and
+`Animation.AnimationId`/`AnimationContent` as animation containers.
+`AudioPlayer` keeps its `AutoLoad` rule and starts no request here.
+
+The same host feeds the scene builder, the GUI overlay's
+`StoreImageResolver`, and the engine's sound resolver and probe. A content
+property written after the join is recorded by a tree-level observer and
+requested at the next frame start; attaching a subtree requests the content of
+every instance it brought into the `DataModel`.
+
+### 5.5 Limitations and open items
+
+- A live window cannot authenticate content requests. Only public assets can
+  be fetched; a restricted asset's `401` or `403` is a typed terminal failure
+  that draws no pixels or sound, not a retry target.
 - A live window is not exercised against Roblox's servers by the default
   test suite. The deterministic coverage joins a loopback `ServerSession`,
   and the windowed live test is `#[ignore]`d because it needs a display and a
@@ -688,7 +715,7 @@ the client controller creates a camera if the snapshot did not carry one.
 - The GUI inset stays zero, as section 3.6.1 records; the trait carries it so
   a future top bar can set one.
 
-### 5.5 Test coverage
+### 5.6 Test coverage
 
 `crates/player/tests/play_live.rs` starts a loopback `ServerSession`, joins a
 `LiveClient` through a synthetic ticket and drives the window-independent
@@ -696,10 +723,13 @@ the client controller creates a camera if the snapshot did not carry one.
 `FrameInput::scene.parts` at its snapshot transform, that
 `Workspace.CurrentCamera` produces a render camera, that a `ScreenGui` Frame
 and TextLabel reach `rbx-gui`'s draw list, and that one `ArrowRight` input
-batch moves the camera. A second test,
-`a_windowed_live_play_presents_frames`, is `#[ignore]`d: it opens a real
-window over the same live replica for two frames and needs a window system
-and a GPU adapter.
+batch moves the camera. `crates/player/tests/live_content.rs` joins the same
+way with a synthetic content directory and asserts the primed mesh, texture,
+image, sound and animation hand-offs, a content-property write after the join,
+and the fetch path through a scripted remote transport. A second test in
+`play_live.rs`, `a_windowed_live_play_presents_frames`, is `#[ignore]`d: it
+opens a real window over the same live replica for two frames and needs a
+window system and a GPU adapter.
 
 ## 6. Superseded: headless `play --join` (retired 2026-12-11)
 

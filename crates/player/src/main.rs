@@ -377,7 +377,11 @@ fn execute_join(
     let ticket = provider
         .place_ticket(&credential, &options.target())
         .map_err(CliError::Auth)?;
-    let mut client = engine::live::LiveClient::connect(&ticket).map_err(CliError::Live)?;
+    let content = live_content_host(None, true, PathBuf::from("rbx-assets-cache"))
+        .map_err(EngineError::from)
+        .map_err(CliError::Engine)?;
+    let mut client =
+        engine::live::LiveClient::connect_with_content(&ticket, content).map_err(CliError::Live)?;
     writeln!(
         stdout,
         "joined: place_id={} player_id={} peer_id={} mtu={}",
@@ -677,7 +681,15 @@ fn execute_play_join(
     let ticket = provider
         .place_ticket(&credential, &options.ticket.target())
         .map_err(CliError::Auth)?;
-    let client = engine::live::LiveClient::connect(&ticket).map_err(CliError::Live)?;
+    let content = live_content_host(
+        options.play.content_dir.clone(),
+        options.play.fetch_assets,
+        options.play.asset_cache_dir.clone(),
+    )
+    .map_err(PlayError::from)
+    .map_err(CliError::Play)?;
+    let client =
+        engine::live::LiveClient::connect_with_content(&ticket, content).map_err(CliError::Live)?;
     writeln!(
         stdout,
         "joined: place_id={} player_id={} peer_id={} mtu={}",
@@ -691,6 +703,25 @@ fn execute_play_join(
     .map_err(CliError::Output)?;
     client::run_play_live(client, options.play, stdout, stderr).map_err(CliError::Play)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Builds the content host a live join uses.
+///
+/// A join by id has no place file, so the default local content directory is
+/// `<asset-cache-dir>/content` and the cache directory is also the
+/// `rbxlocal://` project root. An explicit `--content-dir` keeps the same
+/// rules as [`ContentConfig::resolve`]: it is relative to the process working
+/// directory and must exist. Fetching defaults on for both `play --join` and
+/// the headless `join` command; `play --join` can turn it off.
+fn live_content_host(
+    content_dir: Option<PathBuf>,
+    fetch_assets: bool,
+    asset_cache_dir: PathBuf,
+) -> Result<Rc<RefCell<ContentHost>>, engine::ContentError> {
+    let cache_place = asset_cache_dir.join("live-join.rbxlx");
+    let config = ContentConfig::resolve(&cache_place, content_dir)?
+        .with_remote(RemoteConfig::new(fetch_assets, asset_cache_dir));
+    Ok(Rc::new(RefCell::new(ContentHost::new(&config)?)))
 }
 
 /// The subcommand selected on the command line.
@@ -1427,6 +1458,7 @@ mod tests {
         assert_eq!(options.play.width, 800);
         assert_eq!(options.play.height, DEFAULT_HEIGHT);
         assert!(options.play.mute);
+        assert!(options.play.fetch_assets);
         assert!(options.play.max_frames.is_none());
 
         let Invocation::PlayJoin(options) =
@@ -1436,6 +1468,24 @@ mod tests {
         };
         assert_eq!(options.play.max_frames, Some(5));
         assert_eq!(options.ticket.frames, 5);
+
+        let Invocation::PlayJoin(options) = parse_args(&[
+            "play",
+            "--join",
+            "1234",
+            "--content-dir",
+            "store",
+            "--fetch-assets",
+            "off",
+            "--asset-cache-dir",
+            "cache",
+        ])
+        .expect("parse") else {
+            panic!("expected a live play");
+        };
+        assert_eq!(options.play.content_dir, Some(PathBuf::from("store")));
+        assert!(!options.play.fetch_assets);
+        assert_eq!(options.play.asset_cache_dir, PathBuf::from("cache"));
 
         assert!(parse_args(&["play", "--join", "1234", "--session-clients", "2"]).is_err());
         assert!(parse_args(&["play", "--join", "1234", "place.rbxl"]).is_err());

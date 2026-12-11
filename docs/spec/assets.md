@@ -2587,6 +2587,16 @@ and `Loaded` and the player's `IsReady`/`TimeLength` without a tree position.
 - `run`, `session` and `play` resolve the two flags in `main.rs` and pass the
   resulting `RemoteConfig` through `ContentConfig`. `PlayOptions` carries the
   same two values so the windowed client builds the same host as `run`.
+- `player play --join <ID>` and the headless `join` build the same host before
+  the join. A join by id has no place file, so the default local store is
+  `<asset-cache-dir>/content` and the cache directory is the `rbxlocal://`
+  project root; fetching defaults on. `PendingJoin::finish_with_content`
+  primes the imported replica before boot, adding `SurfaceAppearance` maps
+  and `Animation` containers to the place-load set. A tree-level observer
+  records later content-property writes
+  and attached subtrees; the live client requests them at the next frame
+  start, before that frame's content phase. The same host backs the scene
+  builder, `StoreImageResolver` and the sound resolver.
 - `ContentHost::prime` no longer returns early when there is no content
   directory if a remote manager is installed; place-loaded asset ids can
   therefore be fetched before the first frame.
