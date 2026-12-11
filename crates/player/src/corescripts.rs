@@ -1,18 +1,26 @@
-//! `player corescripts`: inspect and extract a client's CoreScripts pack.
+//! `player corescripts`: inspect a client's CoreScripts pack and fetch the
+//! same version's Studio source packages.
 //!
-//! The pack lives in the client's `ExtraContent/models` directory (or in
-//! `extracontent-models.zip` / an Android APK), not in the executable. This
-//! command accepts any of those inputs, resolves the companion content package
-//! for a bare executable, and prints or writes the module tree.
+//! The compiled pack lives in the client's `ExtraContent/models` directory (or
+//! in `extracontent-models.zip` / an Android APK), not in the executable.
+//! `list` and `extract` accept any of those inputs, resolve the companion
+//! content package for a bare executable, and print or write the module tree.
+//! `fetch-source` resolves the same version's `WindowsStudio64` build, verifies
+//! the deploy packages against the setup manifest, and unpacks the source into
+//! the cache contract `source/{CoreScripts,LuaPackages,PlayerScripts}`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use rbx_clientpack::{Entry, Format, Pack, Source};
+use rbx_clientpack::{
+    Entry, FetchRequest, FetchResponse, Format, Pack, PackageManifest, STUDIO_LUAPACKAGES_PACKAGE,
+    STUDIO_SCRIPT_PACKAGE, Source, SourceError, SourceTransport, StudioVersion, download_package,
+    fetch_manifest, unpack_luapackages, unpack_scripts, verify_package,
+};
 
 use crate::CliError;
 
@@ -23,6 +31,7 @@ Usage:
   player corescripts list --from <FILE|DIR> [--packages <FILE|DIR>] [--version <V>]
   player corescripts extract --from <FILE|DIR> [--out <DIR>]
                              [--packages <FILE|DIR>] [--version <V>]
+  player corescripts fetch-source [--version <V>] [--cache-dir <DIR>]
 
 The CoreScripts, CorePackages and Lua app are shipped as binary models in
 ExtraContent/models (UniversalApp.rbxm, InExperience.rbxm). `--from` may be a
@@ -37,6 +46,10 @@ Options:
   --out <DIR>        Output tree (default rbx-corescripts-cache/<version>/tree)
   --version <V>      Version used for the default output path and cache lookup
   -h, --help         Print this help
+
+fetch-source options:
+  --version <V>      Studio deploy hash (`version-…`) or dotted version
+  --cache-dir <DIR>  Cache root (default rbx-corescripts-cache)
 ";
 
 /// Runs the subcommand.
@@ -51,10 +64,16 @@ pub fn run(args: &[OsString], stdout: &mut impl Write) -> Result<ExitCode, CliEr
         Parse::Options(options) => options,
     };
 
-    let report = resolve(&options)?;
     match options.command {
-        Command::List => list(&report, stdout),
-        Command::Extract => extract(&report, &options, stdout),
+        Command::FetchSource => fetch_source(&options, stdout),
+        Command::List | Command::Extract => {
+            let report = resolve(&options)?;
+            match options.command {
+                Command::List => list(&report, stdout),
+                Command::Extract => extract(&report, &options, stdout),
+                Command::FetchSource => unreachable!("handled above"),
+            }
+        }
     }
 }
 
@@ -62,14 +81,16 @@ pub fn run(args: &[OsString], stdout: &mut impl Write) -> Result<ExitCode, CliEr
 enum Command {
     List,
     Extract,
+    FetchSource,
 }
 
 #[derive(Debug)]
 struct Options {
     command: Command,
-    from: PathBuf,
+    from: Option<PathBuf>,
     packages: Option<PathBuf>,
     out: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
     version: Option<String>,
 }
 
@@ -83,16 +104,18 @@ fn parse(args: &[OsString]) -> Result<Parse, CliError> {
     let mut args = args.iter();
     let Some(command) = args.next() else {
         return Err(CliError::Usage(
-            "missing `corescripts` subcommand (expected `list` or `extract`)".to_owned(),
+            "missing corescripts subcommand (expected `list`, `extract` or `fetch-source`)"
+                .to_owned(),
         ));
     };
     let command = match command.to_str() {
         Some("list") => Command::List,
         Some("extract") => Command::Extract,
+        Some("fetch-source") => Command::FetchSource,
         Some("-h" | "--help" | "help") => return Ok(Parse::Help),
         Some(other) => {
             return Err(CliError::Usage(format!(
-                "unknown corescripts subcommand `{other}`; expected `list` or `extract`"
+                "unknown corescripts subcommand `{other}`; expected `list`, `extract` or `fetch-source`"
             )));
         }
         None => {
@@ -105,6 +128,7 @@ fn parse(args: &[OsString]) -> Result<Parse, CliError> {
     let mut from = None;
     let mut packages = None;
     let mut out = None;
+    let mut cache_dir = None;
     let mut version = None;
     while let Some(argument) = args.next() {
         let Some(text) = argument.to_str() else {
@@ -134,6 +158,7 @@ fn parse(args: &[OsString]) -> Result<Parse, CliError> {
             "--from" => from = Some(PathBuf::from(value()?)),
             "--packages" => packages = Some(PathBuf::from(value()?)),
             "--out" => out = Some(PathBuf::from(value()?)),
+            "--cache-dir" => cache_dir = Some(PathBuf::from(value()?)),
             "--version" => version = Some(value()?),
             other => {
                 return Err(CliError::Usage(format!(
@@ -143,21 +168,38 @@ fn parse(args: &[OsString]) -> Result<Parse, CliError> {
         }
     }
 
-    let Some(from) = from else {
-        return Err(CliError::Usage(
-            "corescripts needs --from <FILE|DIR>".to_owned(),
-        ));
-    };
-    if command == Command::List && out.is_some() {
-        return Err(CliError::Usage(
-            "--out is only valid with `corescripts extract`".to_owned(),
-        ));
+    match command {
+        Command::List | Command::Extract => {
+            if from.is_none() {
+                return Err(CliError::Usage(
+                    "corescripts needs --from <FILE|DIR>".to_owned(),
+                ));
+            }
+            if command == Command::List && out.is_some() {
+                return Err(CliError::Usage(
+                    "--out is only valid with `corescripts extract`".to_owned(),
+                ));
+            }
+        }
+        Command::FetchSource => {
+            if from.is_some() {
+                return Err(CliError::Usage(
+                    "--from is not valid with `corescripts fetch-source`".to_owned(),
+                ));
+            }
+            if packages.is_some() || out.is_some() {
+                return Err(CliError::Usage(
+                    "--packages and --out are not valid with `corescripts fetch-source`".to_owned(),
+                ));
+            }
+        }
     }
     Ok(Parse::Options(Options {
         command,
         from,
         packages,
         out,
+        cache_dir,
         version,
     }))
 }
@@ -171,7 +213,11 @@ struct Report {
 }
 
 fn resolve(options: &Options) -> Result<Report, CliError> {
-    let from = &options.from;
+    let Some(from) = options.from.as_deref() else {
+        return Err(CliError::Usage(
+            "corescripts needs --from <FILE|DIR>".to_owned(),
+        ));
+    };
     let metadata = fs::metadata(from).map_err(|error| {
         CliError::Corescripts(format!("cannot read {}: {error}", from.display()))
     })?;
@@ -443,6 +489,197 @@ fn push_cache_candidates(candidates: &mut Vec<PathBuf>, root: &Path, version: Op
     }
 }
 
+struct UreqSourceTransport {
+    agent: ureq::Agent,
+}
+
+impl std::fmt::Debug for UreqSourceTransport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("UreqSourceTransport")
+            .field("endpoint", &rbx_clientpack::STUDIO_VERSION_ENDPOINT)
+            .finish_non_exhaustive()
+    }
+}
+
+impl UreqSourceTransport {
+    fn new() -> Self {
+        Self {
+            agent: ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_secs(60))
+                .build(),
+        }
+    }
+}
+
+impl SourceTransport for UreqSourceTransport {
+    fn fetch(&self, request: FetchRequest<'_>) -> Result<FetchResponse, SourceError> {
+        let response = match self
+            .agent
+            .get(request.url)
+            .set("User-Agent", rbx_assets::CLIENT_PACKAGE_USER_AGENT)
+            .set("Accept", "*/*")
+            .call()
+        {
+            Ok(response) => response,
+            Err(ureq::Error::Status(status, _)) => {
+                return Ok(FetchResponse {
+                    status,
+                    bytes: Vec::new(),
+                });
+            }
+            Err(ureq::Error::Transport(error)) => {
+                return Err(SourceError::Transport(error.to_string()));
+            }
+        };
+        let status = response.status();
+        if status != 200 {
+            return Ok(FetchResponse {
+                status,
+                bytes: Vec::new(),
+            });
+        }
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .take(request.max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| SourceError::Transport(error.to_string()))?;
+        if bytes.len() as u64 > request.max_bytes {
+            return Err(SourceError::Transport(format!(
+                "{} exceeded {} bytes",
+                request.url, request.max_bytes
+            )));
+        }
+        Ok(FetchResponse { status, bytes })
+    }
+}
+
+fn fetch_source(options: &Options, stdout: &mut impl Write) -> Result<ExitCode, CliError> {
+    let transport = UreqSourceTransport::new();
+    let version = match options.version.as_deref() {
+        Some(value) => StudioVersion::resolve_override(&transport, value),
+        None => StudioVersion::resolve(&transport),
+    }
+    .map_err(|error| CliError::Corescripts(format!("Studio version: {error}")))?;
+    let manifest = fetch_manifest(&transport, &version)
+        .map_err(|error| CliError::Corescripts(error.to_string()))?;
+    let scripts_entry = required_package(&manifest, STUDIO_SCRIPT_PACKAGE)?;
+    let luapackages_entry = required_package(&manifest, STUDIO_LUAPACKAGES_PACKAGE)?;
+
+    let cache_root = options
+        .cache_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("rbx-corescripts-cache"));
+    let version_dir = cache_root.join(version.cache_key());
+    let studio_dir = version_dir.join("studio");
+    fs::create_dir_all(&studio_dir).map_err(CliError::Output)?;
+
+    let (scripts, scripts_state) = load_or_fetch(&transport, &version, scripts_entry, &studio_dir)?;
+    let (luapackages, luapackages_state) =
+        load_or_fetch(&transport, &version, luapackages_entry, &studio_dir)?;
+
+    let mut tree = unpack_scripts(&scripts)
+        .map_err(|error| CliError::Corescripts(format!("{STUDIO_SCRIPT_PACKAGE}: {error}")))?;
+    check_unpacked(scripts_entry, tree.total_bytes())?;
+    let lua_tree = unpack_luapackages(&luapackages)
+        .map_err(|error| CliError::Corescripts(format!("{STUDIO_LUAPACKAGES_PACKAGE}: {error}")))?;
+    check_unpacked(luapackages_entry, lua_tree.total_bytes())?;
+    tree.extend(lua_tree)
+        .map_err(|error| CliError::Corescripts(error.to_string()))?;
+
+    let source_dir = version_dir.join("source");
+    if source_dir.is_dir() {
+        fs::remove_dir_all(&source_dir).map_err(CliError::Output)?;
+    } else if source_dir.exists() {
+        fs::remove_file(&source_dir).map_err(CliError::Output)?;
+    }
+    let mut written = 0usize;
+    for file in tree.files() {
+        let path = source_dir.join(&file.path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(CliError::Output)?;
+        }
+        fs::write(&path, &file.bytes).map_err(CliError::Output)?;
+        written += 1;
+    }
+
+    writeln!(
+        stdout,
+        "Studio source {} ({})",
+        version.version(),
+        version.upload()
+    )
+    .map_err(CliError::Output)?;
+    writeln!(
+        stdout,
+        "  {STUDIO_SCRIPT_PACKAGE}: {scripts_state}, md5 {}",
+        scripts_entry.md5_hex()
+    )
+    .map_err(CliError::Output)?;
+    writeln!(
+        stdout,
+        "  {STUDIO_LUAPACKAGES_PACKAGE}: {luapackages_state}, md5 {}",
+        luapackages_entry.md5_hex()
+    )
+    .map_err(CliError::Output)?;
+    writeln!(
+        stdout,
+        "wrote {written} files to {} ({} CoreScripts, {} LuaPackages, {} PlayerScripts)",
+        source_dir.display(),
+        count_root(&tree, "CoreScripts"),
+        count_root(&tree, "LuaPackages"),
+        count_root(&tree, "PlayerScripts")
+    )
+    .map_err(CliError::Output)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn required_package<'a>(
+    manifest: &'a PackageManifest,
+    name: &str,
+) -> Result<&'a rbx_clientpack::PackageEntry, CliError> {
+    manifest
+        .get(name)
+        .ok_or_else(|| CliError::Corescripts(format!("deploy manifest has no {name}")))
+}
+
+fn load_or_fetch(
+    transport: &dyn SourceTransport,
+    version: &StudioVersion,
+    entry: &rbx_clientpack::PackageEntry,
+    studio_dir: &Path,
+) -> Result<(Vec<u8>, &'static str), CliError> {
+    let path = studio_dir.join(&entry.name);
+    if let Ok(bytes) = fs::read(&path)
+        && verify_package(&bytes, entry).is_ok()
+    {
+        return Ok((bytes, "cached"));
+    }
+    let bytes = download_package(transport, version, entry)
+        .map_err(|error| CliError::Corescripts(error.to_string()))?;
+    fs::write(&path, &bytes).map_err(CliError::Output)?;
+    Ok((bytes, "downloaded"))
+}
+
+fn check_unpacked(entry: &rbx_clientpack::PackageEntry, actual: u64) -> Result<(), CliError> {
+    if actual == entry.unpacked_size {
+        Ok(())
+    } else {
+        Err(CliError::Corescripts(format!(
+            "{} unpacked size mismatch: manifest {}, archive {actual}",
+            entry.name, entry.unpacked_size
+        )))
+    }
+}
+
+fn count_root(tree: &rbx_clientpack::SourceTree, root: &str) -> usize {
+    tree.files()
+        .iter()
+        .filter(|file| file.path.split('/').next() == Some(root))
+        .count()
+}
+
 fn list(report: &Report, stdout: &mut impl Write) -> Result<ExitCode, CliError> {
     let format = report
         .format
@@ -689,7 +926,7 @@ mod tests {
             panic!("options");
         };
         assert_eq!(options.command, Command::List);
-        assert_eq!(options.from, PathBuf::from("client.exe"));
+        assert_eq!(options.from, Some(PathBuf::from("client.exe")));
         assert_eq!(options.packages, Some(PathBuf::from("content.zip")));
         assert_eq!(options.out, None);
     }
@@ -704,6 +941,32 @@ mod tests {
     #[test]
     fn requires_an_input() {
         let error = parse(&args(&["extract"])).expect_err("from is required");
+        assert!(matches!(error, CliError::Usage(_)));
+    }
+
+    #[test]
+    fn parses_fetch_source() {
+        let parsed = parse(&args(&[
+            "fetch-source",
+            "--version",
+            "version-1c723b482cbb4ba4",
+            "--cache-dir",
+            "cache",
+        ]))
+        .expect("parses");
+        let Parse::Options(options) = parsed else {
+            panic!("options");
+        };
+        assert_eq!(options.command, Command::FetchSource);
+        assert_eq!(options.from, None);
+        assert_eq!(options.version.as_deref(), Some("version-1c723b482cbb4ba4"));
+        assert_eq!(options.cache_dir, Some(PathBuf::from("cache")));
+    }
+
+    #[test]
+    fn rejects_from_for_fetch_source() {
+        let error =
+            parse(&args(&["fetch-source", "--from", "client"])).expect_err("from is not valid");
         assert!(matches!(error, CliError::Usage(_)));
     }
 

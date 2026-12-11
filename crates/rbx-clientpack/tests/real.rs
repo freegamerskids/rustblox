@@ -84,3 +84,123 @@ fn desktop_clients_have_no_embedded_pack() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs Roblox CoreScripts"]
+fn studio_source_coverage_against_the_in_experience_patch() {
+    use std::collections::BTreeSet;
+
+    use rbx_clientpack::{InstanceClass, ZipArchive, unpack_luapackages, unpack_scripts};
+
+    let content = std::fs::read(cache().join("dl/extracontent-models.zip")).expect("models");
+    let archive = ZipArchive::parse(&content).expect("archive");
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|entry| entry.name().ends_with("InExperience.rbxm"))
+        .expect("InExperience model");
+    let model = archive.read(entry).expect("model bytes");
+    let pack = rbx_clientpack::pack_from_model(&model, "InExperience").expect("pack");
+    let patch: BTreeSet<String> = pack
+        .entries
+        .iter()
+        .filter(|entry| entry.class == InstanceClass::ModuleScript)
+        .map(|entry| entry.path.clone())
+        .collect();
+
+    let scripts = std::fs::read(cache().join("studio/extracontent-scripts.zip")).expect("scripts");
+    let packages =
+        std::fs::read(cache().join("studio/extracontent-luapackages.zip")).expect("luapackages");
+    let mut source = BTreeSet::new();
+    for tree in [
+        unpack_scripts(&scripts).expect("scripts unpack"),
+        unpack_luapackages(&packages).expect("packages unpack"),
+    ] {
+        for file in tree.files() {
+            if let Some(path) = mapped_source(&file.path) {
+                source.insert(path);
+            }
+        }
+    }
+
+    let matched = patch.intersection(&source).count();
+    assert_eq!(patch.len(), 41_762);
+    assert_eq!(source.len(), 6_854);
+    assert_eq!(matched, 6_851);
+    assert_eq!(
+        source.difference(&patch).cloned().collect::<Vec<_>>(),
+        [
+            "CoreScripts/CEVStarterScript",
+            "CoreScripts/Studio-StarterScript",
+            "CoreScripts/StudioInterstitialAdStarterScript",
+        ]
+    );
+
+    let group = |path: &str| {
+        if path.starts_with("CoreGui/RobloxGui/Modules") {
+            "coregui"
+        } else if path.starts_with("CorePackages/Workspace/Packages") {
+            "workspace"
+        } else if path.starts_with("CorePackages/Packages") {
+            "packages"
+        } else if path.starts_with("CoreScripts") {
+            "corescripts"
+        } else {
+            "other"
+        }
+    };
+    let mut counts = std::collections::BTreeMap::new();
+    for path in &patch {
+        counts.entry(group(path)).or_insert((0usize, 0usize)).0 += 1;
+    }
+    for path in patch.intersection(&source) {
+        counts.entry(group(path)).or_insert((0usize, 0usize)).1 += 1;
+    }
+    assert_eq!(counts.get("coregui"), Some(&(2_066, 1_985)));
+    assert_eq!(counts.get("packages"), Some(&(4_796, 4_785)));
+    assert_eq!(counts.get("workspace"), Some(&(34_817, 0)));
+    assert_eq!(counts.get("corescripts"), Some(&(83, 81)));
+}
+
+fn mapped_source(path: &str) -> Option<String> {
+    let instance = source_instance_path(path)?;
+    if instance.starts_with("PlayerScripts/") {
+        return None;
+    }
+    if let Some(rest) = instance.strip_prefix("CoreScripts/Modules/") {
+        return Some(format!("CoreGui/RobloxGui/Modules/{rest}"));
+    }
+    if let Some(rest) = instance.strip_prefix("LuaPackages/") {
+        return Some(format!("CorePackages/{rest}"));
+    }
+    Some(instance)
+}
+
+fn source_instance_path(path: &str) -> Option<String> {
+    if path.ends_with(".test.lua")
+        || path.ends_with(".test.luau")
+        || path.ends_with(".story.lua")
+        || path.ends_with(".story.luau")
+        || path.ends_with(".snap.lua")
+        || path.ends_with(".snap.luau")
+    {
+        return None;
+    }
+    let (parent, file) = match path.rsplit_once('/') {
+        Some((parent, file)) => (format!("{parent}/"), file),
+        None => (String::new(), path),
+    };
+    if file == "init.lua" || file == "init.luau" {
+        return Some(parent.trim_end_matches('/').to_owned());
+    }
+    let stem = file
+        .strip_suffix(".module.lua")
+        .or_else(|| file.strip_suffix(".module.luau"))
+        .or_else(|| file.strip_suffix(".server.lua"))
+        .or_else(|| file.strip_suffix(".server.luau"))
+        .or_else(|| file.strip_suffix(".client.lua"))
+        .or_else(|| file.strip_suffix(".client.luau"))
+        .or_else(|| file.strip_suffix(".lua"))
+        .or_else(|| file.strip_suffix(".luau"))?;
+    Some(format!("{parent}{stem}"))
+}

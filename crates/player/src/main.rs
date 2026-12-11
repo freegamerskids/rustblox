@@ -48,6 +48,7 @@ Usage:
   player join --place <ID> [options]   (equivalent)
   player corescripts list --from <FILE|DIR> [--packages <FILE|DIR>]
   player corescripts extract --from <FILE|DIR> [--out <DIR>]
+  player corescripts fetch-source [--version <V>] [--cache-dir <DIR>]
 
 Run options:
   --frames <N>       Frames to advance after boot (default 60)
@@ -127,7 +128,8 @@ CoreScripts pack:
   --from <PATH>      Client executable, model, extracontent-models.zip, APK or install directory
   --packages <PATH>  ExtraContent directory or extracontent-models.zip
   --out <DIR>        Output tree (default rbx-corescripts-cache/<version>/tree)
-  --version <V>      Version for the default path and cache lookup
+  --cache-dir <DIR>  Cache root for fetch-source (default rbx-corescripts-cache)
+  --version <V>      Version for the default path, cache lookup or Studio build
 
 Play options:
   --width <PIXELS>   Window client width in logical pixels (default 1280)

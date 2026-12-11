@@ -9,9 +9,11 @@
 //! `Source` property holds compiled Luau bytecode behind an eight-byte
 //! signature.
 //!
-//! This crate is pure parsing: the caller supplies the bytes of a model, an
-//! archive or a client executable, and receives the module tree. It performs
-//! no I/O of its own. See `docs/spec/corescripts-pack.md` for the layout.
+//! The compiled-pack side is pure parsing: the caller supplies the bytes of a
+//! model, an archive or a client executable, and receives the module tree. The
+//! source side resolves and verifies the same version's Studio source packages
+//! through a caller-supplied transport and performs no filesystem I/O of its
+//! own. See `docs/spec/corescripts-pack.md` for both layouts.
 //!
 //! # Layout in one paragraph
 //!
@@ -31,6 +33,7 @@
 mod archive;
 mod compiled;
 mod model;
+mod source;
 mod version;
 
 use std::fmt;
@@ -38,6 +41,13 @@ use std::fmt;
 pub use archive::{ZipArchive, ZipEntry, ZipError};
 pub use compiled::{Bytecode, COMPILED_SOURCE_MAGIC};
 pub use model::{Entry, InstanceClass, Pack, Source, Stats, pack_from_model};
+pub use source::{
+    FetchRequest, FetchResponse, LUA_PACKAGES_SOURCE_ROOT, PINNED_STUDIO_UPLOAD,
+    PINNED_STUDIO_VERSION, PLAYER_SCRIPT_SOURCE_ROOT, PackageEntry, PackageManifest,
+    SCRIPT_SOURCE_ROOT, SETUP_CDN_BASE, STUDIO_LUAPACKAGES_PACKAGE, STUDIO_SCRIPT_PACKAGE,
+    STUDIO_VERSION_ENDPOINT, SourceError, SourceFile, SourceTransport, SourceTree, StudioVersion,
+    download_package, fetch_manifest, unpack_luapackages, unpack_scripts, verify_package,
+};
 pub use version::detect_version;
 
 /// A supported input container.

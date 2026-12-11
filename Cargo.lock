@@ -2253,8 +2253,10 @@ name = "rbx-clientpack"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "md5",
  "rbx-formats",
  "rbx-variant",
+ "serde_json",
 ]
 
 [[package]]

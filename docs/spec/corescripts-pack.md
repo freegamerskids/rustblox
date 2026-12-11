@@ -1,9 +1,9 @@
 # CoreScripts, CorePackages and Lua app pack
 
 Behavioural specification for how the official client delivers the Luau that
-rustblox runs in place of its fallback core UI: where the files live, how they
-are packaged, how the instance tree maps into the DataModel, and how each
-script's `Source` is encoded.
+rustblox runs in place of its fallback core UI: the compiled patches in the
+player, the same-version Studio source packages, how both are packaged, how
+their files map to instances, and how the compiled `Source` values are encoded.
 
 ## 1. Scope
 
@@ -15,9 +15,13 @@ This document covers:
   currently installed through Sober (`2.748.0.1527`);
 - the binary model container and the instance tree inside it;
 - the two `Source` encodings: plain text and the compiled-source container;
-- why the content is *not* found inside the desktop executables despite being
-  a built-in runtime source;
-- how `rbx-clientpack` and `player corescripts` expose the tree.
+- why the compiled content is *not* found inside the desktop executables
+  despite being a built-in runtime source;
+- the same-version Studio source packages, their fetch protocol, verified
+  unpacking and file-to-instance mapping;
+- the coverage of the in-experience compiled patch by the Studio source tree;
+- how `rbx-clientpack` and `player corescripts` expose the compiled tree and
+  fetch the source tree.
 
 Out of scope:
 
@@ -37,6 +41,8 @@ Out of scope:
 | S4 | `base.apk` (105,833,792 bytes) and `split_config.x86_64.apk` (54,727,642 bytes) from Sober's package directory | Android layout and per-platform differences |
 | S5 | Black-box parsing of `UniversalApp.rbxm`, `InExperience.rbxm` and `CrossExpVoiceDataModelPatch.rbxm` with an independent binary-model reader | Instance counts, class names, paths and source counts |
 | S6 | Public Luau bytecode documentation, `luau-lang/luau` `Common/include/Luau/Bytecode.h` (MIT), and a stock Luau 0.748 build used only as a parser probe | Field order of the serialized chunk, version/type ranges, and the fact that stock Luau does not accept the instruction stream |
+| S7 | `clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64` and the `version-1c723b482cbb4ba4-rbxPkgManifest.txt` setup manifest | Studio deploy hash, source package names, MD5s and sizes |
+| S8 | `extracontent-scripts.zip` and `extracontent-luapackages.zip` from the setup CDN (same build as S7) | Source tree layout, file conventions, rotriever link modules, coverage |
 
 No decompiled or disassembled code is reproduced. S3 is used only for the
 observable facts "the eight-byte signature exists as a format constant" and
@@ -56,7 +62,14 @@ The Luau is delivered as **binary Roblox models** (`.rbxm`) under an
 | `InExperience/InExperience.rbxm` | inside that ZIP | 16,213,530 | in-experience `CoreScripts`, `CoreGui.RobloxGui`, `CorePackages` |
 | `CrossExpVoiceDataModelPatch/CrossExpVoiceDataModelPatch.rbxm` | inside that ZIP | 376,832 | voice/experience patch scripts |
 
-An installed desktop client has the same files at
+These compiled models are the player's fallback/reference copy. The default
+runtime source is the same-version Studio build's
+`extracontent-scripts.zip` and `extracontent-luapackages.zip`, which carry the
+Luau as editable source (section 7); the owner decision in `AGENTS.md` makes
+those packages the default for running the CoreScripts, CorePackages and
+PlayerScripts.
+
+An installed desktop client has the same model files at
 `<version directory>/ExtraContent/models/...`. On macOS the executable is at
 `Roblox.app/Contents/MacOS/RobloxPlayer` and the content root is
 `Roblox.app/Contents/Resources/ExtraContent/models`. On Windows the executable
@@ -266,12 +279,228 @@ content package, not by carving the executable. The precedence implemented by
    working directory or one of its ancestors.
 
 This mirrors the owner's runtime-source precedence: a user-supplied content
-root, a detected install, the gitignored cache, then (elsewhere) the CDN.
+root, a detected install, the gitignored cache, then (elsewhere) the CDN. The
+Studio source fetch is the source fallback for the same version; its output is
+the `source/{CoreScripts,LuaPackages,PlayerScripts}` contract in section 7.
 
-## 7. Extraction tool
+## 7. Studio source packages
 
-`rbx-clientpack` is pure parsing. `extract(&[u8])` sniffs a model, ZIP/APK,
-Mach-O, PE or ELF input and returns:
+### 7.1 Availability and fetch protocol
+
+The same client version's Studio build ships the corresponding **source**. For
+the pinned `0.750.0.7502041` Studio build
+(`version-1c723b482cbb4ba4`) the two packages are:
+
+| Package | Zip entries | Packed | Unpacked | MD5 |
+|:--------|------------:|-------:|---------:|:----|
+| `extracontent-scripts.zip` | 3,136 | 3,651,137 | 11,489,569 | `1685b0095a96ce62e11b831e5ce7ede8` |
+| `extracontent-luapackages.zip` | 6,410 | 9,555,892 | 32,666,415 | `d7498ce15a9d63af1c9520009d4f91be` |
+
+The resolution and download protocol is:
+
+1. `GET https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64`.
+   The response is a JSON object with `version` (the dotted client version)
+   and `clientVersionUpload` (the deploy hash, `version-1c723b482cbb4ba4`).
+2. `GET https://setup.rbxcdn.com/<upload>-rbxPkgManifest.txt`. The manifest is
+   the same `v0` format as the player manifest: repeating groups of package
+   name, MD5, packed size and unpacked size.
+3. `GET https://setup.rbxcdn.com/<upload>-<package>` for each wanted package.
+   Both packages are verified against the manifest's MD5 and packed size
+   before use. The unpacked file-size sum is checked against the manifest's
+   unpacked size after extraction.
+
+The version override accepts a deploy hash (`version-…` or a bare hex hash) or
+a dotted version. A hash selects that build directly; the known pinned hash
+maps to the pinned dotted cache key. A dotted override is checked against the
+version endpoint, except for the pinned dotted version, which is known
+locally. `player corescripts fetch-source --version <V>` implements this.
+
+The downloaded archives are kept in
+`rbx-corescripts-cache/<version>/studio/` and re-verified on the next run; a
+matching cached archive is not downloaded again. The source is then unpacked
+to:
+
+```
+rbx-corescripts-cache/<version>/source/
+  CoreScripts/        entries from extracontent-scripts.zip
+  PlayerScripts/      entries from extracontent-scripts.zip
+  LuaPackages/        extracontent-luapackages.zip, prefixed
+```
+
+`source/` is rebuilt from scratch on every successful run, so stale files do
+not survive. The 0.750 unpack has 2,659 files under `CoreScripts`, 5,264 under
+`LuaPackages` and 141 under `PlayerScripts` (8,064 files; about 64 MB). Backslashes in the ZIP names are normalized to `/`; absolute
+paths, `..`, drive letters and other unsafe entries are rejected. The unpacked
+tree is the contract consumed by the CoreScripts host: it must be able to load
+`source/CoreScripts`, `source/LuaPackages` and `source/PlayerScripts` by those
+names.
+
+### 7.2 Source roots and file-to-instance mapping
+
+The source package is not a flat list of modules. It uses Studio's
+file-system conventions and rotriever's package layout.
+
+**Destination mapping.** A source file's instance path is derived from its
+path relative to `source/`:
+
+| Source path | Destination |
+|:------------|:------------|
+| `CoreScripts/Modules/...` | `CoreGui/RobloxGui/Modules/...` |
+| `CoreScripts/CoreScripts/...` | `CoreScripts/CoreScripts/...` |
+| `CoreScripts/ServerCoreScripts/...` | `CoreScripts/ServerCoreScripts/...` |
+| `CoreScripts/<name>.lua` | `CoreScripts/<name>` |
+| `LuaPackages/...` | `CorePackages/...` |
+| `PlayerScripts/...` | the StarterPlayer/PlayerScripts template; not part of the in-experience patch |
+
+**File names to instances.** The rules below are applied per file, after
+stripping the source root:
+
+| File | Instance |
+|:-----|:---------|
+| `Foo.lua`, `Foo.luau` | `ModuleScript` named `Foo` |
+| `Foo.module.lua`, `Foo.module.luau` | `ModuleScript` named `Foo` |
+| `Foo.server.lua` | `Script` named `Foo` |
+| `Foo.client.lua` | `LocalScript` named `Foo` |
+| `Dir/init.lua`, `Dir/init.luau` | `ModuleScript` named `Dir`; the directory is the instance |
+| `Foo.lua` with a sibling `Foo/` directory | `ModuleScript` `Foo` whose children come from `Foo/` |
+| `Foo.module.lua` with a sibling `Foo.module/` directory | `ModuleScript` `Foo` whose children come from `Foo.module/` |
+| `Foo.rbxp` | a JSON instance descriptor (below) |
+| `Foo.rbxm`, `Foo.rbxmx` | a binary/XML model whose instances are inserted at that point |
+| `Foo.storybook.lua` | `ModuleScript` named `Foo.storybook`; the compiled patch contains these, so they are part of the runtime module set |
+| `Foo.story.lua`, `Foo.snap.lua` | storybook/snapshot assets; not runtime instances |
+| `Foo.test.lua`, `Foo.test.luau` | test code; not a runtime instance |
+| `*.md`, `*.toml`, `*.yml`, `*.json`, images | metadata, not instances (except `.rbxp`) |
+
+A directory with no `init.lua` is still a `Folder` in the destination tree
+when it contains files. The source tree keeps original case; path components
+are not renamed.
+
+**`.rbxp` descriptors.** The eight `.rbxp` files under `PlayerScripts/` are
+not binary models. Each is a JSON5-like text file (`//` comments and trailing
+commas are allowed, so it is not strict JSON) with an
+`instanceHierarchy.tree` root. Each key is either an instance name or `$…`:
+
+- `$className` is the instance class; a node with `$path` and no `$className`
+  is a `ModuleScript`.
+- `$path` is a source file relative to the scripts package root.
+- `$properties` supplies property values.
+- Nested objects are child instances.
+
+The `DataModel` root in these descriptors is a container; `StarterPlayer`,
+`StarterPlayerScripts`, `PlayerScriptsLoader`, `PlayerModule`, `CameraScript`,
+`ControlScript` and the other nodes map to the player-script template. The
+descriptor's `$path` sources are also present as `.lua` files, so a host that
+reads `.rbxp` must not create a second copy of the same module.
+
+**Rotriever packages.** `source/LuaPackages` is the rotriever output:
+
+```
+LuaPackages/
+  README.md, rotriever.lock, rotriever.toml
+  Packages/
+    <Name>.lua                 link ModuleScript for <Name>
+    _Index/
+      <Name>/
+        <Name>/init.lua        package root for <Name>
+        <Dependency>.lua       dependency link modules
+        <Name>/...             package modules and assets
+```
+
+A link ModuleScript's source is auto-generated and starts with
+`local PackageIndex = script.Parent._Index`; it requires
+`PackageIndex["<Name>"]["<Name>"]`. In the destination tree `Packages` is a
+`Folder`, each `<Name>.lua` is a `ModuleScript` child named `<Name>`, and
+`_Index` is a sibling `Folder`. `_Index/<Name>/<Name>/init.lua` is the package
+root `ModuleScript`; the other files under `_Index/<Name>` are its dependency
+links and modules. Metadata (`README.md`, `rotriever.lock`,
+`rotriever.toml`) is not an instance.
+
+## 8. Coverage of the in-experience patch
+
+### 8.1 Method
+
+The coverage check compares the `ModuleScript` destination paths in the
+`InExperience.rbxm` patch (the player's compiled pack) with the paths derived
+from the Studio source tree by the rules in §7.2. The comparison is exact-path;
+`*.test.lua` files, metadata and `.rbxp` descriptors are excluded (their
+`.lua` sources are already counted). `PlayerScripts` is excluded because the
+InExperience patch does not contain the player-script template.
+
+The source tree yields **6,854 runtime `ModuleScript` destination paths** after
+excluding `*.test.lua`, `*.story.lua` and `*.snap.lua` assets; `.storybook.lua`
+modules are included because the compiled patch contains them. The patch has
+41,762. 6,851 paths match exactly.
+
+### 8.2 Results
+
+| Container | Patch `ModuleScript`s | Studio source (runtime) | Matched | Patch-only missing | Source-only |
+|:----------|----------------------:|-----------------------:|--------:|--------------------:|------------:|
+| `CoreGui/RobloxGui/Modules` | 2,066 | 1,985 | 1,985 | 81 | 0 |
+| `CorePackages` (all) | 39,613 | 4,785 | 4,785 | 34,828 | 0 |
+| — `CorePackages/Packages` | 4,796 | 4,785 | 4,785 | 11 | 0 |
+| — `CorePackages/Workspace/Packages` | 34,817 | 0 | 0 | 34,817 | 0 |
+| `CoreScripts` | 83 | 81 | 81 | 2 | 3 |
+| **Total** | **41,762** | **6,854** | **6,851** | **34,911** | **3** |
+
+Coverage of the patch is 6,851/41,762 (16.4%); coverage of the Studio runtime
+source is 6,851/6,854 (99.96%). The three source-only modules are the Studio
+starters `CoreScripts/CEVStarterScript`,
+`CoreScripts/Studio-StarterScript` and
+`CoreScripts/StudioInterstitialAdStarterScript`.
+
+The dominant gap is the patch's `CorePackages/Workspace/Packages` mirror. The
+Studio `extracontent-luapackages.zip` covers the 131-package
+`CorePackages/Packages/_Index` set exactly (every package name is present), but
+it contains no `Workspace` tree. The Workspace tree in the compiled patch has
+1,087 packages and 34,817 modules; it is a different (Lua-app/workspace)
+package universe, not a duplicate of the 131 package-index packages.
+
+The source-backed `CorePackages/Packages` tree is fully covered for its
+runtime modules. All 11 missing modules are `jest.config` entries, one each
+under `ApolloClient`, `Graphing`, `MomentsCreationFlow`, `MomentsCommon`,
+`MomentScenes`, `Motion-31ab8d40-0.0.7`, `Motion-31ab8d40-0.1.0`,
+`SafeFlags`, `UIBlox`, `UsageTracker` and `VirtualizedList`.
+
+The `CoreGui/RobloxGui/Modules` gap is mostly generated/auxiliary entries:
+`jest.config` (31), `Locales` (20), `Components` (5), `Flags` (3),
+`Actions`/`Experiment`/`Reducers` (2 each), and single modules such as
+`Shell/LocalizedStrings`, `Shell/AssetManager`, `ScreenManager` and
+`PageHeartbeatTimer`. The two `CoreScripts` gaps are `challenge` and
+`CoreScripts/jest.config`. `jest.config` is a patch-side test configuration
+module; the Studio source stores it as tooling metadata rather than a runtime
+module.
+
+The biggest missing Workspace packages by module count are:
+
+| Package | Missing modules |
+|:--------|----------------:|
+| `AppChat` | 1,378 |
+| `SharedFlags` | 1,138 |
+| `BuildExperience` | 968 |
+| `ExpChat` | 916 |
+| `ProfilePlatform` | 819 |
+| `Moments` | 744 |
+| `DataHydration` | 683 |
+| `AvatarExperienceFlags` | 511 |
+| `FriendsChat` | 436 |
+| `PurchasePrompt` | 429 |
+
+The only source modules with no exact patch path are the three Studio starters:
+`CEVStarterScript`, `Studio-StarterScript` and
+`StudioInterstitialAdStarterScript`. They are present in the Studio package but
+not compiled into the measured InExperience patch. The separate 30 `.story` and
+`.snap` assets are excluded from the runtime count; they are storybook and
+snapshot files, not runtime modules.
+
+The ignored test
+`studio_source_coverage_against_the_in_experience_patch` reproduces the table
+from the cached content package and Studio zips.
+
+## 9. Extraction and fetch tooling
+
+The compiled-pack side of `rbx-clientpack` is pure parsing; the source side
+takes an injectable [`SourceTransport`] and does no filesystem I/O itself.
+`extract(&[u8])` sniffs a model, ZIP/APK, Mach-O, PE or ELF input and returns:
 
 - `format`: the outer container;
 - `version`: the client version found in the bytes;
@@ -295,7 +524,23 @@ byte count, output file, raw model path and whether attributes were present.
 Compiled files are the bytes after the eight-byte signature (version and type
 version are the first two bytes; the 24-byte trailer is included).
 
-## 8. Test vectors
+`player corescripts fetch-source [--version <V>] [--cache-dir <DIR>]` resolves
+the Studio version, fetches and verifies the two source packages, and writes
+the source contract:
+
+```
+<cache>/<version>/studio/extracontent-scripts.zip
+<cache>/<version>/studio/extracontent-luapackages.zip
+<cache>/<version>/source/CoreScripts/...
+<cache>/<version>/source/LuaPackages/...
+<cache>/<version>/source/PlayerScripts/...
+```
+
+The cache root defaults to `rbx-corescripts-cache`; the version defaults to the
+endpoint's dotted client version and can be overridden with a deploy hash or a
+dotted version. A matching cached archive is reused after MD5 verification.
+
+## 10. Test vectors
 
 A minimal synthetic compiled source, built only from the layout above (not
 from Roblox bytes):
@@ -321,7 +566,7 @@ trailer length 24. A model whose root is `PatchRoot` with a child
 root `PatchRoot/CoreScripts` produces raw path
 `PatchRoot/CoreScripts/Name`.
 
-## 9. Confidence labels
+## 11. Confidence labels
 
 | Label | Meaning |
 |:------|:--------|
@@ -343,16 +588,25 @@ root `PatchRoot/CoreScripts` produces raw path
 | Stock Luau cannot execute the instruction stream directly | High confidence (one probe on stock 0.748) |
 | The 0.750 and Android packs contain the same packages | High confidence; counts differ, exact package set not diffed |
 | A zstd-at-offset-8 source encoding exists | Medium confidence; not observed in the packs |
+| The same-version Studio build ships source in `extracontent-scripts.zip` and `extracontent-luapackages.zip` | Confirmed |
+| The two source packages match the manifest MD5s and sizes | Confirmed |
+| Studio source roots are `CoreScripts`, `PlayerScripts` and (prefixed) `LuaPackages` | Confirmed |
+| The `.lua`/`init.lua`/`.module.lua`/`.server.lua`/`.client.lua` naming rules | High confidence; matches every file in the measured package |
+| `.rbxp` is a JSON5-like instance descriptor with `$className`/`$path`/`$properties` | High confidence |
+| Rotriever link modules map to `Packages/<Name>` and require `_Index[<Name>][<Name>]` | Confirmed |
+| 6,851 of the InExperience patch's 41,762 `ModuleScript`s are covered by exact source paths | Confirmed (ignored test) |
+| The patch's `CorePackages/Workspace/Packages` tree has no source in this Studio package | Confirmed for this build |
 
-## 10. Open questions
+## 12. Open questions
 
 1. What are the 24 trailing bytes? A signature, a MAC, a decryption key or a
    client-specific checksum would all fit the observation. Until this is
    answered, do not strip or alter them.
 2. What instruction transform does the client apply? The container is standard
-   Luau serialization, but the instructions are not stock Luau 0.714/0.748
-   opcodes. A runtime host that wants to execute these chunks needs the
-   client's opcode mapping (a separate, carefully reviewed task).
+   Luau serialization, but the instructions are not stock Luau 0.748 opcodes.
+   A runtime host that wants to execute these compiled chunks needs the
+   client's opcode mapping; running the Studio source avoids that problem.
+   The source path is the default for this reason.
 3. Is the zstd-at-offset-8 encoding used for any CoreScripts delivered outside
    the measured packages? It is accepted by the engine's source reader but was
    not present in 0.750 or 2.748.
@@ -363,3 +617,16 @@ root `PatchRoot/CoreScripts` produces raw path
 5. Do the 0.750 and Android packages include identical module versions? The
    counts and sizes differ, which is expected for different client versions;
    a module-level diff was not performed.
+6. Where is the source for the patch's `CorePackages/Workspace/Packages`
+   universe? The measured Studio `extracontent-luapackages.zip` has the
+   131-package `Packages` set but no Workspace tree. It may be generated by the
+   Lua app build, shipped in a different Studio package, or only ever compiled
+   into the player's models. This is the largest coverage gap (34,817
+   ModuleScripts) and needs a source-package search before it can be closed.
+7. How exactly does the host materialize `.rbxp` descriptors and rotriever link
+   modules at boot? The file-level mapping is documented and tested, but the
+   final DataModel layering (StarterPlayer vs PlayerScripts, `_Index` sharing)
+   was not observed live.
+8. Are `*.test.lua` files ever loaded at runtime? They are excluded from the
+   coverage count and the source tree includes them under their original
+   paths; the host should treat them as non-runtime files.
