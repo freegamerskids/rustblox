@@ -2406,15 +2406,19 @@ for tests.
   wheel or pointer state reaches the controller. Camera-relative movement is
   resolved to a world direction in the controller and passed to
   `Humanoid:Move(world, false)`; the root yaw is set to the camera yaw while
-  first-person or mouse-locked.
+  first-person or mouse-locked. The controller also records the frame's move
+  vector, jump request, rotation frame and optional root yaw in the character
+  system, which a networked client forwards as a `CharacterIntent`.
 - `engine/procedural_anim.rs` owns the numeric pose table. It writes
-  `Motor6D.Transform` on the five R6/R15 locomotion joints after the frame,
-  reads the Humanoid state from `CharacterSystem::state_of` when the host
-  simulates the character, and otherwise infers a pose from the replicated
-  `Sit` and `FloorMaterial` values. Cycle phases advance by
-  `2*pi*(speed/4)*dt`; poses cross-fade over `0.1 s`; the first observed pose
-  for a character is applied without a fade. `AnimationConfig` holds the
-  numeric values.
+  `Motor6D.Transform` on the five R6/R15 locomotion joints after the frame and
+  reads the Humanoid state from `CharacterSystem::state_of`. The authoritative
+  host resolves the state from its runtime; a client resolves the replicated
+  `NetworkHumanoidState` value and measures the root velocity from replicated
+  `CFrame` deltas. Only a Humanoid with neither source (an offline client or a
+  replica that predates the property) falls back to inferring a pose from
+  `Sit` and `FloorMaterial`. Cycle phases advance by `2*pi*(speed/4)*dt`;
+  poses cross-fade over `0.1 s`; the first observed pose for a character is
+  applied without a fade. `AnimationConfig` holds the numeric values.
 - `Engine::set_local_player` installs the controller on a host that runs an
   offline world (a server tests this path); a client resolves its local player
   from the installed network service. `Player.DevComputerMovementMode =
@@ -2431,16 +2435,20 @@ Known gaps and choices in this implementation:
   `StarterPlayer.EnableMouseLockOption` as the mouse-lock default. A script
   that deliberately writes `false` to `DevEnableMouseLock` in a place whose
   starter option is true therefore keeps mouse lock enabled.
-- `Humanoid.RotationType` is hidden and `NotScriptable`; the tree's script
-  read path returns `nil` for it, so the controller cannot rely on the
-  character service observing the written value. It computes and passes the
-  world-space move direction itself and sets the root yaw directly. A later
-  character-service change that stores the rotation type internally can use
-  the same controller.
-- `Player.OcclusionMode` is absent from the reflected database. The camera
-  therefore always runs the `Zoom` rule; the `Invisicam` branch is
-  implemented but unreachable from a script until the database carries the
-  property.
+- `Humanoid.RotationType` is hidden and `NotScriptable`. The engine reads it
+  through `rbx-dom`'s host-side `Instance::get_property_for_load` path, which
+  bypasses the script-access tags without weakening them. The character state
+  machine uses the value to choose the facing target only: a
+  `Humanoid:Move(direction, true)` call resolves the camera yaw at call time,
+  and the native controller passes a world direction, so the direction is
+  never rotated twice. Offline, the controller still sets the root yaw
+  directly; a networked client instead sends the yaw in its intent and the
+  server applies it at the configured auto-rotate rate.
+- `Player.OcclusionMode` is absent from the generated reflection database. The
+  camera therefore always runs the `Zoom` rule; the `Invisicam` branch is
+  implemented but unreachable until a reflection change adds the property
+  (curation or a regenerated database). This is a reflection-owner change, not
+  a controller change.
 - `CameraType` modes other than `Custom` and `Orbital` (`Fixed`, `Attach`,
   `Watch`, `Track`, `Follow`) are left to their `rendering.md` formulas by a
   later renderer; the default controller does not move the camera for them.
@@ -2461,15 +2469,19 @@ Known gaps and choices in this implementation:
   the lowest rank, and a higher-priority pose owns the joints. Per-joint track
   weighting needs the animation provider to publish its blended transforms,
   which it does not yet do.
-- Client movement intent has no wire message. `rbx-net` carries replication,
-  remote events and remote functions only; `Humanoid:Move` and `Jump` written
-  by a client live in that client's character runtime and are not sent to the
-  server. A networked game therefore needs an additive client-input message
-  (direction, magnitude, jump flag, rotation type) and server-side intake
-  before a client can drive its own authoritative character. This is a
-  contract requirement, not a behaviour change made here.
-- A client host does not run the character state machine; its replicated
-  Humanoids have no `HumanoidStateType` property. The procedural animator's
-  fallback (`Sit`, `FloorMaterial`, root position delta) therefore cannot
-  distinguish `Jumping` from `Freefall` on a remote character until state
-  replication or a state property exists.
+- Networked movement uses `rbx_net`'s `CharacterIntent`, introduced in protocol
+  minor `1`. The character system records each controller emission (world move
+  vector, jump, rotation frame, root yaw); `Session` forwards the newest
+  snapshot on the unreliable lane. `rbx_net` validates rate, sequence,
+  magnitude and ownership before the host sees it, and the server applies it
+  through the same `Humanoid:Move`/`Jump` runtime path as a script call in the
+  receive phase before that frame's physics step. A client's own `Move` and
+  `Jump` writes remain local; the authoritative pose returns as ordinary
+  `CFrame` replication.
+- A client host does not run the character state machine. The server
+  publishes `Humanoid.NetworkHumanoidState` on every transition (the property
+  is `Hidden` and `NotScriptable` but not `NotReplicated`), and the client's
+  character system reads it through the host path. Remote procedural animation
+  therefore distinguishes `Jumping`, `Freefall` and the other states from the
+  authoritative value, and `CharacterSystem::state_of`/`Humanoid:GetState`
+  report that value on a client.

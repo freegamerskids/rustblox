@@ -547,6 +547,10 @@ impl PlayerController {
             if let Some(yaw) = root_yaw {
                 self.face_yaw(frame.dom, root, yaw);
             }
+            frame
+                .characters
+                .borrow_mut()
+                .record_intent_rotation(camera_relative, root_yaw);
         }
 
         let local_character = character.as_ref();
@@ -751,6 +755,10 @@ impl PlayerController {
                 state_value,
                 state::DEAD | state::PHYSICS | state::PLATFORM_STANDING
             ) {
+                let _ = frame
+                    .characters
+                    .borrow_mut()
+                    .humanoid_request_jump(referent, false);
                 return;
             }
             if !frame
@@ -758,6 +766,10 @@ impl PlayerController {
                 .borrow_mut()
                 .humanoid_get_state_enabled(referent, JUMPING)
             {
+                let _ = frame
+                    .characters
+                    .borrow_mut()
+                    .humanoid_request_jump(referent, false);
                 return;
             }
         }
@@ -774,11 +786,10 @@ impl PlayerController {
             jump = true;
             self.auto_jump_at = frame.time + self.config.auto_jump_cooldown as f64;
         }
-        if jump {
-            frame.dom.without_event_observer(|| {
-                let _ = humanoid.load_property("Jump", Variant::Bool(true));
-            });
-        }
+        let _ = frame
+            .characters
+            .borrow_mut()
+            .humanoid_request_jump(referent, jump);
     }
 
     /// Tests for a forward obstacle a touch character should auto-jump.

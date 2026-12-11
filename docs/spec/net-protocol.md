@@ -21,7 +21,7 @@ This spec covers:
   make up one session;
 - every message and replication operation: instance creation, re-entry,
   destruction, reparenting, property, attribute and tag deltas, remote events,
-  remote functions and network-ownership changes;
+  remote functions, character movement intent and network-ownership changes;
 - the initial snapshot, stream-in and stream-out, coalescing and the ordering
   rules the protocol guarantees;
 - byte limits, queue capacities and the client-to-server message-rate policy.
@@ -73,6 +73,9 @@ a later revision can change them deliberately.
   direction.
 - **Replica**: the client-side instance that represents one authoritative
   instance.
+- **Character intent**: one frame of the owning client's movement, jump and
+  facing request for its own character. It names no character and carries a
+  sequence number; the server resolves it to the sender's `Player.Character`.
 - **Snapshot**: the initial set of replication operations for a freshly
   handshaken client, ended by `SnapshotComplete`.
 
@@ -266,9 +269,13 @@ instance that has one; an instance that has never been replicated is encoded as
 ## 7. Versioning and handshake
 
 The protocol version is a major/minor pair. This document defines major `1`,
-minor `0`:
+minor `1`:
 
-- `PROTOCOL_MAJOR = 1`, `PROTOCOL_MINOR = 0`.
+- `PROTOCOL_MAJOR = 1`, `PROTOCOL_MINOR = 1`.
+- Minor `1` introduces the client-to-server `CharacterIntent` message. A
+  session that negotiated minor `0` never sends it: the client drops the
+  queued intent, and a server that receives one anyway treats it as an
+  unknown message and disconnects the peer.
 - Majors are incompatible. A peer that receives a different major sends
   `ServerReject` with `IncompatibleVersion` and closes.
 - Minors are additive. A server accepts a client whose minor is less than or
@@ -317,7 +324,7 @@ Rules:
 | `Replication` | reliable | `Replication` batches and `Ownership` operations | The instance/property stream order below |
 | `Event` | reliable | reliable remote events | Fire order across all remote-event instances in one direction |
 | `Function` | reliable | remote-function invocations and responses | Invocation order across all remote-function instances in one direction; a response follows its invocation |
-| `Unreliable` | unreliable | unreliable remote events | None |
+| `Unreliable` | unreliable | unreliable remote events and `CharacterIntent` | None; `CharacterIntent` carries its own sequence |
 
 The four reliable lanes are ordered independently, exactly as
 `docs/spec/net-replication.md` requires: the instance/property stream is not a
@@ -402,9 +409,31 @@ including trailing ones, are preserved. Zero values is a valid empty tuple.
 | Tag | Message | Fields |
 |:---:|:--------|:-------|
 | `0x21` | `UnreliableEvent` | `u64` remote net id, tuple of `NetValue` |
+| `0x22` | `CharacterIntent` | `u32` sequence, three `f32` movement components, `bool` jump, `u8` rotation frame, presence `bool` and optional `f32` root yaw |
 
-An `UnreliableEvent` received on any other lane, or a reliable message
-received on the unreliable lane, is a protocol violation.
+`CharacterIntent` was introduced in minor `1` and travels client to server.
+The movement components are a world-space direction whose length is the
+requested speed fraction, in the frame named by the rotation byte: `0`
+movement-relative (the usual world-space form), `1` camera-relative. A root
+yaw is present only for camera-relative intent; it is an absolute world yaw in
+radians. `bool` is the protocol's one-byte boolean.
+
+The server validates every intent before the host sees it:
+
+- it drops an intent whose sequence is not newer than the last accepted one
+  for that session;
+- it drops an intent beyond the rate bucket of section 13;
+- it replaces a non-finite movement with zero and clamps a longer vector to
+  unit length;
+- it drops a non-finite root yaw, normalizes a finite one to `[-π, π]`, and
+  clears a yaw on a movement-relative intent;
+- it resolves the target from the session's own `Player.Character` and drops
+  the intent when that player has no character or the character has no
+  `Humanoid`. The message has no target field, so a client cannot address
+  another player's character.
+
+An `UnreliableEvent` or `CharacterIntent` received on any other lane, or a
+reliable message received on the unreliable lane, is a protocol violation.
 
 ## 10. Replication stream semantics
 
@@ -503,6 +532,13 @@ are ignored by the client and are a protocol error if sent by the server.
   change-detection rule.
 - Properties tagged `NotReplicated` never appear. Specialised channels are
   owned by other subsystems and are not part of this protocol.
+- `Humanoid.NetworkHumanoidState` (enum `HumanoidStateType`) is an ordinary
+  replicated property: the reflection database tags it `Hidden` and
+  `NotScriptable` but not `NotReplicated`. The server writes it on every
+  authoritative state transition and includes it in each character's create
+  state, so a client can pick the pose for a remote character from the
+  server's state instead of inferring it. The client reads it through the
+  host's load-mode property read, not the script-facing read.
 - `SetAttribute` carries one `(name, value)` update or removal. Attributes are
   individually coalesced per name.
 - `SetTags` always carries the complete tag set, sorted. The client replaces
@@ -655,7 +691,9 @@ unreliable transform message and would not change the ownership messages.
 | Constant | Value | Applies to |
 |:---------|:------|:-----------|
 | `MAX_FRAME_PAYLOAD` | 4,194,304 bytes | Every frame |
-| `PROTOCOL_MAJOR`, `PROTOCOL_MINOR` | `1`, `0` | Handshake |
+| `PROTOCOL_MAJOR`, `PROTOCOL_MINOR` | `1`, `1` | Handshake |
+| `CHARACTER_INTENT_BURST` | 16 | Accepted character intents between two server receive phases |
+| `CHARACTER_INTENTS_PER_SECOND` | 240 | Character-intent refill at the 60 Hz tick rate |
 | `MAX_RELIABLE_PAYLOAD` | 65,536 bytes | Reliable remote event, function invocation and response |
 | `MAX_UNRELIABLE_PAYLOAD` | 1,000 bytes | Unreliable remote event |
 | `QUEUE_MAX_MESSAGES` | 256 | One missing-handler reliable queue |
@@ -674,6 +712,15 @@ long-run rate is exact. On an empty bucket:
   a token is available;
 - an unreliable event is dropped;
 - a function invocation waits in the same kind of queue.
+
+Character intent has its own server-side bucket, separate from the three
+remote buckets: capacity `CHARACTER_INTENT_BURST` and a refill of
+`CHARACTER_INTENTS_PER_SECOND` at the protocol's 60 ticks per second, applied
+once at the start of each server receive phase. A controller sends at most one
+intent per client frame, so ordinary play stays far below the limit; a burst
+above it is dropped with a diagnostic and never reaches the host. Sequence
+numbers are independent of the bucket: a stale intent is dropped even when a
+token is available.
 
 Server-to-client traffic has no fixed message-rate cap. The transport may
 delay reliable frames under congestion but must not drop them while the
@@ -715,6 +762,17 @@ never evicted.
     encodings are deterministic and tests can compare bytes.
 11. **4 MiB frame limit.** Large enough for any realistic single-instance
     state, small enough to bound decoder memory.
+12. **Character intent is a sequenced unreliable stream, not a remote event.**
+    Movement needs freshness, not delivery guarantees: the newest intent is
+    more useful than a retransmitted old one. The sequence number lets the
+    server discard a reordered frame, and the validation rules in section 9.5
+    make the host's view bounded even under abuse.
+13. **Humanoid state uses a replicated property, not a new message.**
+    `Humanoid.NetworkHumanoidState` already exists in the reflection database
+    with the right enum type and without `NotReplicated`, so the ordinary
+    create/property path carries it with no extra wire shape and no lifetime
+    to manage. The client's host-side read supplies the state to remote
+    procedural animation.
 
 ### 14.2 Open questions
 
@@ -731,7 +789,8 @@ never evicted.
    assemblies group parts; the message shape already allows a future
    `assembly` field without breaking the wire.
 6. **Transform uploads.** Owned clients do not send physics state yet. The
-   physics channel will define that message.
+   physics channel will define that message. `CharacterIntent` is a movement
+   request for the humanoid controller, not a transform or velocity upload.
 7. **Persistent-player streaming details.** The server exposes explicit
    persistent-player registration; priority and retention beyond the target
    radius are host policy.
@@ -762,3 +821,7 @@ The implementation tests live in `crates/rbx-net/tests/loopback.rs` and
 | P14 | Unreliable message over 1,000 bytes | Silent drop |
 | P15 | 257 reliable events with no handler | 256 queued, newest dropped with diagnostic |
 | P16 | Ownership assignment and disconnect | `Ownership` operations in order; release on disconnect |
+| P17 | Intent from each of two clients | Target `Humanoid` is always the sender's own character |
+| P18 | Intent with a long movement vector, a `NaN` component, a stale sequence and a camera yaw | Vector clamped to unit length, `NaN` becomes zero, stale intent ignored, yaw normalized; a movement-relative yaw is cleared |
+| P19 | 30 intents buffered before one server receive | `CHARACTER_INTENT_BURST` accepted, the rest dropped with a rate-limit diagnostic |
+| P20 | Intent from a client that negotiated minor `0` | The client queues nothing and the server receives no intent |

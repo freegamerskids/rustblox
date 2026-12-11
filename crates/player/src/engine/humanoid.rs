@@ -83,6 +83,9 @@ struct HumanoidRuntime {
     last_floor_velocity: Vector3,
     force_speed_report: bool,
     dead: bool,
+    /// The camera yaw a networked client asked the root to face, when its
+    /// intent used camera-relative rotation.
+    forced_yaw: Option<f32>,
 }
 
 impl Default for HumanoidRuntime {
@@ -113,8 +116,17 @@ impl Default for HumanoidRuntime {
             last_floor_velocity: Vector3::ZERO,
             force_speed_report: false,
             dead: false,
+            forced_yaw: None,
         }
     }
+}
+
+/// The authoritative state a client observed for one replicated Humanoid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ReplicatedHumanoid {
+    state: u32,
+    last_root: Option<Vector3>,
+    velocity: Vector3,
 }
 
 /// A deterministic source for spawn spread and candidate selection.
@@ -195,11 +207,29 @@ impl ClientCharacterHook {
 }
 
 impl PhysicsStep for ClientCharacterHook {
-    fn step(&mut self, _sim_delta: f64, output: &mut PhysicsStepOutput) {
+    fn step(&mut self, sim_delta: f64, output: &mut PhysicsStepOutput) {
         self.characters
             .borrow_mut()
-            .resolve_client_characters(output);
+            .resolve_client_characters(output, sim_delta);
     }
+}
+
+/// One frame of local movement intent a client controller offers the server.
+///
+/// The sequence advances per emission. The fields are a snapshot, so the last
+/// emission of a frame carries everything the frame's controller produced.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MovementIntent {
+    /// A monotonically increasing client sequence number.
+    pub sequence: u32,
+    /// World-space movement whose length is the requested speed fraction.
+    pub movement: Vector3,
+    /// Whether the controller wants to jump this frame.
+    pub jump: bool,
+    /// Whether `root_yaw` came from a camera-relative control mode.
+    pub camera_relative: bool,
+    /// The camera yaw the root should face.
+    pub root_yaw: Option<f32>,
 }
 
 /// The state the character controller builds and drives.
@@ -210,13 +240,21 @@ pub struct CharacterSystem {
     config: CharacterConfig,
     time: f64,
     humans: HashMap<Ref, HumanoidRuntime>,
+    replicated: HashMap<Ref, ReplicatedHumanoid>,
     players: HashSet<Ref>,
     respawns: HashMap<Ref, f64>,
     forcefields: Vec<(Ref, f64)>,
     pending_parents: Vec<Ref>,
     pending_character_links: Vec<(Ref, Ref)>,
     pending_breaks: Vec<Ref>,
+    pending_signals: Vec<SignalEmission>,
     random: RandomSource,
+    intent_sink: Option<Box<dyn FnMut(MovementIntent)>>,
+    intent_sequence: u32,
+    intent_movement: Vector3,
+    intent_jump: bool,
+    intent_camera_relative: bool,
+    intent_root_yaw: Option<f32>,
 }
 
 impl std::fmt::Debug for CharacterSystem {
@@ -246,13 +284,21 @@ impl CharacterSystem {
             config: CharacterConfig::default(),
             time: 0.0,
             humans: HashMap::new(),
+            replicated: HashMap::new(),
             players: HashSet::new(),
             respawns: HashMap::new(),
             forcefields: Vec::new(),
             pending_parents: Vec::new(),
             pending_character_links: Vec::new(),
             pending_breaks: Vec::new(),
+            pending_signals: Vec::new(),
             random: RandomSource::new(),
+            intent_sink: None,
+            intent_sequence: 0,
+            intent_movement: Vector3::ZERO,
+            intent_jump: false,
+            intent_camera_relative: false,
+            intent_root_yaw: None,
         }
     }
 
@@ -272,8 +318,114 @@ impl CharacterSystem {
     }
 
     /// The current state of one Humanoid, if the controller tracks it.
+    ///
+    /// The authoritative host resolves the state from its runtime. A client
+    /// host has no runtime for a remote character and resolves the replicated
+    /// `Humanoid.NetworkHumanoidState` value instead, so procedural animation
+    /// uses the server's state rather than inferring one from the pose.
     pub fn state_of(&self, humanoid: Ref) -> Option<u32> {
-        self.humans.get(&humanoid).map(|runtime| runtime.state)
+        // A client's runtime only records the local move request; it never
+        // runs the state machine. The replicated value is authoritative.
+        if self.kind == ScriptContextKind::Client
+            && let Some(known) = self.replicated.get(&humanoid)
+        {
+            return Some(known.state);
+        }
+        self.humans
+            .get(&humanoid)
+            .map(|runtime| runtime.state)
+            .or_else(|| self.replicated.get(&humanoid).map(|known| known.state))
+    }
+
+    /// Installs the client's movement-intent sink.
+    ///
+    /// Only a client host needs one. It receives one snapshot per local
+    /// controller emission; the game host forwards the newest snapshot to the
+    /// server as the client's `CharacterIntent`.
+    pub(crate) fn set_intent_sink(&mut self, sink: Box<dyn FnMut(MovementIntent)>) {
+        self.intent_sink = Some(sink);
+    }
+
+    /// Records the camera-relative facing a client controller produced.
+    pub(crate) fn record_intent_rotation(&mut self, camera_relative: bool, root_yaw: Option<f32>) {
+        if self.kind != ScriptContextKind::Client {
+            return;
+        }
+        self.intent_camera_relative = camera_relative;
+        self.intent_root_yaw = if camera_relative { root_yaw } else { None };
+        self.emit_intent();
+    }
+
+    /// Applies the controller's jump request.
+    ///
+    /// The client records the request for the server as well as writing the
+    /// local `Jump` property; the authoritative host consumes the property in
+    /// its next pre-step exactly as it does for a script write.
+    pub(crate) fn humanoid_request_jump(
+        &mut self,
+        humanoid: Ref,
+        requested: bool,
+    ) -> Result<(), CharacterError> {
+        let Some(instance) = self.dom.instance(humanoid) else {
+            return Err(CharacterError::InvalidArgument(
+                "Jump expects a live Humanoid".to_owned(),
+            ));
+        };
+        if self.kind == ScriptContextKind::Client {
+            self.intent_jump = requested;
+            self.emit_intent();
+        }
+        self.set_bool(&instance, "Jump", requested);
+        Ok(())
+    }
+
+    /// Applies one validated network intent to the authoritative runtime.
+    ///
+    /// The server intake already checked ownership, rate, sequence and
+    /// magnitude; this writes the same runtime state `Humanoid:Move` and a
+    /// `Jump` request write produce, and stores the requested facing yaw.
+    pub(crate) fn apply_network_intent(
+        &mut self,
+        humanoid: Ref,
+        movement: Vector3,
+        jump: bool,
+        camera_relative: bool,
+        root_yaw: Option<f32>,
+    ) {
+        if self.dom.instance(humanoid).is_none() {
+            return;
+        }
+        if let Ok(mut signals) = CharacterService::humanoid_move(self, humanoid, movement, false) {
+            self.pending_signals.append(&mut signals);
+        }
+        let _ = self.humanoid_request_jump(humanoid, jump);
+        if let Some(instance) = self.dom.instance(humanoid) {
+            self.set_enum(
+                &instance,
+                "RotationType",
+                if camera_relative { 1 } else { 0 },
+            );
+        }
+        let runtime = self.runtime_entry(humanoid);
+        runtime.forced_yaw = if camera_relative { root_yaw } else { None };
+    }
+
+    /// Emits the current intent snapshot to the installed sink, if any.
+    fn emit_intent(&mut self) {
+        if self.kind != ScriptContextKind::Client {
+            return;
+        }
+        self.intent_sequence = self.intent_sequence.saturating_add(1);
+        let intent = MovementIntent {
+            sequence: self.intent_sequence,
+            movement: self.intent_movement,
+            jump: self.intent_jump,
+            camera_relative: self.intent_camera_relative,
+            root_yaw: self.intent_root_yaw,
+        };
+        if let Some(sink) = self.intent_sink.as_mut() {
+            sink(intent);
+        }
     }
 
     /// The simulated time the controller has advanced.
@@ -286,8 +438,11 @@ impl CharacterSystem {
     /// `Player.Character` is not replicated as an ordinary property. The
     /// server replicates the character model under `Workspace`; the client
     /// matches it to the player by name and assigns the local reference, then
-    /// raises the normal `CharacterAdded` sequence.
-    pub fn resolve_client_characters(&mut self, output: &mut PhysicsStepOutput) {
+    /// raises the normal `CharacterAdded` sequence. The same step records each
+    /// replica's authoritative `NetworkHumanoidState` and root velocity for
+    /// the procedural animator.
+    pub fn resolve_client_characters(&mut self, output: &mut PhysicsStepOutput, sim_delta: f64) {
+        self.sync_replicated_humanoids(sim_delta);
         let (Some(players), Some(workspace)) = (self.players_service(), self.workspace()) else {
             return;
         };
@@ -333,6 +488,67 @@ impl CharacterSystem {
             signals.push(changed_signal(referent, "Character"));
         }
         output.signals.extend(signals);
+    }
+
+    /// Records the authoritative state and root motion of replicated
+    /// Humanoids on a client.
+    ///
+    /// The server publishes `Humanoid.NetworkHumanoidState` on every state
+    /// transition; a client has no state machine of its own, so this is the
+    /// only source for remote characters. Root motion is measured from the
+    /// replicated `CFrame` so the procedural animator can pick an idle or walk
+    /// pose with the same state.
+    fn sync_replicated_humanoids(&mut self, sim_delta: f64) {
+        if self.kind != ScriptContextKind::Client {
+            return;
+        }
+        let Some(workspace) = self.workspace() else {
+            self.replicated.clear();
+            return;
+        };
+        let delta = sim_delta as f32;
+        let mut alive = HashSet::new();
+        for descendant in workspace.descendants() {
+            if !descendant.is_a("Humanoid") {
+                continue;
+            }
+            let referent = descendant.referent();
+            let state = match descendant.get_property_for_load("NetworkHumanoidState") {
+                Some(Variant::Enum(value)) => Some(value.0),
+                _ => None,
+            };
+            let Some(state) = state else {
+                self.replicated.remove(&referent);
+                continue;
+            };
+            alive.insert(referent);
+            let root_position = descendant
+                .parent()
+                .filter(|model| model.is_a("Model"))
+                .and_then(|model| character::find_root(&model))
+                .and_then(|root| match root.get_property("CFrame") {
+                    Some(Variant::CFrame(cframe)) => Some(cframe.position()),
+                    _ => None,
+                });
+            let known = self
+                .replicated
+                .entry(referent)
+                .or_insert(ReplicatedHumanoid {
+                    state,
+                    last_root: None,
+                    velocity: Vector3::ZERO,
+                });
+            known.state = state;
+            if let (Some(previous), Some(current), true) =
+                (known.last_root, root_position, delta > 0.0)
+            {
+                let difference = current - previous;
+                known.velocity = Vector3::new(difference.x, 0.0, difference.z) * (1.0 / delta);
+            }
+            known.last_root = root_position;
+        }
+        self.replicated
+            .retain(|referent, _| alive.contains(referent));
     }
 
     /// Takes the frame's deferred character work.
@@ -428,6 +644,36 @@ impl CharacterSystem {
             Some(Variant::Enum(value)) => value.0,
             Some(Variant::Int32(value)) if value >= 0 => value as u32,
             _ => fallback,
+        }
+    }
+
+    /// Reads an engine-owned enum property through the host raw path.
+    ///
+    /// `Humanoid.RotationType` and `Humanoid.NetworkHumanoidState` are tagged
+    /// `NotScriptable`, so the script-facing read returns `None`; the host
+    /// still needs their stored values.
+    fn enum_property_raw(instance: &Instance, property: &str, fallback: u32) -> u32 {
+        match instance.get_property_for_load(property) {
+            Some(Variant::Enum(value)) => value.0,
+            Some(Variant::Int32(value)) if value >= 0 => value as u32,
+            _ => fallback,
+        }
+    }
+
+    /// Publishes the runtime state into the replicated hidden property.
+    fn publish_network_state(&self, humanoid: Ref, value: u32) {
+        if self.kind != ScriptContextKind::Server {
+            return;
+        }
+        let Some(instance) = self.dom.instance(humanoid) else {
+            return;
+        };
+        if Self::enum_property_raw(&instance, "NetworkHumanoidState", u32::MAX) != value {
+            self.quiet_set(
+                &instance,
+                "NetworkHumanoidState",
+                Variant::Enum(EnumValue(value)),
+            );
         }
     }
 
@@ -643,6 +889,7 @@ impl CharacterSystem {
         }
         runtime.state = new_state;
         runtime.state_started = self.now();
+        self.publish_network_state(humanoid, new_state);
         signals.push(state_signal(
             humanoid,
             "StateChanged",
@@ -687,7 +934,9 @@ impl CharacterSystem {
             }
             let invalid = self.rig_invalid(&descendant, &model, &runtime);
             let root = runtime.root;
+            let state_now = runtime.state;
             self.humans.insert(referent, runtime);
+            self.publish_network_state(referent, state_now);
             self.set_ref(&descendant, "RootPart", root);
             if invalid {
                 self.die(referent, signals);
@@ -1098,6 +1347,9 @@ impl PhysicsStep for CharacterSystem {
             self.physics.borrow_mut().flush_writes(output);
             output.signals.extend(early);
             output.signals.extend(signals);
+            output
+                .signals
+                .extend(std::mem::take(&mut self.pending_signals));
             self.finish_touches(output);
         } else {
             self.physics.borrow_mut().step(sim_delta, output);
@@ -1225,22 +1477,24 @@ impl CharacterSystem {
                 direction = Vector3::ZERO;
                 magnitude = 0.0;
             }
-            if let Some(camera_yaw) = self
-                .camera_yaw()
-                .filter(|_| Self::enum_property(humanoid, "RotationType", 0) == 1)
-                && direction.magnitude() > 1.0e-6
-            {
-                direction =
-                    CFrame::from_orientation(0.0, camera_yaw, 0.0).vector_to_world_space(direction);
-                magnitude = magnitude.clamp(0.0, 1.0);
-            }
-            // Auto-rotate toward the movement direction.
+            // `Humanoid:Move(direction, true)` resolves the camera yaw at the
+            // call, and the native controller passes a world direction, so the
+            // direction is never rotated here. The rotation type only selects
+            // the facing target: a networked intent carries its own root yaw,
+            // and an offline host reads the value the controller stored.
+            let facing_yaw = runtime.forced_yaw.or_else(|| {
+                (Self::enum_property_raw(humanoid, "RotationType", 0) == 1)
+                    .then(|| self.camera_yaw())
+                    .flatten()
+            });
+            // Auto-rotate toward the requested facing, or the movement
+            // direction when nothing camera-relative is active.
             if Self::bool_property(humanoid, "AutoRotate", true)
                 && matches!(
                     runtime.state,
                     state::RUNNING | state::LANDED | state::SWIMMING | state::CLIMBING
                 )
-                && direction.magnitude() > 1.0e-6
+                && (direction.magnitude() > 1.0e-6 || facing_yaw.is_some())
                 && let Some(root) = runtime.root
                 && let Some(root_part) = self.dom.instance(root)
             {
@@ -1251,7 +1505,7 @@ impl CharacterSystem {
                     }
                 });
                 let current_yaw = Self::yaw_of(current);
-                let target_yaw = (-direction.x).atan2(-direction.z);
+                let target_yaw = facing_yaw.unwrap_or_else(|| (-direction.x).atan2(-direction.z));
                 let mut difference = target_yaw - current_yaw;
                 while difference > std::f32::consts::PI {
                     difference -= std::f32::consts::TAU;
@@ -2408,6 +2662,14 @@ impl CharacterService for CharacterSystem {
                 let value = finite_float(value, property)?;
                 PropertyWrite::Store(Variant::Float32(value))
             }
+            "Jump" => {
+                let requested = matches!(value, Variant::Bool(true));
+                if self.kind == ScriptContextKind::Client {
+                    self.intent_jump = requested;
+                    self.emit_intent();
+                }
+                PropertyWrite::Store(Variant::Bool(requested))
+            }
             "WalkToPoint" => {
                 let mut runtime = self.humans.remove(&humanoid).unwrap_or_default();
                 self.cancel_move_to(&mut runtime, &mut signals, humanoid);
@@ -2507,6 +2769,10 @@ impl CharacterService for CharacterSystem {
         runtime.force_speed_report = true;
         self.set_vector(&instance, "MoveDirection", direction);
         self.humans.insert(humanoid, runtime);
+        if self.kind == ScriptContextKind::Client {
+            self.intent_movement = direction * magnitude;
+            self.emit_intent();
+        }
         Ok(signals)
     }
 
@@ -2681,6 +2947,17 @@ impl CharacterService for CharacterSystem {
     }
 
     fn humanoid_get_state(&mut self, humanoid: Ref) -> u32 {
+        if self.kind == ScriptContextKind::Client
+            && let Some(known) = self.replicated.get(&humanoid)
+        {
+            return known.state;
+        }
+        if let Some(runtime) = self.humans.get(&humanoid) {
+            return runtime.state;
+        }
+        if let Some(known) = self.replicated.get(&humanoid) {
+            return known.state;
+        }
         self.runtime_entry(humanoid).state
     }
 
@@ -2708,8 +2985,17 @@ impl CharacterService for CharacterSystem {
     }
 
     fn humanoid_get_relative_velocity_at_floor(&mut self, humanoid: Ref) -> Vector3 {
+        if self.kind == ScriptContextKind::Client
+            && let Some(known) = self.replicated.get(&humanoid)
+        {
+            return known.velocity;
+        }
         let Some(runtime) = self.humans.get(&humanoid) else {
-            return Vector3::ZERO;
+            return self
+                .replicated
+                .get(&humanoid)
+                .map(|known| known.velocity)
+                .unwrap_or(Vector3::ZERO);
         };
         let Some(root) = runtime.root else {
             return Vector3::ZERO;

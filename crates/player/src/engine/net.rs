@@ -16,11 +16,11 @@ use std::fmt;
 use std::rc::Rc;
 
 use rbx_dom::{Dom, Instance};
-use rbx_math::BrickColor;
+use rbx_math::{BrickColor, Vector3};
 use rbx_net::{
-    CallId, ClientEvent, ClientId, CodecError, LoopbackTransport, NetError, NetGraph, NetId,
-    NetValue, RemoteArgs as WireArgs, RemoteConnection, RemoteEventConnection, ReplicationClient,
-    ReplicationServer, ServerEvent, TableId,
+    CallId, CharacterRotation, ClientEvent, ClientId, CodecError, LoopbackTransport, NetError,
+    NetGraph, NetId, NetValue, RemoteArgs as WireArgs, RemoteConnection, RemoteEventConnection,
+    ReplicationClient, ReplicationServer, ServerEvent, TableId,
 };
 use rbx_script::{
     ErrorRecord, NetworkError, NetworkEvent, NetworkService, OutputKind, RemoteArgs, RemoteCall,
@@ -28,7 +28,8 @@ use rbx_script::{
 };
 use rbx_variant::{Ref, Variant};
 
-use super::{Engine, EngineError, ReflectionMetadata};
+use super::humanoid::MovementIntent;
+use super::{CharacterSystem, Engine, EngineError, ReflectionMetadata};
 
 /// The number of join pumps after which a client that has not loaded is an
 /// error. The handshake completes in one pump; the margin leaves room for a
@@ -200,9 +201,11 @@ impl Session {
                     "the Players service is unavailable",
                 ))?;
         let net = ReplicationServer::from_dom((*server_dom).clone());
+        let server_characters = server.characters();
         let server_network = Rc::new(RefCell::new(ServerNetwork::new(
             net,
             Rc::clone(&server_dom),
+            server_characters,
         )));
         let service: Rc<RefCell<dyn NetworkService>> = server_network.clone();
         server.context_mut().set_network_service(service);
@@ -268,6 +271,16 @@ impl Session {
             )));
             let service: Rc<RefCell<dyn NetworkService>> = client_network.clone();
             engine.context_mut().set_network_service(service);
+            // The native controller reports its per-frame move, jump and
+            // facing through the character system; forward the newest snapshot
+            // to this client's network endpoint for the next send phase.
+            let sink_network = Rc::clone(&client_network);
+            engine
+                .characters()
+                .borrow_mut()
+                .set_intent_sink(Box::new(move |intent| {
+                    sink_network.borrow_mut().queue_intent(intent);
+                }));
             engine.boot();
             handles.push(ClientHandle { engine, client_id });
         }
@@ -445,6 +458,7 @@ fn copy_starter_player_scripts(
 struct ServerNetwork {
     server: ReplicationServer,
     dom: Rc<Dom>,
+    characters: Rc<RefCell<CharacterSystem>>,
     events: Vec<NetworkEvent>,
     event_handlers: HashMap<Ref, RemoteConnection>,
     outbound_calls: HashMap<(ClientId, CallId), RemoteCall>,
@@ -466,10 +480,15 @@ impl fmt::Debug for ServerNetwork {
 }
 
 impl ServerNetwork {
-    fn new(server: ReplicationServer, dom: Rc<Dom>) -> Self {
+    fn new(
+        server: ReplicationServer,
+        dom: Rc<Dom>,
+        characters: Rc<RefCell<CharacterSystem>>,
+    ) -> Self {
         Self {
             server,
             dom,
+            characters,
             events: Vec::new(),
             event_handlers: HashMap::new(),
             outbound_calls: HashMap::new(),
@@ -591,6 +610,19 @@ impl NetworkService for ServerNetwork {
                         sender,
                         args,
                     });
+                }
+                ServerEvent::CharacterIntent {
+                    humanoid, intent, ..
+                } => {
+                    let movement =
+                        Vector3::new(intent.movement[0], intent.movement[1], intent.movement[2]);
+                    self.characters.borrow_mut().apply_network_intent(
+                        humanoid,
+                        movement,
+                        intent.jump,
+                        intent.rotation == CharacterRotation::CameraRelative,
+                        intent.root_yaw,
+                    );
                 }
                 ServerEvent::RemoteFunctionResult {
                     client,
@@ -848,6 +880,27 @@ impl ClientNetwork {
 
     fn instance_resolver(&self) -> impl Fn(NetId) -> Option<Ref> + '_ {
         |id| self.client.replica(id).map(|instance| instance.referent())
+    }
+
+    /// Hands the controller's newest movement snapshot to the wire endpoint.
+    fn queue_intent(&mut self, intent: MovementIntent) {
+        let rotation = if intent.camera_relative {
+            CharacterRotation::CameraRelative
+        } else {
+            CharacterRotation::MovementRelative
+        };
+        self.client
+            .queue_character_intent(rbx_net::CharacterIntent {
+                sequence: intent.sequence,
+                movement: [intent.movement.x, intent.movement.y, intent.movement.z],
+                jump: intent.jump,
+                rotation,
+                root_yaw: if intent.camera_relative {
+                    intent.root_yaw
+                } else {
+                    None
+                },
+            });
     }
 }
 

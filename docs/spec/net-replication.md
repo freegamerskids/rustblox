@@ -3417,6 +3417,21 @@ queued invocations; assigning `nil` unmarks it. A callback assigned on the
 wrong side is stored locally but has no remote effect. An error in a callback
 is reported on the responder and raised on the caller's thread.
 
+**Character movement.** The client's native controller records each frame's
+world move vector, jump request, rotation frame and optional root yaw in the
+client `CharacterSystem`; `Session` forwards the newest snapshot to `rbx_net`
+as a `CharacterIntent` on the unreliable lane. The server validates rate,
+sequence, magnitude and ownership and resolves the target from the session's
+own `Player.Character` before the host sees it; the host applies the intent
+through the server `CharacterSystem`'s `Humanoid:Move`/`Jump` path in the
+receive phase, before that frame's physics step. The server publishes
+`Humanoid.NetworkHumanoidState` on every authoritative transition, and a
+client reads it through the host raw property path, so remote procedural
+animation uses the replicated state rather than inferring it. This remains
+server-authoritative: a client's local `Move`/`Jump` writes are presentation
+only, and the authoritative pose returns through ordinary `CFrame` property
+deltas.
+
 **Players.** The session emits `Players.PlayerAdded` and
 `Players.PlayerRemoving` from `rbx_net`'s connection events.
 `PlayerRemoving` carries the `PlayerExitReason` item before the `Player` is
@@ -3451,9 +3466,10 @@ event hub and observer, reports the same `identity()`, and keeps
 `is_same_tree` true across handles. It does not fork the tree.
 
 Not covered by the script boundary in this revision: client-side
-`PlayerAdded`/`PlayerRemoving` for other players, character lifecycle,
-`Players:GetPlayers`/`GetPlayerFromCharacter`, streaming foci driven by
-scripts, and network ownership script APIs. Those remain with later
+`PlayerAdded`/`PlayerRemoving` for other players, character lifecycle
+signals, `Players:GetPlayers`/`GetPlayerFromCharacter`, streaming foci driven
+by scripts, and network ownership script APIs. Those remain with later
 integrations; the session tests cover the remote event, remote function
 (both directions and a yielding callback), unreliable event, player signals,
-property replication and CLI output.
+property replication, networked character movement (client intent, server
+motion, replicated pose and authoritative `Jumping` state) and CLI output.
