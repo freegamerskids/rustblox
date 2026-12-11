@@ -11,8 +11,8 @@ use crate::classes;
 use crate::error::{DiscardReason, NetError, ProtocolError};
 use crate::ids::{CallId, ClientId, NetId};
 use crate::message::{
-    Message, PROTOCOL_VERSION, ParentRef, ProtocolVersion, RejectCode, ReplicationOp,
-    decode_message, encode_message,
+    CHARACTER_INTENT_MINOR, CharacterIntent, Message, PROTOCOL_VERSION, ParentRef, ProtocolVersion,
+    RejectCode, ReplicationOp, decode_message, encode_message,
 };
 use crate::rate::RemoteRate;
 use crate::remote::{BoundedQueue, payload_size};
@@ -147,8 +147,10 @@ pub struct ReplicationClient {
     config: ClientConfig,
     phase: Phase,
     hello_sent: bool,
+    negotiated_minor: u16,
     client_id: Option<ClientId>,
     local_player: Option<NetId>,
+    pending_intent: Option<CharacterIntent>,
     replicas: HashMap<NetId, Ref>,
     net_of: HashMap<Ref, NetId>,
     suppressed: HashSet<NetId>,
@@ -223,8 +225,10 @@ impl ReplicationClient {
             config,
             phase: Phase::AwaitingWelcome,
             hello_sent: false,
+            negotiated_minor: 0,
             client_id: None,
             local_player: None,
+            pending_intent: None,
             replicas: HashMap::new(),
             net_of: HashMap::new(),
             suppressed: HashSet::new(),
@@ -368,6 +372,7 @@ impl ReplicationClient {
                     };
                     self.client_id = Some(client_id);
                     self.local_player = player;
+                    self.negotiated_minor = version.minor;
                     self.phase = Phase::Active;
                     self.events.push(ClientEvent::Connected {
                         client: client_id,
@@ -411,6 +416,11 @@ impl ReplicationClient {
                 }
                 Message::UnreliableEvent { remote, args } => {
                     unreliable.push((remote, args, graph));
+                }
+                Message::CharacterIntent(_) => {
+                    return self.fail(ProtocolError::UnexpectedMessage(
+                        "the server sent a client-only character intent",
+                    ));
                 }
                 Message::RemoteFunctionInvoke { call, remote, args } => {
                     functions.push(Ok((call, remote, args, graph)));
@@ -530,6 +540,11 @@ impl ReplicationClient {
             self.send_message(&hello, &NetGraph::new())?;
             self.hello_sent = true;
         }
+        if matches!(self.phase, Phase::Active)
+            && let Some(intent) = self.pending_intent.take()
+        {
+            self.send_message(&Message::CharacterIntent(intent), &NetGraph::new())?;
+        }
         self.rate.refill();
         while !self.outbound_events.is_empty() {
             if !self.rate.reliable_events.try_take() {
@@ -569,6 +584,20 @@ impl ReplicationClient {
         self.transport
             .send(lane.reliability(), &frame)
             .map_err(NetError::Transport)
+    }
+
+    /// Queues one frame of character movement intent for the next send.
+    ///
+    /// Only the newest intent is kept: intent is a per-frame stream, not a
+    /// queue, and a late frame is less useful than the current one. The call
+    /// is ignored until the server welcomed the session, and always ignored
+    /// when the negotiated protocol minor predates the message, because a
+    /// peer never sends a message the negotiated minor does not permit.
+    pub fn queue_character_intent(&mut self, intent: CharacterIntent) {
+        if !matches!(self.phase, Phase::Active) || self.negotiated_minor < CHARACTER_INTENT_MINOR {
+            return;
+        }
+        self.pending_intent = Some(intent);
     }
 
     /// One request/response pump used by tests: receive, then send.

@@ -6,15 +6,17 @@ use std::fmt;
 
 use rbx_dom::{Dom, Event, EventArgs, Instance, SignalKind, SignalTarget};
 use rbx_math::Vector3;
-use rbx_variant::Ref;
+use rbx_variant::{Ref, Variant};
 
 use crate::classes;
 use crate::error::{DiscardReason, NetError, ProtocolError, TransportError};
 use crate::ids::{CallId, ClientId, NetId};
 use crate::message::{
-    InstanceState, Message, PROTOCOL_VERSION, ParentRef, ProtocolVersion, RejectCode,
-    ReplicationOp, decode_message, encode_message, encode_replication_frames,
+    CHARACTER_INTENT_BURST, CHARACTER_INTENT_MINOR, CHARACTER_INTENTS_PER_SECOND, CharacterIntent,
+    CharacterRotation, InstanceState, Message, PROTOCOL_VERSION, ParentRef, ProtocolVersion,
+    RejectCode, ReplicationOp, decode_message, encode_message, encode_replication_frames,
 };
+use crate::rate::TokenBucket;
 use crate::remote::{BoundedQueue, payload_size};
 use crate::transport::{ReceivedFrame, Reliability, Transport};
 use crate::value::{NetGraph, NetValue, RemoteArgs, resolve_instance_refs};
@@ -160,6 +162,21 @@ pub enum ServerEvent {
         /// The answer; `Err` carries the callback's error text.
         result: Result<RemoteArgs, String>,
     },
+    /// A client sent one frame of its character movement intent.
+    ///
+    /// The server resolved and validated the target before raising this
+    /// event: `humanoid` is always the sender's own character. `intent` is
+    /// sanitized: its sequence is newer than the last accepted one for the
+    /// client, its movement vector is finite and at most unit length, and
+    /// `root_yaw`, when present, is finite and normalized.
+    CharacterIntent {
+        /// The sending client.
+        client: ClientId,
+        /// The sender's own `Humanoid`.
+        humanoid: Ref,
+        /// The validated intent.
+        intent: CharacterIntent,
+    },
 }
 
 /// A server-side handler registration for remote events.
@@ -214,6 +231,9 @@ struct ClientSlot {
     player: Option<Ref>,
     phase: Phase,
     handshaken: bool,
+    minor: u16,
+    last_intent_sequence: Option<u32>,
+    intent_rate: TokenBucket,
     welcome: Option<Message>,
     snapshot_sent: bool,
     known: HashMap<Ref, NetId>,
@@ -240,6 +260,13 @@ impl ClientSlot {
             player,
             phase: Phase::AwaitingHello,
             handshaken: false,
+            minor: 0,
+            last_intent_sequence: None,
+            // The bucket refills once per receive phase. At the protocol's
+            // 60 ticks per second it admits 16 frames at once and four per
+            // later frame, far above the one-per-frame a controller sends.
+            intent_rate: TokenBucket::new(CHARACTER_INTENT_BURST, CHARACTER_INTENTS_PER_SECOND, 60)
+                .expect("the protocol intent rate constants are valid"),
             welcome: None,
             snapshot_sent: false,
             known: HashMap::new(),
@@ -473,6 +500,7 @@ impl ReplicationServer {
             let Some(mut slot) = self.clients.remove(&id) else {
                 continue;
             };
+            slot.intent_rate.refill();
             let mut disconnect = None;
             loop {
                 match slot.transport.receive() {
@@ -1179,6 +1207,18 @@ impl ReplicationServer {
                 self.handle_inbound_event(slot, remote, args, graph, false);
                 FrameOutcome::Continue
             }
+            Message::CharacterIntent(intent) => {
+                if slot.minor < CHARACTER_INTENT_MINOR {
+                    FrameOutcome::Disconnect(DisconnectReason::Protocol(
+                        ProtocolError::UnexpectedMessage(
+                            "the client sent a character intent the negotiated minor does not carry",
+                        ),
+                    ))
+                } else {
+                    self.handle_character_intent(slot, intent);
+                    FrameOutcome::Continue
+                }
+            }
             Message::RemoteFunctionInvoke { call, remote, args } => {
                 self.handle_inbound_invocation(slot, call, remote, args, graph);
                 FrameOutcome::Continue
@@ -1219,12 +1259,93 @@ impl ReplicationServer {
             player,
         });
         slot.handshaken = true;
+        slot.minor = negotiated.minor;
         slot.phase = Phase::Active;
         self.events.push(ServerEvent::ClientConnected {
             client: slot.id,
             player,
         });
         FrameOutcome::Continue
+    }
+
+    /// Validates one client character intent and resolves its target.
+    ///
+    /// The sequence, rate, magnitude and ownership checks happen here so the
+    /// host only ever sees an intent that names the sender's own `Humanoid`
+    /// with finite, clamped values.
+    fn handle_character_intent(&mut self, slot: &mut ClientSlot, intent: CharacterIntent) {
+        if !slot.intent_rate.try_take() {
+            self.diagnostics
+                .push("character intent discarded: rate limit".to_owned());
+            return;
+        }
+        if slot
+            .last_intent_sequence
+            .is_some_and(|last| intent.sequence <= last)
+        {
+            return;
+        }
+        let Some(player) = slot.player else {
+            self.diagnostics
+                .push("character intent discarded: the session has no player".to_owned());
+            return;
+        };
+        let Some(player_instance) = self.dom.instance(player) else {
+            self.diagnostics
+                .push("character intent discarded: the player was destroyed".to_owned());
+            return;
+        };
+        let Some(Variant::Ref(Some(character))) = player_instance.get_property("Character") else {
+            self.diagnostics
+                .push("character intent discarded: the player has no character".to_owned());
+            return;
+        };
+        let Some(character_instance) = self.dom.instance(character) else {
+            self.diagnostics
+                .push("character intent discarded: the character was destroyed".to_owned());
+            return;
+        };
+        let Some(humanoid) = character_instance.find_first_child_of_class("Humanoid") else {
+            self.diagnostics
+                .push("character intent discarded: the character has no Humanoid".to_owned());
+            return;
+        };
+
+        let [x, y, z] = intent.movement;
+        let mut movement = if x.is_finite() && y.is_finite() && z.is_finite() {
+            Vector3::new(x, y, z)
+        } else {
+            Vector3::ZERO
+        };
+        let length = movement.magnitude();
+        if length > 1.0 {
+            movement = movement * (1.0 / length);
+        } else if !length.is_finite() {
+            movement = Vector3::ZERO;
+        }
+        let root_yaw = match intent.rotation {
+            CharacterRotation::CameraRelative => intent.root_yaw.and_then(|yaw| {
+                if yaw.is_finite() {
+                    let turn = std::f32::consts::TAU;
+                    Some((yaw + std::f32::consts::PI).rem_euclid(turn) - std::f32::consts::PI)
+                } else {
+                    None
+                }
+            }),
+            CharacterRotation::MovementRelative => None,
+        };
+        slot.last_intent_sequence = Some(intent.sequence);
+        self.events.push(ServerEvent::CharacterIntent {
+            client: slot.id,
+            humanoid: humanoid.referent(),
+            intent: CharacterIntent {
+                sequence: intent.sequence,
+                movement: [movement.x, movement.y, movement.z],
+                jump: intent.jump,
+                rotation: intent.rotation,
+                root_yaw,
+            },
+        });
     }
 
     fn handle_inbound_event(

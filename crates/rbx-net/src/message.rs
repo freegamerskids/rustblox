@@ -14,7 +14,17 @@ use crate::wire::{Lane, MAX_FRAME_PAYLOAD, Reader, Writer};
 /// The protocol major version this crate implements.
 pub const PROTOCOL_MAJOR: u16 = 1;
 /// The protocol minor version this crate implements.
-pub const PROTOCOL_MINOR: u16 = 0;
+///
+/// Minor `1` adds the client-to-server `CharacterIntent` message. A peer that
+/// negotiated an older minor never sends it and rejects it as unknown.
+pub const PROTOCOL_MINOR: u16 = 1;
+/// The minor version that introduced [`Message::CharacterIntent`].
+pub const CHARACTER_INTENT_MINOR: u16 = 1;
+/// The largest burst of character intents one client may send between server
+/// receive phases.
+pub const CHARACTER_INTENT_BURST: u32 = 16;
+/// The character-intent rate the server accepts, in messages per second.
+pub const CHARACTER_INTENTS_PER_SECOND: u32 = 240;
 /// The version this crate negotiates by default.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion {
     major: PROTOCOL_MAJOR,
@@ -112,6 +122,58 @@ impl fmt::Display for RejectCode {
             Self::ServerFull => "server full",
         })
     }
+}
+
+/// The frame `Humanoid.RotationType` names a movement direction in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CharacterRotation {
+    /// The direction is world-space or relative to the character.
+    #[default]
+    MovementRelative,
+    /// The direction is relative to the camera yaw.
+    CameraRelative,
+}
+
+impl CharacterRotation {
+    /// The wire byte for this rotation frame.
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::MovementRelative => 0,
+            Self::CameraRelative => 1,
+        }
+    }
+
+    /// The rotation frame for a wire byte, or `None`.
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::MovementRelative),
+            1 => Some(Self::CameraRelative),
+            _ => None,
+        }
+    }
+}
+
+/// One frame of character movement intent from the owning client.
+///
+/// The message names no character: the server resolves it to the sender's own
+/// `Player.Character`, so a client cannot address another player's character.
+/// `movement` is a world-space direction whose length is the requested speed
+/// fraction; the server clamps it to unit length. `root_yaw` is present only
+/// for [`CharacterRotation::CameraRelative`] and asks the server to face the
+/// character along that yaw.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterIntent {
+    /// A monotonically increasing client sequence number. The server drops an
+    /// intent whose sequence is not newer than the last accepted one.
+    pub sequence: u32,
+    /// Requested world-space movement, X, Y and Z.
+    pub movement: [f32; 3],
+    /// Whether the client wants to jump on this frame.
+    pub jump: bool,
+    /// The frame the movement and yaw are expressed in.
+    pub rotation: CharacterRotation,
+    /// The camera yaw the character should face, in radians.
+    pub root_yaw: Option<f32>,
 }
 
 /// Where a `Create` or `Reparent` places an instance.
@@ -275,6 +337,8 @@ pub enum Message {
         /// The argument tuple.
         args: Vec<NetValue>,
     },
+    /// One frame of the sending client's character movement intent.
+    CharacterIntent(CharacterIntent),
     /// A remote-function invocation.
     RemoteFunctionInvoke {
         /// The invoker's call id.
@@ -303,7 +367,7 @@ impl Message {
             | Self::SnapshotComplete => Lane::Control,
             Self::Replication(_) => Lane::Replication,
             Self::RemoteEvent { .. } => Lane::Event,
-            Self::UnreliableEvent { .. } => Lane::Unreliable,
+            Self::UnreliableEvent { .. } | Self::CharacterIntent(_) => Lane::Unreliable,
             Self::RemoteFunctionInvoke { .. } | Self::RemoteFunctionResult { .. } => Lane::Function,
         }
     }
@@ -318,6 +382,7 @@ impl Message {
             Self::Replication(_) => 0x10,
             Self::RemoteEvent { .. } => 0x20,
             Self::UnreliableEvent { .. } => 0x21,
+            Self::CharacterIntent(_) => 0x22,
             Self::RemoteFunctionInvoke { .. } => 0x30,
             Self::RemoteFunctionResult { .. } => 0x31,
         }
@@ -331,6 +396,7 @@ const TAG_SNAPSHOT_COMPLETE: u8 = 0x04;
 const TAG_REPLICATION: u8 = 0x10;
 const TAG_REMOTE_EVENT: u8 = 0x20;
 const TAG_UNRELIABLE_EVENT: u8 = 0x21;
+const TAG_CHARACTER_INTENT: u8 = 0x22;
 const TAG_FUNCTION_INVOKE: u8 = 0x30;
 const TAG_FUNCTION_RESULT: u8 = 0x31;
 
@@ -380,6 +446,21 @@ pub fn encode_message(message: &Message, graph: &NetGraph) -> Result<Vec<u8>, Co
         Message::RemoteEvent { remote, args } | Message::UnreliableEvent { remote, args } => {
             writer.u64(remote.get());
             encode_values_into(graph, args, &mut writer)?;
+        }
+        Message::CharacterIntent(intent) => {
+            writer.u32(intent.sequence);
+            for component in intent.movement {
+                writer.f32(component);
+            }
+            writer.bool(intent.jump);
+            writer.u8(intent.rotation.tag());
+            match intent.root_yaw {
+                Some(yaw) => {
+                    writer.bool(true);
+                    writer.f32(yaw);
+                }
+                None => writer.bool(false),
+            }
         }
         Message::RemoteFunctionInvoke { call, remote, args } => {
             writer.u64(call.get());
@@ -452,6 +533,33 @@ pub fn decode_message(bytes: &[u8]) -> Result<(Message, NetGraph), CodecError> {
             let remote = decode_net_id(decoder.reader())?;
             let args = decoder.values()?;
             Message::UnreliableEvent { remote, args }
+        }
+        TAG_CHARACTER_INTENT => {
+            let sequence = decoder.reader().u32()?;
+            let movement = [
+                decoder.reader().f32()?,
+                decoder.reader().f32()?,
+                decoder.reader().f32()?,
+            ];
+            let jump = decoder.reader().bool()?;
+            let raw_rotation = decoder.reader().u8()?;
+            let rotation =
+                CharacterRotation::from_tag(raw_rotation).ok_or(CodecError::InvalidTag {
+                    kind: "character rotation",
+                    tag: raw_rotation,
+                })?;
+            let root_yaw = if decoder.reader().bool()? {
+                Some(decoder.reader().f32()?)
+            } else {
+                None
+            };
+            Message::CharacterIntent(CharacterIntent {
+                sequence,
+                movement,
+                jump,
+                rotation,
+                root_yaw,
+            })
         }
         TAG_FUNCTION_INVOKE => {
             let call = CallId::new(decoder.reader().u64()?);
@@ -900,6 +1008,51 @@ mod tests {
     }
 
     #[test]
+    fn character_intent_round_trips() {
+        let intent = Message::CharacterIntent(CharacterIntent {
+            sequence: 17,
+            movement: [0.0, 0.0, -1.0],
+            jump: true,
+            rotation: CharacterRotation::CameraRelative,
+            root_yaw: Some(std::f32::consts::FRAC_PI_2),
+        });
+        assert_eq!(round_trip(intent.clone()), intent);
+        let movement_only = Message::CharacterIntent(CharacterIntent {
+            sequence: 18,
+            movement: [0.5, 0.0, -0.5],
+            jump: false,
+            rotation: CharacterRotation::MovementRelative,
+            root_yaw: None,
+        });
+        assert_eq!(round_trip(movement_only.clone()), movement_only);
+    }
+
+    #[test]
+    fn character_intent_rejects_an_unknown_rotation_frame() {
+        let mut bytes = encode_message(
+            &Message::CharacterIntent(CharacterIntent {
+                sequence: 1,
+                movement: [0.0, 0.0, 0.0],
+                jump: false,
+                rotation: CharacterRotation::MovementRelative,
+                root_yaw: None,
+            }),
+            &NetGraph::new(),
+        )
+        .expect("encode");
+        // The tag is followed by the sequence, three f32 components, the jump
+        // flag and then the rotation byte.
+        bytes[1 + 4 + 12 + 1] = 9;
+        assert!(matches!(
+            decode_message(&bytes),
+            Err(CodecError::InvalidTag {
+                kind: "character rotation",
+                tag: 9
+            })
+        ));
+    }
+
+    #[test]
     fn function_result_round_trips_both_kinds() {
         let call = CallId::new(8);
         let ok = Message::RemoteFunctionResult {
@@ -945,6 +1098,10 @@ mod tests {
             Ok(ProtocolVersion::new(1, 0))
         );
         assert!(ProtocolVersion::negotiate(local, ProtocolVersion::new(2, 0)).is_err());
-        assert!(ProtocolVersion::negotiate(local, ProtocolVersion::new(1, 1)).is_err());
+        assert_eq!(
+            ProtocolVersion::negotiate(local, ProtocolVersion::new(1, 1)),
+            Ok(ProtocolVersion::new(1, 1))
+        );
+        assert!(ProtocolVersion::negotiate(local, ProtocolVersion::new(1, 2)).is_err());
     }
 }

@@ -39,8 +39,9 @@ pub use client::{
 pub use error::{CodecError, DiscardReason, NetError, ProtocolError, TransportError};
 pub use ids::{CallId, ClientId, NetId};
 pub use message::{
-    InstanceState, Message, PROTOCOL_MAJOR, PROTOCOL_MINOR, PROTOCOL_VERSION, ParentRef,
-    ProtocolVersion, RejectCode, ReplicationOp, decode_message, encode_message,
+    CHARACTER_INTENT_BURST, CHARACTER_INTENT_MINOR, CHARACTER_INTENTS_PER_SECOND, CharacterIntent,
+    CharacterRotation, InstanceState, Message, PROTOCOL_MAJOR, PROTOCOL_MINOR, PROTOCOL_VERSION,
+    ParentRef, ProtocolVersion, RejectCode, ReplicationOp, decode_message, encode_message,
 };
 pub use server::{
     DisconnectReason, ModelStreamingBehavior, OwnershipState, RemoteConnection, ReplicationServer,

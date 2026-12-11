@@ -1987,3 +1987,232 @@ fn server_only_services_are_absent_on_the_client() {
         "a service the server never created is absent"
     );
 }
+
+// -- Character intent ------------------------------------------------------
+
+/// Builds a server tree with one `Player` and character per name.
+fn movement_place(names: &[&str]) -> (Dom, Vec<(Instance, Instance)>) {
+    let dom = Dom::with_reflection();
+    let players = dom
+        .root()
+        .get_service("Players")
+        .expect("service")
+        .expect("Players");
+    let workspace = dom
+        .root()
+        .get_service("Workspace")
+        .expect("service")
+        .expect("Workspace");
+    let mut people = Vec::new();
+    for name in names {
+        let player = dom.new_instance("Player").expect("player");
+        player
+            .set_property("Name", Variant::String((*name).to_owned()))
+            .expect("name");
+        player.set_parent(Some(&players)).expect("parent");
+        let model = dom.new_instance("Model").expect("model");
+        model
+            .set_property("Name", Variant::String((*name).to_owned()))
+            .expect("model name");
+        model.set_parent(Some(&workspace)).expect("model parent");
+        let humanoid = dom.new_instance("Humanoid").expect("humanoid");
+        humanoid.set_parent(Some(&model)).expect("humanoid parent");
+        player
+            .set_property("Character", Variant::Ref(Some(model.referent())))
+            .expect("character link");
+        people.push((player, humanoid));
+    }
+    (dom, people)
+}
+
+/// One server and one client per player, handshaken and idle.
+fn movement_world(
+    names: &[&str],
+    client_config: ClientConfig,
+) -> (
+    ReplicationServer,
+    Vec<ReplicationClient>,
+    Vec<(Instance, Instance)>,
+) {
+    let (dom, people) = movement_place(names);
+    let mut server = ReplicationServer::from_dom(dom);
+    let mut clients = Vec::new();
+    for (player, _) in &people {
+        let (server_end, client_end) = LoopbackTransport::pair();
+        server
+            .connect(Box::new(server_end), Some(player))
+            .expect("connect");
+        clients.push(
+            ReplicationClient::with_config(Box::new(client_end), client_config.clone())
+                .expect("client config"),
+        );
+    }
+    for client in &mut clients {
+        client.send().expect("hello");
+    }
+    server.receive().expect("hello");
+    server.send().expect("welcome and snapshot");
+    for client in &mut clients {
+        client.receive().expect("welcome");
+    }
+    server.take_events();
+    server.take_diagnostics();
+    (server, clients, people)
+}
+
+fn intent(sequence: u32, movement: [f32; 3]) -> rbx_net::CharacterIntent {
+    rbx_net::CharacterIntent {
+        sequence,
+        movement,
+        jump: false,
+        rotation: rbx_net::CharacterRotation::MovementRelative,
+        root_yaw: None,
+    }
+}
+
+#[test]
+fn character_intent_resolves_only_the_senders_character() {
+    let (mut server, mut clients, people) =
+        movement_world(&["Player1", "Player2"], ClientConfig::default());
+
+    clients[0].queue_character_intent(intent(1, [0.0, 0.0, -1.0]));
+    clients[0].send().expect("send");
+    server.receive().expect("receive");
+    let first = server
+        .take_events()
+        .into_iter()
+        .find_map(|event| match event {
+            ServerEvent::CharacterIntent {
+                client, humanoid, ..
+            } => Some((client, humanoid)),
+            _ => None,
+        })
+        .expect("intent from client one");
+    assert_eq!(first.1, people[0].1.referent());
+    assert_eq!(first.0, clients[0].client_id().expect("handshaken"));
+
+    clients[1].queue_character_intent(intent(1, [1.0, 0.0, 0.0]));
+    clients[1].send().expect("send");
+    server.receive().expect("receive");
+    let second = server
+        .take_events()
+        .into_iter()
+        .find_map(|event| match event {
+            ServerEvent::CharacterIntent { humanoid, .. } => Some(humanoid),
+            _ => None,
+        })
+        .expect("intent from client two");
+    assert_eq!(
+        second,
+        people[1].1.referent(),
+        "the target is the sender's own Humanoid, never another player's"
+    );
+    assert_ne!(first.1, second);
+}
+
+#[test]
+fn character_intent_is_clamped_and_sequenced() {
+    let (mut server, mut clients, _) = movement_world(&["Player1"], ClientConfig::default());
+    let client = &mut clients[0];
+
+    client.queue_character_intent(intent(2, [1000.0, 0.0, 0.0]));
+    client.send().expect("send");
+    server.receive().expect("receive");
+    let accepted = server
+        .take_events()
+        .into_iter()
+        .find_map(|event| match event {
+            ServerEvent::CharacterIntent { intent, .. } => Some(intent),
+            _ => None,
+        })
+        .expect("intent");
+    assert_eq!(accepted.sequence, 2);
+    assert!((accepted.movement[0] - 1.0).abs() < 1.0e-6);
+
+    // An older sequence is stale and never reaches the host.
+    client.queue_character_intent(intent(1, [0.0, 0.0, 1.0]));
+    client.send().expect("send");
+    server.receive().expect("receive");
+    assert!(
+        !server
+            .take_events()
+            .iter()
+            .any(|event| matches!(event, ServerEvent::CharacterIntent { .. }))
+    );
+
+    // Non-finite movement becomes zero; a camera-relative yaw is normalized.
+    let mut nan = intent(3, [f32::NAN, 0.0, 0.0]);
+    nan.rotation = rbx_net::CharacterRotation::CameraRelative;
+    nan.root_yaw = Some(100.0);
+    client.queue_character_intent(nan);
+    client.send().expect("send");
+    server.receive().expect("receive");
+    let sanitized = server
+        .take_events()
+        .into_iter()
+        .find_map(|event| match event {
+            ServerEvent::CharacterIntent { intent, .. } => Some(intent),
+            _ => None,
+        })
+        .expect("intent");
+    assert_eq!(sanitized.movement, [0.0, 0.0, 0.0]);
+    let yaw = sanitized.root_yaw.expect("camera-relative yaw");
+    assert!((-std::f32::consts::PI..=std::f32::consts::PI).contains(&yaw));
+
+    // A movement-relative intent drops a stray yaw.
+    let mut stray = intent(4, [0.0, 0.0, -1.0]);
+    stray.root_yaw = Some(1.0);
+    client.queue_character_intent(stray);
+    client.send().expect("send");
+    server.receive().expect("receive");
+    let sanitized = server
+        .take_events()
+        .into_iter()
+        .find_map(|event| match event {
+            ServerEvent::CharacterIntent { intent, .. } => Some(intent),
+            _ => None,
+        })
+        .expect("intent");
+    assert_eq!(sanitized.root_yaw, None);
+}
+
+#[test]
+fn character_intent_burst_is_rate_limited() {
+    let (mut server, mut clients, _) = movement_world(&["Player1"], ClientConfig::default());
+    for sequence in 1..=30 {
+        clients[0].queue_character_intent(intent(sequence, [0.0, 0.0, -1.0]));
+        clients[0].send().expect("send");
+    }
+    server.receive().expect("receive");
+    let accepted = server
+        .take_events()
+        .iter()
+        .filter(|event| matches!(event, ServerEvent::CharacterIntent { .. }))
+        .count();
+    assert_eq!(accepted, rbx_net::CHARACTER_INTENT_BURST as usize);
+    assert!(
+        server
+            .take_diagnostics()
+            .iter()
+            .any(|line| line.contains("rate limit"))
+    );
+}
+
+#[test]
+fn character_intent_waits_for_the_negotiated_minor() {
+    let older = ClientConfig {
+        version: rbx_net::ProtocolVersion::new(1, 0),
+        ..ClientConfig::default()
+    };
+    let (mut server, mut clients, _) = movement_world(&["Player1"], older);
+    clients[0].queue_character_intent(intent(1, [0.0, 0.0, -1.0]));
+    clients[0].send().expect("send");
+    server.receive().expect("receive");
+    assert!(
+        !server
+            .take_events()
+            .iter()
+            .any(|event| matches!(event, ServerEvent::CharacterIntent { .. })),
+        "a minor-0 session never sends the intent message"
+    );
+}
