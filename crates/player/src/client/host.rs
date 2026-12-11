@@ -67,6 +67,14 @@ pub trait PlayHost {
 
     /// Takes the fresh output, error and network records.
     fn drain_output(&mut self) -> HostOutput;
+
+    /// The package-backed GUI font set, when the host installed one.
+    ///
+    /// The window overlay uses this object for both layout and glyph
+    /// rasterisation, so it measures the same faces it draws.
+    fn gui_font(&self) -> Option<std::rc::Rc<crate::engine::PackageFonts>> {
+        self.engine().gui_font()
+    }
 }
 
 /// Client 1 of an in-process [`Session`].

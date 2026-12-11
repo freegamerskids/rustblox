@@ -589,6 +589,13 @@ impl LiveClient {
             .filter(|host| content_host_active(host))
     }
 
+    /// Installs package-backed GUI fonts for a windowed host.
+    ///
+    /// Returns whether a content host backed the installation.
+    pub fn install_package_fonts(&mut self) -> bool {
+        self.engine.install_package_fonts()
+    }
+
     /// The requested place id.
     pub fn place_id(&self) -> i64 {
         self.place_id

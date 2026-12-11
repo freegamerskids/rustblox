@@ -12,9 +12,10 @@ use std::rc::Rc;
 use player::client::{self, PlayError, PlayOptions};
 use player::engine::auth::{self, JobId, PlaceTarget, TicketProvider};
 use player::engine::{
-    self, ContentConfig, ContentHost, Engine, EngineError, RemoteConfig, ServicesConfig,
-    ServicesHost, Session,
+    self, ClientPackageConfig, ContentConfig, ContentHost, Engine, EngineError, RemoteConfig,
+    ServicesConfig, ServicesHost, Session,
 };
+use rbx_assets::ClientVersion;
 use rbx_script::{OutputKind, ScriptContextKind};
 use rbx_services::{BudgetPolicy, MarketplacePolicy, TeleportPolicy};
 
@@ -51,6 +52,10 @@ Run options:
   --content-dir <DIR>  Local content directory (default <place-directory>/content)
   --fetch-assets <on|off>  Fetch public assets from Roblox (default on for play, off otherwise)
   --asset-cache-dir <DIR>  Asset cache directory (default ./rbx-assets-cache)
+  --content-packages <on|off>  Fetch official client content packages on demand
+                     (default on for play, off otherwise)
+  --content-cache-dir <DIR>  Client package cache (default ./rbx-corescripts-cache)
+  --client-version-upload <HASH>  Override the pinned client deploy hash
   --corescripts-dir <DIR>  Load *.luau core scripts from DIR instead of the embedded set
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
@@ -89,6 +94,10 @@ Session options:
   --content-dir <DIR>  Local content directory (default <place-directory>/content)
   --fetch-assets <on|off>  Fetch public assets from Roblox (default on for play, off otherwise)
   --asset-cache-dir <DIR>  Asset cache directory (default ./rbx-assets-cache)
+  --content-packages <on|off>  Fetch official client content packages on demand
+                     (default on for play, off otherwise)
+  --content-cache-dir <DIR>  Client package cache (default ./rbx-corescripts-cache)
+  --client-version-upload <HASH>  Override the pinned client deploy hash
   --corescripts-dir <DIR>  Load *.luau core scripts from DIR instead of the embedded set
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
@@ -120,6 +129,10 @@ Play options:
   --content-dir <DIR>  Local content directory (default <place-directory>/content)
   --fetch-assets <on|off>  Fetch public assets from Roblox (default on for play, off otherwise)
   --asset-cache-dir <DIR>  Asset cache directory (default ./rbx-assets-cache)
+  --content-packages <on|off>  Fetch official client content packages on demand
+                     (default on for play, off otherwise)
+  --content-cache-dir <DIR>  Client package cache (default ./rbx-corescripts-cache)
+  --client-version-upload <HASH>  Override the pinned client deploy hash
   --corescripts-dir <DIR>  Load *.luau core scripts from DIR instead of the embedded set
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
@@ -257,6 +270,9 @@ struct RunOptions {
     content_dir: Option<PathBuf>,
     fetch_assets: bool,
     asset_cache_dir: PathBuf,
+    content_packages: bool,
+    content_cache_dir: PathBuf,
+    client_version: Option<ClientVersion>,
     corescripts_dir: Option<PathBuf>,
     services: ServiceOptions,
     strict: bool,
@@ -326,6 +342,9 @@ struct SessionOptions {
     content_dir: Option<PathBuf>,
     fetch_assets: bool,
     asset_cache_dir: PathBuf,
+    content_packages: bool,
+    content_cache_dir: PathBuf,
+    client_version: Option<ClientVersion>,
     corescripts_dir: Option<PathBuf>,
     services: ServiceOptions,
     strict: bool,
@@ -382,9 +401,14 @@ fn execute_join(
     let ticket = provider
         .place_ticket(&credential, &options.target())
         .map_err(CliError::Auth)?;
-    let content = live_content_host(None, true, PathBuf::from("rbx-assets-cache"))
-        .map_err(EngineError::from)
-        .map_err(CliError::Engine)?;
+    let content = live_content_host(
+        None,
+        true,
+        PathBuf::from("rbx-assets-cache"),
+        ClientPackageConfig::new(true, "rbx-corescripts-cache", ClientVersion::pinned()),
+    )
+    .map_err(EngineError::from)
+    .map_err(CliError::Engine)?;
     let mut client =
         engine::live::LiveClient::connect_with_content(&ticket, content).map_err(CliError::Live)?;
     writeln!(
@@ -458,6 +482,14 @@ fn execute(
         .with_remote(RemoteConfig::new(
             options.fetch_assets,
             options.asset_cache_dir.clone(),
+        ))
+        .with_client_packages(ClientPackageConfig::new(
+            options.content_packages,
+            options.content_cache_dir.clone(),
+            options
+                .client_version
+                .clone()
+                .unwrap_or_else(ClientVersion::pinned),
         ));
     if options.verbose
         && let Some(note) = config.note()
@@ -566,6 +598,14 @@ fn execute_session(
         .with_remote(RemoteConfig::new(
             options.fetch_assets,
             options.asset_cache_dir.clone(),
+        ))
+        .with_client_packages(ClientPackageConfig::new(
+            options.content_packages,
+            options.content_cache_dir.clone(),
+            options
+                .client_version
+                .clone()
+                .unwrap_or_else(ClientVersion::pinned),
         ));
     if options.verbose
         && let Some(note) = config.note()
@@ -710,6 +750,15 @@ fn execute_play_join(
         options.play.content_dir.clone(),
         options.play.fetch_assets,
         options.play.asset_cache_dir.clone(),
+        ClientPackageConfig::new(
+            options.play.content_packages,
+            options.play.content_cache_dir.clone(),
+            options
+                .play
+                .client_version
+                .clone()
+                .unwrap_or_else(ClientVersion::pinned),
+        ),
     )
     .map_err(PlayError::from)
     .map_err(CliError::Play)?;
@@ -742,10 +791,12 @@ fn live_content_host(
     content_dir: Option<PathBuf>,
     fetch_assets: bool,
     asset_cache_dir: PathBuf,
+    packages: ClientPackageConfig,
 ) -> Result<Rc<RefCell<ContentHost>>, engine::ContentError> {
     let cache_place = asset_cache_dir.join("live-join.rbxlx");
     let config = ContentConfig::resolve(&cache_place, content_dir)?
-        .with_remote(RemoteConfig::new(fetch_assets, asset_cache_dir));
+        .with_remote(RemoteConfig::new(fetch_assets, asset_cache_dir))
+        .with_client_packages(packages);
     Ok(Rc::new(RefCell::new(ContentHost::new(&config)?)))
 }
 
@@ -816,6 +867,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut content_dir: Option<PathBuf> = None;
     let mut fetch_assets: Option<bool> = None;
     let mut asset_cache_dir: Option<PathBuf> = None;
+    let mut content_packages: Option<bool> = None;
+    let mut content_cache_dir: Option<PathBuf> = None;
+    let mut client_version: Option<ClientVersion> = None;
     let mut corescripts_dir: Option<PathBuf> = None;
     let mut services = ServiceOptions::default();
     let mut place_id = None;
@@ -1014,6 +1068,29 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         asset_cache_dir =
                             Some(path_option(&mut args, inline, "--asset-cache-dir")?);
                     }
+                    "content-packages" => {
+                        let value = option_value(&mut args, inline, "--content-packages")?;
+                        content_packages = Some(match value.to_ascii_lowercase().as_str() {
+                            "on" => true,
+                            "off" => false,
+                            other => {
+                                return Err(format!(
+                                    "--content-packages expects `on` or `off`, got `{other}`"
+                                ));
+                            }
+                        });
+                    }
+                    "content-cache-dir" => {
+                        content_cache_dir =
+                            Some(path_option(&mut args, inline, "--content-cache-dir")?);
+                    }
+                    "client-version-upload" => {
+                        let value = option_value(&mut args, inline, "--client-version-upload")?;
+                        client_version = Some(
+                            ClientVersion::from_upload(&value)
+                                .map_err(|error| error.to_string())?,
+                        );
+                    }
                     "data-dir" => {
                         services.data_dir = Some(path_option(&mut args, inline, "--data-dir")?);
                     }
@@ -1195,6 +1272,10 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 fetch_assets: fetch_assets.unwrap_or(true),
                 asset_cache_dir: asset_cache_dir
                     .unwrap_or_else(|| PathBuf::from("rbx-assets-cache")),
+                content_packages: content_packages.unwrap_or(command == Command::Play),
+                content_cache_dir: content_cache_dir
+                    .unwrap_or_else(|| PathBuf::from("rbx-corescripts-cache")),
+                client_version: client_version.clone(),
                 mute,
                 corescripts_dir: None,
                 max_frames: frames,
@@ -1240,6 +1321,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let frames = frames.unwrap_or(DEFAULT_FRAMES);
     let fetch_assets = fetch_assets.unwrap_or(command == Command::Play);
     let asset_cache_dir = asset_cache_dir.unwrap_or_else(|| PathBuf::from("rbx-assets-cache"));
+    let content_packages = content_packages.unwrap_or(command == Command::Play);
+    let content_cache_dir =
+        content_cache_dir.unwrap_or_else(|| PathBuf::from("rbx-corescripts-cache"));
     Ok(match command {
         Command::Run => Invocation::Run(RunOptions {
             place,
@@ -1249,6 +1333,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             content_dir,
             fetch_assets,
             asset_cache_dir,
+            content_packages,
+            content_cache_dir: content_cache_dir.clone(),
+            client_version: client_version.clone(),
             corescripts_dir,
             services,
             strict,
@@ -1262,6 +1349,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             content_dir,
             fetch_assets,
             asset_cache_dir,
+            content_packages,
+            content_cache_dir: content_cache_dir.clone(),
+            client_version: client_version.clone(),
             corescripts_dir,
             services,
             strict,
@@ -1277,6 +1367,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 content_dir,
                 fetch_assets,
                 asset_cache_dir,
+                content_packages,
+                content_cache_dir,
+                client_version,
                 mute,
                 corescripts_dir,
                 max_frames: None,

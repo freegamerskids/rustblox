@@ -25,10 +25,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rbx_assets::{
-    ACCEPT_ENCODING, AssetBytes, AssetContainer, AssetKind, ContentProvider, ContentRef,
-    ContentStore, DiskCache, FetchManager, FetchPolicy, LoadError, LoadErrorKind,
-    MAX_REMOTE_ASSET_BYTES, ManifestError, RemoteError, RemoteErrorKind, RemoteRequest,
-    RemoteResponse, RemoteSource, RemoteStatus, Sleeper,
+    ACCEPT_ENCODING, AssetBytes, AssetContainer, AssetKind, CLIENT_PACKAGE_USER_AGENT,
+    ClientPackageError, ClientPackages, ClientVersion, ContentProvider, ContentRef, ContentStore,
+    DiskCache, FetchManager, FetchPolicy, LoadError, LoadErrorKind, MAX_REMOTE_ASSET_BYTES,
+    ManifestError, PackageRequest, PackageResponse, PackageTransport, RemoteError, RemoteErrorKind,
+    RemoteRequest, RemoteResponse, RemoteSource, RemoteStatus, Sleeper,
 };
 use rbx_dom::{Dom, Instance};
 use rbx_formats::Tree;
@@ -109,6 +110,63 @@ impl From<ContentError> for rbx_script::ScriptError {
     }
 }
 
+/// Official client package settings for one run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientPackageConfig {
+    enabled: bool,
+    cache_dir: PathBuf,
+    version: ClientVersion,
+}
+
+impl ClientPackageConfig {
+    /// Builds a configuration with an explicit version.
+    pub fn new(enabled: bool, cache_dir: impl Into<PathBuf>, version: ClientVersion) -> Self {
+        Self {
+            enabled,
+            cache_dir: cache_dir.into(),
+            version,
+        }
+    }
+
+    /// Builds the pinned version, optionally overridden by a deploy hash.
+    pub fn pinned(
+        enabled: bool,
+        cache_dir: impl Into<PathBuf>,
+        upload: Option<&str>,
+    ) -> Result<Self, ClientPackageError> {
+        let version = match upload {
+            Some(upload) => ClientVersion::from_upload(upload)?,
+            None => ClientVersion::pinned(),
+        };
+        Ok(Self::new(enabled, cache_dir, version))
+    }
+
+    /// Whether missing packages may be downloaded.
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// The root that holds one directory per client version.
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    /// The resolved client version.
+    pub fn version(&self) -> &ClientVersion {
+        &self.version
+    }
+
+    /// The `ExtraContent` root for this version.
+    pub fn extra_content_root(&self) -> PathBuf {
+        rbx_assets::PackageCache::new(&self.cache_dir, &self.version).extra_content_root()
+    }
+
+    /// The client content root for this version.
+    pub fn content_root(&self) -> PathBuf {
+        rbx_assets::PackageCache::new(&self.cache_dir, &self.version).content_root()
+    }
+}
+
 /// Remote fetching settings for one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteConfig {
@@ -155,6 +213,7 @@ pub struct ContentConfig {
     directory: Option<PathBuf>,
     project_root: PathBuf,
     remote: Option<RemoteConfig>,
+    client_packages: Option<ClientPackageConfig>,
     note: Option<String>,
 }
 
@@ -181,6 +240,7 @@ impl ContentConfig {
                     directory: Some(directory),
                     project_root,
                     remote: None,
+                    client_packages: None,
                     note: None,
                 })
             }
@@ -191,6 +251,7 @@ impl ContentConfig {
                         directory: Some(directory),
                         project_root,
                         remote: None,
+                        client_packages: None,
                         note: None,
                     })
                 } else {
@@ -204,6 +265,7 @@ impl ContentConfig {
                         directory: None,
                         project_root,
                         remote: None,
+                        client_packages: None,
                         note,
                     })
                 }
@@ -217,6 +279,7 @@ impl ContentConfig {
             directory: None,
             project_root: project_root.into(),
             remote: None,
+            client_packages: None,
             note: None,
         }
     }
@@ -247,18 +310,50 @@ impl ContentConfig {
         self.remote.as_ref()
     }
 
+    /// Installs the official client package source.
+    pub fn with_client_packages(mut self, packages: ClientPackageConfig) -> Self {
+        self.client_packages = Some(packages);
+        self
+    }
+
+    /// The official client package settings, when installed.
+    pub fn client_packages(&self) -> Option<&ClientPackageConfig> {
+        self.client_packages.as_ref()
+    }
+
+    /// The `ExtraContent` root of the package cache, when packages are
+    /// installed.
+    pub fn extra_content_root(&self) -> Option<PathBuf> {
+        self.client_packages
+            .as_ref()
+            .map(ClientPackageConfig::extra_content_root)
+    }
+
     /// Opens the store this config describes.
     pub fn open(&self) -> Result<ContentStore, ContentError> {
         let path = self
             .directory
             .as_ref()
             .map(|directory| directory.join("manifest.json"));
-        ContentStore::open(self.directory.clone(), self.project_root.clone()).map_err(|error| {
-            ContentError::Manifest {
+        let store = ContentStore::open(self.directory.clone(), self.project_root.clone()).map_err(
+            |error| ContentError::Manifest {
                 path: path.unwrap_or_else(|| PathBuf::from("manifest.json")),
                 reason: error.message().to_owned(),
-            }
-        })
+            },
+        )?;
+        let Some(packages) = &self.client_packages else {
+            return Ok(store);
+        };
+        let source = if packages.enabled {
+            ClientPackages::online(
+                packages.cache_dir.clone(),
+                packages.version.clone(),
+                Box::new(UreqPackageTransport::new()),
+            )
+        } else {
+            ClientPackages::offline(packages.cache_dir.clone(), packages.version.clone())
+        };
+        Ok(store.with_client_packages(Arc::new(source)))
     }
 }
 
@@ -439,6 +534,83 @@ fn transport_error(error: ureq::Transport) -> RemoteError {
     RemoteError::new(kind, message)
 }
 
+/// The production HTTPS transport for official client packages.
+///
+/// The agent has a 60 second timeout and follows the CDN's redirects. It uses
+/// the project user agent and never sends credentials.
+pub struct UreqPackageTransport {
+    agent: ureq::Agent,
+}
+
+impl fmt::Debug for UreqPackageTransport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UreqPackageTransport")
+            .field("endpoint", &rbx_assets::SETUP_CDN_BASE)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for UreqPackageTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UreqPackageTransport {
+    /// Builds the production transport.
+    pub fn new() -> Self {
+        Self {
+            agent: ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(60))
+                .build(),
+        }
+    }
+}
+
+impl PackageTransport for UreqPackageTransport {
+    fn fetch(&self, request: PackageRequest<'_>) -> Result<PackageResponse, ClientPackageError> {
+        let response = match self
+            .agent
+            .get(request.url)
+            .set("User-Agent", CLIENT_PACKAGE_USER_AGENT)
+            .set("Accept", "*/*")
+            .call()
+        {
+            Ok(response) => response,
+            Err(ureq::Error::Status(status, _)) => {
+                return Ok(PackageResponse {
+                    status,
+                    bytes: Vec::new(),
+                });
+            }
+            Err(ureq::Error::Transport(error)) => {
+                return Err(ClientPackageError::Transport(error.to_string()));
+            }
+        };
+        let status = response.status();
+        if status != 200 {
+            return Ok(PackageResponse {
+                status,
+                bytes: Vec::new(),
+            });
+        }
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .take(request.max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| ClientPackageError::Transport(error.to_string()))?;
+        if bytes.len() as u64 > request.max_bytes {
+            return Err(ClientPackageError::TooLarge {
+                url: request.url.to_owned(),
+                limit: request.max_bytes,
+            });
+        }
+        Ok(PackageResponse { status, bytes })
+    }
+}
+
 /// The engine's content backend for one run or one shared session.
 ///
 /// A session shares one host, so a status transition happens once and must be
@@ -552,9 +724,22 @@ impl ContentHost {
         &mut self.provider
     }
 
+    /// The read-only content store.
+    pub fn store(&self) -> &ContentStore {
+        self.provider.store()
+    }
+
     /// Non-fatal manifest warnings.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    /// The unpacked `ExtraContent` root, including `LuaPackages`.
+    pub fn extra_content_root(&self) -> Option<PathBuf> {
+        self.provider
+            .store()
+            .client_packages()
+            .map(|packages| packages.extra_content_root())
     }
 
     /// Requests and primes the content references of a freshly loaded tree.

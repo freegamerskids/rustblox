@@ -42,7 +42,9 @@ use rbx_render::text::{
 };
 use rbx_variant::{Content, Variant};
 
-use crate::engine::{GuiScene, MonospaceFontMetrics, PlayerGuiHitTest, ReflectionMetadata};
+use crate::engine::{
+    GuiScene, MonospaceFontMetrics, PackageFonts, PlayerGuiHitTest, ReflectionMetadata,
+};
 
 /// Glyph atlas width for the windowed GUI overlay.
 const GLYPH_ATLAS_WIDTH: u32 = 2048;
@@ -162,6 +164,7 @@ impl FontMetrics for SystemFontMetrics {
 #[derive(Debug)]
 enum LayoutFont {
     System(SystemFontMetrics),
+    Package(PackageFonts),
     Monospace(MonospaceFontMetrics),
 }
 
@@ -169,6 +172,7 @@ impl FontMetrics for LayoutFont {
     fn advance(&self, cluster: &str, style: &GuiTextStyle) -> f32 {
         match self {
             Self::System(metrics) => metrics.advance(cluster, style),
+            Self::Package(metrics) => FontMetrics::advance(metrics, cluster, style),
             Self::Monospace(metrics) => FontMetrics::advance(metrics, cluster, style),
         }
     }
@@ -308,6 +312,28 @@ impl GuiOverlay {
         };
         Ok(Self {
             font,
+            glyphs,
+            frame: OverlayFrame::new(),
+            draw_list: OverlayDrawList::new(),
+            images: ImageCache::new(),
+            resolver,
+            fallback,
+        })
+    }
+
+    /// Creates an overlay over package-backed fonts and glyphs.
+    ///
+    /// The font set also measures the layout, so `TextBounds` and the glyphs
+    /// the atlas rasterises come from the same faces.
+    pub fn with_fonts(
+        resolver: Box<dyn ImageAssetResolver>,
+        fonts: PackageFonts,
+    ) -> Result<Self, TextError> {
+        let atlas = GlyphAtlas::new(GLYPH_ATLAS_WIDTH, GLYPH_ATLAS_HEIGHT, GLYPH_ATLAS_PADDING)?;
+        let glyphs = GlyphCache::new(Box::new(fonts.clone()), atlas);
+        let fallback = fonts.fallback_reason().map(str::to_owned);
+        Ok(Self {
+            font: LayoutFont::Package(fonts),
             glyphs,
             frame: OverlayFrame::new(),
             draw_list: OverlayDrawList::new(),

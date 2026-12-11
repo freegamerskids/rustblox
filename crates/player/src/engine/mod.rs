@@ -17,6 +17,7 @@ mod camera;
 mod character;
 mod controls;
 mod effects;
+pub mod font;
 mod gui;
 mod gui_events;
 mod humanoid;
@@ -32,8 +33,8 @@ mod services;
 mod terrain;
 
 pub use assets::{
-    ContentConfig, ContentError, ContentHost, ContextContentService, RemoteConfig,
-    SharedContentHost, UreqRemoteSource, open_shared,
+    ClientPackageConfig, ContentConfig, ContentError, ContentHost, ContextContentService,
+    RemoteConfig, SharedContentHost, UreqPackageTransport, UreqRemoteSource, open_shared,
 };
 pub use audio::{
     AudioHost, CHANNELS as AUDIO_CHANNELS, SAMPLE_RATE as AUDIO_SAMPLE_RATE,
@@ -43,6 +44,7 @@ pub use camera::{CameraBounds, CameraConfig, CameraController};
 pub use character::{CharacterConfig, build_default_character, build_default_character_at};
 pub use controls::{ControlConfig, PlayerController};
 pub use effects::EffectsHost;
+pub use font::{PackageFontSource, PackageFonts};
 pub use gui::{
     DeliveredGuiAction, GuiActionKind, GuiScene, MonospaceFontMetrics, PlayerGuiHitTest,
     collect_screen_guis, player_gui_roots,
@@ -523,6 +525,7 @@ pub struct Engine {
     player_module_error: Option<EngineError>,
     native_player_controls: bool,
     gui_sync_error: Option<String>,
+    gui_font: Option<Rc<PackageFonts>>,
 }
 
 impl fmt::Debug for Engine {
@@ -687,6 +690,7 @@ impl Engine {
             player_module_error: None,
             native_player_controls: true,
             gui_sync_error: None,
+            gui_font: None,
         })
     }
 
@@ -984,6 +988,27 @@ impl Engine {
         }
     }
 
+    /// Installs package-backed font metrics and glyphs for the GUI.
+    ///
+    /// A windowed host calls this before the first frame so `TextBounds` and
+    /// the rendered glyphs share one face registry. Headless hosts leave it
+    /// unset and keep the deterministic monospace metrics.
+    pub fn install_package_fonts(&mut self) -> bool {
+        if self.gui_font.is_some() {
+            return true;
+        }
+        let Some(content) = &self.content else {
+            return false;
+        };
+        self.gui_font = Some(Rc::new(PackageFonts::new(Rc::clone(content))));
+        true
+    }
+
+    /// The installed package font set, when the host requested one.
+    pub fn gui_font(&self) -> Option<Rc<PackageFonts>> {
+        self.gui_font.clone()
+    }
+
     /// Lays out the player GUI and writes the computed `Absolute*` properties
     /// back to the tree with the frame driver's deterministic font metrics.
     ///
@@ -1002,7 +1027,13 @@ impl Engine {
         let viewport = rbx_gui::Viewport::desktop(input.client_size(), input.gui_inset());
         let dom = self.context.dom();
         let scene = GuiScene::from_dom(&dom);
-        let layout = scene.layout(&viewport, &MonospaceFontMetrics::default());
+        let layout = match &self.gui_font {
+            Some(font) => scene.layout(&viewport, font.as_ref()),
+            None => {
+                let fallback = MonospaceFontMetrics::default();
+                scene.layout(&viewport, &fallback)
+            }
+        };
         scene
             .sync_absolute_properties(&layout)
             .map_err(EngineError::Dom)

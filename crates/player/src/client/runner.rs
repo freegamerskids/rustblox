@@ -48,8 +48,8 @@ use super::overlay::{GuiOverlay, ImageAssetResolver, NullImageResolver, StoreIma
 use super::timing::{FrameCap, FrameClock};
 use crate::engine::live::LiveClient;
 use crate::engine::{
-    self, ContentConfig, ContentHost, EngineError, RemoteConfig, ServicesConfig, ServicesHost,
-    Session, SessionError,
+    self, ClientPackageConfig, ContentConfig, ContentHost, EngineError, RemoteConfig,
+    ServicesConfig, ServicesHost, Session, SessionError,
 };
 
 /// The simulated delta stored in the [`Session`] while it is built.
@@ -82,6 +82,12 @@ pub struct PlayOptions {
     pub fetch_assets: bool,
     /// On-disk cache directory for fetched assets.
     pub asset_cache_dir: PathBuf,
+    /// Whether official client content packages may be fetched on demand.
+    pub content_packages: bool,
+    /// Root that holds one directory per client version's packages.
+    pub content_cache_dir: PathBuf,
+    /// Deploy-hash override for the client packages.
+    pub client_version: Option<rbx_assets::ClientVersion>,
     /// Mute the system audio output instead of opening a device.
     pub mute: bool,
     /// A user-supplied directory that replaces the embedded core scripts.
@@ -263,13 +269,24 @@ pub fn run_play_with_services(
     options.validate()?;
     let loaded = engine::load_place_file(&options.place)?;
     engine::install_player_module_template(&loaded.dom)?;
-    let config = ContentConfig::resolve(&options.place, options.content_dir.clone())?.with_remote(
-        RemoteConfig::new(options.fetch_assets, options.asset_cache_dir.clone()),
+    let packages = ClientPackageConfig::new(
+        options.content_packages,
+        options.content_cache_dir.clone(),
+        options
+            .client_version
+            .clone()
+            .unwrap_or_else(rbx_assets::ClientVersion::pinned),
     );
+    let config = ContentConfig::resolve(&options.place, options.content_dir.clone())?
+        .with_remote(RemoteConfig::new(
+            options.fetch_assets,
+            options.asset_cache_dir.clone(),
+        ))
+        .with_client_packages(packages);
     let content = std::rc::Rc::new(std::cell::RefCell::new(ContentHost::new(&config)?));
     let services = services.map(ServicesHost::new).transpose()?;
     let corescripts_dir = options.corescripts_dir.clone();
-    let session = Session::with_content_and_setups(
+    let mut session = Session::with_content_and_setups(
         loaded.dom,
         options.session_clients,
         SESSION_DELTA,
@@ -281,6 +298,9 @@ pub fn run_play_with_services(
         },
         |client| client.set_core_scripts_dir(corescripts_dir.clone()),
     )?;
+    if let Some(client) = session.client_mut(0) {
+        client.install_package_fonts();
+    }
     let resolver: Box<dyn ImageAssetResolver> = Box::new(StoreImageResolver::new(content));
     run_host(
         options,
@@ -303,7 +323,15 @@ pub fn run_play_with_image_resolver(
     engine::install_player_module_template(&loaded.dom)?;
     let content = match &options.content_dir {
         Some(directory) => {
-            let config = ContentConfig::resolve(&options.place, Some(directory.clone()))?;
+            let config = ContentConfig::resolve(&options.place, Some(directory.clone()))?
+                .with_client_packages(ClientPackageConfig::new(
+                    options.content_packages,
+                    options.content_cache_dir.clone(),
+                    options
+                        .client_version
+                        .clone()
+                        .unwrap_or_else(rbx_assets::ClientVersion::pinned),
+                ));
             Some(std::rc::Rc::new(std::cell::RefCell::new(ContentHost::new(
                 &config,
             )?)))
@@ -311,7 +339,7 @@ pub fn run_play_with_image_resolver(
         None => None,
     };
     let corescripts_dir = options.corescripts_dir.clone();
-    let session = Session::with_content_and_setups(
+    let mut session = Session::with_content_and_setups(
         loaded.dom,
         options.session_clients,
         SESSION_DELTA,
@@ -319,6 +347,9 @@ pub fn run_play_with_image_resolver(
         |_| {},
         |client| client.set_core_scripts_dir(corescripts_dir.clone()),
     )?;
+    if let Some(client) = session.client_mut(0) {
+        client.install_package_fonts();
+    }
     run_host(
         options,
         Box::new(SessionClientView::new(session)),
@@ -336,12 +367,13 @@ pub fn run_play_with_image_resolver(
 /// installed on the live client supplies image resolution, so the GUI overlay
 /// and the scene builder read the same decoded assets the join primed.
 pub fn run_play_live(
-    client: LiveClient,
+    mut client: LiveClient,
     options: PlayOptions,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), PlayError> {
     validate_live_options(&options)?;
+    client.install_package_fonts();
     let resolver = live_image_resolver(&client);
     run_host(options, Box::new(client), resolver, stdout, stderr)
 }
@@ -354,13 +386,14 @@ pub fn run_play_live(
 /// test on the test harness thread. The caller owns the loop's platform
 /// extensions; this function only drives the client through it.
 pub fn run_play_live_with_event_loop(
-    client: LiveClient,
+    mut client: LiveClient,
     options: PlayOptions,
     event_loop: EventLoop<()>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), PlayError> {
     validate_live_options(&options)?;
+    client.install_package_fonts();
     let resolver = live_image_resolver(&client);
     run_host_on(
         options,
@@ -518,13 +551,12 @@ impl<'a> WindowApp<'a> {
             .image_resolver
             .take()
             .unwrap_or_else(|| Box::new(NullImageResolver));
-        let gui = GuiOverlay::new(resolver)?;
+        let gui = match self.host.gui_font() {
+            Some(fonts) => GuiOverlay::with_fonts(resolver, fonts.as_ref().clone())?,
+            None => GuiOverlay::new(resolver)?,
+        };
         if let Some(reason) = gui.fallback_reason() {
-            writeln!(
-                self.stderr,
-                "warning: {reason}; GUI text uses fallback metrics without glyph drawing"
-            )
-            .map_err(PlayError::Output)?;
+            writeln!(self.stderr, "warning: {reason}").map_err(PlayError::Output)?;
         }
         self.translator = InputTranslator::new(scale_factor);
         let scale_factor = self.translator.scale_factor();
@@ -963,6 +995,9 @@ mod tests {
             content_dir: None,
             fetch_assets: false,
             asset_cache_dir: "rbx-assets-cache".into(),
+            content_packages: false,
+            content_cache_dir: "rbx-corescripts-cache".into(),
+            client_version: None,
             mute: true,
             corescripts_dir: None,
             max_frames: Some(1),
@@ -1011,6 +1046,9 @@ mod tests {
             content_dir: None,
             fetch_assets: false,
             asset_cache_dir: "rbx-assets-cache".into(),
+            content_packages: false,
+            content_cache_dir: "rbx-corescripts-cache".into(),
+            client_version: None,
             mute: true,
             corescripts_dir: None,
             max_frames: None,
