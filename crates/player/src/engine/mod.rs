@@ -12,6 +12,7 @@
 mod anim;
 mod assets;
 mod audio;
+pub mod auth;
 mod camera;
 mod character;
 mod controls;

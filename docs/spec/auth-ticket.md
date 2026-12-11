@@ -1610,3 +1610,136 @@ a future implementation needs offline verification with a public key.
 | Join-data keys, `Player` identity mapping and client-claim warning | S14 |
 | Server authority over identity and replication | S15 |
 | Privacy rules, size policies, retry defaults and the `TicketProvider` contract | Rustblox design decisions in this document |
+
+## 14. Implementation notes: `player::engine::auth` (2026-12-11)
+
+These notes record where the first implementation had to choose a behaviour
+that this document marks OPEN, LOW or a policy default. Each choice is named
+so a later live measurement can replace it without touching the join
+pipeline.
+
+### 14.1 Shape
+
+- The provider lives in `crates/player/src/engine/auth.rs`. The crate owns the
+  HTTP and credential boundary; `rbx-net` continues to see only opaque bytes
+  in `ClientConfig.ticket`.
+- `SessionCredential` is loaded from `--credential-file` (which wins) or
+  `RUSTBLOX_ROBLOX_COOKIE`. It is never read from argv. The file may contain a
+  bare value, `.ROBLOSECURITY=<value>`, `ROBLOSECURITY=<value>`,
+  `Cookie: .ROBLOSECURITY=<value>`, a trailing newline and a UTF-8 BOM.
+  Multiple cookies, whitespace inside the value, non-ASCII bytes, NUL, CR, LF
+  and embedded quotes/backslashes are rejected. A named but unreadable file is
+  an error; there is no silent fallback to the environment.
+- `TicketProvider::place_ticket` keeps the section 10.1 signature.
+  `PlaceTicket` carries the opaque bytes plus a `PlaceJoin` metadata value, so
+  the caller receives the join response fields without a second trait method.
+  `PlaceTicket::into_parts` moves the metadata and a `Zeroizing<Vec<u8>>` out
+  for the one copy the `rbx-net` configuration requires.
+- `PlaceTicket` records the local acquisition time. The diagnostic
+  `expires_at_ms` is `acquired_at_ms + 120_000`, the section 5.4 freshness
+  margin; it is not the service's (OPEN) TTL.
+- `LiveTicketProvider` implements only the routes in section 4: the Game Join
+  POST, the optional `joinScriptUrl` GET, the optional
+  `GET /v1/client-assertion` and `POST /v1/authentication-ticket`. There is no
+  login, sign-up, redeem, renewal or challenge endpoint.
+
+### 14.2 Request fields chosen
+
+- Game Join body: exactly `placeId`, `isTeleport` and `browserTrackerId: 0`,
+  plus `gameId` for `/v1/join-game-instance`. `gameJoinAttemptId`,
+  `gamerTag`, `isPartyLeader`, `isPlayTogetherGame`, `channelName`,
+  `joinOrigin`, `partyId` and the other optional fields are omitted. This is
+  the section 4.4.2 minimum plus the install id the example shows; no client
+  assertion or party context is fabricated.
+- `Origin: https://www.roblox.com` and `Referer: https://www.roblox.com/` are
+  sent by default on POST routes and can be disabled with
+  `LiveTicketProvider::with_browser_headers(false)` (Q2).
+- A cached CSRF token is sent proactively on later POSTs to the same host and
+  credential. The cache is scoped by a SHA-256 of the credential and by host;
+  replacing the credential clears it. Tokens and assertions are zeroized when
+  replaced or dropped.
+- The account-ticket POST always sends `RBXAuthenticationNegotiation: 1`,
+  `Content-Type: application/json` and either
+  `{"clientAssertion":"..."}` or `{}` after a failed assertion (section
+  4.3.1's legacy fallback). The account ticket is read only from the
+  `rbx-authentication-ticket` response header.
+- Ticket, CSRF token and assertion sizes use the section 5.3 caps. Bodies are
+  read through a capped reader before allocation growth; the JSON cap is
+  1 MiB and the join-script cap is 4 MiB.
+- `joinScriptUrl` is followed only on an exact allowlisted host and only as a
+  GET. Its `--rbxsig%...%` prefix is skipped, never verified. A
+  `PlaceLauncher.ashx` request is **not** implemented: section 4.5/4.6 makes
+  it an explicit compatibility mode and Q7 leaves the current host LOW-MED.
+  The inline/URL join-script extraction inside the primary Game Join path is
+  implemented because section 4.4.4 and V6 specify it.
+
+### 14.3 Statuses and retries
+
+| Result | Decision |
+|:-------|:---------|
+| HTTP `200` | success for Game Join and auth; other 2xx values are `MalformedResponse` because the endpoint models are documented as `200` |
+| `307`/`308` | followed for at most 3 hops, same method and body, only to an absolute `https` allowlisted host; headers are rebuilt, never forwarded blindly |
+| `301`/`302`/`303` | `Network`; section 4.1 only permits `307`/`308` |
+| `401` | `Unauthenticated`, one request, no CSRF probe; the token cache is cleared |
+| `403` + `x-csrf-token` | cache the token, retry once; a second 403 with a token is `CsrfRejected` |
+| `403`, no token, code `0` | `CsrfRejected` |
+| `403` auth code `2` | `Forbidden { Referrer }` |
+| `403` Game Join code `1` | `Forbidden { Origin }` |
+| `403` Game Join code `2` | `Unauthenticated { code: Some(2) }` |
+| `400` auth code `1` | `MissingNegotiationHeader` |
+| `400` other / other 4xx | `RequestRejected { code }` |
+| `404` | `EndpointMissing { status: 404 }` |
+| `429` | honour `Retry-After` (delta-seconds or an IMF-fixdate), cap 60 s; otherwise 1 s, 2 s, 4 s backoff; 3 attempts total, then `RateLimited` |
+| `5xx` | 1 s, 2 s, 4 s backoff; 3 attempts total, then `Transient { attempts }` |
+| reset/timeout | bounded 3 attempts, then `Transient`; TLS, DNS, non-allowlisted redirects and malformed URLs are terminal `Network` |
+| `200`, `status != 2` | `PlaceRefused`; only `statusData.creatorExperienceBan` is classified (`Banned`); every other non-2 join status is `Unknown` |
+| `200`, `status == 2`, missing/empty `ClientTicket` | `MalformedResponse` |
+| `200`, `ClientTicket` over 16 KiB | `TicketTooLarge`, checked before a `0x8A` buffer is built |
+| join-script `PlaceId` present and not the requested place | `MalformedResponse` |
+
+Only the numeric `errors[0].code` is read from an error body; the message is
+never stored, logged or put in `TicketError`. The observer receives method,
+host, path (no query), status and attempt only.
+
+### 14.4 Live join wiring
+
+- `player auth-ticket --place <ID> [--credential-file <FILE>] [--job <ID>]
+  [--teleport]` prints `ticket_length`, `expires_at_ms` and the `PlaceJoin`
+  metadata. `SessionId` and `RandomSeed1` print as `<redacted>`; the ticket,
+  cookie, CSRF token and assertion never print.
+- `--join <PLACE_ID>` on `run`, `session` or `play`, or the `join` command,
+  performs the same acquisition and then the handshake only. It stops after
+  `ClientEvent::Joined`; building a world from the server's join data is a
+  separate task. A `0x9B` challenge is reported as unsupported, not solved.
+- `client_config_from_ticket` requires a positive `UserId` (the claim sent in
+  `0x8A`), uses protocol version `36`, platform and product `rustblox`, the
+  join response's `SessionId`, a `0x92` place nonce and a `0x90` JSON document
+  built from the response fields. The document never includes the ticket,
+  cookie, CSRF token, assertion, security key or raw join response.
+- The game-server address is taken from `MachineAddress`/`ServerPort`, then
+  `ServerConnections`, then `UdmuxEndpoints`. Resolution happens only in the
+  live handshake path; the ticket and HTTPS paths are DNS-free in tests.
+- The one unavoidable copy is `ClientConfig.ticket: Vec<u8>`, because that is
+  the landed `rbx-net` contract. The source bytes and the CSRF/assertion
+  buffers are zeroized; the configuration copy is owned by the session until
+  it drops.
+
+### 14.5 Inference report
+
+Everything below is a choice, not a sourced wire fact:
+
+- the exact minimum Game Join body (section 4.4.2 labels the fields, not which
+  optional ones the current service tolerates);
+- sending `Origin`/`Referer` by default and making them configurable (Q2);
+- `200` as the only accepted success status for the auth and Game Join
+  routes;
+- `301`/`302`/`303` as terminal `Network` rather than followed;
+- treating a second `403` carrying a token as terminal `CsrfRejected` (T3);
+- classifying only `creatorExperienceBan` as `Banned` and leaving the rest of
+  the place-status table `Unknown` (Q6);
+- the 120 s local freshness floor (section 5.4 already labels it
+  `[INFERENCE]`);
+- the exact cookie-file spellings accepted by the loader;
+- the extra credential character restrictions (printable ASCII without
+  `;`, `"` or `\`) beyond the NUL/CR/LF rule of section 5.2;
+- `ClientConfig` platform/product values and the `0x90` key set.

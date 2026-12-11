@@ -2036,16 +2036,19 @@ dependencies = [
  "rbx-math",
  "rbx-net",
  "rbx-physics",
+ "rbx-raknet",
  "rbx-reflection",
  "rbx-render",
  "rbx-script",
  "rbx-services",
  "rbx-terrain",
  "rbx-variant",
+ "serde_json",
  "sha2",
  "ureq",
  "wgpu",
  "winit",
+ "zeroize",
 ]
 
 [[package]]

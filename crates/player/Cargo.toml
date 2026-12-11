@@ -22,12 +22,16 @@ rbx-terrain.workspace = true
 rbx-effects.workspace = true
 rbx-render.workspace = true
 rbx-net.workspace = true
+rbx-raknet.workspace = true
 rbx-audio.workspace = true
 rbx-input.workspace = true
 rbx-gui.workspace = true
 rbx-anim.workspace = true
 rbx-assets.workspace = true
 rbx-services.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
 cpal.workspace = true
 pollster.workspace = true
 ureq.workspace = true
@@ -36,4 +40,3 @@ winit.workspace = true
 
 [dev-dependencies]
 png.workspace = true
-sha2.workspace = true
