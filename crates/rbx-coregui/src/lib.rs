@@ -60,6 +60,24 @@ pub const CORE_SCRIPTS_FOLDER: &str = "CoreScripts";
 /// The maximum number of queued `SendNotification` payloads.
 const MAX_QUEUED_NOTIFICATIONS: usize = 32;
 
+/// Which source supplies the modules the Studio package does not ship.
+///
+/// The player's `InExperience` patch carries the in-experience `CoreGui` and
+/// `CorePackages` trees as compiled bytecode. The Studio package carries the
+/// same code as source text for most modules and a pre-extracted supplement
+/// for the rest. The origin chooses what fills the gap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CoreScriptOrigin {
+    /// Use the compiled `InExperience` patch when the version cache has it,
+    /// otherwise fall back to the Studio package's supplements.
+    #[default]
+    Auto,
+    /// Use only the Studio source package and its pre-extracted supplements.
+    Studio,
+    /// Require the compiled `InExperience` patch and report its absence.
+    Compiled,
+}
+
 /// How the core script set is chosen.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CoreScriptConfig {
@@ -74,6 +92,8 @@ pub struct CoreScriptConfig {
     /// trees and registers the core-script sources instead of starting the
     /// rustblox fallback modules.
     pub source_root: Option<PathBuf>,
+    /// The module source for the trees the Studio package omits.
+    pub origin: CoreScriptOrigin,
 }
 
 impl CoreScriptConfig {
@@ -88,6 +108,7 @@ impl CoreScriptConfig {
         Self {
             directory: Some(directory.into()),
             source_root: None,
+            origin: CoreScriptOrigin::default(),
         }
     }
 
@@ -97,7 +118,15 @@ impl CoreScriptConfig {
         Self {
             directory: None,
             source_root: Some(root.into()),
+            origin: CoreScriptOrigin::default(),
         }
+    }
+
+    /// Selects where the modules the Studio package omits come from.
+    #[must_use]
+    pub fn with_origin(mut self, origin: CoreScriptOrigin) -> Self {
+        self.origin = origin;
+        self
     }
 }
 
@@ -239,7 +268,7 @@ pub fn install(
     }
 
     if let Some(source_root) = &config.source_root {
-        return install_roblox(context, source_root, root);
+        return install_roblox(context, source_root, config.origin, root);
     }
 
     let (scripts, warnings) = resolve_scripts(context, config);
@@ -273,9 +302,10 @@ pub fn install(
 fn install_roblox(
     context: &mut ScriptContext,
     source_root: &Path,
+    origin: CoreScriptOrigin,
     root: Instance,
 ) -> Result<CoreGui, CoreGuiError> {
-    let loaded = source::load(source_root)?;
+    let loaded = source::load(source_root, origin)?;
     let dom = Rc::clone(&context.dom());
     let data_model = dom.root();
     let core_packages = data_model
@@ -309,7 +339,7 @@ fn install_roblox(
     Ok(CoreGui {
         root,
         state,
-        warnings: Vec::new(),
+        warnings: loaded.warnings().to_vec(),
         source: Some(loaded),
     })
 }

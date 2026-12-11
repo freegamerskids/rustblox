@@ -27,6 +27,8 @@ use std::path::{Path, PathBuf};
 use rbx_clientpack::{Entry, InstanceClass, Source as PackSource};
 use rbx_script::{CoreScriptSource, ScriptContext};
 
+use crate::CoreScriptOrigin;
+
 /// A source module's payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModuleSource {
@@ -70,6 +72,11 @@ pub struct RobloxSource {
     registry: BTreeMap<String, CoreScriptSource>,
     /// The player-script template, loaded for later use.
     player_scripts: Vec<SourceNode>,
+    /// Modules translated from the compiled patch, and modules that failed
+    /// translation or verification and were therefore not installed.
+    warnings: Vec<String>,
+    /// How many modules the compiled patch supplied.
+    compiled_modules: usize,
 }
 
 impl RobloxSource {
@@ -102,6 +109,17 @@ impl RobloxSource {
     pub fn has_starter(&self, name: &str) -> bool {
         self.registry.contains_key(name)
     }
+
+    /// Warnings accumulated while loading, including every compiled module
+    /// whose bytecode was rejected.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// How many modules the compiled `InExperience` patch supplied.
+    pub fn compiled_modules(&self) -> usize {
+        self.compiled_modules
+    }
 }
 
 /// A failure to read a Studio source package.
@@ -118,6 +136,11 @@ pub enum SourceError {
     },
     /// The tree has no `StarterScript`.
     NoStarter,
+    /// The compiled patch was required but the version cache has no
+    /// `InExperience.rbxm`.
+    MissingCompiled(PathBuf),
+    /// The compiled patch exists but could not be read or parsed.
+    Compiled(String),
 }
 
 impl fmt::Display for SourceError {
@@ -126,6 +149,12 @@ impl fmt::Display for SourceError {
             Self::Missing(path) => write!(formatter, "missing source path {}", path.display()),
             Self::Io { path, message } => write!(formatter, "{}: {message}", path.display()),
             Self::NoStarter => formatter.write_str("the source tree has no StarterScript"),
+            Self::MissingCompiled(root) => write!(
+                formatter,
+                "the compiled InExperience patch is required but missing under {}",
+                root.display()
+            ),
+            Self::Compiled(message) => write!(formatter, "compiled InExperience patch: {message}"),
         }
     }
 }
@@ -133,7 +162,16 @@ impl fmt::Display for SourceError {
 impl std::error::Error for SourceError {}
 
 /// Loads the source tree rooted at `root`.
-pub fn load(root: &Path) -> Result<RobloxSource, SourceError> {
+///
+/// `origin` chooses what supplies the `CoreGui` and `CorePackages` modules the
+/// Studio package does not carry: the player's compiled `InExperience` patch,
+/// the pre-extracted supplements under `root`, or, with
+/// [`CoreScriptOrigin::Auto`], the patch when the version cache has it.
+/// Precedence is Studio source text, then the compiled patch, then the
+/// pre-extracted supplements. A compiled module whose bytecode cannot be
+/// translated or verified is reported in [`RobloxSource::warnings`] and is
+/// never installed.
+pub fn load(root: &Path, origin: CoreScriptOrigin) -> Result<RobloxSource, SourceError> {
     let core = root.join("CoreScripts");
     if !core.is_dir() {
         return Err(SourceError::Missing(core));
@@ -161,19 +199,6 @@ pub fn load(root: &Path) -> Result<RobloxSource, SourceError> {
     if !registry.contains_key("StarterScript") {
         return Err(SourceError::NoStarter);
     }
-    // The compiled RobloxGui tree fills files the Studio source package omits
-    // (notably the `jest.config` children the test-aware modules index).
-    let extra_gui = root.join("CoreGui").join("RobloxGui");
-    if extra_gui.is_dir() {
-        let mut map: BTreeMap<String, SourceNode> = read_tree(&extra_gui, "")?
-            .into_iter()
-            .map(|node| (node.name.clone(), node))
-            .collect();
-        for node in gui.drain(..) {
-            merge_node(&mut map, node);
-        }
-        gui = map.into_values().collect();
-    }
 
     let mut packages = Vec::new();
     let lua_packages = root.join("LuaPackages").join("Packages");
@@ -184,17 +209,6 @@ pub fn load(root: &Path) -> Result<RobloxSource, SourceError> {
             children: read_tree(&lua_packages, "")?,
         });
     }
-    let core_packages = root.join("CorePackages");
-    if core_packages.is_dir() {
-        let mut map: BTreeMap<String, SourceNode> = packages
-            .drain(..)
-            .map(|node| (node.name.clone(), node))
-            .collect();
-        for node in read_tree(&core_packages, "")? {
-            merge_node(&mut map, node);
-        }
-        packages = map.into_values().collect();
-    }
 
     let player_root = root.join("PlayerScripts");
     let player_scripts = if player_root.is_dir() {
@@ -203,48 +217,90 @@ pub fn load(root: &Path) -> Result<RobloxSource, SourceError> {
         Vec::new()
     };
 
-    // The Studio package omits the player's `Workspace/Packages` universe and
-    // some `RobloxGui` modules. The compiled InExperience patch in the same
-    // version cache fills them in; the Studio source keeps precedence, so a
-    // module with both forms stays debuggable.
-    if std::env::var_os("RUSTBLOX_COMPILED_SUPPLEMENT").is_some()
-        && let Some(compiled) = load_compiled(root)
-    {
-        let mut gui_map: BTreeMap<String, SourceNode> = gui
-            .drain(..)
-            .map(|node| (node.name.clone(), node))
-            .collect();
-        for node in compiled.gui {
-            merge_node(&mut gui_map, node);
+    // Pre-extracted supplements: the cache producer's earlier translation of
+    // the same patch. They are the fallback when no compiled patch is present.
+    let extra_gui = {
+        let directory = root.join("CoreGui").join("RobloxGui");
+        if directory.is_dir() {
+            read_tree(&directory, "")?
+        } else {
+            Vec::new()
         }
-        gui = gui_map.into_values().collect();
-        let mut package_map: BTreeMap<String, SourceNode> = packages
-            .drain(..)
-            .map(|node| (node.name.clone(), node))
-            .collect();
-        for node in compiled.packages {
-            merge_node(&mut package_map, node);
+    };
+    let extra_packages = {
+        let directory = root.join("CorePackages");
+        if directory.is_dir() {
+            read_tree(&directory, "")?
+        } else {
+            Vec::new()
         }
-        packages = package_map.into_values().collect();
+    };
+
+    let mut warnings = Vec::new();
+    let compiled = match origin {
+        CoreScriptOrigin::Studio => None,
+        CoreScriptOrigin::Compiled => load_compiled(root)?,
+        CoreScriptOrigin::Auto => load_compiled(root).unwrap_or_else(|error| {
+            // A cache with an unreadable patch falls back to the supplements
+            // rather than failing the boot; the failure is still reported.
+            warnings.push(error.to_string());
+            None
+        }),
+    };
+    if matches!(origin, CoreScriptOrigin::Compiled) && compiled.is_none() {
+        return Err(SourceError::MissingCompiled(root.to_path_buf()));
+    }
+    let mut compiled_modules = 0;
+    let (compiled_gui, compiled_packages) = if let Some(compiled) = compiled {
+        warnings.extend(compiled.warnings);
+        compiled_modules = compiled.modules;
         for (path, source) in compiled.registry {
             registry.entry(path).or_insert(source);
         }
-    }
+        (compiled.gui, compiled.packages)
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     Ok(RobloxSource {
         root: root.to_path_buf(),
-        gui,
-        packages,
+        gui: merge_trees(gui, compiled_gui, extra_gui),
+        packages: merge_trees(packages, compiled_packages, extra_packages),
         registry,
         player_scripts,
+        warnings,
+        compiled_modules,
     })
 }
 
-/// The compiled supplements one cache version can provide.
+/// Merges trees in descending precedence: the first list wins.
+fn merge_trees(
+    highest: Vec<SourceNode>,
+    middle: Vec<SourceNode>,
+    lowest: Vec<SourceNode>,
+) -> Vec<SourceNode> {
+    let mut map: BTreeMap<String, SourceNode> = BTreeMap::new();
+    for node in highest {
+        merge_node(&mut map, node);
+    }
+    for node in middle {
+        merge_node(&mut map, node);
+    }
+    for node in lowest {
+        merge_node(&mut map, node);
+    }
+    map.into_values().collect()
+}
+
+/// The compiled modules one cache version can provide.
 struct CompiledTrees {
     gui: Vec<SourceNode>,
     packages: Vec<SourceNode>,
     registry: BTreeMap<String, CoreScriptSource>,
+    /// Modules that failed translation or verification.
+    warnings: Vec<String>,
+    /// Modules the patch supplied.
+    modules: usize,
 }
 
 /// A tree node being assembled from instance paths.
@@ -296,80 +352,120 @@ impl TreeBuilder {
 /// The model lives in `dl/extracontent-models.zip` in the pinned cache, or in
 /// an unpacked `ExtraContent/models` directory. A missing patch is normal for
 /// a source-only checkout.
-fn load_compiled(root: &Path) -> Option<CompiledTrees> {
-    let entries = compiled_entries(root)?;
+fn load_compiled(root: &Path) -> Result<Option<CompiledTrees>, SourceError> {
+    let Some(entries) = compiled_entries(root)? else {
+        return Ok(None);
+    };
     let mut gui = TreeBuilder::default();
     let mut packages = TreeBuilder::default();
     let mut registry = BTreeMap::new();
+    let mut warnings = Vec::new();
+    let mut modules = 0usize;
     for entry in entries {
         let path = entry.path.replace('\\', "/");
+        let module = match entry_module(&entry) {
+            Ok(Some(module)) => {
+                modules += 1;
+                Some(module)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                // A module that fails translation or structural verification
+                // is reported and skipped; it never reaches the VM.
+                warnings.push(format!("compiled core module {path}: {error}"));
+                None
+            }
+        };
         if let Some(rest) = path.strip_prefix("CoreGui/RobloxGui/") {
             if !rest.is_empty() {
-                gui.insert(&rest.split('/').collect::<Vec<_>>(), entry_module(&entry));
+                gui.insert(&rest.split('/').collect::<Vec<_>>(), module);
             }
         } else if let Some(rest) = path.strip_prefix("CorePackages/") {
             if !rest.is_empty() {
-                packages.insert(&rest.split('/').collect::<Vec<_>>(), entry_module(&entry));
+                packages.insert(&rest.split('/').collect::<Vec<_>>(), module);
             }
         } else if let Some(rest) = path.strip_prefix("CoreScripts/")
             && matches!(
                 entry.class,
                 InstanceClass::ModuleScript | InstanceClass::LocalScript | InstanceClass::Script
             )
-            && let Some(source) = entry_module(&entry)
+            && let Some(module) = module
         {
-            let source = match source {
+            let source = match module {
                 ModuleSource::Text(text) => CoreScriptSource::text(text),
                 ModuleSource::Bytecode(bytes) => CoreScriptSource::bytecode(bytes),
             };
             registry.insert(rest.to_owned(), source);
         }
     }
-    Some(CompiledTrees {
+    Ok(Some(CompiledTrees {
         gui: gui.into_nodes(),
         packages: packages.into_nodes(),
         registry,
-    })
+        warnings,
+        modules,
+    }))
 }
 
 /// Reads the compiled pack entries from the version cache.
-fn compiled_entries(root: &Path) -> Option<Vec<Entry>> {
-    let version = root.parent()?;
+///
+/// `Ok(None)` means the cache has no compiled patch. A patch that exists but
+/// cannot be read or parsed is an error.
+fn compiled_entries(root: &Path) -> Result<Option<Vec<Entry>>, SourceError> {
+    let Some(version) = root.parent() else {
+        return Ok(None);
+    };
     for directory in [
         version.join("ExtraContent").join("models"),
         version.join("content").join("models"),
     ] {
         let path = directory.join("InExperience.rbxm");
         if path.is_file() {
-            let bytes = fs::read(&path).ok()?;
-            return rbx_clientpack::pack_from_model(&bytes, "InExperience")
-                .ok()
-                .map(|pack| pack.entries);
+            let bytes = fs::read(&path)
+                .map_err(|error| SourceError::Compiled(format!("{}: {error}", path.display())))?;
+            let pack = rbx_clientpack::pack_from_model(&bytes, "InExperience")
+                .map_err(|error| SourceError::Compiled(format!("{}: {error}", path.display())))?;
+            return Ok(Some(pack.entries));
         }
     }
     let zip = version.join("dl").join("extracontent-models.zip");
-    let bytes = fs::read(zip).ok()?;
-    let archive = rbx_clientpack::ZipArchive::parse(&bytes).ok()?;
-    let entry = archive.entries().iter().find(|entry| {
+    let bytes = match fs::read(&zip) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(SourceError::Compiled(format!("{}: {error}", zip.display())));
+        }
+    };
+    let archive = rbx_clientpack::ZipArchive::parse(&bytes)
+        .map_err(|error| SourceError::Compiled(format!("{}: {error}", zip.display())))?;
+    let Some(entry) = archive.entries().iter().find(|entry| {
         entry
             .name()
             .replace('\\', "/")
             .ends_with("InExperience.rbxm")
-    })?;
-    let data = archive.read(entry).ok()?;
-    rbx_clientpack::pack_from_model(&data, "InExperience")
-        .ok()
-        .map(|pack| pack.entries)
+    }) else {
+        return Ok(None);
+    };
+    let data = archive
+        .read(entry)
+        .map_err(|error| SourceError::Compiled(format!("{}: {error}", zip.display())))?;
+    let pack = rbx_clientpack::pack_from_model(&data, "InExperience")
+        .map_err(|error| SourceError::Compiled(format!("{}: {error}", zip.display())))?;
+    Ok(Some(pack.entries))
 }
 
 /// Converts one compiled source into a loadable module payload.
-fn entry_module(entry: &Entry) -> Option<ModuleSource> {
+///
+/// Translation verifies the decoded instruction stream; a module that fails
+/// is returned as an error so the caller can report it and skip it.
+fn entry_module(entry: &Entry) -> Result<Option<ModuleSource>, String> {
     match &entry.source {
-        Some(PackSource::Text(text)) => Some(ModuleSource::Text(text.clone())),
+        Some(PackSource::Text(text)) => Ok(Some(ModuleSource::Text(text.clone()))),
         Some(PackSource::Bytecode(bytecode)) => rbx_bytecode::v14::translate(&bytecode.payload)
-            .ok()
-            .map(ModuleSource::Bytecode),
-        None => None,
+            .map(ModuleSource::Bytecode)
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        None => Ok(None),
     }
 }
 

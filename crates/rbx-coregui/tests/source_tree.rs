@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rbx_coregui::CoreScriptOrigin;
 use rbx_coregui::source::{ModuleSource, SourceNode};
 
 fn temp_root(name: &str) -> PathBuf {
@@ -51,7 +52,7 @@ fn maps_folders_init_files_and_packages() {
         "return { Roact = true }",
     );
 
-    let loaded = rbx_coregui::source::load(&root).expect("load");
+    let loaded = rbx_coregui::source::load(&root, CoreScriptOrigin::Studio).expect("load");
     assert!(loaded.has_starter("StarterScript"));
     assert!(loaded.has_starter("CoreScripts/ErrorReporter"));
     assert_eq!(loaded.registry_len(), 2);
@@ -82,6 +83,106 @@ fn maps_folders_init_files_and_packages() {
 fn rejects_a_tree_without_starter() {
     let root = temp_root("nostarter");
     write(&root, "CoreScripts/CoreScripts/Other.lua", "return 1");
-    assert!(rbx_coregui::source::load(&root).is_err());
+    assert!(rbx_coregui::source::load(&root, CoreScriptOrigin::Studio).is_err());
     let _ = fs::remove_dir_all(&root);
+}
+
+/// Builds a version-cache-shaped root: `<base>/<version>/source`.
+fn cache_root(name: &str) -> (PathBuf, PathBuf) {
+    let base = temp_root(name);
+    let version = base.join("0.0.0");
+    let root = version.join("source");
+    fs::create_dir_all(root.join("CoreScripts")).expect("source root");
+    write(&root, "CoreScripts/StarterScript.lua", "return true");
+    (version, root)
+}
+
+#[test]
+fn compiled_origin_requires_the_player_patch() {
+    let (_, root) = cache_root("compiled-missing");
+    let error = rbx_coregui::source::load(&root, CoreScriptOrigin::Compiled)
+        .expect_err("compiled origin needs the patch");
+    assert!(matches!(
+        error,
+        rbx_coregui::source::SourceError::MissingCompiled(_)
+    ));
+    let _ = fs::remove_dir_all(root.parent().expect("version").parent().expect("base"));
+}
+
+#[test]
+fn studio_origin_ignores_a_broken_player_patch() {
+    let (version, root) = cache_root("studio-broken");
+    fs::create_dir_all(version.join("dl")).expect("dl");
+    fs::write(version.join("dl/extracontent-models.zip"), b"not a zip").expect("zip");
+    let loaded = rbx_coregui::source::load(&root, CoreScriptOrigin::Studio).expect("studio load");
+    assert_eq!(loaded.compiled_modules(), 0);
+    assert!(loaded.warnings().is_empty());
+
+    let error = rbx_coregui::source::load(&root, CoreScriptOrigin::Compiled)
+        .expect_err("compiled origin reads the patch");
+    assert!(matches!(
+        error,
+        rbx_coregui::source::SourceError::Compiled(_)
+    ));
+
+    let loaded = rbx_coregui::source::load(&root, CoreScriptOrigin::Auto)
+        .expect("auto falls back to the Studio supplements");
+    assert_eq!(loaded.compiled_modules(), 0);
+    assert_eq!(loaded.warnings().len(), 1);
+    assert!(loaded.warnings()[0].contains("compiled InExperience patch"));
+    let _ = fs::remove_dir_all(version.parent().expect("base"));
+}
+
+#[test]
+fn auto_uses_the_pre_extracted_supplements_without_a_patch() {
+    let (version, root) = cache_root("auto-supplements");
+    write(
+        &root,
+        "CoreGui/RobloxGui/Modules/Extra.lua",
+        "return { Extra = true }",
+    );
+    let loaded = rbx_coregui::source::load(&root, CoreScriptOrigin::Auto).expect("auto load");
+    let modules = child(loaded.gui(), "Modules");
+    let extra = child(&modules.children, "Extra");
+    assert!(matches!(extra.source, Some(ModuleSource::Text(_))));
+    assert_eq!(loaded.compiled_modules(), 0);
+    let _ = fs::remove_dir_all(version.parent().expect("base"));
+}
+
+fn real_source_root() -> Option<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../rbx-corescripts-cache/0.750.0.7502041/source");
+    root.is_dir().then_some(root)
+}
+
+#[test]
+#[ignore = "needs Roblox CoreScripts in rbx-corescripts-cache"]
+fn loads_the_compiled_patch_by_default() {
+    let Some(root) = real_source_root() else {
+        return;
+    };
+    let loaded =
+        rbx_coregui::source::load(&root, CoreScriptOrigin::Auto).expect("auto load succeeds");
+    assert!(
+        loaded.compiled_modules() > 40_000,
+        "expected the InExperience patch to supply the in-experience modules, got {}",
+        loaded.compiled_modules()
+    );
+    assert!(
+        loaded.warnings().is_empty(),
+        "compiled modules failed verification: {:?}",
+        loaded.warnings().iter().take(10).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+#[ignore = "needs Roblox CoreScripts in rbx-corescripts-cache"]
+fn studio_origin_does_not_open_the_compiled_patch() {
+    let Some(root) = real_source_root() else {
+        return;
+    };
+    let loaded =
+        rbx_coregui::source::load(&root, CoreScriptOrigin::Studio).expect("studio load succeeds");
+    assert_eq!(loaded.compiled_modules(), 0);
+    assert!(loaded.warnings().is_empty());
 }
