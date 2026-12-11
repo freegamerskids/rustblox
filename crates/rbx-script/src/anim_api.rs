@@ -33,7 +33,11 @@ pub(crate) const TRACK_DOMAIN: u16 = 1;
 const TWEEN_METHODS: [&str; 3] = ["Create", "GetValue", "GetValueFromTweenInfo"];
 
 /// The `Animator` functions answered by the provider.
-const ANIMATOR_METHODS: [&str; 2] = ["LoadAnimation", "GetPlayingAnimationTracks"];
+const ANIMATOR_METHODS: [&str; 3] = [
+    "LoadAnimation",
+    "GetPlayingAnimationTracks",
+    "GetPlayingAnimationTracksCoreScript",
+];
 
 /// Creates the tween and animation functions and stores them for member
 /// lookup.
@@ -145,9 +149,21 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
             Ok(Value::Table(tracks))
         })?,
     ));
+    // The core-facing spelling of the same read; the pinned AvatarMood
+    // CoreScript calls it and the reflected name is core-only.
+    let playing_tracks = functions
+        .iter()
+        .find(|(name, _)| *name == "GetPlayingAnimationTracks")
+        .map(|(_, function)| function.clone());
     let mut state = host.borrow_mut();
     for (name, function) in functions {
         state.functions.anim_methods.insert(name, function);
+    }
+    if let Some(function) = playing_tracks {
+        state
+            .functions
+            .anim_methods
+            .insert("GetPlayingAnimationTracksCoreScript", function);
     }
     Ok(())
 }

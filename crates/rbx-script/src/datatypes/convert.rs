@@ -93,8 +93,10 @@ pub(crate) fn lua_to_variant(
     Ok(match expected {
         VariantType::Bool => Variant::Bool(boolean(value)?),
         VariantType::Int32 => {
+            // A number assigned to an int property saturates at the property's
+            // width instead of raising: `math.huge` asks for the largest int.
             let integer = super::integer(value)?;
-            Variant::Int32(i32::try_from(integer).map_err(|_| out_of_range("Int32"))?)
+            Variant::Int32(integer.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
         }
         VariantType::Int64 => Variant::Int64(super::integer(value)?),
         VariantType::Float32 => Variant::Float32(super::number(value)?),
@@ -212,10 +214,6 @@ fn bytes(value: &Value) -> DataTypeResult<Vec<u8>> {
             found: other.type_name(),
         }),
     }
-}
-
-fn out_of_range(name: &str) -> DatatypeError {
-    DatatypeError::InvalidArgument(format!("number is outside the {name} range"))
 }
 
 fn channel_byte(channel: f32) -> u8 {

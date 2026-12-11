@@ -347,6 +347,8 @@ pub(crate) struct HostState {
     pub(crate) input: Option<Rc<dyn crate::InputProvider>>,
     /// The `UserInputService` instance that owns script-visible input signals.
     pub(crate) input_service: Option<Ref>,
+    /// `Player:GetMouse()` objects, one per player.
+    pub(crate) player_mouse: HashMap<Ref, AnyUserData>,
     /// Cached `InputObject` userdata, keyed by view identity. The table has
     /// weak values so an object no script retains can be collected.
     pub(crate) input_objects: Option<Table>,
@@ -358,6 +360,8 @@ pub(crate) struct HostState {
     pub(crate) gui: Option<Rc<dyn crate::gui_api::GuiInteraction>>,
     /// The camera projection provider installed by the integration layer.
     pub(crate) camera: Option<Rc<dyn crate::CameraProjection>>,
+    /// The font-engine text measurement behind `TextService`.
+    pub(crate) text_measure: Option<Rc<dyn crate::TextMeasure>>,
     /// The `GuiService.SelectedObject` referent, when a script selected one.
     pub(crate) selected_object: Option<Ref>,
     /// The client core UI registry, when the host installed one.
@@ -491,11 +495,13 @@ impl HostState {
             service_host: crate::services::HostServices::default(),
             input: None,
             input_service: None,
+            player_mouse: HashMap::new(),
             input_objects: None,
             input_pending: Vec::new(),
             input_dispatching: false,
             gui: None,
             camera: None,
+            text_measure: None,
             selected_object: None,
             core_gui: None,
             core_scripts: HashSet::new(),
@@ -513,13 +519,27 @@ impl HostState {
                     "InGameGlobalGuiInset".to_owned(),
                     crate::flags::FlagValue::String("0".to_owned()),
                 );
-                // The voice manager requires the avatar-chat service handle
-                // whenever avatar chat is enabled; the client's platform flags
-                // turn both on together.
+                // The desktop client ships with avatar chat enabled (the
+                // service exists and answers, even though an offline user is
+                // not voice-eligible). The voice manager requires the
+                // avatar-chat service handle whenever this flag is on, and the
+                // settings service supplies the manager flag itself.
+                flags.set_override(
+                    "AvatarChatServiceEnabled".to_owned(),
+                    crate::flags::FlagValue::Bool(true),
+                );
                 flags.set_override(
                     "VoiceChatServiceManagerUseAvatarChat".to_owned(),
                     crate::flags::FlagValue::Bool(true),
                 );
+                // The desktop client persists leaderboard visibility in
+                // `UserSettings().GameSettings.PlayerListVisible`. The
+                // `PlayerListPersistVisibility` flag is
+                // `DefineFastFlag(...) and game:GetEngineFeature(
+                // "AddPlayerListVisibleSettings")`, so the engine feature is
+                // what makes the player list start hidden and Tab toggle it,
+                // as the official desktop client does.
+                flags.set_engine_feature("AddPlayerListVisibleSettings".to_owned(), true);
                 flags
             },
             gui_focused: false,
@@ -1006,6 +1026,21 @@ impl ScriptContext {
     /// methods raise the missing-provider error again.
     pub fn clear_camera_projection(&mut self) {
         self.state.borrow_mut().camera = None;
+    }
+
+    /// Installs the font engine behind `TextService:GetTextSize` and
+    /// `GetTextBoundsAsync`.
+    ///
+    /// The same provider measures GUI layout and draws the glyphs, so a
+    /// script's measured extent and the rendered label agree.
+    pub fn set_text_measure(&mut self, provider: Rc<dyn crate::TextMeasure>) {
+        self.state.borrow_mut().text_measure = Some(provider);
+    }
+
+    /// Removes the font engine, so text measurement falls back to the
+    /// deterministic estimate.
+    pub fn clear_text_measure(&mut self) {
+        self.state.borrow_mut().text_measure = None;
     }
 
     /// Installs the client core UI registry behind `GuiService` and

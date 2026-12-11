@@ -253,6 +253,16 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
             })
         })?,
     ));
+    functions.push((
+        "GetServerTimeNow",
+        lua.create_function(|_, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            require_world_root(&host, &instance, "GetServerTimeNow")?;
+            // The host has no wall clock; the deterministic simulated time is
+            // the server clock scripts can compare against one another.
+            Ok(host.borrow().sim_time)
+        })?,
+    ));
     let mut state = host.borrow_mut();
     for (name, function) in functions {
         state.functions.world_methods.insert(name, function);

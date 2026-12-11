@@ -832,7 +832,11 @@ fn fill_game_settings(
         "GetPropertyChangedSignal",
         lua.create_function(move |_, _: (Value, Value)| Ok(signal_clone.clone()))?,
     )?;
-    service.set("Changed", signal)?;
+    service.set("Changed", signal.clone())?;
+    // The video-recording toggle announcement. The offline host never
+    // changes the setting, but CoreScripts connect to it while installing
+    // the screenshots/capture notifications.
+    service.set("VideoRecordingChangeRequest", signal)?;
     Ok(())
 }
 

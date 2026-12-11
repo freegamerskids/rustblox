@@ -110,6 +110,44 @@ fn boots_roblox_core_scripts_without_errors() {
 
 #[test]
 #[ignore = "needs Roblox CoreScripts in rbx-corescripts-cache"]
+fn player_list_starts_hidden_and_tab_shows_it() {
+    let mut session = source_session();
+    for _ in 0..200 {
+        session.advance();
+    }
+    let width = 1280.0;
+    let hidden_x = |session: &Session| {
+        let core = core_gui(session.client(0).expect("client"));
+        let screen = core
+            .find_first_child("PlayerList", false)
+            .expect("PlayerList ScreenGui");
+        let list = find(&screen, "PlayerScrollList");
+        list.and_then(|list| match list.get_property("AbsolutePosition") {
+            Some(Variant::Vector2(position)) => Some(position.x),
+            _ => None,
+        })
+    };
+    // At join the desktop client keeps the leaderboard off-screen until Tab.
+    if let Some(x) = hidden_x(&session) {
+        assert!(x >= width, "leaderboard should start hidden, x={x}");
+    }
+    press(session.client_mut(0).expect("client"), HostKey::Tab);
+    for _ in 0..40 {
+        session.advance();
+    }
+    let shown = hidden_x(&session).expect("leaderboard exists after Tab");
+    assert!(shown < width, "Tab must show the leaderboard, x={shown}");
+    for error in session.take_errors() {
+        assert!(
+            !error.record.message.contains("PlayerList"),
+            "player list error: {:?}",
+            error.record.message
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs Roblox CoreScripts in rbx-corescripts-cache"]
 fn escape_opens_the_roblox_menu() {
     let mut session = source_session();
     for _ in 0..120 {

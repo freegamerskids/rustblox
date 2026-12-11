@@ -2328,11 +2328,389 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     ] {
         methods.push((("CollectionService".to_owned(), name.to_owned()), function));
     }
+    // Player:GetMouse returns the shared PlayerMouse for the local player.
+    // It reads the input provider and camera live, so X/Y/Hit/Target match
+    // the frame the player sees.
+    let get_mouse = {
+        let host = Rc::clone(host);
+        lua.create_function(move |lua, this: AnyUserData| {
+            let data = this
+                .borrow::<InstanceData>()
+                .map_err(|_| mlua::Error::RuntimeError("GetMouse expects a Player".to_owned()))?;
+            if data.instance.class_name() != "Player" {
+                return Err(mlua::Error::RuntimeError(
+                    "GetMouse expects a Player".to_owned(),
+                ));
+            }
+            let referent = data.instance.referent();
+            drop(data);
+            Ok(Value::UserData(crate::mouse::mouse_value(
+                lua, &host, referent,
+            )?))
+        })?
+    };
+    methods.push((("Player".to_owned(), "GetMouse".to_owned()), get_mouse));
+    // Players:GetUserThumbnailAsync returns a canonical rbxthumb reference
+    // for the requested user and size. The content provider starts the fetch
+    // immediately, and the second result reports whether the image is ready.
+    let get_user_thumbnail = {
+        let host = Rc::clone(host);
+        lua.create_function(
+            move |lua,
+                  (_this, user_id, thumbnail_type, thumbnail_size): (
+                AnyUserData,
+                i64,
+                Value,
+                Value,
+            )|
+                  -> mlua::Result<MultiValue> {
+                if user_id < 0 {
+                    return Err(mlua::Error::RuntimeError(
+                        "invalid argument #1 to 'GetUserThumbnailAsync' (user id must be positive)"
+                            .to_owned(),
+                    ));
+                }
+                let kind =
+                    enum_item_value(&thumbnail_type, "ThumbnailType", "GetUserThumbnailAsync")?;
+                let kind = match kind {
+                    0 => "AvatarHeadShot",
+                    1 => "AvatarBust",
+                    2 => "Avatar",
+                    _ => {
+                        return Err(mlua::Error::RuntimeError(
+                            "invalid argument #2 to 'GetUserThumbnailAsync' (unknown ThumbnailType)"
+                                .to_owned(),
+                        ));
+                    }
+                };
+                let size =
+                    enum_item_value(&thumbnail_size, "ThumbnailSize", "GetUserThumbnailAsync")?;
+                let side = match size {
+                    0 => 48,
+                    1 => 180,
+                    2 => 420,
+                    3 => 60,
+                    4 => 100,
+                    5 => 150,
+                    6 => 352,
+                    _ => {
+                        return Err(mlua::Error::RuntimeError(
+                            "invalid argument #3 to 'GetUserThumbnailAsync' (unknown ThumbnailSize)"
+                                .to_owned(),
+                        ));
+                    }
+                };
+                let content = format!("rbxthumb://type={kind}&id={user_id}&w={side}&h={side}");
+                let ready = {
+                    let state = host.borrow_mut();
+                    match state.content.clone() {
+                        Some(provider) => {
+                            provider
+                                .borrow_mut()
+                                .request(&content, crate::content::ContentKind::Image);
+                            matches!(
+                                provider.borrow_mut().status(&content),
+                                crate::content::ContentStatus::Success
+                            )
+                        }
+                        None => false,
+                    }
+                };
+                Ok(MultiValue::from_vec(vec![
+                    Value::String(lua.create_string(&content)?),
+                    Value::Boolean(ready),
+                ]))
+            },
+        )?
+    };
+    methods.push((
+        ("Players".to_owned(), "GetUserThumbnailAsync".to_owned()),
+        get_user_thumbnail,
+    ));
+    // TextService measures through the renderer's font engine so a script's
+    // extent and the drawn label agree.
+    let text_size = {
+        let host = Rc::clone(host);
+        lua.create_function(
+            move |lua,
+                  (_this, text, size, font, frame): (AnyUserData, String, Value, Value, Value)|
+                  -> mlua::Result<MultiValue> {
+                let size = text_size_argument(&size, "GetTextSize")?;
+                let font = text_font_argument(&font, "GetTextSize")?;
+                let frame = frame_argument(&frame, "GetTextSize")?.x;
+                let (bounds, line_height) = crate::text::measure(&host, &text, size, font, frame);
+                Ok(MultiValue::from_vec(vec![
+                    Value::UserData(crate::datatypes::create_userdata(lua, bounds)?),
+                    Value::UserData(crate::datatypes::create_userdata(lua, line_height)?),
+                ]))
+            },
+        )?
+    };
+    let text_bounds = {
+        let host = Rc::clone(host);
+        lua.create_function(move |lua, (_this, params): (AnyUserData, Table)| {
+            let text: String = params.get("Text").unwrap_or_default();
+            let size = match params.get::<Value>("Size")? {
+                Value::Nil => params.get::<Value>("TextSize")?,
+                value => value,
+            };
+            let size = text_size_argument(&size, "GetTextBoundsAsync")?;
+            let font = text_font_argument(&params.get::<Value>("Font")?, "GetTextBoundsAsync")?;
+            let frame = match params.get::<Value>("FrameSize")? {
+                Value::Nil => match params.get::<Value>("Width")? {
+                    Value::Nil => 0.0,
+                    Value::Number(width) => width as f32,
+                    Value::Integer(width) => width as f32,
+                    _ => 0.0,
+                },
+                value => frame_argument(&value, "GetTextBoundsAsync")?.x,
+            };
+            let (bounds, _) = crate::text::measure(&host, &text, size, font, frame);
+            Ok(Value::UserData(crate::datatypes::create_userdata(
+                lua, bounds,
+            )?))
+        })?
+    };
+    methods.push((
+        ("TextService".to_owned(), "GetTextSize".to_owned()),
+        text_size,
+    ));
+    methods.push((
+        ("TextService".to_owned(), "GetTextBoundsAsync".to_owned()),
+        text_bounds,
+    ));
+    // PolicyService answers geolocation and platform policy for one player.
+    // The desktop client without an account has no regional policy document,
+    // so these are the values the official client uses for a normal
+    // non-China desktop user.
+    let policy_for_player = {
+        let host = Rc::clone(host);
+        lua.create_function(
+            move |lua, (this, player): (AnyUserData, Value)| -> mlua::Result<Table> {
+                policy_service(&this, "GetPolicyInfoForPlayerAsync")?;
+                let player = dom_instance_argument(&player, "GetPolicyInfoForPlayerAsync", 1)?;
+                if player.class_name() != "Player" {
+                    return Err(mlua::Error::RuntimeError(
+                        "Instance was not a player".to_owned(),
+                    ));
+                }
+                if host.borrow().kind == ScriptContextKind::Client {
+                    let local = host
+                        .borrow()
+                        .network
+                        .as_ref()
+                        .and_then(|network| network.borrow().local_player());
+                    if local != Some(player.referent()) {
+                        return Err(mlua::Error::RuntimeError(
+                            "This method cannot be called on the client for a non-local player"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                policy_info_table(lua)
+            },
+        )?
+    };
+    let policy_for_server = {
+        lua.create_function(move |lua, this: AnyUserData| -> mlua::Result<Table> {
+            policy_service(&this, "GetPolicyInfoForServerRobloxOnlyAsync")?;
+            policy_info_table(lua)
+        })?
+    };
+    let policy_can_view_brand_project = {
+        lua.create_function(
+            move |_, (this, _player, _brand): (AnyUserData, Value, String)| -> mlua::Result<bool> {
+                policy_service(&this, "CanViewBrandProjectAsync")?;
+                // Brand projects need an authenticated brand identity; an
+                // offline client can never see one.
+                Ok(false)
+            },
+        )?
+    };
+    methods.push((
+        (
+            "PolicyService".to_owned(),
+            "GetPolicyInfoForPlayerAsync".to_owned(),
+        ),
+        policy_for_player,
+    ));
+    methods.push((
+        (
+            "PolicyService".to_owned(),
+            "GetPolicyInfoForServerRobloxOnlyAsync".to_owned(),
+        ),
+        policy_for_server,
+    ));
+    methods.push((
+        (
+            "PolicyService".to_owned(),
+            "CanViewBrandProjectAsync".to_owned(),
+        ),
+        policy_can_view_brand_project,
+    ));
+    // Voice chat is not available to an offline client. The CoreVoiceManager
+    // treats a false answer as "the user is not eligible" and leaves the voice
+    // UI hidden.
+    let voice_enabled_for_user = {
+        lua.create_function(
+            move |_, (_this, user_id): (AnyUserData, i64)| -> mlua::Result<bool> {
+                let _ = user_id;
+                Ok(false)
+            },
+        )?
+    };
+    methods.push((
+        (
+            "VoiceChatService".to_owned(),
+            "IsVoiceEnabledForUserIdAsync".to_owned(),
+        ),
+        voice_enabled_for_user,
+    ));
     let mut state = host.borrow_mut();
     for (key, function) in methods {
         state.functions.service_methods.insert(key, function);
     }
     Ok(())
+}
+
+/// Requires the receiver of a `PolicyService` method.
+fn policy_service(this: &AnyUserData, member: &str) -> mlua::Result<()> {
+    let data = this
+        .borrow::<InstanceData>()
+        .map_err(|_| mlua::Error::RuntimeError(format!("{member} expects a PolicyService")))?;
+    if data.instance.class_name() != "PolicyService" {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{member} is a PolicyService method"
+        )));
+    }
+    Ok(())
+}
+
+/// The policy document for a normal non-China desktop user.
+///
+/// The values mirror the fields `PolicyService:GetPolicyInfoForPlayerAsync`
+/// documents. Without an authenticated account the client has no
+/// geolocation-specific document, so every field takes the default the
+/// official desktop client applies to an unrestricted account:
+///
+/// | Field | Default | Why |
+/// |:--|:--|:--|
+/// | `AreAdsAllowed` | `true` | Immersive ads are available on desktop. |
+/// | `ArePaidRandomItemsRestricted` | `false` | No age-based paid-random-item restriction. |
+/// | `IsContentSharingAllowed` | `true` | Screenshots and content sharing are available. |
+/// | `IsEligibleToPurchaseCommerceProduct` | `true` | Commerce products are purchasable. |
+/// | `IsEligibleToPurchaseSubscription` | `true` | Subscriptions are purchasable. |
+/// | `IsPaidItemTradingAllowed` | `true` | Trading is not restricted by policy. |
+/// | `IsPhotoToAvatarAllowed` | `false` | Needs a server-side age check, absent offline. |
+/// | `IsSubjectToChinaPolicies` | `false` | Not a Luobu/China session. |
+/// | `AllowedExternalLinkReferences` | `{}` | Legacy field; the API always returns empty. |
+/// | `IsEndlessContentLoadAllowed` | `true` | Feeds may load endless content. |
+/// | `IsEndlessContentAutoplayAllowed` | `true` | Autoplay media is permitted on desktop. |
+///
+/// An authenticated client could replace the dictionary with the public
+/// policy document; this host has no account layer, so the defaults above are
+/// the whole answer.
+fn policy_info_table(lua: &Lua) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set("AreAdsAllowed", true)?;
+    table.set("ArePaidRandomItemsRestricted", false)?;
+    table.set("IsContentSharingAllowed", true)?;
+    table.set("IsEligibleToPurchaseCommerceProduct", true)?;
+    table.set("IsEligibleToPurchaseSubscription", true)?;
+    table.set("IsPaidItemTradingAllowed", true)?;
+    table.set("IsPhotoToAvatarAllowed", false)?;
+    table.set("IsSubjectToChinaPolicies", false)?;
+    table.set("AllowedExternalLinkReferences", lua.create_table()?)?;
+    table.set("IsEndlessContentLoadAllowed", true)?;
+    table.set("IsEndlessContentAutoplayAllowed", true)?;
+    Ok(table)
+}
+
+/// Reads an enum item argument of the named enumeration.
+fn enum_item_value(value: &Value, enum_name: &str, member: &'static str) -> mlua::Result<u32> {
+    let Value::UserData(userdata) = value else {
+        return Err(mlua::Error::RuntimeError(format!(
+            "invalid argument to '{member}' (Enum.{enum_name} expected)"
+        )));
+    };
+    let item = userdata
+        .borrow::<crate::enum_api::EnumItemData>()
+        .map_err(|_| {
+            mlua::Error::RuntimeError(format!(
+                "invalid argument to '{member}' (Enum.{enum_name} expected)"
+            ))
+        })?;
+    if item.enum_name != enum_name {
+        return Err(mlua::Error::RuntimeError(format!(
+            "invalid argument to '{member}' (Enum.{enum_name} expected)"
+        )));
+    }
+    Ok(item.value)
+}
+
+/// Reads a `TextService` size argument.
+fn text_size_argument(value: &Value, member: &'static str) -> mlua::Result<f32> {
+    let size = match value {
+        Value::Number(size) => *size as f32,
+        Value::Integer(size) => *size as f32,
+        other => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "invalid argument to '{member}' (number expected, got {})",
+                other.type_name()
+            )));
+        }
+    };
+    Ok(size.max(1.0))
+}
+
+/// Reads a `TextService` frame argument; nil means no wrapping.
+fn frame_argument(value: &Value, member: &'static str) -> mlua::Result<rbx_math::Vector2> {
+    match value {
+        Value::Nil => Ok(rbx_math::Vector2::ZERO),
+        Value::UserData(userdata)
+            if userdata.is::<crate::datatypes::LuaType<rbx_math::Vector2>>() =>
+        {
+            Ok(userdata
+                .borrow::<crate::datatypes::LuaType<rbx_math::Vector2>>()?
+                .0)
+        }
+        _ => Err(mlua::Error::RuntimeError(format!(
+            "invalid argument to '{member}' (Vector2 expected)"
+        ))),
+    }
+}
+
+/// Reads a `TextService` font argument: a legacy `Enum.Font` item or a
+/// modern `Font` datatype. An omitted font uses the default UI family.
+fn text_font_argument(value: &Value, member: &'static str) -> mlua::Result<crate::text::TextFont> {
+    match value {
+        Value::Nil => Ok(crate::text::TextFont::Legacy(None)),
+        Value::UserData(userdata) if userdata.is::<crate::enum_api::EnumItemData>() => {
+            let item = userdata.borrow::<crate::enum_api::EnumItemData>()?;
+            if item.enum_name != "Font" {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "invalid argument to '{member}' (Enum.Font expected)"
+                )));
+            }
+            Ok(crate::text::TextFont::Legacy(Some(item.value)))
+        }
+        Value::UserData(userdata)
+            if userdata.is::<crate::datatypes::LuaType<rbx_variant::Font>>() =>
+        {
+            let font = userdata
+                .borrow::<crate::datatypes::LuaType<rbx_variant::Font>>()?
+                .0
+                .clone();
+            Ok(crate::text::TextFont::Face {
+                family: font.family,
+                weight: font.weight,
+                italic: font.style == rbx_variant::FontStyle::Italic,
+            })
+        }
+        _ => Err(mlua::Error::RuntimeError(format!(
+            "invalid argument to '{member}' (Enum.Font expected)"
+        ))),
+    }
 }
 
 /// Requires the receiver of a `CollectionService` method.

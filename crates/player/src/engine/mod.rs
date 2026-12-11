@@ -791,6 +791,12 @@ impl Engine {
             camera::ensure_current_camera(context.dom().as_ref()).map_err(EngineError::Dom)?;
         }
         context.set_camera_projection(Rc::new(camera::CameraProjectionHost::new(context.dom())));
+        if kind == ScriptContextKind::Client {
+            // Until a package font set is installed, the GUI layout uses the
+            // deterministic monospace metrics; TextService must measure with
+            // the same provider so script text bounds and labels agree.
+            context.set_text_measure(Rc::new(gui::MonospaceFontMetrics::default()));
+        }
         Ok(Self {
             context,
             content,
@@ -1269,7 +1275,9 @@ impl Engine {
         let Some(content) = &self.content else {
             return false;
         };
-        self.gui_font = Some(Rc::new(PackageFonts::new(Rc::clone(content))));
+        let fonts = Rc::new(PackageFonts::new(Rc::clone(content)));
+        self.gui_font = Some(Rc::clone(&fonts));
+        self.context.set_text_measure(fonts);
         true
     }
 

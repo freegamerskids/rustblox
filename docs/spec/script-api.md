@@ -430,9 +430,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | Callbacks | 21 |
 | Events | 11133 |
 | Reflected function/callback members | 44573 |
-| Members with dedicated behaviour | 27288 |
-| Members with the not-implemented placeholder | 17285 |
-| Distinct implemented member names | 2038 |
+| Members with dedicated behaviour | 27292 |
+| Members with the not-implemented placeholder | 17281 |
+| Distinct implemented member names | 2042 |
 
 
 | Class | Properties | Readable | Gated | Refused | Functions | Callbacks | Events | Implemented |
@@ -1029,7 +1029,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `PlayerMouse` | 37 | 22 | 15 | 0 | 42 | 0 | 21 | 26 |
 | `PlayerScripts` | 23 | 8 | 15 | 0 | 54 | 0 | 14 | 34 |
 | `PlayerViewService` | 23 | 8 | 15 | 0 | 46 | 0 | 10 | 29 |
-| `Players` | 39 | 20 | 19 | 0 | 79 | 0 | 29 | 42 |
+| `Players` | 39 | 20 | 19 | 0 | 79 | 0 | 29 | 43 |
 | `Plugin` | 31 | 10 | 21 | 0 | 92 | 2 | 16 | 78 |
 | `PluginAction` | 31 | 12 | 19 | 0 | 42 | 0 | 11 | 26 |
 | `PluginCapabilities` | 24 | 8 | 16 | 0 | 42 | 0 | 10 | 26 |
@@ -1049,7 +1049,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `PluginToolbarButton` | 27 | 11 | 16 | 0 | 44 | 0 | 12 | 28 |
 | `PointLight` | 28 | 13 | 15 | 0 | 42 | 0 | 10 | 26 |
 | `PointsService` | 23 | 8 | 15 | 0 | 46 | 0 | 11 | 26 |
-| `PolicyService` | 25 | 8 | 17 | 0 | 45 | 0 | 10 | 27 |
+| `PolicyService` | 25 | 8 | 17 | 0 | 45 | 0 | 10 | 29 |
 | `PopLatencyService` | 23 | 8 | 15 | 0 | 46 | 0 | 10 | 30 |
 | `Pose` | 28 | 13 | 15 | 0 | 45 | 0 | 10 | 26 |
 | `PoseBase` | 26 | 11 | 15 | 0 | 42 | 0 | 10 | 26 |
@@ -1391,7 +1391,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `VisualizationModeCategory` | 25 | 8 | 17 | 0 | 42 | 0 | 10 | 26 |
 | `VisualizationModeService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 26 |
 | `VoiceChatInternal` | 24 | 9 | 15 | 0 | 68 | 0 | 15 | 37 |
-| `VoiceChatService` | 33 | 11 | 22 | 0 | 60 | 0 | 54 | 42 |
+| `VoiceChatService` | 33 | 11 | 22 | 0 | 60 | 0 | 54 | 43 |
 | `VoxelBuffer` | 2 | 2 | 0 | 0 | 11 | 0 | 1 | 10 |
 | `WebSocketClient` | 24 | 9 | 15 | 0 | 44 | 0 | 13 | 26 |
 | `WebSocketService` | 23 | 8 | 15 | 0 | 43 | 0 | 10 | 26 |

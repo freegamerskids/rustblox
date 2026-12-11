@@ -363,24 +363,39 @@ pub(super) fn fixed_numbers<const N: usize>(
     Ok(numbers)
 }
 
-/// Parses an integer-valued number argument, truncating toward zero.
+/// Parses an integer-valued number argument with Luau's saturating
+/// number-to-integer conversion.
+///
+/// Finite numbers truncate toward zero. Values outside the 64-bit range and
+/// the infinities saturate to `i64::MIN`/`i64::MAX`, and `NaN` becomes zero.
+/// This is the conversion the client applies to a number assigned to an
+/// integer property or passed to an integer parameter: `math.huge` is a
+/// common way for scripts to ask for the largest int, for example a
+/// `ScreenGui.DisplayOrder` that must stay above every other layer, and it
+/// must not raise.
 pub(super) fn integer(value: &Value) -> DataTypeResult<i64> {
     match value {
         Value::Integer(integer) => Ok(*integer),
-        Value::Number(number) => {
-            let truncated = number.trunc();
-            if truncated.is_finite() && truncated >= i64::MIN as f64 && truncated <= i64::MAX as f64
-            {
-                Ok(truncated as i64)
-            } else {
-                Err(DatatypeError::InvalidArgument(
-                    "number is outside the 64-bit integer range".into(),
-                ))
-            }
-        }
+        Value::Number(number) => Ok(number_to_integer(*number)),
         other => Err(DatatypeError::UnexpectedType {
             expected: "an integer",
             found: other.type_name(),
         }),
+    }
+}
+
+/// The saturating 64-bit conversion behind [`integer`].
+///
+/// `i64::MAX as f64` rounds up to 2^63, so a value at or above it saturates
+/// before the cast; a value exactly at `i64::MIN` is representable.
+pub(super) fn number_to_integer(number: f64) -> i64 {
+    if number.is_nan() {
+        0
+    } else if number >= 9_223_372_036_854_775_808.0 {
+        i64::MAX
+    } else if number <= -9_223_372_036_854_775_808.0 {
+        i64::MIN
+    } else {
+        number.trunc() as i64
     }
 }

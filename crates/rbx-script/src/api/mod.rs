@@ -562,7 +562,7 @@ fn legacy_font_parts(value: u32) -> Option<(&'static str, u16, bool)> {
 }
 
 /// The `FontFace` a `Font` item value names.
-fn legacy_font_face(value: u32) -> Option<Font> {
+pub(crate) fn legacy_font_face(value: u32) -> Option<Font> {
     let (family, weight, italic) = legacy_font_parts(value)?;
     Some(Font {
         family: family.to_owned(),

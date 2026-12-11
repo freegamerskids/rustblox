@@ -869,10 +869,13 @@ sheet from opening):
   SettingsHub action bar is the visible Foundation surface. Remaining style
   limits (UIShadow, transitions, built-in environment queries and legacy
   `Font` declarations) are listed in that spec.
-- The profile/leaderboard PlayerList mounts visible at join. The real client
-  keeps it behind Tab; the controller's initial visible state and
-  `GuiService.ViewportDisplaySize`/`PreferredInput` need to match the desktop
-  client.
+- ~~The profile/leaderboard PlayerList mounts visible at join.~~ Resolved: the
+  desktop client enables the `AddPlayerListVisibleSettings` engine feature,
+  which turns `FFlagPlayerListPersistVisibility` on. The list then starts
+  hidden, remembers `UserSettings().GameSettings.PlayerListVisible`, and the
+  core `RbxPlayerListToggle` action bound through
+  `ContextActionService:BindCoreAction` shows it on Tab. `BindCoreActionAtPriority`
+  is also present for the virtual-cursor module.
 - The topbar's grouped-pill layout is present in the source tree but the
   pinned Windows layout in this build is the legacy bar. Images and icon-font
   glyphs now draw; the remaining visible difference from the reference
@@ -916,6 +919,74 @@ remains open. Later in the mount it used `ReplicatedFirst:IsDefaultLoadingGuiRem
 (`true`, `false`, `(0, 0)` and two no-ops). It also needed the `debug`
 profiling and memory-category members as no-ops, `Instance:ClearAllChildren`,
 and a lowercase `displayName` read on `Player`. All of these are in the host.
+
+### 13.2 Desktop service surface
+
+These service behaviours are what the pinned CoreScripts read on desktop. The
+values are unauthenticated defaults: the host has no account layer and no
+regional policy document.
+
+**PolicyService.** `GetPolicyInfoForPlayerAsync` and
+`GetPolicyInfoForServerRobloxOnlyAsync` return the documented dictionary with
+the values of an unrestricted non-China desktop user:
+`AreAdsAllowed=true`, `ArePaidRandomItemsRestricted=false`,
+`IsContentSharingAllowed=true`, `IsEligibleToPurchaseCommerceProduct=true`,
+`IsEligibleToPurchaseSubscription=true`, `IsPaidItemTradingAllowed=true`,
+`IsPhotoToAvatarAllowed=false` (needs a server-side age check),
+`IsSubjectToChinaPolicies=false`, `AllowedExternalLinkReferences={}` (legacy,
+always empty), `IsEndlessContentLoadAllowed=true`,
+`IsEndlessContentAutoplayAllowed=true`. `CanViewBrandProjectAsync` is `false`.
+A non-`Player` argument raises `Instance was not a player`; on the client a
+non-local player raises the documented error. `IsLuobuServer` and
+`LuobuWhitelisted` keep their declared `false` defaults. The Luobu warning
+toast therefore does not mount, matching `rbx-reference/114-ingame-default.png`.
+
+**MemStorageService.** `GetItem` returns the reflected `string`: an absent key
+reads as `""` (or the supplied default), never `nil`. `RemoveItem` returns
+whether the key existed. This matters observably: the Cloud Play overlay's
+`UnsuccessfulJoin.consumeUnsuccessfulJoin` compares the missing
+`CloudPlayUnsuccessfulJoin` marker against `""`; with `nil` it treated every
+local join as a failed Cloud Play start and drew the "Cloud Play isn't working"
+snackbar. `Settings().GetService("GameSettings")` provides
+`VideoRecordingChangeRequest` as a connectable signal.
+
+**Avatar chat and voice.** `AvatarChatService` answers the core surface with a
+non-voice-enabled desktop state: `ClientFeatures=0`,
+`ClientFeaturesInitialized=true`, `ServerFeatures=0`,
+`GetClientFeaturesAsync`/`GetServerFeaturesAsync`/`Poll*` return `0`,
+`IsEnabled(mask, feature)` is a bit test against the mask,
+`IsPlaceEnabled`/`IsUniverseEnabled`/`EnableVoice`/`deviceMeetsRequirementsForFeature`
+are `false` and `DebugCounterGet` is `0`. The engine-default flag
+`AvatarChatServiceEnabled` is `true` (the desktop client supports voice when
+the account and place allow it), which keeps the voice manager from indexing a
+nil service handle. `VoiceChatService:IsVoiceEnabledForUserIdAsync` returns
+`false` offline.
+
+**Text measurement.** `TextService:GetTextSize` and `GetTextBoundsAsync` are
+public members measured by the renderer's font engine
+(`Engine::gui_font()`/`FontRegistry`) through `ScriptContext::set_text_measure`,
+not by a character-width estimate. `GetTextSize` returns `(bounds, lineHeight)`
+and `GetTextBoundsAsync` returns the `Vector2` bounds, as the pinned reflection
+dump declares. Frame width wraps; a zero or absent frame does not. A context
+with no font engine keeps the deterministic estimate.
+
+**PlayerMouse.** `Player:GetMouse()` returns one shared userdata per player:
+`X`/`Y` from the input provider in GUI space, `ViewSizeX`/`ViewSizeY` from the
+current camera, `Hit`/`UnitRay` through the camera projection, `Target` from
+the world raycast with `TargetFilter` excluded, and the `Move`,
+`Button1Down`/`Button1Up` and `WheelForward`/`WheelBackward` signals fired from
+the same input batch as `UserInputService`. `Icon` is a writable content
+string.
+
+**Thumbnails.** `rbxthumb://type=AvatarHeadShot|Avatar|AvatarBust|Asset|GameIcon`
+resolves from the local thumbnail tree first, then through the public
+thumbnails API (`thumbnails.roblox.com/v1/...`, `imageUrl`, then the CDN image)
+inside the normal fetch manager: request budget, retry policy and the disk
+cache (keyed by the canonical `rbxthumb://` string in a namespaced hash)
+apply, and the decoded image must match the requested size. Offline, no key
+resolves and the scripts' `LoadableImage` fallback draws its silhouette.
+`Players:GetUserThumbnailAsync` returns the canonical reference and whether the
+image is already loaded.
 
 ## 12. Open questions
 

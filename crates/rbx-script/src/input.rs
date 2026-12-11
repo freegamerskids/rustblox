@@ -539,7 +539,7 @@ pub const CORE_ACTION_PRIORITY: i32 = i32::MAX;
 pub const PLACE_ACTION_PRIORITY_LIMIT: i32 = 3000;
 
 /// The CAS method names answered by the provider.
-const CAS_METHODS: [&str; 9] = [
+const CAS_METHODS: [&str; 10] = [
     "BindAction",
     "BindActionAtPriority",
     "BindActionToInputTypes",
@@ -548,6 +548,7 @@ const CAS_METHODS: [&str; 9] = [
     "GetBoundActionInfo",
     "GetAllBoundActionInfo",
     "BindCoreAction",
+    "BindCoreActionAtPriority",
     "UnbindCoreAction",
 ];
 
@@ -806,6 +807,12 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         })?,
     );
     methods.insert(
+        "BindCoreActionAtPriority",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            bind_action_common(lua, args, BindKind::CoreAtPriority)
+        })?,
+    );
+    methods.insert(
         "UnbindCoreAction",
         lua.create_function(|_, args: Variadic<Value>| {
             let (this, args) = self_args(args, "UnbindCoreAction")?;
@@ -883,6 +890,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
 }
 
 /// Which `BindAction` variant is being parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BindKind {
     /// Default `Medium` priority.
     Default,
@@ -890,6 +898,8 @@ enum BindKind {
     AtPriority,
     /// A core binding, reserved above the place band.
     Core,
+    /// A core binding at an explicit priority.
+    CoreAtPriority,
 }
 
 fn bind_action_common(lua: &Lua, args: Variadic<Value>, kind: BindKind) -> mlua::Result<()> {
@@ -910,13 +920,21 @@ fn bind_action_common(lua: &Lua, args: Variadic<Value>, kind: BindKind) -> mlua:
                 4,
             )
         }
-        BindKind::Core => {
+        BindKind::Core | BindKind::CoreAtPriority => {
             if !host.borrow().is_core_script_current() {
                 return Err(mlua::Error::RuntimeError(
                     "BindCoreAction is restricted to core scripts".to_owned(),
                 ));
             }
-            (CORE_ACTION_PRIORITY, 3)
+            if kind == BindKind::CoreAtPriority {
+                let priority = integer_arg(&args, 3, "BindCoreActionAtPriority")?;
+                (
+                    priority.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                    4,
+                )
+            } else {
+                (CORE_ACTION_PRIORITY, 3)
+            }
         }
     };
     let core = host.borrow().is_core_script_current();
@@ -1311,6 +1329,8 @@ impl InputEventSink for SignalSink<'_> {
 
 impl SignalSink<'_> {
     fn deliver_event(&self, event: InputEventView) -> Result<(), ScriptError> {
+        // The `PlayerMouse` signals mirror the same input batch.
+        crate::mouse::fire_input(self.lua, self.host, &event)?;
         match event {
             InputEventView::InputObjectChanged { input, property } => {
                 let changed = self.lua.create_string(property.name())?;

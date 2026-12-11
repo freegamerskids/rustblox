@@ -756,6 +756,28 @@ fn lua_primitive_conversions() {
         lua_to_variant(&float, VariantType::Int32).unwrap(),
         Variant::Int32(3)
     );
+    // Number-to-integer conversion saturates instead of raising: a script
+    // writes `math.huge` for the largest int and gets the width's maximum.
+    assert_eq!(
+        lua_to_variant(&Value::Number(f64::INFINITY), VariantType::Int32).unwrap(),
+        Variant::Int32(i32::MAX)
+    );
+    assert_eq!(
+        lua_to_variant(&Value::Number(f64::NEG_INFINITY), VariantType::Int32).unwrap(),
+        Variant::Int32(i32::MIN)
+    );
+    assert_eq!(
+        lua_to_variant(&Value::Number(f64::NAN), VariantType::Int32).unwrap(),
+        Variant::Int32(0)
+    );
+    assert_eq!(
+        lua_to_variant(&Value::Number(1e300), VariantType::Int32).unwrap(),
+        Variant::Int32(i32::MAX)
+    );
+    assert_eq!(
+        lua_to_variant(&Value::Number(f64::INFINITY), VariantType::Int64).unwrap(),
+        Variant::Int64(i64::MAX)
+    );
     let text = lua_value(&lua, r##"return "abc""##);
     assert_eq!(
         lua_to_variant(&text, VariantType::String).unwrap(),

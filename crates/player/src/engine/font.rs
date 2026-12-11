@@ -19,12 +19,15 @@ use rbx_gui::font::{FontRegistry, FontSource};
 use rbx_gui::rich_text::TextStyle as GuiTextStyle;
 use rbx_gui::{
     FontFace as GuiFontFace, FontFamily as GuiFontFamily, FontMetrics, FontWeight as GuiFontWeight,
+    TextProps,
 };
+use rbx_math::Vector2;
 use rbx_render::text::{
     FontFace as RenderFontFace, FontFamily as RenderFontFamily, FontSizeKey,
     FontWeight as RenderFontWeight, GlyphProvider, RasterGlyph, ShapedGlyph as RenderShapedGlyph,
     TextError, TextMetrics, TextStyle as RenderTextStyle,
 };
+use rbx_script::{MeasuredText, TextMeasure};
 
 use super::SharedContentHost;
 
@@ -139,6 +142,72 @@ impl PackageFonts {
         } else {
             Some("no packaged or system fonts are available")
         }
+    }
+}
+
+/// Measures text with a `rbx-gui` font provider.
+///
+/// The content box is the requested wrap width (or effectively unbounded)
+/// and the height is unbounded, so every line is measured, not dropped. The
+/// returned line height is the effective font size times the line-height
+/// multiplier, which is what a single-line label occupies.
+pub(crate) fn measure_text_with(
+    font: &dyn FontMetrics,
+    text: &str,
+    size: f32,
+    family: &str,
+    weight: u16,
+    italic: bool,
+    frame_width: f32,
+) -> MeasuredText {
+    const UNBOUNDED: f32 = 1.0e6;
+    let face = GuiFontFace {
+        family: if family.is_empty() {
+            GuiFontFamily::Default
+        } else {
+            GuiFontFamily::Named(family.to_owned())
+        },
+        weight: GuiFontWeight::from_number(weight).unwrap_or_default(),
+        italic,
+    };
+    let props = TextProps {
+        text: text.to_owned(),
+        font: face,
+        text_size: size.max(1.0),
+        line_height: 1.0,
+        wrapped: frame_width > 0.0,
+        ..TextProps::default()
+    };
+    let width = if frame_width > 0.0 {
+        frame_width
+    } else {
+        UNBOUNDED
+    };
+    let layout = rbx_gui::text::TextLayout::compute(
+        &props,
+        Vector2::new(width, UNBOUNDED),
+        None,
+        true,
+        font,
+    );
+    let line = layout.effective_text_size * layout.line_height;
+    MeasuredText {
+        bounds: layout.text_bounds,
+        line_height: Vector2::new(line, line),
+    }
+}
+
+impl TextMeasure for PackageFonts {
+    fn measure(
+        &self,
+        text: &str,
+        size: f32,
+        family: &str,
+        weight: u16,
+        italic: bool,
+        frame_width: f32,
+    ) -> MeasuredText {
+        measure_text_with(self, text, size, family, weight, italic, frame_width)
     }
 }
 

@@ -24,6 +24,11 @@ const SERVICES: &[&str] = &[
     "LocalizationService",
     "LinkingService",
     "AudioFocusService",
+    "PolicyService",
+    "MemStorageService",
+    "AvatarChatService",
+    "TextService",
+    "Players",
 ];
 
 impl ClassRegistry for FixtureMetadata {
@@ -81,10 +86,19 @@ impl ScriptMetadata for FixtureMetadata {
     }
 
     fn enum_names(&self) -> Vec<String> {
-        ["SignalBehavior", "RunContext", "Material", "RenderPriority"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
+        [
+            "SignalBehavior",
+            "RunContext",
+            "Material",
+            "RenderPriority",
+            "Font",
+            "AvatarChatServiceFeature",
+            "ThumbnailType",
+            "ThumbnailSize",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
     }
 
     fn enum_items(&self, enumeration: &str) -> Option<Vec<(String, u32)>> {
@@ -97,6 +111,35 @@ impl ScriptMetadata for FixtureMetadata {
             ],
             "RunContext" => &[("Legacy", 0), ("Server", 1), ("Client", 2), ("Plugin", 3)],
             "Material" => &[("Plastic", 256)],
+            "Font" => &[
+                ("Legacy", 0),
+                ("Gotham", 17),
+                ("GothamBold", 19),
+                ("SourceSans", 3),
+            ],
+            "AvatarChatServiceFeature" => &[
+                ("None", 0),
+                ("UniverseAudio", 1),
+                ("UniverseVideo", 2),
+                ("PlaceAudio", 4),
+                ("PlaceVideo", 8),
+                ("UserAudioEligible", 16),
+                ("UserAudio", 32),
+                ("UserVideoEligible", 64),
+                ("UserVideo", 128),
+                ("UserBanned", 256),
+                ("UserVerifiedForVoice", 512),
+            ],
+            "ThumbnailType" => &[("HeadShot", 0), ("AvatarBust", 1), ("AvatarThumbnail", 2)],
+            "ThumbnailSize" => &[
+                ("Size48x48", 0),
+                ("Size180x180", 1),
+                ("Size420x420", 2),
+                ("Size60x60", 3),
+                ("Size100x100", 4),
+                ("Size150x150", 5),
+                ("Size352x352", 6),
+            ],
             "RenderPriority" => &[
                 ("First", 0),
                 ("Input", 100),

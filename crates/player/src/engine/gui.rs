@@ -526,6 +526,28 @@ impl FontMetrics for MonospaceFontMetrics {
     }
 }
 
+impl rbx_script::TextMeasure for MonospaceFontMetrics {
+    fn measure(
+        &self,
+        text: &str,
+        size: f32,
+        family: &str,
+        weight: u16,
+        italic: bool,
+        frame_width: f32,
+    ) -> rbx_script::MeasuredText {
+        crate::engine::font::measure_text_with(
+            self,
+            text,
+            size,
+            family,
+            weight,
+            italic,
+            frame_width,
+        )
+    }
+}
+
 /// One delivered GUI-layer action, recorded by [`PlayerGuiHitTest`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeliveredGuiAction {

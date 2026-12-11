@@ -349,7 +349,7 @@ expects. Both are host-internal.
 | Expected variant | Accepted Lua value |
 |---|---|
 | `Bool` | boolean only |
-| `Int32`, `Int64` | integer or number; numbers truncate toward zero, range checked |
+| `Int32`, `Int64` | integer or number with Luau's saturating conversion: truncate toward zero, saturate at the target width (`Int32` at `i32`, `Int64` at `i64`), `NaN` becomes zero, infinities saturate. A property write never raises for a finite-width overflow (`ScreenGui.DisplayOrder = math.huge` asks for the largest int) |
 | `Float32`, `Float64` | number or integer |
 | `String`, `ProtectedString`, `ContentId` | UTF-8 string; invalid UTF-8 raises |
 | `BinaryString`, `SharedString` | any string, bytes preserved |
@@ -365,7 +365,10 @@ expects. Both are host-internal.
 
 A mismatch produces a `DatatypeError`; the Lua-facing wrappers turn it into a
 runtime error. Primitive conversion never panics, including for huge floats,
-NaN, infinities and invalid UTF-8.
+NaN, infinities and invalid UTF-8. The saturating integer conversion is the
+behaviour the virtual-cursor CoreScript depends on: it assigns `math.huge` to a
+`ScreenGui.DisplayOrder` `Int32`, which must become the largest int rather than
+raise (`docs/spec/corescripts-runtime.md` section 13.2).
 
 ## Test vectors
 

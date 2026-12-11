@@ -301,7 +301,7 @@ modules. None of them is an experiment service:
 | `LinkingService:RegisterLuaUrlWithPolicy(pattern, policy, callback)` | records pattern, policy text, callback | same |
 | `AudioFocusService:GetFocusedContextId()` | one stable id (`1`) | no app/game split |
 | `VRService:GetUserCFrame(kind)` | identity `CFrame` | no tracked devices |
-| `Player:GetMouse()` | table with a `Move` signal, nil `Target`, `X`/`Y` zero | not a full `Mouse` userdata |
+| `Player:GetMouse()` | shared `PlayerMouse` userdata: live `X`/`Y`/`ViewSize`, camera `Hit`/`UnitRay`, raycast `Target`, `TargetFilter`/`Icon` and the move/button/wheel signals | no software cursor icon rendering |
 | `ReplicatedFirst:IsDefaultLoadingGuiRemoved()` | `true` | the host has no default loading GUI to remove |
 | `ThirdPartyUserService:IsChatRestrictionSupported()` | `false` | no third-party chat restriction |
 | `TeleportService:GetThirdPartyTeleportInfo(requesting)` | `(0, 0)` | no third-party traversal |
@@ -314,10 +314,12 @@ as no-ops, `Instance:ClearAllChildren`, and a lowercase `displayName` read on
 `Player` used by the user-library thunk. With those in place the React root
 commits the `TopBarApp` folder and its controls.
 
-**Bigger gaps left after this work:** `VirtualCursorModular` still fails with
-`number is outside the 64-bit integer range`, and a full `Mouse` userdata
-(buttons, `Hit`, `UnitRay`) is not implemented; neither is part of the flag
-store.
+**Bigger gaps left after this work:** none in this area. `VirtualCursorModular`
+now boots: the crash was the third-party number-to-integer conversion rejecting
+`math.huge` for `ScreenGui.DisplayOrder`, and the conversion now saturates like
+the client's (`docs/spec/script-datatypes.md`, "From Lua"). `Player:GetMouse()` returns
+the full `PlayerMouse` object (section 8 table). Neither gap was in the flag
+store itself.
 
 ## 9. Translated-bytecode cache
 
@@ -436,5 +438,5 @@ network, the real settings payload or the Roblox cache.
   grouped-pill layout still differ from the reference capture. Which token or
   layout rule accounts for the remaining difference is tracked with
   `docs/spec/gui-styles.md`.
-- `VirtualCursorModular` and the full `Mouse` userdata are unrelated host gaps
-  exposed by the same desktop flag set.
+- `VirtualCursorModular` and the full `Mouse` userdata, the two host gaps this
+  earlier work exposed, are resolved; see section 8.

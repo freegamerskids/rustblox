@@ -33,6 +33,41 @@ fn require_core(host: &Rc<RefCell<HostState>>, member: &str) -> Result<(), Scrip
     }
 }
 
+/// Requires the receiver of an `AvatarChatService` method.
+fn avatar_chat_service(this: &AnyUserData, member: &str) -> mlua::Result<()> {
+    let data = this
+        .borrow::<InstanceData>()
+        .map_err(|_| mlua::Error::RuntimeError(format!("{member} expects an AvatarChatService")))?;
+    if data.instance.class_name() != "AvatarChatService" {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{member} is an AvatarChatService method"
+        )));
+    }
+    Ok(())
+}
+
+/// The item value of an enum argument, checked against `enum_name`.
+fn feature_bit(value: &Value, enum_name: &str, member: &str) -> mlua::Result<u32> {
+    let Value::UserData(userdata) = value else {
+        return Err(mlua::Error::RuntimeError(format!(
+            "invalid argument to '{member}' (Enum.{enum_name} expected)"
+        )));
+    };
+    let item = userdata
+        .borrow::<crate::enum_api::EnumItemData>()
+        .map_err(|_| {
+            mlua::Error::RuntimeError(format!(
+                "invalid argument to '{member}' (Enum.{enum_name} expected)"
+            ))
+        })?;
+    if item.enum_name != enum_name {
+        return Err(mlua::Error::RuntimeError(format!(
+            "invalid argument to '{member}' (Enum.{enum_name} expected)"
+        )));
+    }
+    Ok(item.value)
+}
+
 /// The wrapped Luau function for a core-script member of `instance`.
 pub(crate) fn member_function(
     lua: &Lua,
@@ -521,98 +556,11 @@ pub(crate) fn member_function(
             })
             .ok()
         }
-        ("TextService", "GetTextSize") => {
-            let host = Rc::clone(host);
-            lua
-                .create_function(
-                    move |lua,
-                          (_, text, size, _font, frame): (
-                        AnyUserData,
-                        String,
-                        f64,
-                        Value,
-                        Value,
-                    )| {
-                        require_core(&host, "GetTextSize")?;
-                        let frame = match &frame {
-                            Value::UserData(userdata)
-                                if userdata
-                                    .is::<crate::datatypes::LuaType<rbx_math::Vector2>>() =>
-                            {
-                                userdata
-                                    .borrow::<crate::datatypes::LuaType<rbx_math::Vector2>>()?
-                                    .0
-                            }
-                            _ => rbx_math::Vector2::new(0.0, 0.0),
-                        };
-                        let (text_size, line_height) = measure_text(&text, size as f32, frame);
-                        Ok((
-                            Value::UserData(crate::datatypes::create_userdata(lua, text_size)?),
-                            Value::UserData(crate::datatypes::create_userdata(lua, line_height)?),
-                        ))
-                    },
-                )
-                .ok()
-        }
-        ("TextService", "GetTextBoundsAsync") => {
-            let host = Rc::clone(host);
-            lua.create_function(move |lua, (_, params): (AnyUserData, mlua::Table)| {
-                require_core(&host, "GetTextBoundsAsync")?;
-                let text: String = params.get("Text").unwrap_or_default();
-                let size: f64 = params.get("TextSize").unwrap_or(14.0);
-                let frame: rbx_math::Vector2 = match params.get::<mlua::Value>("FrameSize")? {
-                    Value::UserData(userdata) => userdata
-                        .borrow::<crate::datatypes::LuaType<rbx_math::Vector2>>()
-                        .map(|value| value.0)
-                        .unwrap_or_default(),
-                    _ => rbx_math::Vector2::new(0.0, 0.0),
-                };
-                let (text_size, line_height) = measure_text(&text, size as f32, frame);
-                let table = lua.create_table()?;
-                table.set(
-                    "TextBounds",
-                    crate::datatypes::create_userdata(lua, text_size)?,
-                )?;
-                table.set(
-                    "TextPosition",
-                    crate::datatypes::create_userdata(lua, rbx_math::Vector2::new(0.0, 0.0))?,
-                )?;
-                table.set(
-                    "LineHeight",
-                    crate::datatypes::create_userdata(lua, line_height)?,
-                )?;
-                table.set("TextFits", frame.x <= 0.0 || text_size.x <= frame.x)?;
-                Ok(table)
-            })
-            .ok()
-        }
         ("Player", "GetUnder13") => {
             let host = Rc::clone(host);
             lua.create_function(move |_, _: AnyUserData| {
                 require_core(&host, "GetUnder13")?;
                 Ok(false)
-            })
-            .ok()
-        }
-        ("Player", "GetMouse") => {
-            let host = Rc::clone(host);
-            lua.create_function(move |lua, this: AnyUserData| {
-                require_core(&host, "GetMouse")?;
-                let player = instance_argument(&Value::UserData(this), "GetMouse", 1)?;
-                let signal = crate::signal_api::signal_value(
-                    lua,
-                    &host,
-                    crate::signal_api::HostSignal::Named {
-                        instance: player.referent(),
-                        name: "Move".to_owned(),
-                    },
-                )?;
-                let mouse = lua.create_table()?;
-                mouse.set("Move", Value::UserData(signal))?;
-                mouse.set("Target", Value::Nil)?;
-                mouse.set("X", 0i64)?;
-                mouse.set("Y", 0i64)?;
-                Ok(Value::Table(mouse))
             })
             .ok()
         }
@@ -730,6 +678,42 @@ pub(crate) fn member_function(
             })
             .ok()
         }
+        ("HttpService", "GetUserAgent") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _: AnyUserData| {
+                require_core(&host, "GetUserAgent")?;
+                // The user agent the error reporter and analytics attach to
+                // outbound requests. No request leaves the offline host.
+                Ok("Roblox/WinInet")
+            })
+            .ok()
+        }
+        ("TelemetryService", "LogCounter" | "LogStat") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
+                require_core(&host, "LogCounter")?;
+                Ok(0.0f64)
+            })
+            .ok()
+        }
+        ("AchievementService", "IsAvailable") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _: AnyUserData| {
+                require_core(&host, "IsAvailable")?;
+                // Achievements need the live user service; offline there is
+                // nothing to show.
+                Ok(false)
+            })
+            .ok()
+        }
+        ("EventIngestService", "SendEventDeferred" | "SendEvent") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
+                require_core(&host, "SendEventDeferred")?;
+                Ok(())
+            })
+            .ok()
+        }
         ("TelemetryService", "LogEvent") => {
             let host = Rc::clone(host);
             lua.create_function(move |_, _args: mlua::Variadic<Value>| {
@@ -794,12 +778,79 @@ pub(crate) fn member_function(
             })
             .ok()
         }
+        ("AvatarChatService", "GetClientFeaturesAsync" | "GetServerFeaturesAsync")
+        | ("AvatarChatService", "PollClientFeatures" | "PollServerFeatures") => {
+            let host = Rc::clone(host);
+            let member = key.to_owned();
+            lua.create_function(move |_, this: AnyUserData| {
+                require_core(&host, &member)?;
+                avatar_chat_service(&this, &member)?;
+                // No avatar-chat feature bit is enabled for an offline
+                // desktop client: neither the universe/place nor the user is
+                // voice- or video-eligible.
+                Ok(0i64)
+            })
+            .ok()
+        }
+        ("AvatarChatService", "IsEnabled") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, (this, mask, feature): (AnyUserData, i64, Value)| {
+                require_core(&host, "IsEnabled")?;
+                avatar_chat_service(&this, "IsEnabled")?;
+                let bit = feature_bit(&feature, "AvatarChatServiceFeature", "IsEnabled")?;
+                Ok(mask & i64::from(bit) != 0)
+            })
+            .ok()
+        }
+        ("AvatarChatService", "IsPlaceEnabled" | "IsUniverseEnabled" | "EnableVoice") => {
+            let host = Rc::clone(host);
+            let member = key.to_owned();
+            lua.create_function(move |_, this: AnyUserData| {
+                require_core(&host, &member)?;
+                avatar_chat_service(&this, &member)?;
+                Ok(false)
+            })
+            .ok()
+        }
+        ("AvatarChatService", "deviceMeetsRequirementsForFeature") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, (this, _feature): (AnyUserData, Value)| {
+                require_core(&host, "deviceMeetsRequirementsForFeature")?;
+                avatar_chat_service(&this, "deviceMeetsRequirementsForFeature")?;
+                Ok(false)
+            })
+            .ok()
+        }
+        ("AvatarChatService", "DebugCounterGet") => {
+            let host = Rc::clone(host);
+            lua.create_function(
+                move |_, (this, _label, _player): (AnyUserData, String, i64)| {
+                    require_core(&host, "DebugCounterGet")?;
+                    avatar_chat_service(&this, "DebugCounterGet")?;
+                    Ok(0i64)
+                },
+            )
+            .ok()
+        }
         ("MemStorageService", "GetItem") => {
             let host = Rc::clone(host);
-            lua.create_function(move |_, (_, key): (AnyUserData, String)| {
-                require_core(&host, "GetItem")?;
-                Ok(host.borrow().mem_storage.get(&key).cloned())
-            })
+            lua.create_function(
+                move |_, (_, key, default): (AnyUserData, String, Option<String>)| {
+                    require_core(&host, "GetItem")?;
+                    // The reflected return type is `string`: a missing item
+                    // reads as the empty string (or the supplied default),
+                    // never nil. `UnsuccessfulJoin.consumeUnsuccessfulJoin`
+                    // relies on this: it treats any non-empty value as a
+                    // Cloud Play fallback marker.
+                    let state = host.borrow();
+                    Ok(state
+                        .mem_storage
+                        .get(&key)
+                        .cloned()
+                        .or(default)
+                        .unwrap_or_default())
+                },
+            )
             .ok()
         }
         ("MemStorageService", "HasItem") => {
@@ -823,8 +874,7 @@ pub(crate) fn member_function(
             let host = Rc::clone(host);
             lua.create_function(move |_, (_, key): (AnyUserData, String)| {
                 require_core(&host, "RemoveItem")?;
-                host.borrow_mut().mem_storage.remove(&key);
-                Ok(())
+                Ok(host.borrow_mut().mem_storage.remove(&key).is_some())
             })
             .ok()
         }
@@ -1079,6 +1129,22 @@ pub(crate) fn property(
         };
         return Ok(Some(Value::String(lua.create_string(&locale)?)));
     }
+    if class == "AvatarChatService" {
+        if !host.borrow().is_core_script_current() {
+            return Ok(None);
+        }
+        // The avatar-chat rollout state for an offline desktop client: no
+        // feature bits, but the client-resolution phase has completed so the
+        // voice manager does not wait for a fetch.
+        let value = match key {
+            "ClientFeatures" | "ServerFeatures" => Some(Value::Integer(0)),
+            "ClientFeaturesInitialized" => Some(Value::Boolean(true)),
+            _ => None,
+        };
+        if let Some(value) = value {
+            return Ok(Some(value));
+        }
+    }
     if class == "Player" && key == "LocaleId" {
         let locale = match instance.get_property("LocaleId") {
             Some(Variant::String(locale)) if !locale.is_empty() => locale,
@@ -1165,40 +1231,6 @@ pub(crate) fn write_property(
         }
         _ => Ok(false),
     }
-}
-
-fn measure_text(
-    text: &str,
-    size: f32,
-    frame: rbx_math::Vector2,
-) -> (rbx_math::Vector2, rbx_math::Vector2) {
-    let size = size.max(1.0);
-    let mut lines = 0.0f32;
-    let mut widest = 0.0f32;
-    for line in text.split('\n') {
-        lines += 1.0;
-        let mut width = 0.0f32;
-        for character in line.chars() {
-            width += if character.is_whitespace() {
-                size * 0.3
-            } else if character.is_ascii_punctuation() {
-                size * 0.35
-            } else {
-                size * 0.55
-            };
-        }
-        if frame.x > 0.0 && width > frame.x {
-            let wrapped = (width / frame.x).ceil().max(1.0);
-            lines += wrapped - 1.0;
-            width = frame.x;
-        }
-        widest = widest.max(width);
-    }
-    let height = lines.max(1.0) * size * 1.2;
-    (
-        rbx_math::Vector2::new(widest, height),
-        rbx_math::Vector2::new(height, height),
-    )
 }
 
 /// The entries of one table, parsing `Contents` on first use.

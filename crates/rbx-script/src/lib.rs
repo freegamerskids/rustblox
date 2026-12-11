@@ -37,6 +37,7 @@ mod host;
 mod input;
 mod instance_api;
 mod metadata;
+mod mouse;
 mod net;
 mod require;
 mod services;
@@ -47,6 +48,7 @@ mod style_api;
 mod task;
 mod terrain;
 mod terrain_api;
+mod text;
 mod world;
 mod world_api;
 
@@ -105,6 +107,7 @@ pub use terrain::{
     TerrainApiError, TerrainChannel, TerrainChannelRead, TerrainChannelWrite, TerrainProvider,
     TerrainRegionCell, TerrainRegionSnapshot, TerrainVoxels,
 };
+pub use text::{MeasuredText, TextMeasure};
 pub use world::{
     AssemblyVelocity, EventArg, NetworkOwnershipCheck, OverlapQuery, PhysicsStep,
     PhysicsStepOutput, PhysicsWrite, QueryFilter, RaycastQuery, SignalEmission, SignalTarget,
