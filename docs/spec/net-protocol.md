@@ -1,9 +1,15 @@
-# rustblox network protocol
+# rustblox interim network protocol (RBXN)
 
-This document specifies the wire protocol used between a rustblox server and
-its clients. It is an original protocol: compatibility with Roblox's own
-client/server protocol is a non-goal, and no part of this document is derived
-from it. The protocol constrains only the two rustblox peers; the observable
+> **Status: interim.** The project owner decided on 2026-12-11 that `rbx-net`
+> will speak Roblox's own client/server wire protocol. This document describes
+> the current in-tree protocol, which remains the working transport until the
+> compatible one lands; it is then deleted together with its implementation.
+> The compatibility specs are `docs/spec/net-transport-roblox.md` (transport and
+> session framing) and `docs/spec/net-application-roblox.md` (replication and
+> remote-value layer). Nothing here may be derived from decompiled client code.
+
+This document specifies the interim wire protocol used between rustblox peers.
+It is an original protocol. The protocol constrains only the two rustblox peers; the observable
 behaviour that scripts see is specified separately in
 `docs/spec/net-replication.md`, and this document must not weaken it.
 

@@ -19,6 +19,14 @@ This project is an independent reimplementation. Roblox's code is proprietary.
 - **One exception, approved by the owner:** `rbx-reflection` commits a database *generated* from a pinned `Full-API-Dump.json` by its own generator tool. The database holds functional facts only: class, member and enum names, types, tags, security, serialization flags, enum values and defaults. It records the tracker commit it came from and never includes description text. The raw dump itself stays uncommitted.
 - **Off-limits:** `shaders/`, `scripts/`, `LuaPackages/`, `BuiltInPlugins/`, `BuiltInStandalonePlugins/`, `CompiledPackages/`, `textures/`, `avatar/`, `studio-svg-textures/`, `QtResources/` and `translations/`. These hold Roblox's code and assets.
 
+### Network protocol target (owner decision, 2026-12-11)
+
+`rbx-net` will speak Roblox's own client/server wire protocol, replacing the interim `RBXN` protocol in `docs/spec/net-protocol.md`.
+
+- **Sources:** public protocol documentation and community write-ups, plus black-box observation. Never decompiled or disassembled client code, and never copied protocol-implementation source.
+- **Boundary:** rustblox endpoints only. Do not add Roblox account authentication, ticket fetching or connections to Roblox's live services; if a task needs them, stop and report.
+- **Migration:** the interim protocol stays until the compatible transport lands, then it is deleted in the change that switches the default. No dual-protocol shims stay behind.
+
 If a task would require breaking these rules, stop and report it. Do not work around them.
 
 ## Layout and layering
@@ -34,7 +42,7 @@ If a task would require breaking these rules, stop and report it. Do not work ar
 | `rbx-script` | Luau host + engine API; world services reached through traits it defines | dom, variant, math |
 | `rbx-physics` | mass, assemblies, queries, simulation (plain ids, dom-independent) | math |
 | `rbx-render` | rendering | dom, math |
-| `rbx-net` | replication over our own protocol | dom, variant, reflection, math |
+| `rbx-net` | replication over Roblox's wire protocol (interim `RBXN` until it lands) | dom, variant, reflection, math |
 | `rbx-audio` | sound engine (plain ids, dom-independent) | math |
 | `rbx-input` | input pipeline (plain structs, dom-independent) | math |
 | `rbx-gui` | 2D GUI layout, paint order, hit testing (plain nodes, dom-independent) | math |
