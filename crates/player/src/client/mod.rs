@@ -25,13 +25,18 @@
 
 mod audio_out;
 pub mod frame;
+pub mod headless;
 pub mod host;
 pub mod input;
+mod input_script;
 pub mod overlay;
 mod runner;
 pub mod timing;
 
 pub use frame::{DrivenFrame, FrameDriver, GuiFrameDraws};
+pub use headless::{
+    HeadlessCapture, HeadlessLimit, HeadlessOptions, HeadlessReport, run_play_headless,
+};
 pub use host::{HostOutput, PlayHost, SessionClientView};
 pub use runner::{
     PlayError, PlayOptions, run_play, run_play_live, run_play_live_with_event_loop,

@@ -145,6 +145,112 @@ character animation has no script equivalent in this release. Consequently:
 - `Camera.CFrame` is written only by the Luau camera controller (or by a
   script, in `Scriptable`).
 
+### 3.6 Headless run path (`player play --headless`)
+
+The headless front end runs the same client application layer as a window:
+the place is loaded into one in-process server and its clients, the starter
+scripts and CoreScripts boot, the GUI is laid out with the same font metrics,
+the scheduler advances with the same `FrameDriver`, and the scene, post chain
+and 2D overlay are encoded by `rbx-render`. The only difference is the
+presentation target: frames render into the renderer's offscreen display
+texture instead of a wgpu surface. No winit window or event loop is created, so
+the command works with `DISPLAY` and `WAYLAND_DISPLAY` unset.
+
+```
+player play <place> --headless [--size 1280x720] \
+    [--frames N | --until-input-done] [--dt 1/60] \
+    [--input-script <FILE>] [--capture <FRAME>:<PATH.png>] \
+    [--capture-every N --capture-dir DIR] [--capture-on-input-mark]
+```
+
+- **Frames** are zero-based scheduler frame indices. `--frames N` renders
+  frames `0..N`. `--until-input-done` renders through the last frame named by
+  the input script (including the release frame of a `press`/`click` and the
+  drag's last step) and extends to the last explicit capture frame.
+- **Timestep.** The scheduler advances by the fixed `--dt` seconds for every
+  frame, including the first. There is no wall clock, cap or real-time delta in
+  this path. The same place, script, timestep and adapter produce byte-identical
+  capture files.
+- **Input** is a timeline in text or JSON form. Each event is turned into the
+  winit event the window would deliver and passed through the window input
+  translator (`client::input`), so it reaches `UserInputService`,
+  `ContextActionService`, `GuiService` and a focused `TextBox` by the same path
+  as hardware. It is not a separate script API.
+- **Captures** read back the final presented image: the scene after the
+  tonemap and colour-correction pass, with the GUI overlay encoded on top.
+  `--capture` may be repeated; a path's parent directory is created.
+  `--capture-every N` writes `frame-<index>.png` for frames `0, N, 2N, …`;
+  `--capture-on-input-mark` writes `<mark name>.png` for every `mark` line.
+  Both use `--capture-dir` (default `target/headless`).
+- **Audio output** is not opened in this path; the engine still advances its
+  audio state.
+- **Live joins** are not supported headless; `--join` still opens the window
+  described in `docs/spec/player-play.md`.
+
+#### 3.6.1 Text timeline
+
+One event per line, `<when> <event>`. Blank lines and lines whose first
+non-space byte is `#` are ignored. `<when>` is a bare frame number, or
+milliseconds with an `ms` suffix. Milliseconds round to the nearest frame at
+the run's `--dt`.
+
+| Event | Meaning |
+|---|---|
+| `key <Name> [down\|up\|press]` | physical key transition; `press` is down on this frame and up on the next; the action defaults to `press` |
+| `text <text>` | text input; the rest of the line is literal, or a JSON string literal such as `"hello"` |
+| `mouse move <x> <y>` | absolute cursor position in logical client pixels |
+| `mouse <left\|right\|middle> [down\|up\|click]` | mouse button; action defaults to `click` |
+| `mouse drag <x0> <y0> <x1> <y1> [steps]` | press, `steps` interpolated motion frames (default 4), release |
+| `wheel <notches>` | vertical wheel, positive away from the user |
+| `mouselock [on\|off\|toggle]` | toggle the engine mouse lock through the Shift transition both controllers use; `on`/`off` compare the native controller state first |
+| `resize <width> <height>` | change the offscreen target and client viewport |
+| `focus <on\|off\|true\|false>` | window focus |
+| `mark <name>` | capture point; no engine event |
+
+`<Name>` is the winit physical-key name (`Escape`, `Tab`, `Slash`, `KeyW`,
+`Digit1`, `ShiftLeft`, `ArrowUp`, …). `Return` is accepted for `Enter`, and
+`MetaLeft`/`MetaRight` for `SuperLeft`/`SuperRight`.
+
+Example:
+
+```
+300ms key Escape press
+400ms mark escape
+```
+
+#### 3.6.2 JSON timeline
+
+A JSON array (or `{"events": [...]}`) of objects. Each object has exactly one
+of `frame` (integer) or `ms` (number), plus an `event` kind:
+
+```json
+[
+  {"ms": 300, "event": "key", "key": "Escape", "state": "press"},
+  {"frame": 24, "event": "mark", "name": "escape"},
+  {"frame": 30, "event": "mouse_move", "x": 640, "y": 360},
+  {"frame": 31, "event": "mouse_button", "button": "left", "state": "click"},
+  {"frame": 32, "event": "resize", "width": 800, "height": 600}
+]
+```
+
+The kinds are `key`, `text`, `mouse_move`, `mouse_button`, `mouse_drag`,
+`wheel`, `mouselock`, `resize`, `focus` and `mark`; their fields match the text
+form. `state` is `down`, `up` or `press` for `key`, and `down`, `up` or `click`
+for `mouse_button`.
+
+The end-to-end example wrapper is `scripts/headless.sh`; it writes
+`target/headless/escape.png`, `players.png` and `chat.png` from scripted
+Escape, Tab and chat input.
+
+#### 3.6.3 Windowed verification with gamescope (not used)
+
+`gamescope --backend headless` can create a real Vulkan swapchain for the
+windowed player, but it is not part of this harness. Local findings: the
+Xwayland socket it creates was not reachable at `/tmp/.X11-unix` from outside
+the gamescope process, so a separate capture client could not reach the
+display, and the player dumped core when gamescope shut down. The offscreen
+path above avoids both problems and is the supported desktop-free route.
+
 ## 4. `PlayerModule` surface
 
 `require(player.PlayerScripts:WaitForChild("PlayerModule"))` returns a table

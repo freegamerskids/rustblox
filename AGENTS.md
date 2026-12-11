@@ -138,6 +138,52 @@ translations of them; our shaders stay our own code, with the reference shader n
 - Public items get doc comments. Docs build with `-D warnings`.
 - Tests sit next to the code (`#[cfg(test)]`) or in the crate's `tests/`. Use deterministic tests only: no network, no wall-clock timing.
 
+## Testing rendering without the desktop
+
+Never open a window on the user's desktop and never touch their `DISPLAY`
+(`:0`) or Wayland session while testing. Use the headless player instead: it
+runs the same client stack (server and client sessions, CoreScripts, physics,
+render passes, post, GUI overlay) into an offscreen texture.
+
+```sh
+# One command: captures target/headless/{escape,players,chat}.png.
+scripts/headless.sh /tmp/demo.rbxlx target/headless
+
+# Or drive it directly; no display environment is needed.
+env -u DISPLAY -u WAYLAND_DISPLAY target/debug/player play /tmp/demo.rbxlx \
+    --headless --size 1280x720 --mute \
+    --input-script target/headless/escape.input \
+    --capture-on-input-mark --capture-dir target/headless
+```
+
+Write an input timeline (text or JSON; see `docs/spec/client-app.md` §3.6 for
+the grammar and the full event list). A `mark <name>` line captures
+`<capture-dir>/<name>.png` when `--capture-on-input-mark` is set; a key or
+mouse `press`/`click` is down on its frame and up on the next.
+
+```
+300ms key Escape press
+400ms mark escape
+```
+
+Rules:
+
+- `--frames N` and `--dt S` are valid only together with `--headless`; the
+  fixed timestep is what makes captures reproducible. The same place, script,
+  timestep and adapter hash identically.
+- Captures are the final image the window would present (post-tonemap plus
+  GUI), written as RGBA PNGs. `--capture <frame>:<path>` is repeatable and
+  `--capture-every N --capture-dir DIR` captures frames `0, N, 2N, …`.
+- Input goes through the window translator (`client::input`), not a side
+  channel, so it exercises `UserInputService`, `ContextActionService`,
+  `GuiService` and `TextBox` focus exactly as hardware would.
+- The GPU path needs a Vulkan adapter but no display. On a machine without an
+  adapter, parser and GPU-free loop tests still run normally; the deterministic
+  capture test is `#[ignore]`d as a GPU test.
+- Live `play --join` stays windowed. Do not use `gamescope --backend headless`
+  as a substitute; its Xwayland socket was unreachable from outside the
+  process. See `docs/spec/client-app.md` §3.6.3.
+
 ## The gate
 
 `scripts/check.sh` must pass before anything lands. It runs fmt, clippy with `-D warnings`, the tests and the docs, and it refuses a tracked `RobloxPlayer`. CI runs the same script.

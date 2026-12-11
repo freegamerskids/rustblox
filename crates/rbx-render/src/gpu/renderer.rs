@@ -214,6 +214,23 @@ impl GpuRenderer {
         self.read_final_rgba(width, height)
     }
 
+    /// Renders one frame and an optional 2D overlay offscreen without reading
+    /// the final image back.
+    ///
+    /// This runs the same passes as [`Self::render_to_rgba_with_overlay`] and
+    /// leaves the result in the renderer's display target. Headless hosts use
+    /// it for frames that are not captured, so only captured frames pay for
+    /// the readback.
+    pub fn render_to_offscreen_with_overlay(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        width: u32,
+        height: u32,
+        overlay: Option<OverlaySubmission<'_>>,
+    ) -> Result<(), GpuError> {
+        self.render_frame(snapshot, width, height, None, overlay)
+    }
+
     /// Renders one frame into a host texture view.
     ///
     /// The format must match the view's texture format. sRGB formats receive

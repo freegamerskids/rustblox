@@ -11,7 +11,9 @@ use std::process::ExitCode;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use player::client::{self, PlayError, PlayOptions};
+use player::client::{
+    self, HeadlessCapture, HeadlessLimit, HeadlessOptions, PlayError, PlayOptions,
+};
 use player::engine::auth::{self, JobId, PlaceTarget, TicketProvider};
 use player::engine::{
     self, ClientPackageConfig, ContentConfig, ContentHost, Engine, EngineError, RemoteConfig,
@@ -41,6 +43,7 @@ Usage:
   player run <place.rbxl|place.rbxlx|model.rbxm|model.rbxmx> [options]
   player session <place> [options]
   player play <place> [options]
+  player play <place> --headless [--size WxH] [--frames N | --until-input-done]
   player play --join <ID> [options]
   player auth-ticket --place <ID> [--credential-file <FILE>]
   player join <PLACE_ID> [--credential-file <FILE>] [--job <ID>] [--teleport]
@@ -162,7 +165,16 @@ Play options:
   --shutdown-timeout <SECONDS>  BindToClose wait budget (default 30)
   --exit-on-empty    Close with ServerEmpty when the last player leaves
   --join <ID>        Join this live place and open its client replica
-  --frames <N>       Stop after N presented frames (only with --join)
+  --headless         Render offscreen; no window or display is opened
+  --size <WxH>       Offscreen render size in pixels (default 1280x720)
+  --frames <N>       Headless frames to render (default 60)
+  --until-input-done Run through the last frame named by the input script
+  --dt <SECONDS>     Fixed headless timestep (default 1/60)
+  --input-script <FILE>  Scripted input timeline; text or JSON
+  --capture <FRAME>:<PATH.png>  Capture one frame; repeatable
+  --capture-every <N>  Capture frames 0, N, 2N, ... into --capture-dir
+  --capture-dir <DIR>  Directory for interval and mark captures
+  --capture-on-input-mark  Capture at each `mark` line in the input script
   -h, --help         Print this help
 ";
 
@@ -239,6 +251,8 @@ enum Invocation {
     Session(SessionOptions),
     /// Open a window over an in-process client session.
     Play(PlayOptions, ServiceOptions),
+    /// Render an in-process client session offscreen.
+    PlayHeadless(PlayOptions, ServiceOptions, HeadlessOptions),
     /// Acquire a ticket, join the live place and open its client window.
     PlayJoin(LivePlayOptions),
     /// Acquire and print one place ticket.
@@ -392,6 +406,9 @@ fn dispatch(
         Invocation::Run(options) => execute(options, stdout, stderr),
         Invocation::Session(options) => execute_session(options, stdout, stderr),
         Invocation::Play(options, services) => execute_play(options, services, stdout, stderr),
+        Invocation::PlayHeadless(options, services, headless) => {
+            execute_play_headless(options, services, headless, stdout, stderr)
+        }
         Invocation::PlayJoin(options) => execute_play_join(options, stdout, stderr),
         Invocation::AuthTicket(options) => execute_auth_ticket(options, stdout),
         Invocation::Join(options) => execute_join(options, stdout, stderr),
@@ -759,6 +776,25 @@ fn execute_play(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Builds an in-process session and renders it offscreen without a window.
+fn execute_play_headless(
+    options: PlayOptions,
+    services: ServiceOptions,
+    headless: HeadlessOptions,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<ExitCode, CliError> {
+    let service_config = services.config();
+    if services.data_reset {
+        engine::reset_data_root(&service_config.data_dir)
+            .map_err(EngineError::from)
+            .map_err(CliError::Engine)?;
+    }
+    client::run_play_headless(options, Some(service_config), headless, stdout, stderr)
+        .map_err(CliError::Play)?;
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Acquires a ticket, joins the live place and opens its client window.
 fn execute_play_join(
     options: LivePlayOptions,
@@ -887,9 +923,20 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut verbose = false;
     let mut width = DEFAULT_WIDTH;
     let mut height = DEFAULT_HEIGHT;
+    let mut width_set = false;
+    let mut height_set = false;
     let mut fps_cap = DEFAULT_FPS_CAP;
     let mut session_clients = DEFAULT_SESSION_CLIENTS;
     let mut mute = false;
+    let mut headless = false;
+    let mut size: Option<(u32, u32)> = None;
+    let mut until_input_done = false;
+    let mut dt_set = false;
+    let mut input_script: Option<PathBuf> = None;
+    let mut captures: Vec<HeadlessCapture> = Vec::new();
+    let mut capture_every: Option<u64> = None;
+    let mut capture_dir: Option<PathBuf> = None;
+    let mut capture_on_input_mark = false;
     let mut content_dir: Option<PathBuf> = None;
     let mut fetch_assets: Option<bool> = None;
     let mut asset_cache_dir: Option<PathBuf> = None;
@@ -966,9 +1013,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         frames = Some(parsed);
                     }
                     "dt" => {
-                        if command == Command::Play {
-                            return Err("--dt is not valid for `play`".to_owned());
-                        }
                         let value = option_value(&mut args, inline, "--dt")?;
                         dt = value.parse::<f64>().map_err(|_| {
                             format!("--dt expects a number of seconds, got `{value}`")
@@ -978,6 +1022,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                                 "--dt expects a finite non-negative number, got `{value}`"
                             ));
                         }
+                        dt_set = true;
                     }
                     "context" => {
                         if command != Command::Run {
@@ -1014,6 +1059,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         if width == 0 {
                             return Err("--width must be at least 1".to_owned());
                         }
+                        width_set = true;
                     }
                     "height" => {
                         if command != Command::Play {
@@ -1026,6 +1072,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         if height == 0 {
                             return Err("--height must be at least 1".to_owned());
                         }
+                        height_set = true;
                     }
                     "fps-cap" => {
                         if command != Command::Play {
@@ -1056,6 +1103,68 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                             return Err("--mute does not take a value".to_owned());
                         }
                         mute = true;
+                    }
+                    "headless" => {
+                        if command != Command::Play {
+                            return Err("--headless is only valid for `play`".to_owned());
+                        }
+                        no_value(inline, "--headless")?;
+                        headless = true;
+                    }
+                    "size" => {
+                        if command != Command::Play {
+                            return Err("--size is only valid for `play`".to_owned());
+                        }
+                        let value = option_value(&mut args, inline, "--size")?;
+                        size = Some(parse_size(&value)?);
+                    }
+                    "until-input-done" => {
+                        if command != Command::Play {
+                            return Err("--until-input-done is only valid for `play`".to_owned());
+                        }
+                        no_value(inline, "--until-input-done")?;
+                        until_input_done = true;
+                    }
+                    "input-script" => {
+                        if command != Command::Play {
+                            return Err("--input-script is only valid for `play`".to_owned());
+                        }
+                        input_script = Some(path_option(&mut args, inline, "--input-script")?);
+                    }
+                    "capture" => {
+                        if command != Command::Play {
+                            return Err("--capture is only valid for `play`".to_owned());
+                        }
+                        let value = option_value(&mut args, inline, "--capture")?;
+                        captures.push(parse_capture(&value)?);
+                    }
+                    "capture-every" => {
+                        if command != Command::Play {
+                            return Err("--capture-every is only valid for `play`".to_owned());
+                        }
+                        let value = option_value(&mut args, inline, "--capture-every")?;
+                        let interval = value.parse::<u64>().map_err(|_| {
+                            format!("--capture-every expects a positive integer, got `{value}`")
+                        })?;
+                        if interval == 0 {
+                            return Err("--capture-every must be at least 1".to_owned());
+                        }
+                        capture_every = Some(interval);
+                    }
+                    "capture-dir" => {
+                        if command != Command::Play {
+                            return Err("--capture-dir is only valid for `play`".to_owned());
+                        }
+                        capture_dir = Some(path_option(&mut args, inline, "--capture-dir")?);
+                    }
+                    "capture-on-input-mark" => {
+                        if command != Command::Play {
+                            return Err(
+                                "--capture-on-input-mark is only valid for `play`".to_owned()
+                            );
+                        }
+                        no_value(inline, "--capture-on-input-mark")?;
+                        capture_on_input_mark = true;
                     }
                     "content-dir" => {
                         let value = match inline {
@@ -1282,6 +1391,20 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             frames: frames.unwrap_or(DEFAULT_FRAMES),
         };
         if command == Command::Play {
+            if headless {
+                return Err("--headless is not valid with --join".to_owned());
+            }
+            if size.is_some()
+                || until_input_done
+                || dt_set
+                || input_script.is_some()
+                || !captures.is_empty()
+                || capture_every.is_some()
+                || capture_dir.is_some()
+                || capture_on_input_mark
+            {
+                return Err("--headless-only options are not valid with `play --join`".to_owned());
+            }
             if session_clients != DEFAULT_SESSION_CLIENTS {
                 return Err("--session-clients is not valid with --join".to_owned());
             }
@@ -1340,8 +1463,76 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 .to_owned(),
         );
     }
+    if command == Command::Play && headless {
+        if until_input_done && frames.is_some() {
+            return Err("--frames and --until-input-done cannot be combined".to_owned());
+        }
+        if size.is_some() && (width_set || height_set) {
+            return Err("--size cannot be combined with --width or --height".to_owned());
+        }
+        if let Some((size_width, size_height)) = size {
+            width = size_width;
+            height = size_height;
+        }
+        if capture_on_input_mark && input_script.is_none() {
+            return Err("--capture-on-input-mark requires --input-script".to_owned());
+        }
+        let limit = if until_input_done {
+            HeadlessLimit::UntilInputDone
+        } else {
+            HeadlessLimit::Frames(frames.unwrap_or(DEFAULT_FRAMES))
+        };
+        let capture_dir =
+            capture_dir.or_else(|| capture_on_input_mark.then(|| PathBuf::from("target/headless")));
+        let headless = HeadlessOptions {
+            size: (width, height),
+            limit,
+            dt,
+            input_script,
+            captures,
+            capture_every,
+            capture_dir,
+            capture_on_input_mark,
+        };
+        headless.validate().map_err(|error| error.to_string())?;
+        let place = place.ok_or_else(|| "missing place file".to_owned())?;
+        let play = PlayOptions {
+            place,
+            width,
+            height,
+            fps_cap,
+            session_clients,
+            content_dir,
+            fetch_assets: fetch_assets.unwrap_or(true),
+            asset_cache_dir: asset_cache_dir.unwrap_or_else(|| PathBuf::from("rbx-assets-cache")),
+            content_packages: content_packages.unwrap_or(true),
+            content_cache_dir: content_cache_dir
+                .unwrap_or_else(|| PathBuf::from("rbx-corescripts-cache")),
+            client_version,
+            mute,
+            corescripts_dir,
+            max_frames: None,
+        };
+        return Ok(Invocation::PlayHeadless(play, services, headless));
+    }
+    if command == Command::Play
+        && (size.is_some()
+            || until_input_done
+            || dt_set
+            || input_script.is_some()
+            || !captures.is_empty()
+            || capture_every.is_some()
+            || capture_dir.is_some()
+            || capture_on_input_mark)
+    {
+        return Err(
+            "--size, --until-input-done, --dt, --input-script, --capture and \
+             --capture-on-input-mark require --headless"
+                .to_owned(),
+        );
+    }
     if command == Command::Play && frames.is_some() {
-        return Err("--frames is only valid for `play` with --join".to_owned());
+        return Err("--frames is only valid for `play` with --join or --headless".to_owned());
     }
     let place = place.ok_or_else(|| "missing place file".to_owned())?;
     let frames = frames.unwrap_or(DEFAULT_FRAMES);
@@ -1424,6 +1615,40 @@ fn place_id_option(
         ));
     }
     Ok(id)
+}
+
+/// Parses a `<width>x<height>` value.
+fn parse_size(value: &str) -> Result<(u32, u32), String> {
+    let (width, height) = value
+        .split_once(['x', 'X'])
+        .ok_or_else(|| format!("--size expects <width>x<height>, got `{value}`"))?;
+    let width = width
+        .parse::<u32>()
+        .map_err(|_| format!("--size width `{width}` is not a positive integer"))?;
+    let height = height
+        .parse::<u32>()
+        .map_err(|_| format!("--size height `{height}` is not a positive integer"))?;
+    if width == 0 || height == 0 {
+        return Err("--size dimensions must be at least 1".to_owned());
+    }
+    Ok((width, height))
+}
+
+/// Parses a `<frame>:<path>` capture value.
+fn parse_capture(value: &str) -> Result<HeadlessCapture, String> {
+    let (frame, path) = value
+        .split_once(':')
+        .ok_or_else(|| format!("--capture expects <frame>:<path>, got `{value}`"))?;
+    let frame = frame
+        .parse::<u64>()
+        .map_err(|_| format!("--capture frame `{frame}` is not a non-negative integer"))?;
+    if path.is_empty() {
+        return Err("--capture expects a destination path after the colon".to_owned());
+    }
+    Ok(HeadlessCapture {
+        frame,
+        path: PathBuf::from(path),
+    })
 }
 
 /// A path option value.
@@ -1621,6 +1846,114 @@ mod tests {
         assert!(options.max_frames.is_none());
         assert!(HELP.contains("--join <ID>"));
         assert!(HELP.contains("player play --join <ID>"));
+        assert!(HELP.contains("--headless"));
+    }
+
+    #[test]
+    fn headless_play_options_parse() {
+        let Invocation::PlayHeadless(options, _, headless) = parse_args(&[
+            "play",
+            "place.rbxlx",
+            "--headless",
+            "--size",
+            "800x600",
+            "--frames",
+            "12",
+            "--dt",
+            "0.05",
+            "--input-script",
+            "timeline.txt",
+            "--capture",
+            "3:first.png",
+            "--capture",
+            "5:target/headless/second.png",
+            "--capture-every",
+            "2",
+            "--capture-dir",
+            "target/headless",
+            "--capture-on-input-mark",
+        ])
+        .expect("parse") else {
+            panic!("expected a headless play");
+        };
+        assert_eq!(options.place, PathBuf::from("place.rbxlx"));
+        assert_eq!(options.width, 800);
+        assert_eq!(options.height, 600);
+        assert_eq!(headless.size, (800, 600));
+        assert_eq!(headless.limit, HeadlessLimit::Frames(12));
+        assert_eq!(headless.dt, 0.05);
+        assert_eq!(headless.input_script, Some(PathBuf::from("timeline.txt")));
+        assert_eq!(headless.captures.len(), 2);
+        assert_eq!(headless.captures[0].frame, 3);
+        assert_eq!(headless.captures[0].path, PathBuf::from("first.png"));
+        assert_eq!(headless.capture_every, Some(2));
+        assert_eq!(headless.capture_dir, Some(PathBuf::from("target/headless")));
+        assert!(headless.capture_on_input_mark);
+
+        let Invocation::PlayHeadless(_, _, headless) = parse_args(&[
+            "play",
+            "place.rbxlx",
+            "--headless",
+            "--until-input-done",
+            "--input-script",
+            "timeline.txt",
+            "--capture-on-input-mark",
+        ])
+        .expect("parse") else {
+            panic!("expected a headless play");
+        };
+        assert_eq!(headless.limit, HeadlessLimit::UntilInputDone);
+        assert_eq!(headless.capture_dir, Some(PathBuf::from("target/headless")));
+
+        let Invocation::PlayHeadless(_, _, headless) =
+            parse_args(&["play", "place.rbxlx", "--headless"]).expect("parse")
+        else {
+            panic!("expected a headless play");
+        };
+        assert_eq!(headless.size, (DEFAULT_WIDTH, DEFAULT_HEIGHT));
+        assert_eq!(headless.limit, HeadlessLimit::Frames(DEFAULT_FRAMES));
+    }
+
+    #[test]
+    fn headless_play_rejections() {
+        assert!(parse_args(&["play", "a.rbxl", "--input-script", "t.txt"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--capture", "1:x.png"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--size", "10x10"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--dt", "0.1"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--until-input-done"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--headless", "--until-input-done"]).is_err());
+        assert!(
+            parse_args(&[
+                "play",
+                "a.rbxl",
+                "--headless",
+                "--frames",
+                "3",
+                "--until-input-done",
+                "--input-script",
+                "t.txt"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args(&[
+                "play",
+                "a.rbxl",
+                "--headless",
+                "--size",
+                "10x10",
+                "--width",
+                "10"
+            ])
+            .is_err()
+        );
+        assert!(parse_args(&["play", "a.rbxl", "--headless", "--size", "0x10"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--headless", "--size", "ten"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--headless", "--capture", "1"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--headless", "--capture", "x:out.png"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--headless", "--capture-every", "0"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--headless", "--capture-on-input-mark"]).is_err());
+        assert!(parse_args(&["play", "--join", "1", "--headless"]).is_err());
     }
 
     #[test]

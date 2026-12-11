@@ -150,6 +150,10 @@ pub enum PlayError {
     Content(crate::engine::ContentError),
     /// The local service backends could not be opened.
     Service(rbx_services::ServiceError),
+    /// The scripted input timeline could not be read or parsed.
+    InputScript(String),
+    /// A frame capture could not be encoded or written.
+    Capture(String),
 }
 
 impl fmt::Display for PlayError {
@@ -171,6 +175,8 @@ impl fmt::Display for PlayError {
             Self::Output(error) => write!(formatter, "writing host output failed: {error}"),
             Self::Content(error) => write!(formatter, "{error}"),
             Self::Service(error) => write!(formatter, "service backend error: {error}"),
+            Self::InputScript(error) => write!(formatter, "scripted input: {error}"),
+            Self::Capture(error) => write!(formatter, "frame capture failed: {error}"),
         }
     }
 }
@@ -178,7 +184,7 @@ impl fmt::Display for PlayError {
 impl std::error::Error for PlayError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Config(_) | Self::LiveClosed => None,
+            Self::Config(_) | Self::LiveClosed | Self::InputScript(_) | Self::Capture(_) => None,
             Self::Engine(error) => Some(error),
             Self::Session(error) => Some(error),
             Self::Display(error) => Some(error),
@@ -267,6 +273,26 @@ pub fn run_play_with_services(
     stderr: &mut dyn Write,
 ) -> Result<(), PlayError> {
     options.validate()?;
+    let (session, resolver) = build_play_session(&options, services)?;
+    run_host(
+        options,
+        Box::new(SessionClientView::new(session)),
+        Some(resolver),
+        stdout,
+        stderr,
+    )
+}
+
+/// Loads the place and boots the in-process server and clients shared by the
+/// windowed and headless `play` paths.
+///
+/// The returned image resolver reads decoded GUI images from the same content
+/// host the session was built with. Callers that do not display the client may
+/// drop it.
+pub(crate) fn build_play_session(
+    options: &PlayOptions,
+    services: Option<ServicesConfig>,
+) -> Result<(Session, Box<dyn ImageAssetResolver>), PlayError> {
     let loaded = engine::load_place_file(&options.place)?;
     engine::install_player_module_template(&loaded.dom)?;
     let packages = ClientPackageConfig::new(
@@ -302,13 +328,7 @@ pub fn run_play_with_services(
         client.install_package_fonts();
     }
     let resolver: Box<dyn ImageAssetResolver> = Box::new(StoreImageResolver::new(content));
-    run_host(
-        options,
-        Box::new(SessionClientView::new(session)),
-        Some(resolver),
-        stdout,
-        stderr,
-    )
+    Ok((session, resolver))
 }
 
 /// Runs `player play` with an installed image content resolver.
