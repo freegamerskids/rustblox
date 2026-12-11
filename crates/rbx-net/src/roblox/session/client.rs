@@ -1,0 +1,591 @@
+//! The client join state machine.
+
+use rbx_raknet::{Address, DisconnectReason, Event as RakNetEvent};
+
+use crate::roblox::application::{
+    ApplicationHandler, ApplicationMessage, BatchCompression, ID_DATA, ID_REPLIC_END, dispatch,
+    encode_batch_message,
+};
+use crate::roblox::error::{DecodeError, Error, JoinRejection};
+use crate::roblox::messages::{
+    Challenge, ChallengeAnswer, ClientInfo, CurrentTicket, EarlyData, FeatureReply, Globals,
+    ID_CHALLENGE, ID_FEATURE_REPLY, ID_GLOBALS, ID_KICK, ID_MARKER, ID_SCHEMA, JoinLimits,
+    JoinRequest, PlaceNonce, SchemaInfo, SubmitTicket, TICKET_HASH_OFFSET, decode_kick_message,
+    decode_marker, decode_schema_frame, encode_marker_ack, ticket_hash,
+};
+use crate::roblox::session::SessionState;
+use crate::roblox::session::wire::Wire;
+use crate::roblox::transport::Transport;
+
+const ID_DATA_MESSAGE: u8 = crate::roblox::application::ID_DATA;
+
+/// A client session's tunables and caller-supplied join material.
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    /// RakNet tunables.
+    pub raknet: rbx_raknet::Config,
+    /// The caller-supplied opaque join ticket. The session never parses it.
+    pub ticket: Vec<u8>,
+    /// Claimed Roblox user id.
+    pub player_id: i64,
+    /// Application protocol version word compared by the server.
+    pub protocol_version: u32,
+    /// Opaque engine security key.
+    pub security_key: Vec<u8>,
+    /// Platform string.
+    pub platform: Vec<u8>,
+    /// Product string.
+    pub product_name: Vec<u8>,
+    /// Opaque session identity.
+    pub session_id: Vec<u8>,
+    /// The `0x90` client information document.
+    pub client_info: ClientInfo,
+    /// Optional `0x92` place/nonce.
+    pub place_nonce: Option<PlaceNonce>,
+    /// `0x8F` spawn name; empty is legal.
+    pub spawn_name: Vec<u8>,
+    /// Optional `0xA7` early data.
+    pub early_data: Option<EarlyData>,
+    /// Answer to a `0x9B` challenge, when one is expected.
+    pub challenge_answer: Option<u32>,
+    /// Report a validation timeout after this long without a completed join.
+    pub join_timeout_ms: u64,
+    /// Send an empty `0x83` keepalive after this much application silence.
+    pub keepalive_interval_ms: u64,
+    /// Join-message policy caps.
+    pub limits: JoinLimits,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            raknet: rbx_raknet::Config::default(),
+            ticket: Vec::new(),
+            player_id: 0,
+            protocol_version: 36,
+            security_key: Vec::new(),
+            platform: b"rustblox".to_vec(),
+            product_name: b"rustblox".to_vec(),
+            session_id: Vec::new(),
+            client_info: ClientInfo::new(b"{}"),
+            place_nonce: None,
+            spawn_name: Vec::new(),
+            early_data: None,
+            challenge_answer: None,
+            join_timeout_ms: 30_000,
+            keepalive_interval_ms: 10_000,
+            limits: JoinLimits::DEFAULT,
+        }
+    }
+}
+
+impl ClientConfig {
+    /// Builds the `0x8A` value sent by this configuration.
+    pub fn ticket_message(&self) -> SubmitTicket {
+        let hash = ticket_hash(&self.ticket);
+        SubmitTicket::Current(CurrentTicket {
+            player_id: self.player_id,
+            client_ticket: self.ticket.clone(),
+            protocol_version: self.protocol_version,
+            security_key: self.security_key.clone(),
+            platform: self.platform.clone(),
+            product_name: self.product_name.clone(),
+            ticket_hash: hash,
+            ticket_hash_xor: hash.wrapping_sub(TICKET_HASH_OFFSET),
+            crypto_hash: Vec::new(),
+            session_id: self.session_id.clone(),
+        })
+    }
+}
+
+/// A notice that a `0x97` schema frame arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaNotice {
+    /// The wire form.
+    pub format: rbx_raknet::roblox::SchemaFormat,
+    /// The decompressed length in bytes.
+    pub length: usize,
+}
+
+/// The client's view of a completed join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientJoinInfo {
+    /// The server-assigned peer id.
+    pub peer_id: u32,
+    /// The `0x84` marker that was acknowledged.
+    pub marker: u32,
+}
+
+/// Events produced by [`ClientSession::poll`] and [`ClientSession::disconnect`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClientEvent {
+    /// The RakNet connection is established; the join messages were sent.
+    Connected,
+    /// The `0x93` feature reply arrived.
+    FeatureReply(FeatureReply),
+    /// The `0x9B` challenge arrived.
+    Challenge(Challenge),
+    /// The `0x81` globals and peer assignment arrived.
+    Globals(Globals),
+    /// The `0x97` schema frame arrived.
+    Schema(SchemaNotice),
+    /// The join completed after the `0x84`/`0x04` exchange.
+    Joined(ClientJoinInfo),
+    /// A connected-pong sample.
+    Ping {
+        /// Round-trip time in milliseconds.
+        rtt_ms: u64,
+    },
+    /// The join was rejected.
+    Rejected {
+        /// The typed rejection.
+        rejection: JoinRejection,
+        /// The `0x98` kick text, when one arrived.
+        kick_message: Option<String>,
+    },
+    /// The session closed.
+    Disconnected(DisconnectReason),
+}
+
+/// A client session over a [`Transport`] and `rbx-raknet`.
+pub struct ClientSession {
+    wire: Wire,
+    config: ClientConfig,
+    state: SessionState,
+    join_deadline_ms: Option<u64>,
+    feature_reply: Option<FeatureReply>,
+    globals: Option<Globals>,
+    schema: Option<SchemaInfo>,
+    marker: Option<u32>,
+    joined: Option<ClientJoinInfo>,
+    rejection: Option<JoinRejection>,
+    reported_rejection: bool,
+    kick_message: Option<String>,
+    kicked: bool,
+    handler: Option<Box<dyn ApplicationHandler>>,
+    last_app_sent_ms: u64,
+}
+
+impl ClientSession {
+    /// Creates a client session.
+    pub fn new(
+        transport: Box<dyn Transport>,
+        server: Address,
+        client_guid: u64,
+        config: ClientConfig,
+    ) -> Self {
+        let wire = Wire::client(config.raknet.clone(), client_guid, server, transport);
+        Self {
+            wire,
+            config,
+            state: SessionState::Connecting,
+            join_deadline_ms: None,
+            feature_reply: None,
+            globals: None,
+            schema: None,
+            marker: None,
+            joined: None,
+            rejection: None,
+            reported_rejection: false,
+            kick_message: None,
+            kicked: false,
+            handler: None,
+            last_app_sent_ms: 0,
+        }
+    }
+
+    /// Registers the application payload sink. Replaces any previous handler.
+    pub fn set_application_handler(&mut self, handler: Box<dyn ApplicationHandler>) {
+        self.handler = Some(handler);
+    }
+
+    /// The current high-level state.
+    pub fn state(&self) -> SessionState {
+        self.state
+    }
+
+    /// True once the join completed.
+    pub fn is_joined(&self) -> bool {
+        self.state.is_joined()
+    }
+
+    /// The negotiated MTU once RakNet selected one.
+    pub fn mtu(&self) -> Option<u16> {
+        self.wire.mtu()
+    }
+
+    /// The server-assigned peer id after `0x81`.
+    pub fn peer_id(&self) -> Option<u32> {
+        self.globals.as_ref().map(|globals| globals.peer_id)
+    }
+
+    /// The `0x93` feature reply after it arrived.
+    pub fn feature_reply(&self) -> Option<&FeatureReply> {
+        self.feature_reply.as_ref()
+    }
+
+    /// The `0x81` globals after they arrived.
+    pub fn globals(&self) -> Option<&Globals> {
+        self.globals.as_ref()
+    }
+
+    /// The decompressed schema after `0x97`.
+    pub fn schema(&self) -> Option<&SchemaInfo> {
+        self.schema.as_ref()
+    }
+
+    /// The acknowledged `0x84` marker.
+    pub fn marker(&self) -> Option<u32> {
+        self.marker
+    }
+
+    /// The completed join, if any.
+    pub fn joined(&self) -> Option<ClientJoinInfo> {
+        self.joined
+    }
+
+    /// Advances the session to `now_ms`, returning everything that happened.
+    ///
+    /// Malformed messages from the peer are returned as
+    /// [`Error::Decode`]; they never panic and do not by themselves close the
+    /// transport.
+    pub fn poll(&mut self, now_ms: u64) -> Result<Vec<ClientEvent>, Error> {
+        let mut out = Vec::new();
+        if self.state == SessionState::Closed {
+            return Ok(out);
+        }
+        self.wire.start(now_ms)?;
+        if !self.terminal() {
+            self.wire.receive(now_ms)?;
+            self.wire.poll(now_ms)?;
+        }
+        self.drain(now_ms, &mut out)?;
+        self.check_timeout(now_ms, &mut out)?;
+        self.send_keepalive(now_ms)?;
+        self.drain(now_ms, &mut out)?;
+        Ok(out)
+    }
+
+    /// Sends one opaque `0x83` chain on the reliable-ordered channel.
+    pub fn send_chain(&mut self, now_ms: u64, items: &[(u8, &[u8])]) -> Result<(), Error> {
+        self.require_joined()?;
+        let message = crate::roblox::application::encode_chain(items, &self.config.raknet.limits)?;
+        self.wire.send(now_ms, &message)?;
+        self.last_app_sent_ms = now_ms;
+        Ok(())
+    }
+
+    /// Sends one opaque application message.
+    ///
+    /// The session does not interpret the bytes. A caller must not use this to
+    /// send a session-owned id (`0x8A`, `0x93`, `0x97`, ...).
+    pub fn send_raw(&mut self, now_ms: u64, message: &[u8]) -> Result<(), Error> {
+        self.require_joined()?;
+        if message.is_empty() {
+            return Err(Error::Decode(DecodeError::Truncated {
+                needed: 1,
+                remaining: 0,
+            }));
+        }
+        self.wire.send(now_ms, message)?;
+        self.last_app_sent_ms = now_ms;
+        Ok(())
+    }
+
+    /// Sends one compressed `0x83/0x16` batch.
+    pub fn send_batch(
+        &mut self,
+        now_ms: u64,
+        algorithm: BatchCompression,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        self.require_joined()?;
+        let message = encode_batch_message(algorithm, bytes, &self.config.raknet.limits)?;
+        self.wire.send(now_ms, &message)?;
+        self.last_app_sent_ms = now_ms;
+        Ok(())
+    }
+
+    /// Sends an orderly RakNet disconnect and returns the resulting events.
+    pub fn disconnect(
+        &mut self,
+        now_ms: u64,
+        reason: Option<i32>,
+    ) -> Result<Vec<ClientEvent>, Error> {
+        let mut out = Vec::new();
+        if self.state == SessionState::Closed {
+            return Ok(out);
+        }
+        self.state = SessionState::Closing;
+        self.wire.close(now_ms, reason)?;
+        self.drain(now_ms, &mut out)?;
+        Ok(out)
+    }
+
+    fn require_joined(&self) -> Result<(), Error> {
+        if self.kicked {
+            return Err(Error::State("session was kicked"));
+        }
+        if self.state != SessionState::Joined {
+            return Err(Error::State(
+                "application messages require a joined session",
+            ));
+        }
+        Ok(())
+    }
+
+    fn terminal(&self) -> bool {
+        matches!(self.state, SessionState::Closing | SessionState::Closed)
+            || self.wire.state() == rbx_raknet::State::Closing
+    }
+
+    fn drain(&mut self, now_ms: u64, out: &mut Vec<ClientEvent>) -> Result<(), Error> {
+        loop {
+            let events = self.wire.take_events();
+            if events.is_empty() {
+                return Ok(());
+            }
+            for event in events {
+                self.handle_raknet(now_ms, event, out)?;
+            }
+        }
+    }
+
+    fn handle_raknet(
+        &mut self,
+        now_ms: u64,
+        event: RakNetEvent,
+        out: &mut Vec<ClientEvent>,
+    ) -> Result<(), Error> {
+        match event {
+            RakNetEvent::Connected => self.handle_connected(now_ms, out),
+            RakNetEvent::Message { payload, .. } => self.handle_message(now_ms, &payload, out),
+            RakNetEvent::Ping { rtt_ms } => {
+                out.push(ClientEvent::Ping { rtt_ms });
+                Ok(())
+            }
+            RakNetEvent::Disconnected(reason) => self.handle_disconnect(reason, out),
+        }
+    }
+
+    fn handle_connected(&mut self, now_ms: u64, out: &mut Vec<ClientEvent>) -> Result<(), Error> {
+        if self.state != SessionState::Connecting {
+            return Ok(());
+        }
+        self.state = SessionState::Joining;
+        self.join_deadline_ms = Some(now_ms.saturating_add(self.config.join_timeout_ms));
+        let ticket = self.config.ticket_message();
+        let request = JoinRequest {
+            early_data: self.config.early_data.as_ref(),
+            client_info: &self.config.client_info,
+            place_nonce: self.config.place_nonce,
+            ticket: &ticket,
+            spawn_name: &self.config.spawn_name,
+        };
+        let messages = request.messages(&self.config.limits)?;
+        for message in messages {
+            self.wire.send(now_ms, &message)?;
+        }
+        self.last_app_sent_ms = now_ms;
+        out.push(ClientEvent::Connected);
+        Ok(())
+    }
+
+    fn handle_message(
+        &mut self,
+        now_ms: u64,
+        payload: &[u8],
+        out: &mut Vec<ClientEvent>,
+    ) -> Result<(), Error> {
+        let Some((&id, _)) = payload.split_first() else {
+            return Err(Error::Decode(DecodeError::Truncated {
+                needed: 1,
+                remaining: 0,
+            }));
+        };
+        let limits = self.config.limits;
+        let raknet_limits = self.config.raknet.limits;
+        match id {
+            ID_FEATURE_REPLY => {
+                let reply = FeatureReply::decode(payload, &limits)?;
+                self.feature_reply = Some(reply.clone());
+                out.push(ClientEvent::FeatureReply(reply));
+                Ok(())
+            }
+            ID_GLOBALS => {
+                let globals = Globals::decode(payload, &limits)?;
+                self.globals = Some(globals.clone());
+                out.push(ClientEvent::Globals(globals));
+                self.maybe_join(now_ms, out)
+            }
+            ID_SCHEMA => {
+                let schema = decode_schema_frame(payload, &limits)?;
+                let notice = SchemaNotice {
+                    format: schema.format,
+                    length: schema.bytes.len(),
+                };
+                if let Some(handler) = self.handler.as_mut() {
+                    handler.on_application(ApplicationMessage::Schema {
+                        format: schema.format,
+                        bytes: &schema.bytes,
+                    });
+                }
+                self.schema = Some(schema);
+                out.push(ClientEvent::Schema(notice));
+                self.maybe_join(now_ms, out)
+            }
+            ID_MARKER => {
+                let marker = decode_marker(payload)?;
+                let ack = encode_marker_ack(marker);
+                self.wire.send(now_ms, &ack)?;
+                self.marker = Some(marker);
+                self.maybe_join(now_ms, out)
+            }
+            ID_CHALLENGE => {
+                let challenge = Challenge::decode(payload, &limits)?;
+                let challenge_id = challenge.challenge;
+                out.push(ClientEvent::Challenge(challenge));
+                match self.config.challenge_answer {
+                    Some(answer) => {
+                        let message = ChallengeAnswer {
+                            challenge: challenge_id,
+                            answer,
+                        }
+                        .encode();
+                        self.wire.send(now_ms, &message)?;
+                        Ok(())
+                    }
+                    None => self.fail_join(now_ms, JoinRejection::ChallengeFailed, out),
+                }
+            }
+            ID_KICK => {
+                self.kick_message = Some(decode_kick_message(payload, &limits)?);
+                self.kicked = true;
+                Ok(())
+            }
+            ID_DATA_MESSAGE => {
+                if self.kicked {
+                    return Ok(());
+                }
+                dispatch(self.handler.as_deref_mut(), payload, &raknet_limits)
+            }
+            _ => {
+                if self.kicked {
+                    return Ok(());
+                }
+                dispatch(self.handler.as_deref_mut(), payload, &raknet_limits)
+            }
+        }
+    }
+
+    fn maybe_join(&mut self, now_ms: u64, out: &mut Vec<ClientEvent>) -> Result<(), Error> {
+        if self.state != SessionState::Joining {
+            return Ok(());
+        }
+        let (Some(globals), Some(_), Some(marker)) =
+            (self.globals.as_ref(), self.schema.as_ref(), self.marker)
+        else {
+            return Ok(());
+        };
+        let info = ClientJoinInfo {
+            peer_id: globals.peer_id,
+            marker,
+        };
+        self.state = SessionState::Joined;
+        self.join_deadline_ms = None;
+        self.last_app_sent_ms = now_ms;
+        self.joined = Some(info);
+        out.push(ClientEvent::Joined(info));
+        Ok(())
+    }
+
+    fn check_timeout(&mut self, now_ms: u64, out: &mut Vec<ClientEvent>) -> Result<(), Error> {
+        if self.state != SessionState::Joining {
+            return Ok(());
+        }
+        if self
+            .join_deadline_ms
+            .is_some_and(|deadline| now_ms >= deadline)
+        {
+            self.fail_join(now_ms, JoinRejection::Timeout, out)?;
+        }
+        Ok(())
+    }
+
+    fn fail_join(
+        &mut self,
+        now_ms: u64,
+        rejection: JoinRejection,
+        out: &mut Vec<ClientEvent>,
+    ) -> Result<(), Error> {
+        if self.reported_rejection {
+            return Ok(());
+        }
+        self.reported_rejection = true;
+        self.rejection = Some(rejection);
+        out.push(ClientEvent::Rejected {
+            rejection,
+            kick_message: self.kick_message.take(),
+        });
+        self.state = SessionState::Closing;
+        self.wire.close(now_ms, Some(rejection.reason_code()))?;
+        self.drain(now_ms, out)
+    }
+
+    fn send_keepalive(&mut self, now_ms: u64) -> Result<(), Error> {
+        if self.state != SessionState::Joined || self.kicked {
+            return Ok(());
+        }
+        if now_ms.saturating_sub(self.last_app_sent_ms) < self.config.keepalive_interval_ms {
+            return Ok(());
+        }
+        self.wire.send(now_ms, &[ID_DATA, ID_REPLIC_END])?;
+        self.last_app_sent_ms = now_ms;
+        Ok(())
+    }
+
+    fn handle_disconnect(
+        &mut self,
+        reason: DisconnectReason,
+        out: &mut Vec<ClientEvent>,
+    ) -> Result<(), Error> {
+        if self.state == SessionState::Closed {
+            return Ok(());
+        }
+        let was_joined = self.state == SessionState::Joined;
+        self.state = SessionState::Closed;
+        if !was_joined && !self.reported_rejection {
+            let rejection = self
+                .rejection
+                .or_else(|| JoinRejection::from_disconnect_reason(&reason));
+            if let Some(rejection) = rejection {
+                self.reported_rejection = true;
+                out.push(ClientEvent::Rejected {
+                    rejection,
+                    kick_message: self.kick_message.take(),
+                });
+            } else if self.kick_message.is_some() {
+                self.reported_rejection = true;
+                out.push(ClientEvent::Rejected {
+                    rejection: JoinRejection::Other(0),
+                    kick_message: self.kick_message.take(),
+                });
+            }
+        }
+        out.push(ClientEvent::Disconnected(reason));
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for ClientSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClientSession")
+            .field("state", &self.state)
+            .field("joined", &self.joined)
+            .field("peer_id", &self.peer_id())
+            .field("mtu", &self.mtu())
+            .finish()
+    }
+}

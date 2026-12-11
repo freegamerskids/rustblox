@@ -2117,3 +2117,88 @@ Candidates: `ID_KICK_MESSAGE` (`0x98`) with a UTF-8 reason; a bare disconnect;
 ticket-specific error. The client's displayed error and reconnect behaviour
 are not public. A server should prefer `0x98` because its payload is known,
 and must not send replication for a rejected identity.
+
+## 16. Implementation notes: join envelope in `rbx-net` (2026-12-11)
+
+These notes record the concrete join-envelope choices of the compatible
+session layer in `crates/rbx-net/src/roblox/messages.rs` and
+`session/`. They do not change the tables above; they say which candidate this
+implementation writes and which tolerance it adds.
+
+### 16.1 `0x8A` submit ticket
+
+- Rustblox writes the current plaintext field order from the transport spec
+  section 8.3: `player_id` zigzag LEB128, `client_ticket` varstring,
+  `protocol_version` `u32LE`, `security_key`, `platform` and `product_name`
+  varstrings, `ticket_hash` and `ticket_hash_xor` varuints, `crypto_hash` and
+  `session_id` varstrings, then the little-endian `0xC001CAFE` trailer.
+- There is no AES layer and no RUPP envelope on the rustblox-to-rustblox
+  boundary (section 5.2 and transport section 7.6 keep both out of scope).
+  The decoder also accepts the legacy big-endian form (extra
+  `data_model_hash` and `luau_response`) by checking the trailing magic; it
+  fails closed when neither form parses.
+- `ticket_hash` is an FNV-1a 64 of the ticket bytes in this implementation;
+  the real algorithm is OPEN (Q27). The `0x0BADF00D` relation is checked only
+  as a format diagnostic. It is never an authentication decision.
+- The ticket is caller-supplied, opaque, and never parsed, stored after the
+  verifier call, logged or cached. Only the `TicketVerifier`'s verdict and the
+  returned `VerifiedIdentity` (player id) are retained.
+
+### 16.2 `0x90`, `0x92`, `0x8F` and `0xA7`
+
+- `0x90` is one flag byte, a LEB128 byte length and the opaque JSON document.
+  The pre-JSON flag-list width is `[INFERENCE]`; it is isolated in
+  `CLIENT_INFO_FLAGS`. The legacy AES binary form is out of scope.
+- `0x92` writes the current zigzag-LEB128 nonce. The decoder falls back to the
+  legacy eight-byte big-endian place id when the body is not one varint.
+- `0x8F` is a LEB128 varstring; an empty spawn name is legal.
+- `0xA7` writes the observed `u16LE` count plus 16-byte hashes. The session
+  treats it as optional, never requires it before accepting a join, and bounds
+  the body. Its identity (`ID_EARLY_DATA_PING` vs `SharedStringHashes`) stays
+  the open question of transport section 8.2.
+
+### 16.3 Server reply messages
+
+- `0x93`: `u8` flags (only bits 0 and 1 accepted), `u16BE` count, then
+  `u16BE` name and value lengths. Values are opaque text. The default reply is
+  empty with flags zero.
+- `0x9B`: `u32BE` first word, `u32BE` challenge, `u32BE` script length, script,
+  then an optional 32-byte signature. Encoding omits the signature when the
+  configured value has none; decoding accepts either the signed form of the
+  application spec or the shorter form of the transport spec. The server does
+  not send a challenge by default and implements no solver; a client answers
+  only with its configured answer or closes cleanly.
+- `0x81`: the MED six-flag Player layout with the peer id as a varuint, both
+  `u32BE` script keys, a varuint service count and referent/class/watch
+  entries. Both keys are always present so the decoder needs no out-of-band
+  Studio flag; the current profile's longer flag prefix and trailing byte are
+  OPEN and are not guessed.
+- `0x97`: the current form — two selector bytes `A3 CF`, `00 00`, a `u32LE`
+  decompressed length, then a Zstd frame. The decompressed schema and snapshot
+  are opaque to the session. The decoder delegates to `rbx-raknet`, which
+  accepts both the current and the legacy stored/Zstd region forms.
+- `0x84`/`0x04`: little-endian marker and echo (the legacy big-endian reading
+  is one constant away). `0x98`: `u32BE` byte length then UTF-8 text.
+
+### 16.4 Ordering
+
+Rustblox implements the transport spec's order: `0x93`, optional `0x9B`,
+`0x81`, `0x97`, `0x84`, then `0x83`; the client echoes `0x04` before it
+reports a completed join, and the server waits for that echo before it reports
+`Joined` or allows application sends. The client tolerates `0x93` and `0x9B`
+arriving before or after its own `0x8A`.
+
+This order differs from section 5.7 step 4-5, which lists `0x97` before
+`0x81`. The client accepts either order (it reports `Joined` when both are
+present and the marker is acknowledged), so the conflict is contained; which
+order an unmodified client requires remains part of Q5/Q29 territory and needs
+a capture. The session's builders put `0x81` before `0x97` because transport
+section 8.1 and the task's message list do.
+
+### 16.5 Fields still `[INFERENCE]`
+
+The `0x90` flag width, the `0x8A` ticket hash algorithm, the `0x97` selector
+meaning, the `0x84` byte order, the current `0x81` prefix, `0x9B` signature
+presence, the `0xA7` body meaning, the `0x16` trailer and the rejection reason
+codes are inference or local policy. Each is isolated in one constant,
+function or decoder branch, and the transport spec section 17.3 lists them.

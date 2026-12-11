@@ -2286,10 +2286,13 @@ version = "0.1.0"
 name = "rbx-net"
 version = "0.1.0"
 dependencies = [
+ "lz4_flex",
  "rbx-dom",
  "rbx-math",
+ "rbx-raknet",
  "rbx-reflection",
  "rbx-variant",
+ "ruzstd",
 ]
 
 [[package]]

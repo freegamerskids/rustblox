@@ -1,0 +1,648 @@
+//! The server join state machine and ticket boundary.
+
+use rbx_raknet::{DisconnectReason, Event as RakNetEvent};
+
+use crate::roblox::application::{
+    ApplicationHandler, BatchCompression, ID_DATA, ID_REPLIC_END, dispatch, encode_batch_message,
+};
+use crate::roblox::error::{DecodeError, Error, JoinRejection};
+use crate::roblox::messages::{
+    Challenge, ChallengeAnswer, ClientInfo, EarlyData, FeatureReply, Globals, ID_CHALLENGE,
+    ID_CLIENT_INFO, ID_EARLY_DATA, ID_MARKER_ACK, ID_PLACE_NONCE, ID_SPAWN_NAME, ID_SUBMIT_TICKET,
+    JoinLimits, JoinReply, PlaceNonce, SpawnName, SubmitTicket, decode_marker_ack,
+    encode_kick_message,
+};
+use crate::roblox::session::wire::Wire;
+use crate::roblox::session::{
+    REJECT_LINGER_MS, SessionState, TicketRequest, TicketVerdict, TicketVerifier, VerifiedIdentity,
+};
+use crate::roblox::transport::Transport;
+
+/// A configured `0x9B` challenge and the answer the server expects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChallengePolicy {
+    /// The challenge sent to the client.
+    pub challenge: Challenge,
+    /// The answer the client must return; rustblox implements no solver.
+    pub expected_answer: u32,
+}
+
+/// A server session's tunables and join reply material.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    /// RakNet tunables.
+    pub raknet: rbx_raknet::Config,
+    /// The `0x93` feature reply.
+    pub feature_reply: FeatureReply,
+    /// The `0x81` globals, peer id and service roots.
+    pub globals: Globals,
+    /// The decompressed `0x97` schema and snapshot.
+    pub schema: Vec<u8>,
+    /// The `0x84` marker.
+    pub marker: u32,
+    /// An optional `0x9B` challenge; absent by default, as section 8.9.4 says.
+    pub challenge: Option<ChallengePolicy>,
+    /// The application protocol version a `0x8A` must carry.
+    pub protocol_version: u32,
+    /// Reject a join that has not completed after this long.
+    pub join_timeout_ms: u64,
+    /// Send an empty `0x83` keepalive after this much application silence.
+    pub keepalive_interval_ms: u64,
+    /// Join-message policy caps.
+    pub limits: JoinLimits,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            raknet: rbx_raknet::Config::default(),
+            feature_reply: FeatureReply::default(),
+            globals: Globals::default(),
+            schema: Vec::new(),
+            marker: 1,
+            challenge: None,
+            protocol_version: 36,
+            join_timeout_ms: 30_000,
+            keepalive_interval_ms: 10_000,
+            limits: JoinLimits::DEFAULT,
+        }
+    }
+}
+
+/// The server's view of a completed join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerJoinInfo {
+    /// The identity the verifier accepted.
+    pub identity: VerifiedIdentity,
+    /// The peer id sent in `0x81`.
+    pub peer_id: u32,
+}
+
+/// Events produced by [`ServerSession::poll`], [`ServerSession::reject`] and
+/// [`ServerSession::disconnect`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerEvent {
+    /// The RakNet connection is established.
+    Connected,
+    /// The `0xA7` early data arrived.
+    EarlyData(EarlyData),
+    /// The `0x90` client information arrived.
+    ClientInfo(ClientInfo),
+    /// The `0x92` place/nonce arrived.
+    PlaceNonce(i64),
+    /// The `0x8F` spawn name arrived.
+    SpawnName(Vec<u8>),
+    /// The ticket verifier accepted the join.
+    TicketAccepted(VerifiedIdentity),
+    /// The `0x04` marker echo completed the join.
+    Joined(ServerJoinInfo),
+    /// A connected-pong sample.
+    Ping {
+        /// Round-trip time in milliseconds.
+        rtt_ms: u64,
+    },
+    /// The join was rejected, either locally or by the verifier.
+    Rejected {
+        /// The typed rejection.
+        rejection: JoinRejection,
+        /// The kick text sent in `0x98`.
+        kick_message: Option<String>,
+    },
+    /// The session closed.
+    Disconnected(DisconnectReason),
+}
+
+/// A server session over a [`Transport`] and `rbx-raknet`.
+pub struct ServerSession {
+    wire: Wire,
+    config: ServerConfig,
+    verifier: Box<dyn TicketVerifier>,
+    state: SessionState,
+    join_deadline_ms: Option<u64>,
+    early_data: Option<EarlyData>,
+    client_info: Option<ClientInfo>,
+    place_nonce: Option<i64>,
+    spawn_name: Option<Vec<u8>>,
+    identity: Option<VerifiedIdentity>,
+    feature_reply_sent: bool,
+    challenge_sent: bool,
+    challenge_passed: bool,
+    post_join_sent: bool,
+    joined: Option<ServerJoinInfo>,
+    rejection: Option<JoinRejection>,
+    reported_rejection: bool,
+    pending_close_ms: Option<u64>,
+    kick_message: Option<String>,
+    handler: Option<Box<dyn ApplicationHandler>>,
+    last_app_sent_ms: u64,
+}
+
+impl ServerSession {
+    /// Creates a server session for one peer.
+    pub fn new(
+        transport: Box<dyn Transport>,
+        server_guid: u64,
+        config: ServerConfig,
+        verifier: Box<dyn TicketVerifier>,
+    ) -> Self {
+        let wire = Wire::server(config.raknet.clone(), server_guid, transport);
+        Self {
+            wire,
+            config,
+            verifier,
+            state: SessionState::Connecting,
+            join_deadline_ms: None,
+            early_data: None,
+            client_info: None,
+            place_nonce: None,
+            spawn_name: None,
+            identity: None,
+            feature_reply_sent: false,
+            challenge_sent: false,
+            challenge_passed: false,
+            post_join_sent: false,
+            joined: None,
+            rejection: None,
+            reported_rejection: false,
+            pending_close_ms: None,
+            kick_message: None,
+            handler: None,
+            last_app_sent_ms: 0,
+        }
+    }
+
+    /// Registers the application payload sink. Replaces any previous handler.
+    pub fn set_application_handler(&mut self, handler: Box<dyn ApplicationHandler>) {
+        self.handler = Some(handler);
+    }
+
+    /// The current high-level state.
+    pub fn state(&self) -> SessionState {
+        self.state
+    }
+
+    /// True once the join completed.
+    pub fn is_joined(&self) -> bool {
+        self.state.is_joined()
+    }
+
+    /// The negotiated MTU once RakNet selected one.
+    pub fn mtu(&self) -> Option<u16> {
+        self.wire.mtu()
+    }
+
+    /// The verified identity after the verifier accepted.
+    pub fn identity(&self) -> Option<VerifiedIdentity> {
+        self.identity
+    }
+
+    /// The `0x90` client information after it arrived.
+    pub fn client_info(&self) -> Option<&ClientInfo> {
+        self.client_info.as_ref()
+    }
+
+    /// The `0x92` place/nonce after it arrived.
+    pub fn place_nonce(&self) -> Option<i64> {
+        self.place_nonce
+    }
+
+    /// The `0x8F` spawn name after it arrived.
+    pub fn spawn_name(&self) -> Option<&[u8]> {
+        self.spawn_name.as_deref()
+    }
+
+    /// The `0xA7` early data after it arrived.
+    pub fn early_data(&self) -> Option<&EarlyData> {
+        self.early_data.as_ref()
+    }
+
+    /// The completed join, if any.
+    pub fn joined(&self) -> Option<ServerJoinInfo> {
+        self.joined
+    }
+
+    /// Advances the session to `now_ms`, returning everything that happened.
+    pub fn poll(&mut self, now_ms: u64) -> Result<Vec<ServerEvent>, Error> {
+        let mut out = Vec::new();
+        if self.state == SessionState::Closed {
+            return Ok(out);
+        }
+        if !self.terminal() {
+            self.wire.receive(now_ms)?;
+            self.wire.poll(now_ms)?;
+        }
+        self.drain(now_ms, &mut out)?;
+        self.check_timeout(now_ms, &mut out)?;
+        self.finish_rejection(now_ms, &mut out)?;
+        self.send_keepalive(now_ms)?;
+        self.drain(now_ms, &mut out)?;
+        Ok(out)
+    }
+
+    /// Rejects the join with a typed reason.
+    ///
+    /// The kick is a reliable `0x98`; the `0x15` disconnect follows after
+    /// [`REJECT_LINGER_MS`] so the kick can be acknowledged first.
+    pub fn reject(
+        &mut self,
+        now_ms: u64,
+        rejection: JoinRejection,
+    ) -> Result<Vec<ServerEvent>, Error> {
+        let mut out = Vec::new();
+        self.begin_reject(now_ms, rejection, &mut out)?;
+        Ok(out)
+    }
+
+    /// Sends one opaque `0x83` chain on the reliable-ordered channel.
+    pub fn send_chain(&mut self, now_ms: u64, items: &[(u8, &[u8])]) -> Result<(), Error> {
+        self.require_joined()?;
+        let message = crate::roblox::application::encode_chain(items, &self.config.raknet.limits)?;
+        self.wire.send(now_ms, &message)?;
+        self.last_app_sent_ms = now_ms;
+        Ok(())
+    }
+
+    /// Sends one opaque application message.
+    ///
+    /// The session does not interpret the bytes. A caller must not use this to
+    /// send a session-owned id (`0x93`, `0x81`, `0x97`, `0x84`, ...).
+    pub fn send_raw(&mut self, now_ms: u64, message: &[u8]) -> Result<(), Error> {
+        self.require_joined()?;
+        if message.is_empty() {
+            return Err(Error::Decode(DecodeError::Truncated {
+                needed: 1,
+                remaining: 0,
+            }));
+        }
+        self.wire.send(now_ms, message)?;
+        self.last_app_sent_ms = now_ms;
+        Ok(())
+    }
+
+    /// Sends one compressed `0x83/0x16` batch.
+    pub fn send_batch(
+        &mut self,
+        now_ms: u64,
+        algorithm: BatchCompression,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        self.require_joined()?;
+        let message = encode_batch_message(algorithm, bytes, &self.config.raknet.limits)?;
+        self.wire.send(now_ms, &message)?;
+        self.last_app_sent_ms = now_ms;
+        Ok(())
+    }
+
+    /// Sends an orderly RakNet disconnect and returns the resulting events.
+    pub fn disconnect(
+        &mut self,
+        now_ms: u64,
+        reason: Option<i32>,
+    ) -> Result<Vec<ServerEvent>, Error> {
+        let mut out = Vec::new();
+        if self.state == SessionState::Closed {
+            return Ok(out);
+        }
+        self.state = SessionState::Closing;
+        self.wire.close(now_ms, reason)?;
+        self.drain(now_ms, &mut out)?;
+        Ok(out)
+    }
+
+    fn require_joined(&self) -> Result<(), Error> {
+        if self.state != SessionState::Joined {
+            return Err(Error::State(
+                "application messages require a joined session",
+            ));
+        }
+        Ok(())
+    }
+
+    fn terminal(&self) -> bool {
+        matches!(self.state, SessionState::Closing | SessionState::Closed)
+            || self.wire.state() == rbx_raknet::State::Closing
+    }
+
+    fn reply(&self) -> JoinReply<'_> {
+        JoinReply {
+            feature_reply: &self.config.feature_reply,
+            challenge: self
+                .config
+                .challenge
+                .as_ref()
+                .map(|policy| &policy.challenge),
+            globals: &self.config.globals,
+            schema: &self.config.schema,
+            marker: self.config.marker,
+        }
+    }
+
+    fn drain(&mut self, now_ms: u64, out: &mut Vec<ServerEvent>) -> Result<(), Error> {
+        loop {
+            let events = self.wire.take_events();
+            if events.is_empty() {
+                return Ok(());
+            }
+            for event in events {
+                self.handle_raknet(now_ms, event, out)?;
+            }
+        }
+    }
+
+    fn handle_raknet(
+        &mut self,
+        now_ms: u64,
+        event: RakNetEvent,
+        out: &mut Vec<ServerEvent>,
+    ) -> Result<(), Error> {
+        match event {
+            RakNetEvent::Connected => self.handle_connected(now_ms, out),
+            RakNetEvent::Message { payload, .. } => self.handle_message(now_ms, &payload, out),
+            RakNetEvent::Ping { rtt_ms } => {
+                out.push(ServerEvent::Ping { rtt_ms });
+                Ok(())
+            }
+            RakNetEvent::Disconnected(reason) => self.handle_disconnect(reason, out),
+        }
+    }
+
+    fn handle_connected(&mut self, now_ms: u64, out: &mut Vec<ServerEvent>) -> Result<(), Error> {
+        if self.state != SessionState::Connecting {
+            return Ok(());
+        }
+        self.state = SessionState::Joining;
+        self.join_deadline_ms = Some(now_ms.saturating_add(self.config.join_timeout_ms));
+        out.push(ServerEvent::Connected);
+        Ok(())
+    }
+
+    fn handle_message(
+        &mut self,
+        now_ms: u64,
+        payload: &[u8],
+        out: &mut Vec<ServerEvent>,
+    ) -> Result<(), Error> {
+        let Some((&id, _)) = payload.split_first() else {
+            return Err(Error::Decode(DecodeError::Truncated {
+                needed: 1,
+                remaining: 0,
+            }));
+        };
+        let limits = self.config.limits;
+        let raknet_limits = self.config.raknet.limits;
+        match id {
+            ID_EARLY_DATA => {
+                let early = EarlyData::decode(payload, &limits)?;
+                self.early_data = Some(early.clone());
+                out.push(ServerEvent::EarlyData(early));
+                Ok(())
+            }
+            ID_CLIENT_INFO => {
+                let info = ClientInfo::decode(payload, &limits)?;
+                self.client_info = Some(info.clone());
+                out.push(ServerEvent::ClientInfo(info));
+                if self.state == SessionState::Joining {
+                    self.send_feature_reply(now_ms)?;
+                    self.maybe_start_post_join(now_ms)?;
+                }
+                Ok(())
+            }
+            ID_PLACE_NONCE => {
+                let nonce = PlaceNonce::decode(payload)?;
+                self.place_nonce = Some(nonce.value);
+                out.push(ServerEvent::PlaceNonce(nonce.value));
+                Ok(())
+            }
+            ID_SPAWN_NAME => {
+                let spawn = SpawnName::decode(payload, &limits)?;
+                self.spawn_name = Some(spawn.name.clone());
+                out.push(ServerEvent::SpawnName(spawn.name.clone()));
+                Ok(())
+            }
+            ID_SUBMIT_TICKET => {
+                self.handle_ticket(now_ms, payload, out)?;
+                Ok(())
+            }
+            ID_CHALLENGE => {
+                self.handle_challenge_answer(now_ms, payload, out)?;
+                Ok(())
+            }
+            ID_MARKER_ACK => {
+                let marker = decode_marker_ack(payload)?;
+                if self.state != SessionState::Joining || !self.post_join_sent {
+                    return Ok(());
+                }
+                if marker != self.config.marker {
+                    return Err(Error::State("marker acknowledgement does not match"));
+                }
+                let Some(identity) = self.identity else {
+                    return Err(Error::State("joined without a verified identity"));
+                };
+                let info = ServerJoinInfo {
+                    identity,
+                    peer_id: self.config.globals.peer_id,
+                };
+                self.state = SessionState::Joined;
+                self.join_deadline_ms = None;
+                self.joined = Some(info);
+                self.last_app_sent_ms = now_ms;
+                out.push(ServerEvent::Joined(info));
+                Ok(())
+            }
+            ID_DATA => {
+                if self.identity.is_none() {
+                    return Err(Error::State("application data before ticket acceptance"));
+                }
+                if self.state == SessionState::Rejecting {
+                    return Ok(());
+                }
+                dispatch(self.handler.as_deref_mut(), payload, &raknet_limits)
+            }
+            _ => {
+                if self.identity.is_none() {
+                    return Ok(());
+                }
+                dispatch(self.handler.as_deref_mut(), payload, &raknet_limits)
+            }
+        }
+    }
+
+    fn handle_ticket(
+        &mut self,
+        now_ms: u64,
+        payload: &[u8],
+        out: &mut Vec<ServerEvent>,
+    ) -> Result<(), Error> {
+        if self.state != SessionState::Joining || self.identity.is_some() {
+            return Ok(());
+        }
+        let ticket = SubmitTicket::decode(payload, &self.config.limits)?;
+        if ticket.protocol_version() != self.config.protocol_version {
+            self.begin_reject(now_ms, JoinRejection::VersionMismatch, out)?;
+            return Ok(());
+        }
+        let request: TicketRequest<'_> = ticket.request();
+        let verdict = self.verifier.verify(&request);
+        match verdict {
+            TicketVerdict::Accepted(identity) => {
+                self.identity = Some(identity);
+                out.push(ServerEvent::TicketAccepted(identity));
+                self.maybe_start_post_join(now_ms)?;
+                Ok(())
+            }
+            TicketVerdict::Rejected(rejection) => {
+                self.begin_reject(now_ms, rejection, out)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn send_feature_reply(&mut self, now_ms: u64) -> Result<(), Error> {
+        if self.feature_reply_sent {
+            return Ok(());
+        }
+        let message = self.reply().feature_message(&self.config.limits)?;
+        self.wire.send(now_ms, &message)?;
+        self.feature_reply_sent = true;
+        Ok(())
+    }
+
+    fn maybe_start_post_join(&mut self, now_ms: u64) -> Result<(), Error> {
+        if self.state != SessionState::Joining {
+            return Ok(());
+        }
+        if self.identity.is_none() || !self.feature_reply_sent || self.post_join_sent {
+            return Ok(());
+        }
+        if self.config.challenge.is_some() && !self.challenge_passed {
+            if !self.challenge_sent {
+                let message = self
+                    .reply()
+                    .challenge_message(&self.config.limits)?
+                    .ok_or(Error::State("challenge policy has no challenge"))?;
+                self.wire.send(now_ms, &message)?;
+                self.challenge_sent = true;
+            }
+            return Ok(());
+        }
+        let messages = self.reply().post_challenge_messages(&self.config.limits)?;
+        for message in messages {
+            self.wire.send(now_ms, &message)?;
+        }
+        self.post_join_sent = true;
+        Ok(())
+    }
+
+    fn handle_challenge_answer(
+        &mut self,
+        now_ms: u64,
+        payload: &[u8],
+        out: &mut Vec<ServerEvent>,
+    ) -> Result<(), Error> {
+        let Some(policy) = self.config.challenge.clone() else {
+            return Ok(());
+        };
+        let answer = ChallengeAnswer::decode(payload)?;
+        if answer.challenge != policy.challenge.challenge || answer.answer != policy.expected_answer
+        {
+            self.begin_reject(now_ms, JoinRejection::ChallengeFailed, out)?;
+            return Ok(());
+        }
+        self.challenge_passed = true;
+        self.maybe_start_post_join(now_ms)
+    }
+
+    fn begin_reject(
+        &mut self,
+        now_ms: u64,
+        rejection: JoinRejection,
+        out: &mut Vec<ServerEvent>,
+    ) -> Result<(), Error> {
+        if self.state == SessionState::Closed
+            || self.state == SessionState::Rejecting
+            || self.reported_rejection
+        {
+            return Ok(());
+        }
+        let text = rejection.message().as_bytes();
+        let kick = encode_kick_message(text, &self.config.limits)?;
+        self.wire.send(now_ms, &kick)?;
+        self.rejection = Some(rejection);
+        self.reported_rejection = true;
+        self.kick_message = Some(rejection.message().to_owned());
+        out.push(ServerEvent::Rejected {
+            rejection,
+            kick_message: self.kick_message.clone(),
+        });
+        self.state = SessionState::Rejecting;
+        self.pending_close_ms = Some(now_ms.saturating_add(REJECT_LINGER_MS));
+        Ok(())
+    }
+
+    fn finish_rejection(&mut self, now_ms: u64, out: &mut Vec<ServerEvent>) -> Result<(), Error> {
+        let Some(close_at) = self.pending_close_ms else {
+            return Ok(());
+        };
+        if now_ms < close_at {
+            return Ok(());
+        }
+        self.pending_close_ms = None;
+        let Some(rejection) = self.rejection else {
+            return Ok(());
+        };
+        self.state = SessionState::Closing;
+        self.wire.close(now_ms, Some(rejection.reason_code()))?;
+        self.drain(now_ms, out)
+    }
+
+    fn check_timeout(&mut self, now_ms: u64, out: &mut Vec<ServerEvent>) -> Result<(), Error> {
+        if self.state != SessionState::Joining {
+            return Ok(());
+        }
+        if self
+            .join_deadline_ms
+            .is_some_and(|deadline| now_ms >= deadline)
+        {
+            self.begin_reject(now_ms, JoinRejection::Timeout, out)?;
+        }
+        Ok(())
+    }
+
+    fn send_keepalive(&mut self, now_ms: u64) -> Result<(), Error> {
+        if self.state != SessionState::Joined {
+            return Ok(());
+        }
+        if now_ms.saturating_sub(self.last_app_sent_ms) < self.config.keepalive_interval_ms {
+            return Ok(());
+        }
+        self.wire.send(now_ms, &[ID_DATA, ID_REPLIC_END])?;
+        self.last_app_sent_ms = now_ms;
+        Ok(())
+    }
+
+    fn handle_disconnect(
+        &mut self,
+        reason: DisconnectReason,
+        out: &mut Vec<ServerEvent>,
+    ) -> Result<(), Error> {
+        if self.state == SessionState::Closed {
+            return Ok(());
+        }
+        self.state = SessionState::Closed;
+        out.push(ServerEvent::Disconnected(reason));
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for ServerSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ServerSession")
+            .field("state", &self.state)
+            .field("joined", &self.joined)
+            .field("identity", &self.identity)
+            .field("mtu", &self.mtu())
+            .finish()
+    }
+}

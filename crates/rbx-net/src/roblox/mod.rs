@@ -1,0 +1,62 @@
+//! The Roblox session layer over `rbx-raknet`.
+//!
+//! This module is the compatible-transport replacement for the interim `RBXN`
+//! protocol. It owns the application handshake above RakNet: the client's
+//! `0xA7`/`0x90`/`0x92`/`0x8A`/`0x8F` join, the server's
+//! `0x93`/`0x9B`/`0x81`/`0x97`/`0x84` reply, the `0x04` marker echo, the
+//! `0x83` application chain (including the `0x16` compressed batch) and the
+//! `0x98`/`0x15` rejection path.
+//!
+//! The layer is deliberately socket-free in shape: sessions talk to a
+//! [`Transport`], and every entry point that needs time takes an explicit
+//! `now_ms`. Tests drive an in-memory [`MemoryTransport`] pair that wraps
+//! `rbx-raknet`'s [`LossyLink`](rbx_raknet::LossyLink); a host can instead use
+//! the non-blocking [`UdpTransport`].
+//!
+//! # Boundaries
+//!
+//! - [`TicketVerifier`] is the only authentication
+//!   authority. The session parses the `0x8A` envelope, hands the opaque
+//!   ticket to the verifier, and stores only the returned
+//!   [`VerifiedIdentity`]. It never logs or caches
+//!   the ticket.
+//! - Application payloads are opaque. [`ApplicationHandler`] receives chain
+//!   items, decompressed batches, schemas and unknown top-level messages; the
+//!   replication grammar belongs to a higher layer.
+//! - The interim `RBXN` modules in this crate are untouched and stay in place
+//!   until the switch lands.
+//!
+//! # Confidence
+//!
+//! The join and post-join layouts follow the transport and application specs.
+//! The OPEN choices are isolated in the constants and builders documented on
+//! [`messages`]; the implementation notes in
+//! `docs/spec/net-transport-roblox.md` section 17 record them.
+
+pub mod application;
+pub mod error;
+pub mod messages;
+pub mod session;
+pub mod transport;
+
+pub use application::{
+    ApplicationHandler, ApplicationMessage, BatchCompression, ID_COMPRESSED_BATCH,
+    ID_COMPRESSED_PACKET, ID_DATA, ID_REPLIC_END, encode_batch_item, encode_batch_message,
+    encode_chain,
+};
+pub use error::{DecodeError, Error, JoinRejection, TransportError};
+pub use messages::{
+    CLIENT_INFO_FLAGS, Challenge, ChallengeAnswer, ClientInfo, CurrentTicket, EarlyData,
+    FeatureEntry, FeatureReply, Globals, JoinLimits, JoinReply, JoinRequest, LegacyTicket,
+    MARKER_LITTLE_ENDIAN, PlaceNonce, Referent, SCHEMA_MAGIC, SchemaInfo, ServiceEntry, SpawnName,
+    SubmitTicket, TICKET_HASH_OFFSET, decode_marker, decode_marker_ack, decode_schema_frame,
+    encode_marker, encode_marker_ack, encode_schema_frame, ticket_hash,
+};
+pub use session::{
+    ChallengePolicy, ClientConfig, ClientEvent, ClientJoinInfo, ClientSession, REJECT_LINGER_MS,
+    ServerConfig, ServerEvent, ServerJoinInfo, ServerSession, SessionState, TicketRequest,
+    TicketVerdict, TicketVerifier, VerifiedIdentity,
+};
+pub use transport::{
+    Impairment, MAX_DATAGRAM_BYTES, MemoryTransport, ReceivedDatagram, Transport, UdpTransport,
+};

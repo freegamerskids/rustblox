@@ -15,3 +15,6 @@ rbx-dom.workspace = true
 rbx-reflection.workspace = true
 rbx-math.workspace = true
 rbx-variant.workspace = true
+rbx-raknet.workspace = true
+lz4_flex.workspace = true
+ruzstd.workspace = true

@@ -2729,3 +2729,133 @@ by the caller.
 - A two-session test runs the full offline handshake, then delivers 200
   reliable-ordered messages through a seeded link with 10 % loss, 5 %
   duplication and latency jitter, asserting exactly-once in-order delivery.
+
+## 17. Implementation notes: `rbx-net` session layer (2026-12-11)
+
+These notes cover the compatible session layer added as
+`crates/rbx-net/src/roblox/`. The crate still ships the interim `RBXN`
+protocol until the switch lands; the new modules are additive and do not share
+state with the interim ones.
+
+### 17.1 Shape
+
+- `transport`: the [`Transport`] contract, a non-blocking `UdpTransport`, and a
+  `MemoryTransport` pair. The pair owns one `LossyLink` per direction, shared
+  through `Rc<RefCell<...>>` so the sender writes the queue the receiver reads;
+  `Impairment` sets latency, jitter, loss and duplication. Every operation
+  takes an explicit `now_ms`; the UDP transport ignores it.
+- `messages`: the join and post-join envelopes (`0xA7`, `0x90`, `0x92`,
+  `0x8A`, `0x8F`, `0x93`, `0x9B`, `0x81`, `0x97`, `0x84`, `0x04`, `0x98`) and
+  `JoinRequest`/`JoinReply` builders that return complete messages in send
+  order.
+- `application`: the `0x83` chain walk (delegating the self-delimited item
+  boundaries to `rbx-raknet`), `0x16` decompression, recursive `0xA9`
+  decompression, and the outgoing `Stored`/`Zstd`/`LZ4` batch encoder. Payloads
+  reach an `ApplicationHandler` as opaque slices.
+- `session`: the client and server state machines over `rbx-raknet`, with a
+  shared `Wire` driver that pushes every RakNet event into a queue before the
+  owning session drains it. A `send` that detects a timeout cannot lose the
+  disconnect event.
+- States are `Connecting -> Joining -> Joined`, with `Rejecting -> Closing ->
+  Closed`. `Rejecting` is the short window in which the reliable `0x98` kick is
+  retransmitted before the offline `0x15` is sent.
+
+### 17.2 Ticket boundary
+
+The session decodes the `0x8A` envelope only far enough to reach the claimed
+player id, the protocol version and the opaque ticket bytes. It then calls a
+caller-supplied `TicketVerifier` with a borrowed `TicketRequest`:
+
+```text
+SubmitTicket::decode -> TicketRequest -> TicketVerifier -> TicketVerdict
+    accepted -> VerifiedIdentity (player id only)
+    rejected -> JoinRejection
+```
+
+The verifier is synchronous and is the only authentication authority. The
+session:
+
+- never parses, decodes, splits, hashes for a decision, logs or caches the
+  ticket; `Debug` redacts the ticket, the security key and the session id;
+- never stores the ticket past the verification call; only the returned
+  `VerifiedIdentity` is retained;
+- rejects a `protocol_version` mismatch before calling the verifier, which
+  section 8.9.3 permits;
+- sends no `0x81`, `0x97`, `0x84` or `0x83` until the verifier accepts, and
+  does not hand application data to a handler before acceptance;
+- sends the rejection as a reliable `0x98` kick with `JoinRejection::message`
+  followed, after `REJECT_LINGER_MS` (250 ms, one retransmission window), by a
+  `0x15` carrying `JoinRejection::reason_code`.
+
+An asynchronous auth backend can still use the boundary: it answers
+synchronously from a verdict cache and may call `ServerSession::reject` later
+while the session is still joining.
+
+### 17.3 Choices this implementation isolates
+
+| Choice | Where | Value and confidence |
+|:-------|:------|:---------------------|
+| `0x90` pre-JSON flag-list width | `CLIENT_INFO_FLAGS` | one byte (`[INFERENCE]` from "a short flags list") |
+| `0x8A` self-check hash | `ticket_hash` | FNV-1a 64, used only as a diagnostic; the real hash algorithm is OPEN |
+| `0x8A` current write form | `ClientConfig::ticket_message` | current plaintext layout, unencrypted on the rustblox boundary; legacy decode accepted |
+| `0x97` codec selector | `SCHEMA_MAGIC` | writes `A3 CF`; the decoder delegates to `rbx-raknet`, which accepts the shape rather than a fixed pair |
+| `0x84`/`0x04` byte order | `MARKER_LITTLE_ENDIAN` | little-endian (current observation); legacy big-endian is one flip away |
+| `0x81` layout | `Globals` | MED six-flag Player layout, both `u32BE` script keys present, varuint service count; the current profile's longer prefix and trailing byte are OPEN and not guessed |
+| `0x9B` trailing signature | `Challenge::signature` | optional on decode (32 bytes when present), absent in the shorter transport form; absent in the encoder if `None` |
+| `0xA7` body | `EarlyData` | `u16LE` count + 16-byte hashes (LOW observation); optional and never required before a join |
+| `0x16` trailer | `encode_batch_item` | encoded as zero, carried through and ignored on decode (open question 17) |
+| Rejection reason codes | `JoinRejection::reason_code` | rustblox-local `0x0201`-`0x0209`; wire code `257` reads as `InvalidTicket`; every other non-zero code is `Other(code)` (spec 8.10 leaves these server-defined) |
+| Compression encoders | `encode_batch_item` | `ruzstd` for Zstd (`0x00`), `lz4_flex` block for LZ4 (`0x01`), raw for stored (`0x02`); `rbx-raknet` remains decode-only |
+
+The join also treats the `0x0BADF00D` relation and `0xC001CAFE` trailer as
+format markers, never as identity proof (section 8.3).
+
+### 17.4 Ordering, keepalive and rejection mapping
+
+- The server sends `0x93` as soon as `0x90` arrives. Once the verifier accepts
+  and `0x90` is present, it sends the optional `0x9B`, waits for the answer,
+  then sends `0x81`, `0x97` and `0x84`. It reports `Joined` and permits
+  application sends only after the client's `0x04` echo. The client reports
+  `Joined` only after `0x81`, `0x97` and `0x84` and its `0x04` echo; it
+  tolerates `0x93` and `0x9B` before or after its own `0x8A` (section 8.1).
+- The client sends `0xA7` (when configured), `0x90`, `0x92` (when configured),
+  `0x8A` and `0x8F`, in that order, on the reliable-ordered channel.
+- Join timeout defaults to 30 s on both sides and produces
+  `JoinRejection::Timeout`.
+- Both sides send an empty `0x83` chain after 10 s of application silence as a
+  keepalive; RakNet's connected ping continues underneath.
+- `0x14`, `0x17`, `0x18` and `0x19` are RakNet offline paths configured
+  through `rbx-raknet`'s `ServerPolicy`. The session maps them to
+  `ServerFull`, `Banned`, `InvalidPassword` and `VersionMismatch`; it also maps
+  remote `0x15` reason codes and a kick without a reason (`Other(0)`).
+- The `0x83` chain walk stops at an id whose body length needs the application
+  schema. Each delimited item and the unknown remainder are dispatched as
+  opaque payloads; an empty chain (keepalive) dispatches nothing.
+
+### 17.5 Test coverage
+
+- Exact hex vectors for the client join (`0x90`, `0x92`, `0x8A`, `0x8F`, with
+  and without `0xA7`), the server reply (`0x93`, `0x9B`, `0x81`, `0x97`,
+  `0x84`), the `0x04` echo, the `0x98` kick and both `0x8A` layouts.
+- A memory pair completes a join and asserts the event order on both sides;
+  application payloads then cross in both directions over a seeded link with
+  10 % loss, 40 ms jitter and 2 % duplication, including a Zstd `0x16` batch.
+- Every typed rejection is exercised end to end: expired and invalid ticket,
+  version mismatch, server full, banned, invalid product password, challenge
+  failure and join timeout.
+- Malformed post-join `0x81`, `0x93`, `0x83/0x16`, `0x97` and `0x98` messages
+  return `Error::Decode` and leave the session usable; no decoder panics.
+- Keepalive runs for 45 s of virtual idle time without a disconnect.
+- `udp_loopback_joins` is `#[ignore]`d and binds real sockets on 127.0.0.1.
+
+### 17.6 Remaining `[INFERENCE]`-level fields
+
+The table in 17.3 is the authoritative list. In one line: the `0x90` flag
+width, the `0x8A` ticket-hash algorithm, the `0x97` selector meaning, the
+`0x84` byte order, the current `0x81` prefix, the `0x9B` signature presence,
+the `0xA7` meaning, the `0x16` trailer, and the rejection reason codes are
+inferences or local policy. Every one is isolated so a capture can replace it
+without touching the state machines. The Rust wire shapes that are not
+inferences (`0x8A` current field order, `0x93` `u16` lengths, `0x9B` field
+order, `0x83` framing, `0x16` length layout) follow the MED/current tables in
+sections 8 and 9.

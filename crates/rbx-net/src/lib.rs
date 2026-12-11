@@ -28,6 +28,7 @@ pub mod ids;
 pub mod message;
 mod rate;
 mod remote;
+pub mod roblox;
 pub mod server;
 pub mod transport;
 pub mod value;
