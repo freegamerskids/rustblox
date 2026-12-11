@@ -2300,3 +2300,84 @@ at yaw 0.
   exported configuration module so tests and the default controller agree.
 - `scripts/check.sh` is the gate. This is a documentation change; no Rust
   code is added by this spec.
+
+## 8. rustblox implementation notes
+
+These notes record how the repository wires the behaviour above. They do not
+add behaviour; they name the seams a later camera, controls or animation task
+consumes.
+
+### 8.1 Modules and ownership
+
+- `player::engine::humanoid` owns `CharacterSystem`: the per-Humanoid runtime,
+  the state machine, health and death, `Move`/`MoveTo`, jump intake, the floor
+  probe and the player respawn timers. It implements `rbx-script`'s
+  `CharacterService` trait and `rbx-script`'s `PhysicsStep` trait.
+- `player::engine::character` owns the primitive-part default rig, the joint
+  offsets, spawn eligibility and placement, and the numeric constants in
+  `CharacterConfig`. `Humanoid` properties remain ordinary reflected
+  properties; only writes with rules (`Health`, `MaxHealth`, `JumpPower`,
+  `JumpHeight`, `MaxSlopeAngle`, `WalkSpeed`, `HipHeight`, `WalkToPoint`,
+  `WalkToPart`) and the engine-owned read-only members are delegated to the
+  character service.
+- `rbx-script` learns the service through `ScriptContext::set_character_service`;
+  the `Humanoid` methods, `Player:LoadCharacter` and `Player:LoadCharacterAsync`
+  appear only while a service is installed. `PhysicsStepOutput::signals`
+  carries lifecycle and state signals raised inside a physics step; the host
+  fires them after the step's tree writes, before `PostSimulation`'s drain.
+
+### 8.2 Frame and replication notes
+
+- The service is the server's physics step. It reconciles the physics mirror,
+  runs command intake and the pre-integration velocity target, asks
+  `PhysicsWorldProvider` to advance, then probes the post-step floor with four
+  downward corner rays of the root footprint. The previous engine state is
+  never read from a stale tree: post-step queries use
+  `PhysicsWorldProvider::raycast_current`, and corrected poses/velocities are
+  queued with `flush_writes`.
+- Controller-owned writes use load-mode property writes with the tree's
+  script observer suspended. The occurrence remains in the drain queue for
+  replication, while the spec's named signals are emitted explicitly. This
+  prevents a `Changed` handler from re-entering the controller while its
+  borrow is held.
+- `CharacterAdded` is enqueued while the model is still unparented; the model
+  is attached to `Workspace` by `Engine::advance` after the frame's signal
+  drain. Death-joint destruction is deferred the same way so `Died` precedes
+  the destruction occurrences.
+- `Player.Character` is marked non-replicated in the reflected dump, matching
+  section 3.10.6. A server sets the property locally; a client resolves it by
+  matching a replicated `Workspace` model with a `Humanoid` to the player by
+  name (`ClientCharacterHook`). The link is re-asserted after the character is
+  parented so replication can encode the reference once the model has a net
+  id.
+- The reflection dump stores type-zero defaults for
+  `Players.CharacterAutoLoads`, `Players.RespawnTime` and `Players.MaxPlayers`.
+  The server controller replaces those placeholders with `true`, `5.0` and
+  `12` when the `Players` service appears. A place that serialized the
+  placeholder value is indistinguishable; a script write after construction
+  always wins.
+
+### 8.3 Choices and known gaps
+
+- A one-stud spawn axis has zero horizontal spread (test vector L7); wider
+  axes spread over their central quarter (L9). This is the reading of both
+  vectors in 3.11.3.
+- The climb sensor accepts a `TrussPart` or a part with a `Climbable` boolean
+  attribute; the water sensor is absent because no host `WaterAt` predicate is
+  installed yet. `ChangeState(Swimming)` therefore follows the no-water rule
+  (3.6.5). Swimming speed and `ChangeState(Climbing)` speed are implemented;
+  water entry and ladder entry need the later host sensor.
+- The default camera, controls and procedural animation are not part of this
+  implementation. Their seams are `CharacterSystem::state_of`,
+  `Humanoid:GetRelativeVelocityAtFloor`, the ordinary `Motor6D` instances and
+  `Humanoid.CameraOffset`.
+- `HumanoidDescription` and the animation-track members remain later work; the
+  default rig carries no description and no asset reference.
+
+### 8.4 Additive physics hooks
+
+`PhysicsWorldProvider` gained `sync_tree`, `part_id`, `raycast_current`,
+`blockcast_current`, `part_cframe`, `assembly_linear_velocity`,
+`set_part_cframe`, `set_assembly_linear_velocity` and `flush_writes`. They
+expose only existing `rbx-physics` operations and the existing private
+write-back pass; the solver and its data structures are unchanged.

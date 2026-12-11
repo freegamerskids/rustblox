@@ -18,7 +18,7 @@ use std::error::Error;
 use std::fmt;
 
 use rbx_math::{CFrame, Vector3};
-use rbx_variant::Ref;
+use rbx_variant::{Ref, Variant};
 
 /// The filter half of a query parameter object.
 ///
@@ -190,6 +190,49 @@ pub struct TouchTransition {
     pub kind: TouchKind,
 }
 
+/// One argument of an engine-raised signal.
+///
+/// A state value needs its enumeration name to become the right `EnumItem`,
+/// so it cannot be carried as a bare [`Variant::Enum`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventArg {
+    /// A plain value, converted by the ordinary variant bridge.
+    Value(Variant),
+    /// An item of a named enumeration.
+    Enum {
+        /// The enumeration name, for example `"HumanoidStateType"`.
+        enumeration: String,
+        /// The item's numeric value.
+        value: u32,
+    },
+    /// An instance reference, or `nil`.
+    Instance(Option<Ref>),
+}
+
+/// Which signal an engine-raised event targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignalTarget {
+    /// A named instance event such as `StateChanged` or `Died`.
+    Named(String),
+    /// The tree's `Changed` signal and the property-changed signal for one
+    /// property, whose name is passed to `Changed`.
+    Changed {
+        /// The property that changed.
+        property: String,
+    },
+}
+
+/// One signal the engine raises as part of a frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SignalEmission {
+    /// The instance whose signal fires.
+    pub instance: Ref,
+    /// The signal to fire.
+    pub target: SignalTarget,
+    /// The arguments, in order. Ignored by [`SignalTarget::Changed`].
+    pub args: Vec<EventArg>,
+}
+
 /// Everything one physics step contributes to a frame.
 ///
 /// The host clears the output before each step and applies it after dropping
@@ -203,6 +246,8 @@ pub struct PhysicsStepOutput {
     pub removed: Vec<Ref>,
     /// Touch transitions, in dispatch order.
     pub touches: Vec<TouchTransition>,
+    /// Script signals to raise after the writes, removals and touches.
+    pub signals: Vec<SignalEmission>,
 }
 
 impl PhysicsStepOutput {
@@ -211,6 +256,7 @@ impl PhysicsStepOutput {
         self.writes.clear();
         self.removed.clear();
         self.touches.clear();
+        self.signals.clear();
     }
 }
 

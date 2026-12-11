@@ -16,6 +16,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use rbx_dom::{Dom, Instance};
+use rbx_math::BrickColor;
 use rbx_net::{
     CallId, ClientEvent, ClientId, CodecError, LoopbackTransport, NetError, NetGraph, NetId,
     NetValue, RemoteArgs as WireArgs, RemoteConnection, RemoteEventConnection, ReplicationClient,
@@ -212,6 +213,13 @@ impl Session {
         for index in 0..clients {
             let player = server_dom.create_for_load("Player")?;
             player.set_property("Name", Variant::String(format!("Player{}", index + 1)))?;
+            // Team defaults the character spawner reads before the first
+            // frame; the reflection dump leaves both unset.
+            player.set_property("Neutral", Variant::Bool(true))?;
+            player.set_property(
+                "TeamColor",
+                Variant::BrickColor(BrickColor::from_name("White").unwrap_or(BrickColor::DEFAULT)),
+            )?;
             player.set_parent(Some(&players))?;
             let (server_end, client_end) = LoopbackTransport::pair();
             let client_id = server_network

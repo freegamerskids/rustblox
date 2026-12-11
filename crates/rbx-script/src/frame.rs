@@ -187,6 +187,7 @@ fn apply_physics_output(
         let other = Value::UserData(crate::instance_api::instance_value(lua, host, &other)?);
         signal_api::fire_named(lua, host, touch.part, name, vec![other])?;
     }
+    crate::character_api::fire_emissions(lua, host, &output.signals)?;
     Ok(())
 }
 

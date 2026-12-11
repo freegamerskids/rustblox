@@ -116,6 +116,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     instance_api::install(lua, host)?;
     crate::world_api::install(lua, host)?;
     crate::anim_api::install(lua, host)?;
+    crate::character_api::install(lua, host)?;
     signal_api::install(lua, host)?;
     crate::input::install(lua, host)?;
     let (invoke_server_begin, invoke_client_begin) = crate::net::install(lua, host)?;

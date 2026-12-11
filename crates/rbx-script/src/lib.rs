@@ -14,6 +14,8 @@
 mod anim;
 mod anim_api;
 mod audio;
+mod character;
+mod character_api;
 mod convert;
 mod datatypes;
 mod enum_api;
@@ -39,6 +41,7 @@ pub use audio::{
     AudioArgument, AudioEnumValue, AudioEvent, AudioResultValue, AudioService, AudioServiceError,
     AudioValue, PlayerEvent, SoundAsset, SoundAssetResolver, SoundEvent, WiringEvent,
 };
+pub use character::{CharacterError, CharacterService, PropertyOutcome, PropertyWrite};
 pub use error::{ErrorRecord, OutputKind, OutputRecord, ScriptError};
 pub use host::{ScriptContext, ScriptContextKind};
 pub use input::{
@@ -51,6 +54,7 @@ pub use net::{
     RemoteGraph, RemoteTable, RemoteTableId, RemoteValue,
 };
 pub use world::{
-    AssemblyVelocity, OverlapQuery, PhysicsStep, PhysicsStepOutput, PhysicsWrite, QueryFilter,
-    RaycastQuery, TouchKind, TouchTransition, WorldQueries, WorldQueryError, WorldRaycastResult,
+    AssemblyVelocity, EventArg, OverlapQuery, PhysicsStep, PhysicsStepOutput, PhysicsWrite,
+    QueryFilter, RaycastQuery, SignalEmission, SignalTarget, TouchKind, TouchTransition,
+    WorldQueries, WorldQueryError, WorldRaycastResult,
 };

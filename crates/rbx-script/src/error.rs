@@ -69,6 +69,8 @@ pub enum ScriptError {
     WorldQuery(crate::WorldQueryError),
     /// The network service rejected a remote operation.
     Network(crate::NetworkError),
+    /// The character or player service rejected an operation.
+    Character(crate::CharacterError),
 }
 
 impl fmt::Display for ScriptError {
@@ -117,6 +119,7 @@ impl fmt::Display for ScriptError {
             }
             Self::WorldQuery(error) => write!(formatter, "{error}"),
             Self::Network(error) => write!(formatter, "{error}"),
+            Self::Character(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -138,6 +141,12 @@ impl From<mlua::Error> for ScriptError {
 impl From<DomError> for ScriptError {
     fn from(error: DomError) -> Self {
         Self::Dom(error)
+    }
+}
+
+impl From<crate::CharacterError> for ScriptError {
+    fn from(error: crate::CharacterError) -> Self {
+        Self::Character(error)
     }
 }
 

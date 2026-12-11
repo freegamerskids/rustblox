@@ -11,7 +11,9 @@
 
 mod anim;
 mod audio;
+mod character;
 mod gui;
+mod humanoid;
 mod input;
 mod metadata;
 mod net;
@@ -19,10 +21,12 @@ mod physics;
 mod scene;
 
 pub use audio::{AudioHost, CHANNELS as AUDIO_CHANNELS, SAMPLE_RATE as AUDIO_SAMPLE_RATE};
+pub use character::{CharacterConfig, build_default_character, build_default_character_at};
 pub use gui::{
     DeliveredGuiAction, GuiActionKind, GuiScene, MonospaceFontMetrics, PlayerGuiHitTest,
     collect_screen_guis, player_gui_roots,
 };
+pub use humanoid::CharacterSystem;
 pub use metadata::ReflectionMetadata;
 pub use net::{Session, SessionError, SessionErrorRecord, SessionOutput};
 pub use physics::PhysicsWorldProvider;
@@ -412,6 +416,7 @@ pub struct Engine {
     context: ScriptContext,
     audio: Rc<RefCell<AudioHost>>,
     input: Option<Rc<input::InputRuntime>>,
+    characters: Rc<RefCell<CharacterSystem>>,
     output_seen: usize,
     error_seen: usize,
 }
@@ -452,17 +457,29 @@ impl Engine {
         )));
         let service: Rc<RefCell<dyn AudioService>> = audio.clone();
         context.set_audio_service(service);
-        let provider = Rc::new(RefCell::new(PhysicsWorldProvider::new(
+        let physics = Rc::new(RefCell::new(PhysicsWorldProvider::new(
             context.dom(),
             Rc::clone(&metadata),
         )));
-        let world: Rc<RefCell<dyn WorldQueries>> = provider.clone();
+        let world: Rc<RefCell<dyn WorldQueries>> = physics.clone();
         context.set_world_provider(world);
+        let characters = Rc::new(RefCell::new(CharacterSystem::new(
+            context.dom(),
+            Rc::clone(&physics),
+            kind,
+        )));
+        let service: Rc<RefCell<dyn rbx_script::CharacterService>> = characters.clone();
+        context.set_character_service(service);
         // Only the authoritative side simulates. In a `Session` the server
         // steps the world and clients receive the replicated poses, so a
         // client host must not run a second simulation of its own.
         if kind != ScriptContextKind::Client {
-            let step: Rc<RefCell<dyn PhysicsStep>> = provider;
+            let step: Rc<RefCell<dyn PhysicsStep>> = characters.clone();
+            context.set_physics_step(step);
+        } else {
+            let step: Rc<RefCell<dyn PhysicsStep>> = Rc::new(RefCell::new(
+                humanoid::ClientCharacterHook::new(Rc::clone(&characters)),
+            ));
             context.set_physics_step(step);
         }
         let input = if kind == ScriptContextKind::Client {
@@ -476,6 +493,7 @@ impl Engine {
             context,
             audio,
             input,
+            characters,
             output_seen: 0,
             error_seen: 0,
         })
@@ -520,6 +538,37 @@ impl Engine {
     /// Negative and non-finite deltas are treated as zero by the host.
     pub fn advance(&mut self, seconds: f64) {
         self.context.advance(seconds);
+        let actions = self.characters.borrow_mut().take_finish_actions();
+        self.apply_character_finish(actions);
+    }
+
+    /// The character controller driving this host.
+    pub fn characters(&self) -> Rc<RefCell<CharacterSystem>> {
+        Rc::clone(&self.characters)
+    }
+
+    fn apply_character_finish(&self, actions: humanoid::FinishActions) {
+        let workspace = { self.characters.borrow().workspace_for_finish() };
+        for referent in actions.parents {
+            let instance = { self.characters.borrow().instance(referent) };
+            if let Some(instance) = instance
+                && instance.parent().is_none()
+                && let Some(workspace) = &workspace
+            {
+                let _ = instance.set_parent(Some(workspace));
+            }
+        }
+        for (player, character) in actions.character_links {
+            self.characters
+                .borrow()
+                .reassert_character_link(player, character);
+        }
+        for referent in actions.breaks {
+            let instance = { self.characters.borrow().instance(referent) };
+            if let Some(instance) = instance {
+                let _ = instance.destroy();
+            }
+        }
     }
 
     /// Queues normalized host input events for the next client frame.

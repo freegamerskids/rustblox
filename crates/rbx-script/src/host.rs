@@ -200,6 +200,7 @@ pub(crate) struct HostFunctions {
     pub(crate) net_methods: HashMap<&'static str, Function>,
     pub(crate) input_methods: HashMap<&'static str, Function>,
     pub(crate) input_action_helper: Option<Function>,
+    pub(crate) character_methods: HashMap<&'static str, Function>,
     pub(crate) instance_new: Option<Function>,
     pub(crate) instance_from_existing: Option<Function>,
     pub(crate) helper: Option<Function>,
@@ -258,6 +259,9 @@ pub(crate) struct HostState {
     pub(crate) anim: Option<Rc<RefCell<dyn crate::AnimProvider>>>,
     /// The cached `AnimationTrack` userdata, keyed by provider handle.
     pub(crate) animation_tracks: HashMap<u64, AnyUserData>,
+    /// The Humanoid and player character service installed by the integration
+    /// layer.
+    pub(crate) character: Option<Rc<RefCell<dyn crate::CharacterService>>>,
     /// Reused output buffer for the physics step.
     pub(crate) physics_output: crate::PhysicsStepOutput,
     /// The network service installed by the integration layer.
@@ -340,6 +344,7 @@ impl HostState {
             physics: None,
             anim: None,
             animation_tracks: HashMap::new(),
+            character: None,
             physics_output: crate::PhysicsStepOutput::default(),
             network: None,
             audio: None,
@@ -593,6 +598,20 @@ impl ScriptContext {
     /// Removes the tween and animation provider.
     pub fn clear_anim_provider(&mut self) {
         self.state.borrow_mut().anim = None;
+    }
+
+    /// Installs or replaces the `Humanoid` and player character service.
+    ///
+    /// Without a service, character methods are not exposed: their names are
+    /// not valid instance members. Ordinary `Humanoid` properties still use
+    /// the stored-property path.
+    pub fn set_character_service(&mut self, service: Rc<RefCell<dyn crate::CharacterService>>) {
+        self.state.borrow_mut().character = Some(service);
+    }
+
+    /// Removes the character service.
+    pub fn clear_character_service(&mut self) {
+        self.state.borrow_mut().character = None;
     }
 
     /// Installs or replaces the network service used by remote members and the

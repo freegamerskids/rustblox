@@ -267,6 +267,104 @@ impl PhysicsWorldProvider {
     }
 
     /// Reconciles the mirror with the instance tree.
+    ///
+    /// Integration code that mutates the world directly between steps calls
+    /// this first so the mutation starts from the tree's current state. It is
+    /// not safe to call after a step but before the host applies that step's
+    /// writes: the tree then still holds the pre-step poses.
+    pub fn sync_tree(&mut self) {
+        self.sync();
+    }
+
+    /// The physics part id mirrored for a tree part.
+    pub fn part_id(&self, part: Ref) -> Option<PartId> {
+        self.parts.get(&part).map(|mirrored| mirrored.id)
+    }
+
+    /// Casts a ray against the current world without reconciling the tree.
+    ///
+    /// This is the post-step query a character controller uses before the
+    /// host has written the simulated poses back to the tree.
+    pub fn raycast_current(
+        &self,
+        origin: Vector3,
+        direction: Vector3,
+        filter: &QueryFilter,
+    ) -> Result<Option<WorldRaycastResult>, WorldQueryError> {
+        let params = PhysicsRaycastParams {
+            filter: self.physics_filter(filter),
+            margin: 0.0,
+            size_gradient: 0.0,
+        };
+        let result = self
+            .world
+            .raycast(origin, direction, &params)
+            .map_err(backend_error)?;
+        Ok(self.convert_result(result))
+    }
+
+    /// Sweeps an oriented box against the current world without reconciling
+    /// the tree.
+    pub fn blockcast_current(
+        &self,
+        cframe: CFrame,
+        size: Vector3,
+        direction: Vector3,
+        filter: &QueryFilter,
+    ) -> Result<Option<WorldRaycastResult>, WorldQueryError> {
+        let params = PhysicsRaycastParams {
+            filter: self.physics_filter(filter),
+            margin: 0.0,
+            size_gradient: 0.0,
+        };
+        let result = self
+            .world
+            .blockcast(cframe, size, direction, &params)
+            .map_err(backend_error)?;
+        Ok(self.convert_result(result))
+    }
+
+    /// The current world frame of a part, without reconciling the tree.
+    pub fn part_cframe(&self, part: Ref) -> Option<CFrame> {
+        self.world
+            .part(self.part_id(part)?)
+            .map(|part| part.cframe())
+    }
+
+    /// The current assembly linear velocity of a part, without reconciling
+    /// the tree.
+    pub fn assembly_linear_velocity(&self, part: Ref) -> Option<Vector3> {
+        self.world
+            .part(self.part_id(part)?)
+            .map(|part| part.assembly_linear_velocity())
+    }
+
+    /// Moves the assembly containing `part` so `part` lands on `cframe`.
+    pub fn set_part_cframe(&mut self, part: Ref, cframe: CFrame) -> bool {
+        let Some(id) = self.part_id(part) else {
+            return false;
+        };
+        self.world.set_cframe(id, cframe)
+    }
+
+    /// Sets the assembly linear velocity of the assembly containing `part`.
+    pub fn set_assembly_linear_velocity(&mut self, part: Ref, velocity: Vector3) -> bool {
+        let Some(id) = self.part_id(part) else {
+            return false;
+        };
+        self.world.set_assembly_linear_velocity(id, velocity)
+    }
+
+    /// Queues every pose and velocity the world changed since the last
+    /// write-back.
+    ///
+    /// A controller that moves an assembly after the step calls this so the
+    /// host applies the correction in the same frame.
+    pub fn flush_writes(&mut self, output: &mut PhysicsStepOutput) {
+        self.write_back(output);
+    }
+
+    /// Reconciles the mirror with the instance tree.
     fn sync(&mut self) {
         let mut collected = Collected::default();
         let workspace = self.dom.root().find_service("Workspace").ok().flatten();
@@ -1320,11 +1418,6 @@ impl PhysicsWorldProvider {
 
     fn is_a(&self, class: &str, base: &str) -> bool {
         class == base || self.metadata.inherits(class, base)
-    }
-
-    /// The mirrored part id for an instance, when the instance is a part.
-    fn part_id(&self, referent: Ref) -> Option<PartId> {
-        self.parts.get(&referent).map(|mirrored| mirrored.id)
     }
 
     fn physics_filter(&self, filter: &QueryFilter) -> PhysicsQueryFilter {
