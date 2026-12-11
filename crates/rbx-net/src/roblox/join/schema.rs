@@ -10,9 +10,20 @@
 //!
 //! A class's position in the class table is its wire class id. A property's
 //! position in its class list is its local property index (one byte in a
-//! creation record). The first occurrence of a property name across the
-//! flattened class order is its global property index; the parent sentinel of
-//! section 7.3 is the one past the last global property.
+//! creation record). The global property table is the concatenation of those
+//! class-local lists in class order: every declaration gets its own
+//! [`GlobalProperty`] entry with the declaring class's wire id and that
+//! class's wire type. A class's local property `i` therefore has global index
+//! `class_offset + i`; the parent sentinel of section 7.3 is one past the
+//! last entry. Keying the table by declaration rather than by name keeps two
+//! classes free to declare the same name with different types (`Color` as
+//! `Color3` versus `Color3uint8`, `Shape` as different enums).
+//!
+//! The name table ([`JoinSchema::global_property_index`]) is kept as a
+//! compatibility lookup: it returns the first entry for a name in flattened
+//! class order. A schema decoded from a peer that used the older
+//! first-name-occurrence flattening is accepted, and re-encoding it keeps
+//! that layout, because the declared global count selects the layout.
 //!
 //! [`JoinSchema::from_reflection`] builds a deterministic schema for a set of
 //! classes. It includes superclasses, skips `NotReplicated` properties and
@@ -121,6 +132,64 @@ impl SchemaProperty {
     /// The schema-only subtype, for tag `0x3C`.
     pub fn subtype(&self) -> Option<u8> {
         self.subtype
+    }
+}
+
+/// One entry of the flattened global property table.
+///
+/// The entry pairs a wire class id with the declaration that class makes. It
+/// is the class-relative identity of a property: two classes may declare the
+/// same name with different wire types, and each declaration has its own
+/// entry (and therefore its own `0x03` global index).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalProperty {
+    class: u16,
+    property: SchemaProperty,
+}
+
+impl GlobalProperty {
+    fn new(class: u16, property: SchemaProperty) -> Self {
+        Self { class, property }
+    }
+
+    /// The wire id of the class that declares this property.
+    pub fn class_id(&self) -> u16 {
+        self.class
+    }
+
+    /// The property name.
+    pub fn name(&self) -> &str {
+        &self.property.name
+    }
+
+    /// The declared wire type of this class's declaration.
+    pub fn wire_type(&self) -> WireType {
+        self.property.wire_type
+    }
+
+    /// The schema enum id, for `Enum` declarations.
+    pub fn enum_id(&self) -> Option<u16> {
+        self.property.enum_id
+    }
+
+    /// The schema-only subtype, for tag `0x3C`.
+    pub fn subtype(&self) -> Option<u8> {
+        self.property.subtype
+    }
+
+    /// The class's declaration.
+    pub fn property(&self) -> &SchemaProperty {
+        &self.property
+    }
+}
+
+impl fmt::Display for GlobalProperty {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "class {}: {}:{}",
+            self.class, self.property.name, self.property.wire_type
+        )
     }
 }
 
@@ -258,6 +327,22 @@ impl SchemaClass {
     }
 }
 
+/// How the global property table is flattened.
+///
+/// The current writer uses [`GlobalPropertyLayout::PerClass`]. A schema
+/// decoded from a peer that flattened by first property name is kept in
+/// [`GlobalPropertyLayout::ByName`] so that re-encoding it produces the same
+/// wire form and `0x03` indices keep the meaning that peer used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum GlobalPropertyLayout {
+    /// Concatenate every class property list in class order (one entry per
+    /// declaration).
+    #[default]
+    PerClass,
+    /// Keep the first declaration of each property name, in class order.
+    ByName,
+}
+
 /// A complete network schema.
 ///
 /// Construct one with [`JoinSchema::new`] and the `with_*` builders, with
@@ -268,13 +353,15 @@ pub struct JoinSchema {
     reserved: [u32; 2],
     enums: Vec<SchemaEnum>,
     classes: Vec<SchemaClass>,
-    global_properties: Vec<SchemaProperty>,
+    global_properties: Vec<GlobalProperty>,
     global_events: Vec<SchemaEvent>,
     content_prefixes: Vec<String>,
     optimized_strings: Vec<String>,
     class_index: HashMap<String, u16>,
     global_property_index: HashMap<String, u16>,
     global_event_index: HashMap<String, u16>,
+    class_global_offsets: Vec<u16>,
+    global_layout: GlobalPropertyLayout,
 }
 
 impl Default for JoinSchema {
@@ -291,6 +378,8 @@ impl Default for JoinSchema {
             class_index: HashMap::new(),
             global_property_index: HashMap::new(),
             global_event_index: HashMap::new(),
+            class_global_offsets: Vec::new(),
+            global_layout: GlobalPropertyLayout::PerClass,
         }
     }
 }
@@ -522,6 +611,26 @@ impl JoinSchema {
         content_prefixes: Vec<String>,
         optimized_strings: Vec<String>,
     ) -> Result<Self, JoinError> {
+        Self::build_with_layout(
+            version,
+            reserved,
+            enums,
+            classes,
+            content_prefixes,
+            optimized_strings,
+            GlobalPropertyLayout::PerClass,
+        )
+    }
+
+    fn build_with_layout(
+        version: u8,
+        reserved: [u32; 2],
+        enums: Vec<SchemaEnum>,
+        classes: Vec<SchemaClass>,
+        content_prefixes: Vec<String>,
+        optimized_strings: Vec<String>,
+        global_layout: GlobalPropertyLayout,
+    ) -> Result<Self, JoinError> {
         let schema = Self {
             version,
             reserved,
@@ -534,6 +643,8 @@ impl JoinSchema {
             class_index: HashMap::new(),
             global_property_index: HashMap::new(),
             global_event_index: HashMap::new(),
+            class_global_offsets: Vec::new(),
+            global_layout,
         };
         schema.rebuild()
     }
@@ -621,18 +732,28 @@ impl JoinSchema {
             }
         }
 
-        let mut global_properties: Vec<SchemaProperty> = Vec::new();
+        let mut global_properties: Vec<GlobalProperty> = Vec::new();
         let mut global_property_index = HashMap::new();
-        for class in &self.classes {
+        let mut class_global_offsets = Vec::with_capacity(self.classes.len());
+        for (class_id, class) in self.classes.iter().enumerate() {
+            let offset = u16::try_from(global_properties.len())
+                .map_err(|_| JoinError::limit("global properties", usize::from(u16::MAX)))?;
+            class_global_offsets.push(offset);
             for property in &class.properties {
-                if global_property_index.contains_key(&property.name) {
+                let first_of_name = !global_property_index.contains_key(&property.name);
+                if self.global_layout == GlobalPropertyLayout::ByName && !first_of_name {
                     continue;
                 }
-                if global_properties.len() > usize::from(u16::MAX) {
+                // The parent sentinel is the total, so the total itself must
+                // fit in the `u16` global index space.
+                if global_properties.len() >= usize::from(u16::MAX) {
                     return Err(JoinError::limit("global properties", usize::from(u16::MAX)));
                 }
-                global_property_index.insert(property.name.clone(), global_properties.len() as u16);
-                global_properties.push(property.clone());
+                if first_of_name {
+                    global_property_index
+                        .insert(property.name.clone(), global_properties.len() as u16);
+                }
+                global_properties.push(GlobalProperty::new(class_id as u16, property.clone()));
             }
         }
 
@@ -653,6 +774,7 @@ impl JoinSchema {
         self.class_index = class_index;
         self.global_property_index = global_property_index;
         self.global_event_index = global_event_index;
+        self.class_global_offsets = class_global_offsets;
         Ok(self)
     }
 
@@ -711,14 +833,58 @@ impl JoinSchema {
         self.class(class)?.property(name)
     }
 
-    /// The flattened, first-occurrence global property list.
-    pub fn global_properties(&self) -> &[SchemaProperty] {
+    /// The flattened global property table.
+    ///
+    /// The writer concatenates the class property lists in class order. After
+    /// decoding a schema produced by the older first-name layout, this list
+    /// holds one entry per distinct name instead. The layout is preserved
+    /// from the decoded body, so re-encoding keeps the peer's form.
+    pub fn global_properties(&self) -> &[GlobalProperty] {
         &self.global_properties
     }
 
-    /// The global index of `name`.
+    /// The global entry at `index`.
+    pub fn global_property(&self, index: u16) -> Option<&GlobalProperty> {
+        self.global_properties.get(usize::from(index))
+    }
+
+    /// The first global index of `name`, in flattened class order.
+    ///
+    /// This is the name-table lookup kept for compatibility. Use
+    /// [`Self::global_property_index_for_class`] to address the declaration
+    /// a particular class makes, which is the index a `0x03` update must
+    /// carry.
     pub fn global_property_index(&self, name: &str) -> Option<u16> {
         self.global_property_index.get(name).copied()
+    }
+
+    /// The global index of `name` as declared by `class`.
+    ///
+    /// The class must declare the property. Two classes that declare the
+    /// same name with different wire types get different indices (and for a
+    /// schema decoded from the older name-keyed layout, both resolve through
+    /// the same first entry).
+    pub fn global_property_index_for_class(&self, class: &str, name: &str) -> Option<u16> {
+        let class_id = self.class_id(class)?;
+        let local = self.class_by_id(class_id)?.local_property_index(name)?;
+        match self.global_layout {
+            GlobalPropertyLayout::PerClass => self
+                .class_global_offsets
+                .get(usize::from(class_id))?
+                .checked_add(u16::from(local)),
+            GlobalPropertyLayout::ByName => self.global_property_index.get(name).copied(),
+        }
+    }
+
+    /// The global entry `class`'s `name` declaration resolves to.
+    ///
+    /// For the per-class layout this is the class's own entry. For a schema
+    /// decoded from the older name-keyed layout it is the first entry with
+    /// that name, which is the entry that peer used.
+    pub fn global_property_for_class(&self, class: &str, name: &str) -> Option<&GlobalProperty> {
+        let index = self.global_property_index_for_class(class, name)?;
+        let entry = self.global_property(index)?;
+        (entry.name() == name).then_some(entry)
     }
 
     /// The `Parent` sentinel: one past the last global property index.
@@ -813,8 +979,9 @@ impl JoinSchema {
     /// # Errors
     ///
     /// Returns a typed error for truncation, an unknown field, a limit breach
-    /// or an internally inconsistent table. Declared global counts must equal
-    /// the first-occurrence flattening of the class lists.
+    /// or an internally inconsistent table. The declared global property
+    /// count must equal either the per-class flattening this writer emits or
+    /// the older first-name flattening, so both forms stay readable.
     pub fn decode(bytes: &[u8], limits: &NetValueLimits) -> Result<Self, JoinError> {
         if bytes.len() > limits.max_schema_bytes {
             return Err(JoinError::limit("schema body", limits.max_schema_bytes));
@@ -888,13 +1055,33 @@ impl JoinSchema {
                 remaining: reader.remaining(),
             });
         }
-        let schema = Self::build(
+        let per_class_count: usize = classes.iter().map(|class| class.properties.len()).sum();
+        let by_name_count = {
+            let mut names = HashSet::new();
+            for class in &classes {
+                for property in &class.properties {
+                    names.insert(property.name.as_str());
+                }
+            }
+            names.len()
+        };
+        let global_layout = if declared_global_properties == per_class_count {
+            GlobalPropertyLayout::PerClass
+        } else if declared_global_properties == by_name_count {
+            GlobalPropertyLayout::ByName
+        } else {
+            return Err(JoinError::Schema(
+                "declared global property count is inconsistent",
+            ));
+        };
+        let schema = Self::build_with_layout(
             version,
             reserved,
             enums,
             classes,
             content_prefixes,
             optimized_strings,
+            global_layout,
         )?;
         if schema.global_properties.len() != declared_global_properties {
             return Err(JoinError::Schema(
@@ -1012,7 +1199,7 @@ mod tests {
     }
 
     #[test]
-    fn local_and_global_indices_flatten_by_first_occurrence() {
+    fn global_indices_are_per_class_declarations() {
         let schema = JoinSchema::new(vec![
             SchemaClass::new("A").with_properties(vec![
                 SchemaProperty::new("X", WireType::BOOL),
@@ -1032,11 +1219,162 @@ mod tests {
             schema.class("B").unwrap().local_property_index("Y"),
             Some(0)
         );
+        // The name table still reports the first entry for each name.
         assert_eq!(schema.global_property_index("X"), Some(0));
         assert_eq!(schema.global_property_index("Y"), Some(1));
-        assert_eq!(schema.global_property_index("Z"), Some(2));
-        assert_eq!(schema.parent_global_property_index(), 3);
-        assert_eq!(schema.global_properties().len(), 3);
+        assert_eq!(schema.global_property_index("Z"), Some(3));
+        // The wire index addresses the class's own declaration.
+        assert_eq!(schema.global_property_index_for_class("A", "Y"), Some(1));
+        assert_eq!(schema.global_property_index_for_class("B", "Y"), Some(2));
+        assert_eq!(schema.global_property_index_for_class("B", "Z"), Some(3));
+        assert_eq!(schema.parent_global_property_index(), 4);
+        assert_eq!(schema.global_properties().len(), 4);
+        let entry = schema.global_property(2).unwrap();
+        assert_eq!(entry.class_id(), 1);
+        assert_eq!(entry.name(), "Y");
+        assert_eq!(
+            schema
+                .global_property_for_class("B", "Y")
+                .map(|e| e.class_id()),
+            Some(1)
+        );
+    }
+
+    fn colliding() -> JoinSchema {
+        JoinSchema::default()
+            .with_enums(vec![
+                SchemaEnum::new("PartType", 3),
+                SchemaEnum::new("OtherShape", 2),
+            ])
+            .unwrap()
+            .with_classes(vec![
+                SchemaClass::new("Other").with_properties(vec![
+                    SchemaProperty::new("Color", WireType::BRICK_COLOR),
+                    SchemaProperty::new("Shape", WireType::ENUM).with_enum_id(1),
+                ]),
+                SchemaClass::new("Part").with_properties(vec![
+                    SchemaProperty::new("Color", WireType::COLOR3),
+                    SchemaProperty::new("Shape", WireType::ENUM).with_enum_id(0),
+                ]),
+            ])
+            .unwrap()
+    }
+
+    #[test]
+    fn same_name_with_different_types_gets_distinct_entries() {
+        let schema = colliding();
+        let bytes = schema.encode(&NetValueLimits::DEFAULT).unwrap();
+        let decoded = JoinSchema::decode(&bytes, &NetValueLimits::DEFAULT).unwrap();
+        assert_eq!(decoded, schema);
+        assert_eq!(decoded.global_property_index("Color"), Some(0));
+        assert_eq!(
+            decoded.global_property_index_for_class("Other", "Color"),
+            Some(0)
+        );
+        assert_eq!(
+            decoded.global_property_index_for_class("Part", "Color"),
+            Some(2)
+        );
+        assert_eq!(
+            decoded.global_property_index_for_class("Part", "Shape"),
+            Some(3)
+        );
+        let other_color = decoded.global_property(0).unwrap();
+        assert_eq!(other_color.class_id(), 0);
+        assert_eq!(other_color.wire_type(), WireType::BRICK_COLOR);
+        let part_color = decoded.global_property(2).unwrap();
+        assert_eq!(part_color.class_id(), 1);
+        assert_eq!(part_color.wire_type(), WireType::COLOR3);
+        let part_shape = decoded.global_property(3).unwrap();
+        assert_eq!(part_shape.wire_type(), WireType::ENUM);
+        assert_eq!(part_shape.enum_id(), Some(0));
+        assert_eq!(
+            decoded.property("Part", "Color").unwrap().wire_type(),
+            WireType::COLOR3
+        );
+    }
+
+    #[test]
+    fn name_keyed_global_count_still_decodes_and_reencodes() {
+        let schema = colliding();
+        let legacy = JoinSchema::build_with_layout(
+            SCHEMA_VERSION,
+            [0, 0],
+            schema.enums().to_vec(),
+            schema.classes().to_vec(),
+            Vec::new(),
+            Vec::new(),
+            GlobalPropertyLayout::ByName,
+        )
+        .unwrap();
+        let legacy_bytes = legacy.encode(&NetValueLimits::DEFAULT).unwrap();
+        let decoded = JoinSchema::decode(&legacy_bytes, &NetValueLimits::DEFAULT).unwrap();
+        assert_eq!(decoded, legacy);
+        assert_eq!(decoded.global_properties().len(), 2);
+        // The old layout keeps one name slot; a class with a different type
+        // resolves through that slot, exactly as the old peer did.
+        assert_eq!(
+            decoded.global_property_index_for_class("Part", "Color"),
+            Some(0)
+        );
+        assert_eq!(
+            decoded.encode(&NetValueLimits::DEFAULT).unwrap(),
+            legacy_bytes
+        );
+    }
+
+    #[test]
+    fn reflection_collisions_keep_each_class_declaration() {
+        let schema = JoinSchema::from_reflection_with_specialized(
+            rbx_reflection::database(),
+            &["Part", "AlignOrientation", "AudioTremolo"],
+            &[
+                "Size",
+                "Color",
+                "Shape",
+                "NetworkIsSleeping",
+                "NetworkOwnerV3",
+            ],
+        )
+        .unwrap();
+        let part_color = schema.global_property_for_class("Part", "Color").unwrap();
+        assert_eq!(part_color.wire_type(), WireType::COLOR3);
+        let constraint_color = schema
+            .global_property_for_class("AlignOrientation", "Color")
+            .unwrap();
+        assert_eq!(constraint_color.wire_type(), WireType::BRICK_COLOR);
+        assert_ne!(
+            schema.global_property_index_for_class("Part", "Color"),
+            schema.global_property_index_for_class("AlignOrientation", "Color")
+        );
+
+        let part_shape = schema.global_property_for_class("Part", "Shape").unwrap();
+        assert_eq!(part_shape.wire_type(), WireType::ENUM);
+        assert_eq!(part_shape.enum_id(), schema.enum_id("PartType"));
+        let audio_shape = schema
+            .global_property_for_class("AudioTremolo", "Shape")
+            .unwrap();
+        assert_eq!(audio_shape.wire_type(), WireType::FLOAT);
+        assert_ne!(
+            schema.global_property_index_for_class("Part", "Shape"),
+            schema.global_property_index_for_class("AudioTremolo", "Shape")
+        );
+
+        let bytes = schema.encode(&NetValueLimits::DEFAULT).unwrap();
+        let decoded = JoinSchema::decode(&bytes, &NetValueLimits::DEFAULT).unwrap();
+        assert_eq!(decoded, schema);
+        assert_eq!(
+            decoded
+                .global_property_for_class("Part", "Color")
+                .map(|property| property.wire_type()),
+            Some(WireType::COLOR3)
+        );
+        assert_eq!(
+            decoded
+                .global_property_for_class("Part", "Shape")
+                .map(|property| property.wire_type()),
+            Some(WireType::ENUM)
+        );
     }
 
     #[test]

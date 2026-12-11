@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use rbx_dom::{Dom, Instance};
 use rbx_math::{CFrame, Color3, Vector3};
+use rbx_net::roblox::join::{SchemaClass, SchemaEnum, SchemaProperty, WireType};
 use rbx_net::roblox::{
     ApplicationHandler, ApplicationMessage, ChildBody, ClientConfig, ClientSession, Error, Globals,
     HistoryFrame, HumanoidState, Impairment, JoinDataLimits, JoinSchema, MemoryTransport,
@@ -56,10 +57,14 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        let limits = JoinDataLimits::DEFAULT;
         let schema =
             schema_with_specialized(rbx_reflection::database(), &["Model", "Part", "Humanoid"])
                 .expect("specialised schema");
+        Self::with_schema(schema)
+    }
+
+    fn with_schema(schema: JoinSchema) -> Self {
+        let limits = JoinDataLimits::DEFAULT;
         let bytes = schema.encode(&limits).expect("schema bytes");
         let schema = JoinSchema::decode(&bytes, &limits).expect("schema decode");
         let (client_transport, server_transport) =
@@ -472,6 +477,173 @@ fn visual_properties_reach_replica_and_coalesce() {
             VisualProperty::Size | VisualProperty::Color
         ));
     }
+}
+
+#[test]
+fn colliding_visual_properties_use_class_relative_global_entries() {
+    let schema = JoinSchema::default()
+        .with_enums(vec![SchemaEnum::new("PartType", 3)])
+        .expect("enums")
+        .with_classes(vec![
+            SchemaClass::new("Other").with_properties(vec![
+                SchemaProperty::new("Color", WireType::BRICK_COLOR),
+                SchemaProperty::new("Shape", WireType::FLOAT),
+                SchemaProperty::new("Size", WireType::UDIM2),
+            ]),
+            SchemaClass::new("Part").with_properties(vec![
+                SchemaProperty::new("Size", WireType::SIMPLE_VECTOR3),
+                SchemaProperty::new("Color", WireType::COLOR3),
+                SchemaProperty::new("Shape", WireType::ENUM).with_enum_id(0),
+            ]),
+        ])
+        .expect("colliding schema");
+    let limits = JoinDataLimits::DEFAULT;
+    let bytes = schema.encode(&limits).expect("schema bytes");
+    let schema = JoinSchema::decode(&bytes, &limits).expect("schema round-trip");
+
+    // The two classes keep separate declarations for the same names.
+    assert_eq!(
+        schema
+            .global_property_for_class("Other", "Color")
+            .map(|property| property.wire_type()),
+        Some(WireType::BRICK_COLOR)
+    );
+    assert_eq!(
+        schema
+            .global_property_for_class("Part", "Color")
+            .map(|property| property.wire_type()),
+        Some(WireType::COLOR3)
+    );
+    assert_ne!(
+        schema.global_property_index_for_class("Other", "Color"),
+        schema.global_property_index_for_class("Part", "Color")
+    );
+    assert_eq!(
+        schema
+            .global_property_for_class("Part", "Shape")
+            .map(|property| property.wire_type()),
+        Some(WireType::ENUM)
+    );
+    assert_ne!(
+        schema.global_property_index_for_class("Other", "Shape"),
+        schema.global_property_index_for_class("Part", "Shape")
+    );
+    assert_eq!(
+        schema
+            .global_property_for_class("Part", "Size")
+            .map(|property| property.wire_type()),
+        Some(WireType::SIMPLE_VECTOR3)
+    );
+    assert_eq!(
+        schema
+            .global_property_for_class("Other", "Size")
+            .map(|property| property.wire_type()),
+        Some(WireType::UDIM2)
+    );
+    assert_ne!(
+        schema.global_property_index_for_class("Other", "Size"),
+        schema.global_property_index_for_class("Part", "Size")
+    );
+
+    let mut harness = Harness::with_schema(schema);
+    let server = server_world();
+    let client = client_world();
+    let mut replica = VisualReplica::new(1);
+    replica.bind(referent(&server.root), client.root.referent());
+    replica.bind(referent(&server.child), client.child.referent());
+
+    let mut queue = VisualQueue::new();
+    queue.push(
+        "Part",
+        VisualUpdate::new(
+            referent(&server.root),
+            VisualProperty::Color,
+            Variant::Color3(Color3::new(0.7, 0.8, 0.9)),
+        ),
+    );
+    queue.push(
+        "Part",
+        VisualUpdate::new(
+            referent(&server.root),
+            VisualProperty::Shape,
+            Variant::Enum(EnumValue(2)),
+        ),
+    );
+
+    harness.clear_log();
+    harness
+        .server
+        .send_visual_queue(harness.now + 1, &harness.schema, &queue, &limits)
+        .expect("send visuals");
+    harness.settle();
+    let bodies = harness.property_bodies();
+    assert_eq!(bodies.len(), 1, "one chain remainder");
+    assert!(
+        harness.log.borrow().iter().all(|(id, _)| *id != 0x0B),
+        "a creation record was needed"
+    );
+    let applied = replica
+        .apply_chain(&client.dom, &harness.schema, &bodies[0], &limits)
+        .expect("apply visuals");
+    assert_eq!(applied, 2, "colour and shape applied");
+    assert_eq!(
+        client.root.get_property_for_load("Color"),
+        Some(Variant::Color3(Color3::new(0.7, 0.8, 0.9)))
+    );
+    assert_eq!(
+        client.root.get_property_for_load("Shape"),
+        Some(Variant::Enum(EnumValue(2)))
+    );
+}
+
+#[test]
+fn color_wire_type_follows_the_class_entry() {
+    let schema = JoinSchema::new(vec![
+        SchemaClass::new("Part")
+            .with_properties(vec![SchemaProperty::new("Color", WireType::COLOR3)]),
+        SchemaClass::new("MeshPart")
+            .with_properties(vec![SchemaProperty::new("Color", WireType::COLOR3UINT8)]),
+    ])
+    .expect("schema");
+    assert_eq!(
+        schema
+            .global_property_for_class("Part", "Color")
+            .map(|property| property.wire_type()),
+        Some(WireType::COLOR3)
+    );
+    assert_eq!(
+        schema
+            .global_property_for_class("MeshPart", "Color")
+            .map(|property| property.wire_type()),
+        Some(WireType::COLOR3UINT8)
+    );
+    assert_ne!(
+        schema.global_property_index_for_class("Part", "Color"),
+        schema.global_property_index_for_class("MeshPart", "Color")
+    );
+
+    let limits = JoinDataLimits::DEFAULT;
+    let referent = Referent {
+        peer: 1,
+        instance: 7,
+    };
+    let floating = Variant::Color3(Color3::new(0.25, 0.5, 0.75));
+    let body = VisualUpdate::new(referent, VisualProperty::Color, floating.clone())
+        .encode_body(&schema, "Part", &limits)
+        .expect("encode Color3");
+    let decoded = VisualUpdate::decode_body(&schema, &body, &limits).expect("decode Color3");
+    assert_eq!(decoded.value, floating);
+
+    let bytes = Variant::Color3uint8(rbx_variant::Color3uint8 {
+        r: 10,
+        g: 20,
+        b: 30,
+    });
+    let body = VisualUpdate::new(referent, VisualProperty::Color, bytes.clone())
+        .encode_body(&schema, "MeshPart", &limits)
+        .expect("encode Color3uint8");
+    let decoded = VisualUpdate::decode_body(&schema, &body, &limits).expect("decode Color3uint8");
+    assert_eq!(decoded.value, bytes);
 }
 
 #[test]

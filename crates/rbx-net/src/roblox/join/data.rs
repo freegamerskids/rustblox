@@ -94,6 +94,8 @@ impl JoinInstance {
             let Some(value) = self.properties.get(property.name()) else {
                 continue;
             };
+            // A creation record is class-relative: the class's own
+            // declaration selects the wire type, never the global name slot.
             let mut network = NetworkValue::from_variant(value, property.enum_id())
                 .map_err(|error| error.at_property(&self.class, property.name()))?;
             apply_peer(&mut network, peer)?;
@@ -915,6 +917,8 @@ fn decode_record(
             if properties.contains_key(property.name()) {
                 return Err(JoinError::InvalidField("duplicate property in record"));
             }
+            // The class declaration, not a global name slot, supplies the
+            // type: two classes may use one name with different wire types.
             let mut value = decode_value(property.wire_type(), reader, decoder)
                 .map_err(|error| error.at_property(class.name(), property.name()))?;
             if property.wire_type() == WireType::ENUM
@@ -1045,6 +1049,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decoded, record);
+    }
+
+    #[test]
+    fn same_property_name_uses_each_class_declaration() {
+        let schema = JoinSchema::new(vec![
+            SchemaClass::new("Other")
+                .with_properties(vec![SchemaProperty::new("Color", WireType::BRICK_COLOR)]),
+            SchemaClass::new("Part").with_properties(vec![
+                SchemaProperty::new("Color", WireType::COLOR3),
+                SchemaProperty::new("Shape", WireType::COLOR3UINT8),
+            ]),
+        ])
+        .unwrap();
+        let mut data = JoinData::new(1);
+        let mut other = JoinInstance::new(
+            Referent {
+                peer: 1,
+                instance: 10,
+            },
+            "Other",
+            Referent::NULL,
+        );
+        other.properties.insert(
+            "Color".to_owned(),
+            Variant::BrickColor(rbx_math::BrickColor::from_number(1)),
+        );
+        let mut part = JoinInstance::new(
+            Referent {
+                peer: 1,
+                instance: 11,
+            },
+            "Part",
+            Referent::NULL,
+        );
+        part.properties.insert(
+            "Color".to_owned(),
+            Variant::Color3(rbx_math::Color3::new(0.25, 0.5, 0.75)),
+        );
+        part.properties.insert(
+            "Shape".to_owned(),
+            Variant::Color3uint8(rbx_variant::Color3uint8 { r: 1, g: 2, b: 3 }),
+        );
+        data.instances.push(other);
+        data.instances.push(part);
+
+        let body = data.encode(&schema, &NetValueLimits::DEFAULT).unwrap();
+        let decoded = JoinData::decode(&schema, &body, &NetValueLimits::DEFAULT).unwrap();
+        assert_eq!(decoded, data);
     }
 
     #[test]

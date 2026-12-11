@@ -148,6 +148,10 @@ impl VisualUpdate {
 
     /// The schema global index this update addresses.
     ///
+    /// The index is resolved through `class`'s own declaration, so two
+    /// classes that declare the same property name with different wire types
+    /// address different entries.
+    ///
     /// # Errors
     ///
     /// Returns [`VisualError::MissingProperty`] when `class` has no such
@@ -160,7 +164,7 @@ impl VisualUpdate {
                 property: self.property.name(),
             })?;
         schema
-            .global_property_index(property.name())
+            .global_property_index_for_class(class, property.name())
             .ok_or_else(|| VisualError::MissingProperty {
                 class: class.to_owned(),
                 property: self.property.name(),
@@ -254,13 +258,17 @@ impl VisualUpdate {
         schema: &JoinSchema,
         decoded: prop::DecodedProperty,
     ) -> Result<Self, VisualError> {
-        let name = schema
-            .global_properties()
-            .get(usize::from(decoded.index))
-            .map(|property| property.name())
+        let entry = schema
+            .global_property(decoded.index)
             .ok_or(VisualError::InvalidField("global property index"))?;
-        let property = VisualProperty::from_name(name)
-            .ok_or_else(|| VisualError::NotSpecialized(name.to_owned()))?;
+        let property = VisualProperty::from_name(entry.name())
+            .ok_or_else(|| VisualError::NotSpecialized(entry.name().to_owned()))?;
+        let declared_by_visual_class = schema
+            .class_by_id(entry.class_id())
+            .is_some_and(|class| property.applies_to(class.name()));
+        if !declared_by_visual_class {
+            return Err(VisualError::NotSpecialized(entry.name().to_owned()));
+        }
         let value = decoded.value.to_variant()?;
         Ok(Self {
             referent: decoded.referent,

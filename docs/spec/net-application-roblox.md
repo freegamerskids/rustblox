@@ -2239,11 +2239,21 @@ which value types have no representation yet.
   5.4. `JoinSchema::class_id` and `class_by_id` make the mapping explicit.
 - A local property index is the zero-based position in that class's property
   list. A class may have at most 255 declarations so the last index is `0xFE`.
-- The global property list is the first occurrence of each property name while
-  flattening the class table in class order. `global_property_index` returns
-  those indices, and `parent_global_property_index` returns the total, which is
-  the `Parent` sentinel of section 7.3. Duplicate inherited declarations do
-  not create duplicate global entries.
+- The global property list is the concatenation of the class property lists
+  in class order: every local declaration is one entry, and the entry carries
+  the declaring wire class id and that class's wire type. A class's local
+  index `i` maps to `class_offset + i`; `global_property_index_for_class`
+  returns that index and `parent_global_property_index` returns the total,
+  which is the `Parent` sentinel of section 7.3. The older name table is kept:
+  `global_property_index(name)` returns the first entry for a name.
+  `[INFERENCE]`: the public layout sends the class lists and a global count but
+  not the global list itself, so the flattening rule is not stated directly.
+  This implementation reads section 13.5's "flattened counts ... sum of the
+  class lists" as a concatenation, which is the only rule that keeps a
+  class's declaration authoritative when two classes use one name with
+  different types. A body whose declared count equals the older
+  first-name-occurrence total is decoded in that layout instead, and
+  re-encoding it preserves the peer's form.
 - `JoinSchema::from_reflection` sorts classes and enums by name, includes every
   superclass of a requested class, orders a local list from the inheritance
   root to the class (nearest declaration wins for overridden names), skips
@@ -2537,10 +2547,12 @@ Both peers must build the schema with
 `visual::schema_with_specialized`) and the names in
 `SPECIALIZED_PROPERTY_NAMES`. That constructor keeps the named properties in
 the class and global property tables even when they are `NotReplicated`, so a
-`0x03` global index can address them. `JoinData::from_tree` still skips every
-`NotReplicated` property, so a creation record never carries one. A peer that
-does not enable the channel uses the plain `from_reflection` schema and must
-not receive a visual update.
+`0x03` global index can address them. The global entry belongs to the class
+declaration (section 19.6), so the index carries that class's own wire type
+rather than whichever class happened to declare the name first.
+`JoinData::from_tree` still skips every `NotReplicated` property, so a
+creation record never carries one. A peer that does not enable the channel
+uses the plain `from_reflection` schema and must not receive a visual update.
 
 ### 19.2 Property ownership on the wire
 
@@ -2603,13 +2615,68 @@ values and the recorded applied values. It also sends `NetworkOwnerV3` and
 `NetworkIsSleeping`. A 1,000-case malformed-body sweep must return typed
 errors only.
 
-The remaining inference is the carrier choice itself: using `0x03` and a
+`colliding_visual_properties_use_class_relative_global_entries` adds a
+synthetic schema whose `Other` class declares `Color` as `BrickColor` and
+`Shape` as `Float32` before `Part` declares them as `Color3` and the
+`PartType` enum. It round-trips the schema, changes `Color` and `Shape` after
+the join, sends one `0x03` chain, asserts the log holds no `0x0B`, and checks
+that the client applies both values. The schema unit tests also cover a real
+reflection schema with `AlignOrientation.Color` (`BrickColor`) and
+`AudioTremolo.Shape` (`Float32`).
+
+The remaining carrier inference is the choice itself: using `0x03` and a
 specialised schema for visual and network-state properties rather than an
 undocumented dedicated packet. The `0x03` body layout, the global index, the
 property tags, the enum/value encodings, coalescing and the server-to-client
 direction are documented. `NetworkOwnerV3 == 0` for the server is the
 application spec's own low-confidence reading and is marked `[INFERENCE]` in
-`visual/network.rs`.
+`visual/network.rs`. The flattening rule of the global property table is a
+separate `[INFERENCE]`, recorded in section 19.6.
+
+### 19.6 Class-relative global property entries (2026-12-11)
+
+The earlier schema keyed the global property table by name, so a `0x03`
+global index resolved `Color` or `Shape` to whichever class declared the name
+first. A class such as `AlignOrientation` sorts before `BasePart` and declares
+`Color` as `BrickColor`; `AudioTremolo` declares `Shape` as `Float32`. A
+Part's `Color3`/`PartType` update therefore decoded with the wrong body
+width, and `net-replication.md` section 3.6.1 routed those two values around
+the global index.
+
+The global table now follows the flattened class-order list literally: one
+entry per class-local declaration, in class order, each carrying the
+declaring class's wire id and that class's wire type. A class's local index
+`i` maps to `class_offset + i`. `global_property_index_for_class` is the
+`0x03` index; `global_property_index(name)` remains the name-table lookup
+(first declaration). `0x03` encoding resolves the index through the class
+entry and decoding uses the entry's own wire type, so `Color`, `Shape` and
+`Size` all travel as ordinary `0x03` updates. Creation records still omit
+them because of the `NotReplicated` tag.
+
+`[INFERENCE]`: the public layout sends the class lists and a global count but
+not the global list itself, so the flattening rule is not stated directly.
+This implementation reads section 13.5's "flattened counts ... sum of the
+class lists" as a concatenation, which is the only rule that keeps a class's
+declaration authoritative. The schematic mapping is therefore:
+
+```text
+globalPropertyCount = sum over classes of localPropertyCount
+globalIndex(class, local) = sum of localPropertyCount of earlier classes + local
+globalProperty[globalIndex] = { classWireId, name, wireType, enumId? }
+```
+
+The on-wire class lists already carry every one of those facts, so the only
+changed value is the declared count. It is unchanged when no two classes
+declare the same name, and grows by exactly the repeated declarations
+otherwise.
+
+For compatibility, `JoinSchema::decode` accepts either declared count: the
+per-class total or the older first-name-occurrence total. It records which
+layout the peer's body used, and `encode` reproduces it. A `0x03` body from a
+legacy peer keeps the old name index and type, because that is what the peer
+encoded; `global_property_index_for_class` resolves both classes through the
+name slot for such a schema. `net-replication.md` section 3.6.1 records the
+same routing.
 
 ## 20. Implementation notes: remote events and functions in `rbx-net` (2026-12-11)
 

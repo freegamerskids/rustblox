@@ -45,8 +45,8 @@ pub mod value;
 pub use data::{ID_REPLIC_JOIN_DATA, JoinData, JoinInstance, import_tree};
 pub use error::JoinError;
 pub use schema::{
-    JoinSchema, SCHEMA_VERSION, SchemaClass, SchemaEnum, SchemaEvent, SchemaEventArg,
-    SchemaProperty,
+    GlobalProperty, JoinSchema, SCHEMA_VERSION, SchemaClass, SchemaEnum, SchemaEvent,
+    SchemaEventArg, SchemaProperty,
 };
 pub use value::{
     DeferredStrings, MAX_WIRE_TAG, NetValueLimits, NetworkValue, PROTECTED_STRING_CARRIES_BYTES,

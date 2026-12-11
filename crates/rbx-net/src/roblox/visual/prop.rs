@@ -113,7 +113,7 @@ fn decode_one(
         return Err(JoinError::InvalidField("null property referent"));
     }
     let index = reader.u16_le().map_err(JoinError::from)?;
-    let Some(property) = schema.global_properties().get(usize::from(index)) else {
+    let Some(property) = schema.global_property(index) else {
         return Err(JoinError::InvalidField("global property index"));
     };
     let wire_type = property.wire_type();

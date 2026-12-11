@@ -72,7 +72,7 @@ impl NetworkStateUpdate {
                 }
             })?;
             let index = schema
-                .global_property_index(property.name())
+                .global_property_index_for_class(class, property.name())
                 .ok_or_else(|| VisualError::MissingProperty {
                     class: class.to_owned(),
                     property: "NetworkOwnerV3",
@@ -94,7 +94,7 @@ impl NetworkStateUpdate {
                 }
             })?;
             let index = schema
-                .global_property_index(property.name())
+                .global_property_index_for_class(class, property.name())
                 .ok_or_else(|| VisualError::MissingProperty {
                     class: class.to_owned(),
                     property: "NetworkIsSleeping",
@@ -146,8 +146,7 @@ impl NetworkStateUpdate {
         decoded: prop::DecodedProperty,
     ) -> Result<Self, VisualError> {
         let name = schema
-            .global_properties()
-            .get(usize::from(decoded.index))
+            .global_property(decoded.index)
             .map(|property| property.name())
             .ok_or(VisualError::InvalidField("global property index"))?;
         match (name, decoded.value) {
