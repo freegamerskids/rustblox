@@ -9,7 +9,7 @@ jobs:
     env:
       RUSTDOCFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # System libraries for the audio backend (cpal/alsa) and the window host.
       - name: Install system dependencies
         run: |
