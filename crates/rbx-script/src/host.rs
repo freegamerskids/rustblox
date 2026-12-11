@@ -260,6 +260,8 @@ pub(crate) struct HostState {
     pub(crate) physics_output: crate::PhysicsStepOutput,
     /// The network service installed by the integration layer.
     pub(crate) network: Option<Rc<RefCell<dyn crate::NetworkService>>>,
+    /// The audio service installed by the integration layer.
+    pub(crate) audio: Option<Rc<RefCell<dyn crate::AudioService>>>,
     /// Remote-function callbacks assigned on the server.
     pub(crate) on_server_invoke: HashMap<Ref, Function>,
     /// Remote-function callbacks assigned on the client.
@@ -327,6 +329,7 @@ impl HostState {
             animation_tracks: HashMap::new(),
             physics_output: crate::PhysicsStepOutput::default(),
             network: None,
+            audio: None,
             on_server_invoke: HashMap::new(),
             on_client_invoke: HashMap::new(),
             remote_calls: HashMap::new(),
@@ -587,6 +590,20 @@ impl ScriptContext {
     /// Removes the network service.
     pub fn clear_network_service(&mut self) {
         self.state.borrow_mut().network = None;
+    }
+
+    /// Installs or replaces the audio service used by sound members and the
+    /// frame's audio row.
+    ///
+    /// Without a service, `Sound` and the advanced audio graph expose only
+    /// their stored properties; audio methods and events are absent.
+    pub fn set_audio_service(&mut self, service: Rc<RefCell<dyn crate::AudioService>>) {
+        self.state.borrow_mut().audio = Some(service);
+    }
+
+    /// Removes the audio service.
+    pub fn clear_audio_service(&mut self) {
+        self.state.borrow_mut().audio = None;
     }
 
     /// Every network receive or send failure recorded so far.

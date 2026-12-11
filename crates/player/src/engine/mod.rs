@@ -10,12 +10,14 @@
 //! binary, tests and later GUI work all drive the same [`Engine`].
 
 mod anim;
+mod audio;
 mod gui;
 mod metadata;
 mod net;
 mod physics;
 mod scene;
 
+pub use audio::{AudioHost, CHANNELS as AUDIO_CHANNELS, SAMPLE_RATE as AUDIO_SAMPLE_RATE};
 pub use gui::{
     DeliveredGuiAction, GuiActionKind, GuiScene, MonospaceFontMetrics, PlayerGuiHitTest,
     collect_screen_guis, player_gui_roots,
@@ -38,8 +40,8 @@ use rbx_formats::xml::{Diagnostic, XmlReader};
 use rbx_reflection::PropertyDescriptor;
 use rbx_reflection::ReflectionDatabase;
 use rbx_script::{
-    ErrorRecord, OutputKind, OutputRecord, PhysicsStep, ScriptContext, ScriptContextKind,
-    ScriptError, ScriptMetadata, WorldQueries,
+    AudioService, ErrorRecord, OutputKind, OutputRecord, PhysicsStep, ScriptContext,
+    ScriptContextKind, ScriptError, ScriptMetadata, SoundAssetResolver, WorldQueries,
 };
 use rbx_variant::Variant;
 
@@ -407,6 +409,7 @@ pub fn write_error(record: &ErrorRecord, stderr: &mut impl Write) -> io::Result<
 /// `docs/spec/frame-pipeline.md`.
 pub struct Engine {
     context: ScriptContext,
+    audio: Rc<RefCell<AudioHost>>,
     output_seen: usize,
     error_seen: usize,
 }
@@ -441,6 +444,12 @@ impl Engine {
     ) -> Result<Self, EngineError> {
         let mut context = ScriptContext::new(kind, dom, Rc::clone(&metadata))?;
         context.set_anim_provider(anim::install(context.dom(), Rc::clone(&metadata)));
+        let audio = Rc::new(RefCell::new(AudioHost::new(
+            context.dom(),
+            Rc::clone(&metadata),
+        )));
+        let service: Rc<RefCell<dyn AudioService>> = audio.clone();
+        context.set_audio_service(service);
         let provider = Rc::new(RefCell::new(PhysicsWorldProvider::new(
             context.dom(),
             metadata,
@@ -456,6 +465,7 @@ impl Engine {
         }
         Ok(Self {
             context,
+            audio,
             output_seen: 0,
             error_seen: 0,
         })
@@ -508,6 +518,35 @@ impl Engine {
         for _ in 0..frames {
             self.advance(seconds);
         }
+    }
+
+    /// Installs the content provider used to decode sound assets.
+    ///
+    /// Without one, `Sound` and `AudioPlayer` assets stay unloaded; all other
+    /// audio behaviour still runs. Tests install an in-memory resolver so no
+    /// network, file or device is needed.
+    pub fn set_sound_resolver(&mut self, resolver: Rc<dyn SoundAssetResolver>) {
+        self.audio.borrow_mut().set_resolver(resolver);
+    }
+
+    /// Removes the sound asset resolver.
+    pub fn clear_sound_resolver(&mut self) {
+        self.audio.borrow_mut().clear_resolver();
+    }
+
+    /// Renders `frames` interleaved output frames from the current mixer
+    /// state.
+    ///
+    /// This is the hook for a later audio-device host. It reads the state the
+    /// scheduler's audio row produced and does not advance playback, so a test
+    /// can drive frames with [`Engine::advance`] and then inspect the mix.
+    pub fn render_audio(&mut self, frames: usize) -> Vec<f32> {
+        self.audio.borrow_mut().render_mix(frames)
+    }
+
+    /// The mixer clock in seconds.
+    pub fn audio_mixer_time(&self) -> f64 {
+        self.audio.borrow().mixer_time()
     }
 
     /// Returns the output records captured since the previous call.

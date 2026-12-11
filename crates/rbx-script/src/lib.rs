@@ -13,6 +13,7 @@
 
 mod anim;
 mod anim_api;
+mod audio;
 mod convert;
 mod datatypes;
 mod enum_api;
@@ -32,6 +33,10 @@ mod world_api;
 pub use anim::{
     AnimError, AnimProvider, AnimWrite, AnimationAdvance, AnimationEvent, PlaybackState,
     TrackHandle, TrackInfo, TweenAdvance, TweenEvent, TweenHandle, TweenInfoSpec,
+};
+pub use audio::{
+    AudioArgument, AudioEnumValue, AudioEvent, AudioResultValue, AudioService, AudioServiceError,
+    AudioValue, PlayerEvent, SoundAsset, SoundAssetResolver, SoundEvent, WiringEvent,
 };
 pub use error::{ErrorRecord, OutputKind, OutputRecord, ScriptError};
 pub use host::{ScriptContext, ScriptContextKind};

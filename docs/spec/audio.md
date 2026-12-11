@@ -2054,3 +2054,75 @@ not pin down.
 - **Loop event bound.** One `advance` call materialises at most 1,000,000
   `DidLoop`/`Looped` events. A larger (pathological) step still advances the
   loop counter fully and emits one event carrying the final count.
+
+### 12.1 Host integration (this revision)
+
+`crates/player/src/engine/audio.rs` connects `rbx-audio` to the DOM and the
+Luau host. The boundary itself lives in the new `rbx-script` module
+`audio.rs`, so the script host never depends on the audio crate. These notes
+record the choices the numeric sections leave open.
+
+- **The service boundary.** `rbx_script::AudioService` is the host-facing
+  trait: it advances the mixer, queues observable events, answers
+  host-computed properties, routes host-owned writes and dispatches methods.
+  `rbx_script::SoundAssetResolver` is the content-provider trait; it returns
+  already decoded interleaved PCM as a `SoundAsset`. The host exposes a
+  service's methods only when `has_method` reports them, and reads
+  host-computed properties through the service before falling back to the
+  stored tree value.
+- **Frame row.** The scheduler advances the mixer once per frame, after the
+  physics step and before `PostSimulation` dispatch, using the frame's
+  wall-clock delta rather than `simDelta`. The mixer therefore keeps its own
+  monotonic clock and is not limited by the physics 16-step cap. Boundary
+  events are drained immediately after the advance and follow
+  `SignalBehavior`. A zero-length frame still synchronises the tree (asset
+  changes, loads and graph edits) but does not move any playhead.
+- **Legacy mirroring.** Each frame walks the tree in preorder. Every `Sound`
+  gets a `rbx_audio::Sound`; `Volume`, `PlaybackSpeed`, `Looped`, the regions,
+  the rolloff properties and the `SoundGroup` property are mirrored. Direct
+  child `SoundEffect` instances update the legacy effect chain in child-list
+  order; `SoundGroup` nesting comes from the group's parent chain, and each
+  group's direct children update its effects.
+- **Legacy positions.** A positional sound's emitter is the parent
+  `Attachment`'s world frame (the owning part's `CFrame` composed with the
+  attachment's local frame) or the parent `BasePart`'s centre. A sound whose
+  parent is anything else is global and has rolloff gain 1. The legacy
+  listener follows `SoundService.ListenerType`; a tree without a
+  `SoundService` uses the `Camera` default. Positional sounds with no valid
+  listener get gain 0, and global sounds ignore the listener.
+- **Advanced mirroring.** The graph is synchronised in two passes (all nodes,
+  then parents and node data, then wires), followed by removal of detached
+  nodes and wires. Emitter and listener frames come from `PositionType`:
+  `Parent` or `PositionInstance`, resolved through `Attachment`, `Camera` or a
+  `BasePart`'s `CFrame`. `AudioPlayer`, device nodes, faders, equalizer,
+  compressor, limiter, gate and channel layouts copy their documented
+  properties into the graph; spectral effects keep their pins and bypass
+  state.
+- **Wiring.** Endpoint and pin writes are applied eagerly to the graph, not
+  only at the next frame, so a wire connects as soon as its properties are
+  set. `Connected` is always derived from the graph. `WiringChanged` is
+  delivered to both endpoints with the source first; because the audio graph's
+  change record names the other end and the pin but not the receiving
+  endpoint, the endpoint is derived from the wire's current binding, with a
+  fallback to the surviving side after a retarget or detach.
+- **Asset loading.** A new asset reference is resolved on the next
+  synchronisation or on the first playback/property access, whichever comes
+  first. A successful resolution calls the state machine's load entry point
+  and queues `Loaded`; a miss leaves the instance unloaded without an event.
+  Without a resolver the state stays loading and playback is silent.
+- **`PlayLocalSound`.** The copy is a new mixer voice holding the source's
+  asset, volume, speed, rolloff and group chain, positioned at the source's
+  current `TimePosition`. It is not looped, has no observable events, and the
+  source's `Playing` state is untouched. It is dropped when its one-shot
+  playback completes.
+- **Rendering hook.** `AudioHost::render_mix(frames)` renders mono 48 kHz
+  interleaved `f32` from the current state without moving playheads; the
+  scheduler's row is the only thing that advances the clock. Legacy voices
+  start at the sound's current `TimePosition`; the advanced graph is rendered
+  from a clone of its state through `GraphMixer`, and both systems are summed
+  at the device before the final `[-1, 1]` clamp. A device host can call the
+  same hook from its audio callback.
+- **Not covered by this revision.** `PlayOnRemove` detached playback,
+  `GetWaveformAsync`, device enumeration, recording, speech nodes and the
+  acoustic-simulation algorithms remain property-only or absent; their
+  properties and pins exist, but this revision does not render them.

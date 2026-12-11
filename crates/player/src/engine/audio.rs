@@ -1,0 +1,2220 @@
+//! Wiring `rbx-audio` to the instance tree and the script host.
+//!
+//! [`AudioHost`] implements [`rbx_script::AudioService`]. It mirrors the
+//! instance types of `docs/spec/audio.md` into `rbx-audio`'s plain state:
+//!
+//! - every `Sound`, `SoundGroup`, legacy effect and the whole advanced graph
+//!   (`AudioPlayer`, `AudioEmitter`, `AudioListener`, `Wire`, effects, devices
+//!   and channel nodes) is discovered from the tree each frame;
+//! - emitter and listener world frames come from the parent `Attachment`,
+//!   `BasePart` or `Camera`, or from `PositionInstance`;
+//! - the legacy listener follows `SoundService.ListenerType`, including
+//!   `Workspace.CurrentCamera` and the object-based modes;
+//! - playback advances once per scheduler frame, and `Ended`/`DidLoop`/
+//!   `Looped` are evaluated at that boundary, never on a property read.
+//!
+//! Asset loading is delegated to a [`SoundAssetResolver`]. Decoding is out of
+//! scope, so the resolver returns already decoded interleaved PCM; tests use
+//! synthetic buffers and require no device, network or files.
+//!
+//! [`AudioHost::render_mix`] is the device-output hook: it renders the current
+//! mixer state to interleaved `f32` PCM without changing script-observable
+//! playback, so a later audio-device host can pull buffers from it.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::rc::Rc;
+
+use rbx_audio::graph::{CompressorNode, LimiterNode};
+use rbx_audio::{
+    AudioPlayer as EnginePlayer, ChannelLayout, CompressorParams, DistanceAttenuationMode,
+    EqualizerParams, Gate, GateParams, Graph, GraphNode, LegacyEffect, LegacyEffectClass,
+    LegacyEffectKind, LegacyVoice, LegacyVoiceOptions, LimiterParams, NodeData,
+    PlayerEvent as EnginePlayerEvent, SampleBuffer, SampleSource, Sound as EngineSound,
+    SoundEvent as EngineSoundEvent, SoundGroup, SoundGroups, WirableClass, Wire,
+};
+use rbx_dom::{Dom, Instance};
+use rbx_math::{CFrame, NumberRange, Vector3};
+use rbx_script::{
+    AudioArgument, AudioEnumValue, AudioEvent, AudioResultValue, AudioService, AudioServiceError,
+    AudioValue, PlayerEvent as HostPlayerEvent, ScriptMetadata, SoundAssetResolver,
+    SoundEvent as HostSoundEvent, WiringEvent,
+};
+use rbx_variant::{EnumValue, Ref, Variant};
+
+/// The mixer's output sample rate.
+pub const SAMPLE_RATE: u32 = 48_000;
+/// The mixer's interleaved channel count.
+pub const CHANNELS: usize = 1;
+
+/// A mirrored legacy `Sound` and its per-frame spatial state.
+struct SoundState {
+    sound: EngineSound,
+    /// The nearest `SoundGroup`, as a tree reference.
+    group: Option<Ref>,
+    /// Effects parented directly to the sound, in child order.
+    effects: Vec<LegacyEffect>,
+    /// The rolloff gain computed from the current emitter and listener.
+    rolloff_gain: f32,
+    /// Whether the direct parent makes the sound positional.
+    positional: bool,
+    /// The last seen `SoundId` value, to detect asset writes.
+    last_sound_id: String,
+    /// The last seen `AudioContent` URI, to detect the alias view.
+    last_audio_content: String,
+    /// The asset whose load was last attempted.
+    attempted: String,
+}
+
+impl SoundState {
+    fn new(id: u64) -> Self {
+        Self {
+            sound: EngineSound::new(id),
+            group: None,
+            effects: Vec::new(),
+            rolloff_gain: 1.0,
+            positional: false,
+            last_sound_id: String::new(),
+            last_audio_content: String::new(),
+            attempted: String::new(),
+        }
+    }
+}
+
+/// One ephemeral `PlayLocalSound` copy.
+struct LocalSound {
+    sound: EngineSound,
+    source: Option<Rc<SampleBuffer>>,
+    group: Option<Ref>,
+    effects: Vec<LegacyEffect>,
+    rolloff_gain: f32,
+}
+
+/// The player asset whose load was last attempted, keyed by instance.
+type PlayerAttempts = BTreeMap<Ref, String>;
+
+/// The integration owner of every audio instance in one `DataModel`.
+pub struct AudioHost {
+    dom: Rc<Dom>,
+    metadata: Rc<dyn ScriptMetadata>,
+    resolver: Option<Rc<dyn SoundAssetResolver>>,
+    sounds: BTreeMap<Ref, SoundState>,
+    local_sounds: Vec<LocalSound>,
+    assets: BTreeMap<Ref, Rc<SampleBuffer>>,
+    groups: SoundGroups,
+    graph: Graph,
+    player_attempts: PlayerAttempts,
+    auto_played: HashSet<Ref>,
+    local_serial: u64,
+    mixer_time: f64,
+    events: Vec<AudioEvent>,
+}
+
+impl fmt::Debug for AudioHost {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AudioHost")
+            .field("mixer_time", &self.mixer_time)
+            .field("sounds", &self.sounds.len())
+            .field("local_sounds", &self.local_sounds.len())
+            .field("graph_nodes", &self.graph.node_ids().count())
+            .field("graph_wires", &self.graph.wire_ids().count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AudioHost {
+    /// Builds an audio host over `dom`.
+    ///
+    /// Without a [`SoundAssetResolver`] assets stay unloaded; every other
+    /// behaviour (state machines, positions, wiring) still works.
+    pub fn new(dom: Rc<Dom>, metadata: Rc<dyn ScriptMetadata>) -> Self {
+        Self {
+            dom,
+            metadata,
+            resolver: None,
+            sounds: BTreeMap::new(),
+            local_sounds: Vec::new(),
+            assets: BTreeMap::new(),
+            groups: SoundGroups::new(),
+            graph: Graph::new(),
+            player_attempts: BTreeMap::new(),
+            auto_played: HashSet::new(),
+            local_serial: 1,
+            mixer_time: 0.0,
+            events: Vec::new(),
+        }
+    }
+
+    /// Installs or replaces the content provider used for new asset
+    /// references.
+    pub fn set_resolver(&mut self, resolver: Rc<dyn SoundAssetResolver>) {
+        self.resolver = Some(resolver);
+    }
+
+    /// Removes the content provider.
+    pub fn clear_resolver(&mut self) {
+        self.resolver = None;
+    }
+
+    /// The mixer clock: seconds of processed output since the host was built.
+    #[must_use]
+    pub const fn mixer_time(&self) -> f64 {
+        self.mixer_time
+    }
+
+    /// Renders `frames` interleaved output frames from the current state.
+    ///
+    /// Rendering is a pure read of the playback state: it does not advance
+    /// playheads or produce events. The scheduler's audio row is what moves
+    /// the mixer clock, so tests can drive frames and then inspect the mix.
+    /// The result is clamped to `[-1, 1]` per sample, the same device rule as
+    /// `docs/spec/audio.md` section 8.12.
+    pub fn render_mix(&mut self, frames: usize) -> Vec<f32> {
+        let mut output = vec![0.0_f32; frames * CHANNELS];
+        if frames == 0 {
+            return output;
+        }
+        for (referent, state) in &self.sounds {
+            if state.sound.is_playing()
+                && let Some(buffer) = self.assets.get(referent)
+            {
+                mix_legacy_sound(
+                    &mut output,
+                    &state.sound,
+                    buffer,
+                    &state.effects,
+                    &self.groups,
+                    state.group,
+                    state.rolloff_gain,
+                );
+            }
+        }
+        for local in &self.local_sounds {
+            if local.sound.is_playing()
+                && let Some(buffer) = &local.source
+            {
+                mix_legacy_sound(
+                    &mut output,
+                    &local.sound,
+                    buffer,
+                    &local.effects,
+                    &self.groups,
+                    local.group,
+                    local.rolloff_gain,
+                );
+            }
+        }
+        self.mix_graph(&mut output, frames);
+        for sample in &mut output {
+            *sample = if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+        output
+    }
+
+    fn mix_graph(&self, output: &mut [f32], frames: usize) {
+        let mut graph = self.graph.clone();
+        let player_ids: Vec<u64> = graph
+            .nodes()
+            .filter(|node| node.class == WirableClass::AudioPlayer)
+            .map(|node| node.id)
+            .collect();
+        let mut sources: Vec<(u64, Rc<SampleBuffer>)> = Vec::new();
+        for id in player_ids {
+            if let Some(referent) = Ref::new(id)
+                && let Some(buffer) = self.assets.get(&referent)
+            {
+                sources.push((id, Rc::clone(buffer)));
+            }
+        }
+        let mut mixer = rbx_audio::GraphMixer::new(&mut graph, SAMPLE_RATE as f32);
+        mixer.set_channels(CHANNELS);
+        mixer.set_mixer_time(self.mixer_time);
+        for (id, buffer) in &sources {
+            mixer.add_source(*id, buffer.as_ref());
+        }
+        let rendered = mixer.render(frames);
+        for (target, sample) in output.iter_mut().zip(rendered) {
+            *target += sample;
+        }
+    }
+
+    // -- Tree discovery and synchronisation ---------------------------------
+
+    fn read(&self, instance: &Instance, name: &str) -> Option<Variant> {
+        instance
+            .get_property(name)
+            .or_else(|| self.metadata.default_property(&instance.class_name(), name))
+    }
+
+    fn read_f32(&self, instance: &Instance, name: &str, fallback: f32) -> f32 {
+        match self.read(instance, name) {
+            Some(Variant::Float32(value)) => value,
+            Some(Variant::Float64(value)) => value as f32,
+            Some(Variant::Int32(value)) => value as f32,
+            Some(Variant::Int64(value)) => value as f32,
+            _ => fallback,
+        }
+    }
+
+    fn read_f64(&self, instance: &Instance, name: &str, fallback: f64) -> f64 {
+        match self.read(instance, name) {
+            Some(Variant::Float32(value)) => f64::from(value),
+            Some(Variant::Float64(value)) => value,
+            Some(Variant::Int32(value)) => f64::from(value),
+            Some(Variant::Int64(value)) => value as f64,
+            _ => fallback,
+        }
+    }
+
+    fn read_bool(&self, instance: &Instance, name: &str, fallback: bool) -> bool {
+        match self.read(instance, name) {
+            Some(Variant::Bool(value)) => value,
+            _ => fallback,
+        }
+    }
+
+    fn read_i32(&self, instance: &Instance, name: &str, fallback: i32) -> i32 {
+        match self.read(instance, name) {
+            Some(Variant::Int32(value)) => value,
+            Some(Variant::Int64(value)) => value as i32,
+            Some(Variant::Float64(value)) => value as i32,
+            _ => fallback,
+        }
+    }
+
+    fn read_enum(&self, instance: &Instance, name: &str) -> Option<u32> {
+        match self.read(instance, name) {
+            Some(Variant::Enum(EnumValue(value))) => Some(value),
+            Some(Variant::Int32(value)) => u32::try_from(value).ok(),
+            _ => None,
+        }
+    }
+
+    fn read_ref(&self, instance: &Instance, name: &str) -> Option<Ref> {
+        match self.read(instance, name) {
+            Some(Variant::Ref(referent)) => referent,
+            _ => None,
+        }
+    }
+
+    fn read_string(&self, instance: &Instance, name: &str) -> Option<String> {
+        match self.read(instance, name) {
+            Some(Variant::String(value)) => Some(value),
+            Some(Variant::ContentId(value)) => Some(value.0),
+            Some(Variant::Content(rbx_variant::Content::Uri(uri))) => Some(uri),
+            Some(Variant::Content(_)) => None,
+            _ => None,
+        }
+    }
+
+    fn read_cframe(&self, instance: &Instance, name: &str) -> Option<CFrame> {
+        match self.read(instance, name) {
+            Some(Variant::CFrame(frame)) => Some(frame),
+            Some(Variant::OptionalCFrame(frame)) => frame,
+            _ => None,
+        }
+    }
+
+    fn read_range(&self, instance: &Instance, name: &str) -> Option<(f32, f32)> {
+        match self.read(instance, name) {
+            Some(Variant::NumberRange(range)) => Some((range.min(), range.max())),
+            _ => None,
+        }
+    }
+
+    fn enum_item_name(&self, enumeration: &str, value: u32) -> Option<String> {
+        self.metadata
+            .enum_items(enumeration)?
+            .into_iter()
+            .find(|(_, item)| *item == value)
+            .map(|(name, _)| name)
+    }
+
+    /// The world frame of a positionable instance.
+    ///
+    /// `Attachment` combines its local `CFrame` with the owning part;
+    /// `Camera` and `BasePart` expose `CFrame` directly. Anything else has no
+    /// position and makes an endpoint silent.
+    fn world_frame(&self, instance: &Instance) -> Option<CFrame> {
+        let class = instance.class_name();
+        if self.metadata.inherits(&class, "Attachment") {
+            let local = self
+                .read_cframe(instance, "CFrame")
+                .unwrap_or(CFrame::IDENTITY);
+            if let Some(parent) = instance.parent()
+                && self.metadata.inherits(&parent.class_name(), "BasePart")
+            {
+                return self
+                    .read_cframe(&parent, "CFrame")
+                    .map(|frame| frame * local);
+            }
+            return Some(local);
+        }
+        self.read_cframe(instance, "CFrame")
+    }
+
+    /// The frame selected by an emitter's or listener's position properties.
+    fn endpoint_frame(&self, instance: &Instance, enumeration: &str) -> Option<CFrame> {
+        let raw = self.read_enum(instance, "PositionType").unwrap_or(0);
+        let kind = self
+            .enum_item_name(enumeration, raw)
+            .unwrap_or_else(|| "Parent".to_owned());
+        let target = if kind == "Instance" {
+            self.read_ref(instance, "PositionInstance")
+                .and_then(|referent| self.dom.instance(referent))
+        } else {
+            instance.parent()
+        }?;
+        self.world_frame(&target)
+    }
+
+    /// The legacy listener CFrame from `SoundService.ListenerType`.
+    fn legacy_listener(&self) -> Option<CFrame> {
+        let Some(service) = self.dom.root().find_service("SoundService").ok().flatten() else {
+            // A tree without the service has every service property at its
+            // default, including `ListenerType = Camera`.
+            return self.current_camera();
+        };
+        let raw = self.read_enum(&service, "ListenerType").unwrap_or(0);
+        match self
+            .enum_item_name("ListenerType", raw)
+            .as_deref()
+            .unwrap_or("Camera")
+        {
+            "CFrame" => self.read_cframe(&service, "ListenerCFrame"),
+            "ObjectPosition" => {
+                let object = self
+                    .read_ref(&service, "ListenerObject")
+                    .and_then(|referent| self.dom.instance(referent))?;
+                let position = self.world_frame(&object)?.position();
+                let rotation = self.current_camera().map(|frame| frame.rotation());
+                Some(CFrame::from_position(position) * rotation.unwrap_or(CFrame::IDENTITY))
+            }
+            "ObjectCFrame" => {
+                let object = self
+                    .read_ref(&service, "ListenerObject")
+                    .and_then(|referent| self.dom.instance(referent))?;
+                self.world_frame(&object)
+            }
+            _ => self.current_camera(),
+        }
+    }
+
+    fn current_camera(&self) -> Option<CFrame> {
+        let workspace = self.dom.root().find_service("Workspace").ok().flatten()?;
+        let referent = self.read_ref(&workspace, "CurrentCamera")?;
+        let camera = self.dom.instance(referent)?;
+        (camera.class_name() == "Camera")
+            .then(|| self.read_cframe(&camera, "CFrame"))
+            .flatten()
+    }
+
+    /// The rolloff scale from `SoundService`.
+    fn rolloff_scale(&self) -> f32 {
+        self.dom
+            .root()
+            .find_service("SoundService")
+            .ok()
+            .flatten()
+            .map_or(1.0, |service| self.read_f32(&service, "RolloffScale", 1.0))
+    }
+
+    /// Rebuilds mirror state from the tree.
+    fn sync(&mut self) {
+        let root = self.dom.root();
+        let instances = root.descendants();
+        let present: HashSet<Ref> = instances.iter().map(Instance::referent).collect();
+
+        // Wires first: a removed wire disconnects its endpoints without the
+        // endpoint being destroyed.
+        let wire_ids: HashSet<u64> = instances
+            .iter()
+            .filter(|instance| instance.class_name() == "Wire")
+            .map(|instance| instance.referent().get())
+            .collect();
+        let stale_wires: Vec<u64> = self
+            .graph
+            .wire_ids()
+            .filter(|id| !wire_ids.contains(id))
+            .collect();
+        for id in stale_wires {
+            self.graph.remove_wire(id);
+        }
+
+        // Groups first, in preorder so a nested group's parent exists.
+        for instance in &instances {
+            if instance.class_name() == "SoundGroup" {
+                self.sync_group_node(instance);
+            }
+        }
+
+        for instance in &instances {
+            if instance.class_name() == "Sound" {
+                self.sync_sound(instance);
+            }
+        }
+
+        // The advanced graph is built in two passes: every node exists before
+        // any parent edge or wire is resolved.
+        for instance in &instances {
+            if wirable_class(&instance.class_name()).is_some() {
+                let _ = self.ensure_node(instance);
+            }
+        }
+        for instance in &instances {
+            if wirable_class(&instance.class_name()).is_some() {
+                self.sync_node(instance);
+            }
+        }
+        for instance in &instances {
+            if instance.class_name() == "Wire" {
+                self.sync_wire(instance);
+            }
+        }
+        self.drain_wiring_changes();
+
+        // Destroyed or detached nodes lose their graph data. Their outgoing
+        // disconnections were already queued by the refresh calls above.
+        let node_ids: HashSet<u64> = instances
+            .iter()
+            .filter(|instance| wirable_class(&instance.class_name()).is_some())
+            .map(|instance| instance.referent().get())
+            .collect();
+        let stale_nodes: Vec<u64> = self
+            .graph
+            .node_ids()
+            .filter(|id| !node_ids.contains(id))
+            .collect();
+        for id in stale_nodes {
+            self.graph.destroy_node(id);
+        }
+        self.drain_wiring_changes();
+
+        self.sounds.retain(|referent, _| present.contains(referent));
+        self.assets.retain(|referent, _| present.contains(referent));
+        let mut reachable: HashSet<u64> = HashSet::new();
+        for state in self.sounds.values() {
+            let mut cursor = state.group.map(Ref::get);
+            while let Some(id) = cursor {
+                if !reachable.insert(id) {
+                    break;
+                }
+                cursor = self.groups.get(id).and_then(|group| group.parent);
+            }
+        }
+        let group_ids: HashSet<u64> = self.groups.ids().collect();
+        for id in group_ids {
+            let present_id = Ref::new(id).expect("group ids are non-zero refs");
+            if !present.contains(&present_id) && !reachable.contains(&id) {
+                self.groups.remove(id);
+            }
+        }
+        self.player_attempts
+            .retain(|referent, _| present.contains(referent));
+        self.auto_played
+            .retain(|referent| present.contains(referent));
+    }
+
+    /// Mirrors one `SoundGroup`: volume, direct effects and its parent group.
+    fn sync_group_node(&mut self, instance: &Instance) {
+        let id = instance.referent().get();
+        if self.groups.get(id).is_none() {
+            self.groups.insert(SoundGroup::new(id));
+        }
+        let volume = self.read_f32(instance, "Volume", 0.5);
+        let effects = self.legacy_effects(instance);
+        let parent = instance
+            .parent()
+            .and_then(|parent| self.nearest_group(&parent))
+            .map(Ref::get);
+        if let Some(group) = self.groups.get_mut(id) {
+            let _ = group.set_volume(volume);
+            group.effects = effects;
+        }
+        let _ = self.groups.set_parent(id, parent);
+    }
+
+    /// Mirrors a group chain even when part of it lives outside the tree.
+    ///
+    /// `SoundGroup` membership is a property relation, so a group need not be
+    /// a descendant of the `DataModel` to contribute its volume and effects.
+    fn ensure_group_chain(&mut self, start: Ref) {
+        let mut chain = Vec::new();
+        let mut current = self.dom.instance(start);
+        while let Some(instance) = current {
+            if instance.class_name() == "SoundGroup" {
+                chain.push(instance.clone());
+            }
+            current = instance.parent();
+        }
+        for instance in chain.into_iter().rev() {
+            self.sync_group_node(&instance);
+        }
+    }
+
+    /// Syncs every present node of one wirable class.
+    fn sync_nodes_of_class(&mut self, class: &str) {
+        let instances = self.dom.root().descendants();
+        for instance in instances {
+            if instance.class_name() == class {
+                self.sync_node(&instance);
+            }
+        }
+    }
+
+    fn nearest_group(&self, start: &Instance) -> Option<Ref> {
+        let mut current = Some(start.clone());
+        while let Some(instance) = current {
+            if instance.class_name() == "SoundGroup" {
+                return Some(instance.referent());
+            }
+            current = instance.parent();
+        }
+        None
+    }
+
+    fn legacy_effects(&self, parent: &Instance) -> Vec<LegacyEffect> {
+        parent
+            .children()
+            .into_iter()
+            .filter_map(|child| self.legacy_effect(&child))
+            .collect()
+    }
+
+    fn legacy_effect(&self, instance: &Instance) -> Option<LegacyEffect> {
+        let class = legacy_effect_class(&instance.class_name())?;
+        let mut kind = LegacyEffectKind::default_for_class(class);
+        match &mut kind {
+            LegacyEffectKind::Chorus { depth, mix, rate } => {
+                *depth = self.read_f32(instance, "Depth", *depth);
+                *mix = self.read_f32(instance, "Mix", *mix);
+                *rate = self.read_f32(instance, "Rate", *rate);
+            }
+            LegacyEffectKind::Compressor {
+                attack,
+                gain_makeup,
+                ratio,
+                release,
+                threshold,
+            } => {
+                *attack = self.read_f32(instance, "Attack", *attack);
+                *gain_makeup = self.read_f32(instance, "GainMakeup", *gain_makeup);
+                *ratio = self.read_f32(instance, "Ratio", *ratio);
+                *release = self.read_f32(instance, "Release", *release);
+                *threshold = self.read_f32(instance, "Threshold", *threshold);
+            }
+            LegacyEffectKind::Distortion { level } => {
+                *level = self.read_f32(instance, "Level", *level);
+            }
+            LegacyEffectKind::Echo {
+                delay,
+                dry_level,
+                feedback,
+                wet_level,
+            } => {
+                *delay = self.read_f32(instance, "Delay", *delay);
+                *dry_level = self.read_f32(instance, "DryLevel", *dry_level);
+                *feedback = self.read_f32(instance, "Feedback", *feedback);
+                *wet_level = self.read_f32(instance, "WetLevel", *wet_level);
+            }
+            LegacyEffectKind::Equalizer {
+                high_gain,
+                low_gain,
+                mid_gain,
+            } => {
+                *high_gain = self.read_f32(instance, "HighGain", *high_gain);
+                *low_gain = self.read_f32(instance, "LowGain", *low_gain);
+                *mid_gain = self.read_f32(instance, "MidGain", *mid_gain);
+            }
+            LegacyEffectKind::Flange { depth, mix, rate } => {
+                *depth = self.read_f32(instance, "Depth", *depth);
+                *mix = self.read_f32(instance, "Mix", *mix);
+                *rate = self.read_f32(instance, "Rate", *rate);
+            }
+            LegacyEffectKind::PitchShift { octave } => {
+                *octave = self.read_f32(instance, "Octave", *octave);
+            }
+            LegacyEffectKind::Reverb {
+                decay_time,
+                density,
+                diffusion,
+                dry_level,
+                wet_level,
+            } => {
+                *decay_time = self.read_f32(instance, "DecayTime", *decay_time);
+                *density = self.read_f32(instance, "Density", *density);
+                *diffusion = self.read_f32(instance, "Diffusion", *diffusion);
+                *dry_level = self.read_f32(instance, "DryLevel", *dry_level);
+                *wet_level = self.read_f32(instance, "WetLevel", *wet_level);
+            }
+            LegacyEffectKind::Tremolo {
+                depth,
+                duty,
+                frequency,
+            } => {
+                *depth = self.read_f32(instance, "Depth", *depth);
+                *duty = self.read_f32(instance, "Duty", *duty);
+                *frequency = self.read_f32(instance, "Frequency", *frequency);
+            }
+        }
+        let mut effect = LegacyEffect::new(kind);
+        effect.enabled = self.read_bool(instance, "Enabled", true);
+        effect.priority = self.read_i32(instance, "Priority", 0);
+        Some(effect)
+    }
+
+    fn sync_sound(&mut self, instance: &Instance) {
+        let referent = instance.referent();
+        self.sounds
+            .entry(referent)
+            .or_insert_with(|| SoundState::new(referent.get()));
+        if let Some(group) = self.read_ref(instance, "SoundGroup") {
+            self.ensure_group_chain(group);
+        }
+        let sound_id = self.read_string(instance, "SoundId").unwrap_or_default();
+        let audio_content = self
+            .read_string(instance, "AudioContent")
+            .unwrap_or_default();
+        let volume = self.read_f32(instance, "Volume", 0.5);
+        let playback_speed = self.read_f64(instance, "PlaybackSpeed", 1.0);
+        let looped = self.read_bool(instance, "Looped", false);
+        let regions_enabled = self.read_bool(instance, "PlaybackRegionsEnabled", false);
+        let playback_region = self.read_range(instance, "PlaybackRegion");
+        let loop_region = self.read_range(instance, "LoopRegion");
+        let roll_mode = self.roll_off_mode(instance);
+        let min_distance = self.read_f32(instance, "RollOffMinDistance", 10.0);
+        let max_distance = self.read_f32(instance, "RollOffMaxDistance", 10_000.0);
+        let group = self.read_ref(instance, "SoundGroup");
+        let effects = self.legacy_effects(instance);
+        let scale = self.rolloff_scale();
+        let listener = self.legacy_listener();
+        let emitter = self.sound_emitter(instance);
+        let positional = emitter.is_some();
+        let distance = match (&emitter, &listener) {
+            (Some(emitter), Some(listener)) => Some((*emitter - listener.position()).magnitude()),
+            _ => None,
+        };
+        let asset_changed = {
+            let state = self.sounds.get_mut(&referent).expect("state was inserted");
+            let asset = if sound_id != state.last_sound_id {
+                sound_id.clone()
+            } else if audio_content != state.last_audio_content && !audio_content.is_empty() {
+                audio_content.clone()
+            } else {
+                state.sound.sound_id().to_owned()
+            };
+            state.last_sound_id = sound_id;
+            state.last_audio_content = audio_content;
+            let asset_changed = state.sound.sound_id() != asset;
+            if asset_changed {
+                state.sound.set_sound_id(asset.clone());
+                state.attempted.clear();
+            }
+            let _ = state.sound.set_volume(volume);
+            let _ = state.sound.set_playback_speed(playback_speed);
+            state.sound.set_looped(looped);
+            state.sound.set_playback_regions_enabled(regions_enabled);
+            if let Some((min, max)) = playback_region {
+                let _ = state
+                    .sound
+                    .set_playback_region(f64::from(min), f64::from(max));
+            }
+            if let Some((min, max)) = loop_region {
+                let _ = state.sound.set_loop_region(f64::from(min), f64::from(max));
+            }
+            state.sound.set_roll_off_mode(roll_mode);
+            let _ = state.sound.set_roll_off_min_distance(min_distance);
+            let _ = state.sound.set_roll_off_max_distance(max_distance);
+            state.group = group;
+            state.effects = effects;
+            state.positional = positional;
+            state.rolloff_gain = match (positional, distance) {
+                (true, Some(distance)) => state.sound.roll_off_gain(distance, scale),
+                (true, None) => 0.0,
+                (false, _) => 1.0,
+            };
+            asset_changed
+        };
+        if asset_changed {
+            let asset = self.sounds[&referent].sound.sound_id().to_owned();
+            self.assets.remove(&referent);
+            self.try_load_sound(referent, &asset);
+            return;
+        }
+        let asset = self.sounds[&referent].sound.sound_id().to_owned();
+        if !asset.is_empty()
+            && !self.assets.contains_key(&referent)
+            && self.sounds[&referent].attempted != asset
+        {
+            self.try_load_sound(referent, &asset);
+        }
+    }
+
+    fn roll_off_mode(&self, instance: &Instance) -> rbx_audio::RollOffMode {
+        let raw = self.read_enum(instance, "RollOffMode").unwrap_or(0);
+        match self
+            .enum_item_name("RollOffMode", raw)
+            .as_deref()
+            .unwrap_or("Inverse")
+        {
+            "Linear" => rbx_audio::RollOffMode::Linear,
+            "LinearSquare" => rbx_audio::RollOffMode::LinearSquare,
+            "InverseTapered" => rbx_audio::RollOffMode::InverseTapered,
+            _ => rbx_audio::RollOffMode::Inverse,
+        }
+    }
+
+    fn sound_emitter(&self, instance: &Instance) -> Option<Vector3> {
+        let parent = instance.parent()?;
+        let class = parent.class_name();
+        if self.metadata.inherits(&class, "Attachment") {
+            return self.world_frame(&parent).map(|frame| frame.position());
+        }
+        if self.metadata.inherits(&class, "BasePart") {
+            return self
+                .read_cframe(&parent, "CFrame")
+                .map(|frame| frame.position());
+        }
+        None
+    }
+
+    fn try_load_sound(&mut self, referent: Ref, asset: &str) {
+        if asset.is_empty() {
+            self.assets.remove(&referent);
+            return;
+        }
+        let Some(resolver) = self.resolver.clone() else {
+            return;
+        };
+        if let Some(state) = self.sounds.get_mut(&referent) {
+            state.attempted = asset.to_owned();
+        }
+        let Some(buffer) = resolve_buffer(resolver.as_ref(), asset) else {
+            if let Some(state) = self.sounds.get_mut(&referent) {
+                state.sound.on_load_failed();
+            }
+            return;
+        };
+        let duration = buffer.duration();
+        self.assets.insert(referent, Rc::new(buffer));
+        if let Some(state) = self.sounds.get_mut(&referent) {
+            state.sound.on_loaded(duration);
+        }
+    }
+
+    fn ensure_sound(&mut self, instance: &Instance) {
+        self.sync_sound(instance);
+    }
+
+    // -- Advanced graph -----------------------------------------------------
+
+    fn ensure_node(&mut self, instance: &Instance) -> Option<u64> {
+        let class = wirable_class(&instance.class_name())?;
+        let id = instance.referent().get();
+        if self.graph.node(id).is_none() {
+            self.graph.insert_node(GraphNode::new(id, class));
+        }
+        Some(id)
+    }
+
+    /// Ensures one node exists with its attachment and parent edge resolved.
+    ///
+    /// This is the lazy form used by property and method reads that happen
+    /// before the next frame synchronisation.
+    fn ensure_node_ref(&mut self, referent: Ref) -> Option<u64> {
+        let instance = self.dom.instance(referent)?;
+        let id = self.ensure_node(&instance)?;
+        let in_model = instance.is_descendant_of(&self.dom.root());
+        let parent = instance.parent();
+        let parent_id = parent
+            .as_ref()
+            .filter(|parent| wirable_class(&parent.class_name()).is_some())
+            .map(Instance::referent);
+        if let Some(parent_id) = parent_id {
+            self.ensure_node_ref(parent_id);
+        }
+        let parent_raw = parent_id.map(Ref::get);
+        if self.graph.set_parent(id, parent_raw).is_err() {
+            let _ = self.graph.set_parent(id, None);
+        }
+        self.graph.set_attached(id, in_model);
+        Some(id)
+    }
+
+    fn sync_node(&mut self, instance: &Instance) {
+        let Some(id) = self.ensure_node(instance) else {
+            return;
+        };
+        let in_model = instance.is_descendant_of(&self.dom.root());
+        let parent_id = instance
+            .parent()
+            .filter(|parent| wirable_class(&parent.class_name()).is_some())
+            .map(|parent| parent.referent().get());
+        if self.graph.set_parent(id, parent_id).is_err() {
+            let _ = self.graph.set_parent(id, None);
+        }
+        self.graph.set_attached(id, in_model);
+
+        let class = wirable_class(&instance.class_name()).expect("checked by the caller");
+        match class {
+            WirableClass::AudioPlayer | WirableClass::AudioTextToSpeech => {
+                self.sync_player(instance, id);
+            }
+            WirableClass::AudioEmitter => self.sync_emitter(instance, id),
+            WirableClass::AudioListener => self.sync_listener(instance, id),
+            WirableClass::AudioDeviceOutput => {
+                let player = self.read_ref(instance, "Player").map(Ref::get);
+                if let Some(NodeData::DeviceOutput(output)) =
+                    self.graph.node_mut(id).map(|node| &mut node.data)
+                {
+                    output.player = player;
+                }
+            }
+            WirableClass::AudioDeviceInput => {
+                let player = self.read_ref(instance, "Player").map(Ref::get);
+                let muted = self.read_bool(instance, "Muted", false);
+                let volume = self.read_f32(instance, "Volume", 1.0);
+                let active = self.read_bool(instance, "Active", false);
+                let is_ready = self.read_bool(instance, "IsReady", false);
+                if self
+                    .graph
+                    .node_mut(id)
+                    .is_some_and(|node| matches!(node.data, NodeData::DeviceInput(_)))
+                {
+                    let _ = self.graph.set_device_input_volume(id, volume);
+                    if let Some(NodeData::DeviceInput(input)) =
+                        self.graph.node_mut(id).map(|node| &mut node.data)
+                    {
+                        input.player = player;
+                        input.muted = muted;
+                        input.active = active;
+                        input.is_ready = is_ready;
+                    }
+                }
+            }
+            WirableClass::AudioFader => {
+                let volume = self.read_f32(instance, "Volume", 1.0);
+                let bypass = self.read_bool(instance, "Bypass", false);
+                let _ = self.graph.set_fader_volume(id, volume);
+                if let Some(NodeData::Fader(fader)) =
+                    self.graph.node_mut(id).map(|node| &mut node.data)
+                {
+                    fader.bypass = bypass;
+                }
+            }
+            WirableClass::AudioEqualizer => {
+                let low = self.read_f32(instance, "LowGain", 0.0);
+                let mid = self.read_f32(instance, "MidGain", 0.0);
+                let high = self.read_f32(instance, "HighGain", 0.0);
+                let mid_range = self
+                    .read_range(instance, "MidRange")
+                    .and_then(|(min, max)| NumberRange::try_new(min, max).ok())
+                    .unwrap_or_else(|| NumberRange::try_new(400.0, 4000.0).unwrap_or_default());
+                let bypass = self.read_bool(instance, "Bypass", false);
+                if let Some(NodeData::Equalizer(equalizer)) =
+                    self.graph.node_mut(id).map(|node| &mut node.data)
+                {
+                    if let Ok(params) = EqualizerParams::new(low, mid, high, mid_range) {
+                        equalizer.params = params;
+                    }
+                    equalizer.bypass = bypass;
+                }
+            }
+            WirableClass::AudioCompressor => {
+                let threshold = self.read_f32(instance, "Threshold", -40.0);
+                let ratio = self.read_f32(instance, "Ratio", 40.0);
+                let attack = self.read_f32(instance, "Attack", 0.1);
+                let release = self.read_f32(instance, "Release", 0.1);
+                let makeup = self.read_f32(instance, "MakeupGain", 0.0);
+                let bypass = self.read_bool(instance, "Bypass", false);
+                if let Some(node) = self.graph.node_mut(id) {
+                    if !matches!(node.data, NodeData::Compressor(_)) {
+                        node.data = NodeData::Compressor(CompressorNode::default());
+                    }
+                    if let NodeData::Compressor(compressor) = &mut node.data {
+                        if let Ok(params) =
+                            CompressorParams::new(threshold, ratio, attack, release, makeup)
+                        {
+                            compressor.params = params;
+                        }
+                        compressor.bypass = bypass;
+                    }
+                }
+            }
+            WirableClass::AudioLimiter => {
+                let max_level = self.read_f32(instance, "MaxLevel", 0.0);
+                let release = self.read_f32(instance, "Release", 0.01);
+                let bypass = self.read_bool(instance, "Bypass", false);
+                if let Some(node) = self.graph.node_mut(id) {
+                    if !matches!(node.data, NodeData::Limiter(_)) {
+                        node.data = NodeData::Limiter(LimiterNode::default());
+                    }
+                    if let NodeData::Limiter(limiter) = &mut node.data {
+                        if let Ok(params) = LimiterParams::new(max_level, release) {
+                            limiter.params = params;
+                        }
+                        limiter.bypass = bypass;
+                    }
+                }
+            }
+            WirableClass::AudioGate => {
+                let threshold = self
+                    .read_range(instance, "Threshold")
+                    .and_then(|(min, max)| NumberRange::try_new(min, max).ok())
+                    .unwrap_or_else(|| NumberRange::try_new(-36.0, -24.0).unwrap_or_default());
+                let attack = self.read_f32(instance, "Attack", 0.01);
+                let release = self.read_f32(instance, "Release", 0.1);
+                let bypass = self.read_bool(instance, "Bypass", false);
+                if let Some(node) = self.graph.node_mut(id) {
+                    let fresh = !matches!(node.data, NodeData::Gate(_));
+                    if fresh {
+                        node.data = NodeData::Gate(rbx_audio::GateNode::default());
+                    }
+                    if let NodeData::Gate(gate) = &mut node.data {
+                        if let Ok(params) = GateParams::new(threshold, attack, release)
+                            && gate.gate.params() != params
+                        {
+                            gate.gate = Gate::new(params);
+                        }
+                        gate.bypass = bypass;
+                    }
+                }
+            }
+            WirableClass::AudioChannelMixer | WirableClass::AudioChannelSplitter => {
+                let layout = self.channel_layout(instance);
+                if let Some(node) = self.graph.node_mut(id) {
+                    if class == WirableClass::AudioChannelMixer {
+                        node.data = NodeData::ChannelMixer(layout);
+                    } else {
+                        node.data = NodeData::ChannelSplitter(layout);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn channel_layout(&self, instance: &Instance) -> ChannelLayout {
+        let raw = self.read_enum(instance, "Layout").unwrap_or(0);
+        match self
+            .enum_item_name("AudioChannelLayout", raw)
+            .as_deref()
+            .unwrap_or("Stereo")
+        {
+            "Mono" => ChannelLayout::Mono,
+            "Quad" => ChannelLayout::Quad,
+            "Surround_5" => ChannelLayout::Surround5,
+            "Surround_5_1" => ChannelLayout::Surround51,
+            "Surround_7_1" => ChannelLayout::Surround71,
+            "Surround_7_1_4" => ChannelLayout::Surround714,
+            _ => ChannelLayout::Stereo,
+        }
+    }
+
+    fn sync_player(&mut self, instance: &Instance, id: u64) {
+        let referent = instance.referent();
+        let asset = self.player_asset(instance);
+        let auto_load = self.read_bool(instance, "AutoLoad", true);
+        let auto_play = self.read_bool(instance, "AutoPlay", false);
+        let looping = self.read_bool(instance, "Looping", false);
+        let volume = self.read_f32(instance, "Volume", 1.0);
+        let playback_speed = self.read_f64(instance, "PlaybackSpeed", 1.0);
+        let playback_region = self.read_range(instance, "PlaybackRegion");
+        let loop_region = self.read_range(instance, "LoopRegion");
+        let in_model = instance.is_descendant_of(&self.dom.root());
+        let mut asset_changed = false;
+        {
+            let Some(player) = self.graph.node_mut(id).and_then(|node| node.player_mut()) else {
+                return;
+            };
+            if player.asset() != asset {
+                player.set_asset(asset.clone());
+                asset_changed = true;
+            }
+            player.set_auto_load(auto_load);
+            player.set_auto_play(auto_play);
+            player.set_looping(looping);
+            let _ = player.set_volume(volume);
+            let _ = player.set_playback_speed(playback_speed);
+            if let Some((min, max)) = playback_region {
+                let _ = player.set_playback_region(f64::from(min), f64::from(max));
+            }
+            if let Some((min, max)) = loop_region {
+                let _ = player.set_loop_region(f64::from(min), f64::from(max));
+            }
+        }
+        if asset_changed {
+            self.assets.remove(&referent);
+            self.player_attempts.remove(&referent);
+        }
+        let ready = self
+            .graph
+            .node(id)
+            .and_then(GraphNode::player)
+            .is_some_and(EnginePlayer::is_ready);
+        let should_load = auto_load
+            && !ready
+            && !asset.is_empty()
+            && self.player_attempts.get(&referent) != Some(&asset);
+        if should_load {
+            self.try_load_player(referent, id, &asset);
+        }
+        if auto_play && in_model && !self.auto_played.contains(&referent) {
+            if let Some(player) = self.graph.node_mut(id).and_then(GraphNode::player_mut) {
+                player.play(None);
+            }
+            self.auto_played.insert(referent);
+        }
+    }
+
+    fn player_asset(&self, instance: &Instance) -> String {
+        self.read_string(instance, "Asset")
+            .filter(|asset| !asset.is_empty())
+            .or_else(|| self.read_string(instance, "AudioContent"))
+            .unwrap_or_default()
+    }
+
+    fn try_load_player(&mut self, referent: Ref, id: u64, asset: &str) {
+        let Some(resolver) = self.resolver.clone() else {
+            return;
+        };
+        self.player_attempts.insert(referent, asset.to_owned());
+        let Some(buffer) = resolve_buffer(resolver.as_ref(), asset) else {
+            return;
+        };
+        let duration = buffer.duration();
+        self.assets.insert(referent, Rc::new(buffer));
+        if let Some(player) = self.graph.node_mut(id).and_then(GraphNode::player_mut) {
+            player.on_loaded(duration);
+        }
+    }
+
+    fn sync_emitter(&mut self, instance: &Instance, id: u64) {
+        let group = self
+            .read_string(instance, "AudioInteractionGroup")
+            .unwrap_or_default();
+        let frame = self.endpoint_frame(instance, "EmitterPositionType");
+        let mode = self.distance_mode(instance);
+        let bounds = self
+            .read_range(instance, "DistanceAttenuationBounds")
+            .and_then(|(min, max)| NumberRange::try_new(min, max).ok())
+            .unwrap_or_else(|| NumberRange::try_new(4.0, 10_000.0).unwrap_or_default());
+        if let Some(emitter) = self.graph.node_mut(id).and_then(GraphNode::emitter_mut) {
+            emitter.interaction_group = group;
+            emitter.attenuation.set_mode(mode);
+            emitter.attenuation.set_bounds(bounds);
+            emitter.world_cframe = frame;
+        }
+    }
+
+    fn sync_listener(&mut self, instance: &Instance, id: u64) {
+        let group = self
+            .read_string(instance, "AudioInteractionGroup")
+            .unwrap_or_default();
+        let frame = self.endpoint_frame(instance, "ListenerPositionType");
+        if let Some(listener) = self.graph.node_mut(id).and_then(GraphNode::listener_mut) {
+            listener.interaction_group = group;
+            listener.world_cframe = frame;
+        }
+    }
+
+    fn distance_mode(&self, instance: &Instance) -> DistanceAttenuationMode {
+        let raw = self
+            .read_enum(instance, "DistanceAttenuationMode")
+            .unwrap_or(0);
+        match self
+            .enum_item_name("DistanceAttenuationMode", raw)
+            .as_deref()
+            .unwrap_or("Custom")
+        {
+            "Linear" => DistanceAttenuationMode::Linear,
+            "LinearSquared" => DistanceAttenuationMode::LinearSquared,
+            "Inverse" => DistanceAttenuationMode::Inverse,
+            "InverseTapered" => DistanceAttenuationMode::InverseTapered,
+            _ => DistanceAttenuationMode::Custom,
+        }
+    }
+
+    fn sync_wire(&mut self, instance: &Instance) {
+        let referent = instance.referent();
+        let id = referent.get();
+        if self.graph.wire(id).is_none() {
+            self.graph.insert_wire(Wire::new(id));
+        }
+        let source = self.read_ref(instance, "SourceInstance");
+        let target = self.read_ref(instance, "TargetInstance");
+        if let Some(source) = source {
+            self.ensure_node_ref(source);
+        }
+        if let Some(target) = target {
+            self.ensure_node_ref(target);
+        }
+        let source_name = self
+            .read_string(instance, "SourceName")
+            .unwrap_or_else(|| "Output".to_owned());
+        let target_name = self
+            .read_string(instance, "TargetName")
+            .unwrap_or_else(|| "Input".to_owned());
+        let in_model = instance.is_descendant_of(&self.dom.root());
+        let (endpoints_changed, model_changed) = match self.graph.wire(id) {
+            Some(wire) => (
+                wire.source != source.map(Ref::get)
+                    || wire.target != target.map(Ref::get)
+                    || wire.source_name != source_name
+                    || wire.target_name != target_name,
+                wire.in_data_model != in_model,
+            ),
+            None => (true, true),
+        };
+        if endpoints_changed {
+            self.graph.set_wire_endpoints(
+                id,
+                source.map(Ref::get),
+                &source_name,
+                target.map(Ref::get),
+                &target_name,
+            );
+        }
+        if model_changed {
+            self.graph.set_wire_in_data_model(id, in_model);
+        }
+        self.drain_wiring_changes();
+    }
+
+    fn ensure_wire(&mut self, instance: &Instance) {
+        self.sync_wire(instance);
+    }
+
+    fn drain_wiring_changes(&mut self) {
+        let changes = self.graph.take_wiring_changes();
+        for change in changes {
+            let (Some(wire), Some(other)) = (Ref::new(change.wire), Ref::new(change.instance))
+            else {
+                continue;
+            };
+            let Some(endpoint) = self.wiring_endpoint(change.wire, change.instance, &change.pin)
+            else {
+                continue;
+            };
+            self.events.push(AudioEvent::Wiring(WiringEvent {
+                instance: endpoint,
+                connected: change.connected,
+                pin: change.pin,
+                wire,
+                other,
+            }));
+        }
+    }
+
+    /// Attributes one `WiringChange` to its receiving endpoint.
+    ///
+    /// `WiringChange` carries the other end and the pin but not the receiver,
+    /// so the endpoint is derived from the wire's current binding. For a
+    /// retargeted wire the old endpoint may already be gone from the binding;
+    /// the fallbacks keep the event on the surviving side.
+    fn wiring_endpoint(&self, wire_id: u64, other: u64, pin: &str) -> Option<Ref> {
+        let wire = self.graph.wire(wire_id)?;
+        if wire.source_name == pin && wire.target == Some(other) {
+            return wire.source.and_then(Ref::new);
+        }
+        if wire.target_name == pin && wire.source == Some(other) {
+            return wire.target.and_then(Ref::new);
+        }
+        if wire.target == Some(other) {
+            return wire.source.and_then(Ref::new);
+        }
+        if wire.source == Some(other) {
+            return wire.target.and_then(Ref::new);
+        }
+        None
+    }
+
+    // -- Script-facing property access --------------------------------------
+
+    fn sound_property(&mut self, instance: &Instance, property: &str) -> Option<Variant> {
+        self.ensure_sound(instance);
+        let state = self.sounds.get(&instance.referent())?;
+        Some(match property {
+            "Playing" | "IsPlaying" => Variant::Bool(state.sound.is_playing()),
+            "IsPaused" => Variant::Bool(state.sound.is_paused()),
+            "TimePosition" => Variant::Float64(state.sound.time_position()),
+            "TimeLength" => Variant::Float64(state.sound.time_length()),
+            "IsLoaded" => Variant::Bool(state.sound.is_loaded()),
+            "PlaybackLoudness" => Variant::Float64(0.0),
+            "RollOffGain" => Variant::Float32(state.rolloff_gain),
+            "IsSpatial" => Variant::Bool(state.positional),
+            "ChannelCount" => Variant::Int32(
+                self.assets
+                    .get(&instance.referent())
+                    .map_or(0, |buffer| buffer.channels() as i32),
+            ),
+            _ => return None,
+        })
+    }
+
+    fn player_property(&mut self, instance: &Instance, property: &str) -> Option<Variant> {
+        self.sync_node(instance);
+        let node = self.graph.node(instance.referent().get())?;
+        let player = node.player()?;
+        Some(match property {
+            "IsPlaying" => Variant::Bool(player.is_playing()),
+            "IsReady" => Variant::Bool(player.is_ready()),
+            "TimeLength" => Variant::Float64(player.time_length()),
+            "TimePosition" => Variant::Float64(player.time_position()),
+            _ => return None,
+        })
+    }
+
+    fn store(
+        &self,
+        instance: &Instance,
+        property: &str,
+        value: Variant,
+    ) -> Result<(), AudioServiceError> {
+        instance
+            .set_property(property, value)
+            .map_err(|error| AudioServiceError::InvalidArgument(error.to_string()))
+    }
+
+    // -- Method dispatch ----------------------------------------------------
+
+    fn sound_method(&mut self, instance: &Instance, method: &str) -> Option<AudioResultValue> {
+        self.ensure_sound(instance);
+        let state = self.sounds.get_mut(&instance.referent())?;
+        match method {
+            "Play" => state.sound.play(),
+            "Stop" => state.sound.stop(),
+            "Pause" => state.sound.pause(),
+            "Resume" => state.sound.resume(),
+            _ => return None,
+        }
+        Some(nil_result())
+    }
+
+    fn play_local_sound(&mut self, source: Ref) -> Result<AudioResultValue, AudioServiceError> {
+        let instance = self
+            .dom
+            .instance(source)
+            .ok_or(AudioServiceError::MissingInstance)?;
+        if instance.class_name() != "Sound" {
+            return Err(AudioServiceError::InvalidArgument(
+                "PlayLocalSound expects a Sound".to_owned(),
+            ));
+        }
+        self.ensure_sound(&instance);
+        let snapshot = {
+            let state = self
+                .sounds
+                .get(&source)
+                .ok_or(AudioServiceError::MissingInstance)?;
+            (
+                state.sound.sound_id().to_owned(),
+                state.sound.volume(),
+                state.sound.playback_speed(),
+                state.sound.roll_off_mode(),
+                state.sound.roll_off_min_distance(),
+                state.sound.roll_off_max_distance(),
+                state.sound.time_position(),
+                state.group,
+                state.effects.clone(),
+                state.rolloff_gain,
+            )
+        };
+        let buffer = self.assets.get(&source).cloned();
+        self.local_serial += 1;
+        let mut copy = EngineSound::new(self.local_serial);
+        copy.set_sound_id(snapshot.0);
+        if let Some(buffer) = &buffer {
+            copy.on_loaded(buffer.duration());
+        }
+        let _ = copy.set_volume(snapshot.1);
+        let _ = copy.set_playback_speed(snapshot.2);
+        copy.set_roll_off_mode(snapshot.3);
+        let _ = copy.set_roll_off_min_distance(snapshot.4);
+        let _ = copy.set_roll_off_max_distance(snapshot.5);
+        let _ = copy.set_time_position(snapshot.6);
+        copy.set_looped(false);
+        copy.play();
+        copy.take_events();
+        self.local_sounds.push(LocalSound {
+            sound: copy,
+            source: buffer,
+            group: snapshot.7,
+            effects: snapshot.8,
+            rolloff_gain: snapshot.9,
+        });
+        Ok(nil_result())
+    }
+
+    fn player_method(
+        &mut self,
+        instance: &Instance,
+        method: &str,
+        args: &[AudioArgument],
+    ) -> Result<Option<AudioResultValue>, AudioServiceError> {
+        let referent = instance.referent();
+        self.sync_node(instance);
+        if method == "Play" {
+            // `AutoLoad = false` defers loading until the first `Play`.
+            let asset = self.player_asset(instance);
+            let ready = self
+                .graph
+                .node(referent.get())
+                .and_then(GraphNode::player)
+                .is_some_and(EnginePlayer::is_ready);
+            if !ready && !asset.is_empty() && self.player_attempts.get(&referent) != Some(&asset) {
+                self.try_load_player(referent, referent.get(), &asset);
+            }
+        }
+        match method {
+            "Play" => {
+                let at = optional_number(args, 0)?;
+                let action = self
+                    .graph
+                    .node_mut(referent.get())
+                    .and_then(GraphNode::player_mut)
+                    .and_then(|player| player.play(at));
+                Ok(Some(action_result(action)))
+            }
+            "Stop" => {
+                let at = optional_number(args, 0)?;
+                let action = self
+                    .graph
+                    .node_mut(referent.get())
+                    .and_then(GraphNode::player_mut)
+                    .and_then(|player| player.stop(at));
+                Ok(Some(action_result(action)))
+            }
+            "Cancel" => {
+                let action = match args.first() {
+                    None => None,
+                    Some(AudioArgument::Value(Variant::Ref(None))) => None,
+                    Some(_) => Some(number(args, 0)? as i64),
+                };
+                let cancelled = self
+                    .graph
+                    .node_mut(referent.get())
+                    .and_then(GraphNode::player_mut)
+                    .is_some_and(|player| player.cancel(action));
+                Ok(Some(values(vec![AudioValue::Variant(Variant::Bool(
+                    cancelled,
+                ))])))
+            }
+            "GetPlaybackState" => {
+                let state = self
+                    .graph
+                    .node(referent.get())
+                    .and_then(GraphNode::player)
+                    .map_or("Stopped", EnginePlayer::playback_state);
+                Ok(Some(values(vec![AudioValue::Variant(Variant::String(
+                    state.to_owned(),
+                ))])))
+            }
+            "GetConnectedWires" => {
+                let pin = string(args, 0)?;
+                Ok(Some(self.connected_wires(referent, &pin)))
+            }
+            "GetInputPins" => Ok(Some(self.pins(referent, true))),
+            "GetOutputPins" => Ok(Some(self.pins(referent, false))),
+            _ => Ok(None),
+        }
+    }
+
+    fn connected_wires(&mut self, referent: Ref, pin: &str) -> AudioResultValue {
+        let id = self.ensure_node_ref(referent).unwrap_or(referent.get());
+        let wires = self
+            .graph
+            .connected_wires_for_pin(id, pin)
+            .into_iter()
+            .filter_map(Ref::new)
+            .map(|wire| AudioValue::Variant(Variant::Ref(Some(wire))))
+            .collect();
+        AudioResultValue::Array(wires)
+    }
+
+    fn pins(&mut self, referent: Ref, input: bool) -> AudioResultValue {
+        let id = self.ensure_node_ref(referent).unwrap_or(referent.get());
+        let pins = if input {
+            self.graph.input_pins(id)
+        } else {
+            self.graph.output_pins(id)
+        };
+        AudioResultValue::Array(
+            pins.iter()
+                .map(|pin| AudioValue::Variant(Variant::String((*pin).to_owned())))
+                .collect(),
+        )
+    }
+
+    fn endpoint_method(
+        &mut self,
+        instance: &Instance,
+        method: &str,
+        args: &[AudioArgument],
+    ) -> Result<Option<AudioResultValue>, AudioServiceError> {
+        let referent = instance.referent();
+        self.sync_node(instance);
+        let id = referent.get();
+        match method {
+            "GetConnectedWires" => {
+                let pin = string(args, 0)?;
+                Ok(Some(self.connected_wires(referent, &pin)))
+            }
+            "GetInputPins" => Ok(Some(self.pins(referent, true))),
+            "GetOutputPins" => Ok(Some(self.pins(referent, false))),
+            "GetWorldCFrame" => {
+                let frame = self.graph.node(id).and_then(|node| {
+                    node.emitter()
+                        .and_then(|e| e.world_cframe)
+                        .or_else(|| node.listener().and_then(|l| l.world_cframe))
+                });
+                Ok(Some(match frame {
+                    Some(frame) => values(vec![AudioValue::Variant(Variant::CFrame(frame))]),
+                    None => values(Vec::new()),
+                }))
+            }
+            "GetDistanceAttenuation" => {
+                let points = self
+                    .graph
+                    .node(id)
+                    .and_then(|node| {
+                        node.emitter()
+                            .map(|emitter| emitter.attenuation.distance_curve())
+                            .or_else(|| {
+                                node.listener()
+                                    .map(|listener| listener.attenuation.distance_curve())
+                            })
+                    })
+                    .flatten()
+                    .map(|curve| curve.points().to_vec())
+                    .unwrap_or_default();
+                Ok(Some(values(vec![AudioValue::Curve(points)])))
+            }
+            "SetDistanceAttenuation" => {
+                let pairs = curve(args, 0)?;
+                self.set_curve(id, pairs, true)?;
+                Ok(Some(nil_result()))
+            }
+            "GetAngleAttenuation" => {
+                let points = self
+                    .graph
+                    .node(id)
+                    .and_then(|node| {
+                        node.emitter()
+                            .map(|emitter| emitter.attenuation.angle_curve())
+                            .or_else(|| {
+                                node.listener()
+                                    .map(|listener| listener.attenuation.angle_curve())
+                            })
+                    })
+                    .flatten()
+                    .map(|curve| curve.points().to_vec())
+                    .unwrap_or_default();
+                Ok(Some(values(vec![AudioValue::Curve(points)])))
+            }
+            "SetAngleAttenuation" => {
+                let pairs = curve(args, 0)?;
+                self.set_curve(id, pairs, false)?;
+                Ok(Some(nil_result()))
+            }
+            "GetAudibilityFor" => {
+                let Some(AudioArgument::Value(Variant::Ref(Some(listener)))) = args.first() else {
+                    return Err(AudioServiceError::InvalidArgument(
+                        "GetAudibilityFor expects an AudioListener".to_owned(),
+                    ));
+                };
+                if let Some(listener_instance) = self.dom.instance(*listener) {
+                    self.sync_node(&listener_instance);
+                }
+                let audibility = self.graph.audibility(id, listener.get());
+                Ok(Some(values(vec![AudioValue::Variant(Variant::Float64(
+                    f64::from(audibility),
+                ))])))
+            }
+            "GetInteractingListeners" => {
+                self.sync_nodes_of_class("AudioListener");
+                let group = self
+                    .graph
+                    .node(id)
+                    .and_then(GraphNode::emitter)
+                    .map(|emitter| emitter.interaction_group.clone())
+                    .unwrap_or_default();
+                let listeners: Vec<AudioValue> = self
+                    .graph
+                    .nodes()
+                    .filter(|node| node.class == WirableClass::AudioListener)
+                    .filter(|node| {
+                        node.listener().is_some_and(|listener| {
+                            listener.interaction_group == group && listener.world_cframe.is_some()
+                        })
+                    })
+                    .filter_map(|node| Ref::new(node.id))
+                    .map(|referent| AudioValue::Variant(Variant::Ref(Some(referent))))
+                    .collect();
+                Ok(Some(AudioResultValue::Array(listeners)))
+            }
+            "GetInteractingEmitters" => {
+                self.sync_nodes_of_class("AudioEmitter");
+                let group = self
+                    .graph
+                    .node(id)
+                    .and_then(GraphNode::listener)
+                    .map(|listener| listener.interaction_group.clone())
+                    .unwrap_or_default();
+                let emitters: Vec<AudioValue> = self
+                    .graph
+                    .nodes()
+                    .filter(|node| node.class == WirableClass::AudioEmitter)
+                    .filter(|node| {
+                        node.emitter().is_some_and(|emitter| {
+                            emitter.interaction_group == group && emitter.world_cframe.is_some()
+                        })
+                    })
+                    .filter_map(|node| Ref::new(node.id))
+                    .map(|referent| AudioValue::Variant(Variant::Ref(Some(referent))))
+                    .collect();
+                Ok(Some(AudioResultValue::Array(emitters)))
+            }
+            "Reset" => Ok(Some(nil_result())),
+            _ => Ok(None),
+        }
+    }
+
+    fn set_curve(
+        &mut self,
+        id: u64,
+        pairs: Option<Vec<(f32, f32)>>,
+        distance: bool,
+    ) -> Result<(), AudioServiceError> {
+        let result = if let Some(node) = self.graph.node_mut(id) {
+            if let Some(emitter) = node.emitter_mut() {
+                if distance {
+                    emitter.attenuation.set_distance_curve(pairs.as_deref())
+                } else {
+                    emitter.attenuation.set_angle_curve(pairs.as_deref())
+                }
+            } else if let Some(listener) = node.listener_mut() {
+                if distance {
+                    listener.attenuation.set_distance_curve(pairs.as_deref())
+                } else {
+                    listener.attenuation.set_angle_curve(pairs.as_deref())
+                }
+            } else {
+                return Err(AudioServiceError::InvalidArgument(
+                    "the instance has no attenuation curves".to_owned(),
+                ));
+            }
+        } else {
+            return Err(AudioServiceError::MissingInstance);
+        };
+        result.map_err(|error| AudioServiceError::InvalidArgument(error.to_string()))
+    }
+
+    fn sound_service_method(
+        &mut self,
+        instance: &Instance,
+        method: &str,
+        args: &[AudioArgument],
+    ) -> Result<Option<AudioResultValue>, AudioServiceError> {
+        match method {
+            "PlayLocalSound" => {
+                let Some(AudioArgument::Value(Variant::Ref(Some(sound)))) = args.first() else {
+                    return Err(AudioServiceError::InvalidArgument(
+                        "PlayLocalSound expects a Sound".to_owned(),
+                    ));
+                };
+                Ok(Some(self.play_local_sound(*sound)?))
+            }
+            "GetListener" => {
+                let raw = self.read_enum(instance, "ListenerType").unwrap_or(0);
+                let companion = match self
+                    .enum_item_name("ListenerType", raw)
+                    .as_deref()
+                    .unwrap_or("Camera")
+                {
+                    "CFrame" => Variant::CFrame(
+                        self.read_cframe(instance, "ListenerCFrame")
+                            .unwrap_or(CFrame::IDENTITY),
+                    ),
+                    "ObjectPosition" | "ObjectCFrame" => {
+                        Variant::Ref(self.read_ref(instance, "ListenerObject"))
+                    }
+                    _ => Variant::Ref(None),
+                };
+                Ok(Some(values(vec![
+                    AudioValue::Enum(AudioEnumValue {
+                        enumeration: "ListenerType".to_owned(),
+                        value: raw,
+                    }),
+                    AudioValue::Variant(companion),
+                ])))
+            }
+            "SetListener" => {
+                let kind = match args.first() {
+                    Some(AudioArgument::Value(Variant::Enum(EnumValue(value)))) => *value,
+                    Some(AudioArgument::Value(Variant::Float64(value))) => *value as u32,
+                    _ => {
+                        return Err(AudioServiceError::InvalidArgument(
+                            "SetListener expects an Enum.ListenerType".to_owned(),
+                        ));
+                    }
+                };
+                let companion = match args.get(1) {
+                    Some(AudioArgument::Value(value)) => value.clone(),
+                    _ => Variant::Ref(None),
+                };
+                let name = self
+                    .enum_item_name("ListenerType", kind)
+                    .unwrap_or_else(|| "Camera".to_owned());
+                match name.as_str() {
+                    "CFrame" => {
+                        if !matches!(companion, Variant::CFrame(_)) {
+                            return Err(AudioServiceError::InvalidArgument(
+                                "SetListener expects a CFrame for ListenerType.CFrame".to_owned(),
+                            ));
+                        }
+                        self.store(instance, "ListenerCFrame", companion)?;
+                    }
+                    "ObjectPosition" | "ObjectCFrame" => {
+                        let Variant::Ref(Some(referent)) = companion else {
+                            return Err(AudioServiceError::InvalidArgument(
+                                "SetListener expects an Instance for the object listener types"
+                                    .to_owned(),
+                            ));
+                        };
+                        if self.dom.instance(referent).is_none() {
+                            return Err(AudioServiceError::MissingInstance);
+                        }
+                        self.store(instance, "ListenerObject", Variant::Ref(Some(referent)))?;
+                    }
+                    _ => {
+                        // `Camera` has a nil companion per the spec.
+                    }
+                }
+                self.store(instance, "ListenerType", Variant::Enum(EnumValue(kind)))?;
+                Ok(Some(nil_result()))
+            }
+            "GetListenerWorldCFrame" => Ok(Some(values(vec![AudioValue::Variant(
+                Variant::CFrame(self.legacy_listener().unwrap_or(CFrame::IDENTITY)),
+            )]))),
+            "GetMixerTime" => Ok(Some(values(vec![AudioValue::Variant(Variant::Float64(
+                self.mixer_time,
+            ))]))),
+            _ => Ok(None),
+        }
+    }
+}
+
+impl AudioService for AudioHost {
+    fn advance(&mut self, seconds: f64) {
+        let delta = if seconds.is_finite() && seconds > 0.0 {
+            seconds
+        } else {
+            0.0
+        };
+        self.mixer_time += delta;
+        self.sync();
+        if delta == 0.0 {
+            return;
+        }
+        for (referent, state) in &mut self.sounds {
+            state.sound.advance(delta);
+            for event in state.sound.take_events() {
+                self.events.push(AudioEvent::Sound {
+                    sound: *referent,
+                    event: map_sound_event(event),
+                });
+            }
+        }
+        for local in &mut self.local_sounds {
+            local.sound.advance(delta);
+            local.sound.take_events();
+        }
+        let player_ids: Vec<u64> = self
+            .graph
+            .nodes()
+            .filter(|node| node.class == WirableClass::AudioPlayer)
+            .map(|node| node.id)
+            .collect();
+        for id in player_ids {
+            let Some(player) = self.graph.node_mut(id).and_then(GraphNode::player_mut) else {
+                continue;
+            };
+            player.advance(self.mixer_time, delta);
+            for event in player.take_events() {
+                let Some(referent) = Ref::new(id) else {
+                    continue;
+                };
+                let event = match event {
+                    EnginePlayerEvent::Ended => HostPlayerEvent::Ended,
+                    EnginePlayerEvent::Looped => HostPlayerEvent::Looped,
+                };
+                self.events.push(AudioEvent::Player {
+                    player: referent,
+                    event,
+                });
+            }
+        }
+        self.local_sounds.retain(|local| local.sound.is_playing());
+    }
+
+    fn take_events(&mut self) -> Vec<AudioEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    fn has_method(&self, instance: Ref, method: &str) -> bool {
+        let Some(instance) = self.dom.instance(instance) else {
+            return false;
+        };
+        let class = instance.class_name();
+        match class.as_str() {
+            "Sound" => matches!(method, "Play" | "Stop" | "Pause" | "Resume"),
+            "SoundService" => matches!(
+                method,
+                "PlayLocalSound"
+                    | "GetListener"
+                    | "SetListener"
+                    | "GetListenerWorldCFrame"
+                    | "GetMixerTime"
+            ),
+            "AudioPlayer" | "AudioTextToSpeech" => matches!(
+                method,
+                "Play"
+                    | "Stop"
+                    | "Cancel"
+                    | "GetPlaybackState"
+                    | "GetConnectedWires"
+                    | "GetInputPins"
+                    | "GetOutputPins"
+            ),
+            "AudioEmitter" => matches!(
+                method,
+                "GetAudibilityFor"
+                    | "GetInteractingListeners"
+                    | "GetWorldCFrame"
+                    | "GetDistanceAttenuation"
+                    | "SetDistanceAttenuation"
+                    | "GetAngleAttenuation"
+                    | "SetAngleAttenuation"
+                    | "GetConnectedWires"
+                    | "GetInputPins"
+                    | "GetOutputPins"
+            ),
+            "AudioListener" => matches!(
+                method,
+                "GetInteractingEmitters"
+                    | "GetWorldCFrame"
+                    | "GetDistanceAttenuation"
+                    | "SetDistanceAttenuation"
+                    | "GetAngleAttenuation"
+                    | "SetAngleAttenuation"
+                    | "GetConnectedWires"
+                    | "GetInputPins"
+                    | "GetOutputPins"
+                    | "Reset"
+            ),
+            "Wire" => method == "RenameToDefault",
+            _ => {
+                wirable_class(&class).is_some()
+                    && matches!(
+                        method,
+                        "GetConnectedWires" | "GetInputPins" | "GetOutputPins"
+                    )
+            }
+        }
+    }
+
+    fn property(&mut self, instance: Ref, property: &str) -> Option<Variant> {
+        let instance = self.dom.instance(instance)?;
+        match instance.class_name().as_str() {
+            "Sound" => self.sound_property(&instance, property),
+            "AudioPlayer" | "AudioTextToSpeech" => self.player_property(&instance, property),
+            "Wire" => {
+                if property != "Connected" {
+                    return None;
+                }
+                self.ensure_wire(&instance);
+                Some(Variant::Bool(
+                    self.graph.wire_connected(instance.referent().get()),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn write_property(
+        &mut self,
+        instance: Ref,
+        property: &str,
+        value: &Variant,
+    ) -> Result<bool, AudioServiceError> {
+        let Some(instance) = self.dom.instance(instance) else {
+            return Err(AudioServiceError::MissingInstance);
+        };
+        let class = instance.class_name();
+        match (class.as_str(), property) {
+            ("Sound", "Playing") => {
+                let playing = bool_value(value)?;
+                self.ensure_sound(&instance);
+                if let Some(state) = self.sounds.get_mut(&instance.referent()) {
+                    state.sound.set_playing(playing);
+                }
+                Ok(true)
+            }
+            ("Sound", "TimePosition") => {
+                let position = f64_value(value)?;
+                if position.is_nan() {
+                    return Err(AudioServiceError::NotANumber);
+                }
+                self.ensure_sound(&instance);
+                if let Some(state) = self.sounds.get_mut(&instance.referent()) {
+                    state
+                        .sound
+                        .set_time_position(position)
+                        .map_err(|_| AudioServiceError::NotANumber)?;
+                }
+                Ok(true)
+            }
+            ("Sound", "Volume") => {
+                let volume = f32_value(value)?.clamp(0.0, 10.0);
+                self.store(&instance, property, Variant::Float32(volume))?;
+                Ok(true)
+            }
+            ("Sound", "PlaybackSpeed") => {
+                let speed = f32_value(value)?.clamp(0.0, 20.0);
+                self.store(&instance, property, Variant::Float32(speed))?;
+                Ok(true)
+            }
+            ("Sound", "RollOffMinDistance" | "RollOffMaxDistance") => {
+                let distance = f32_value(value)?.max(0.0);
+                self.store(&instance, property, Variant::Float32(distance))?;
+                Ok(true)
+            }
+            ("SoundGroup", "Volume") => {
+                let volume = f32_value(value)?.clamp(0.0, 10.0);
+                self.store(&instance, property, Variant::Float32(volume))?;
+                Ok(true)
+            }
+            ("AudioPlayer" | "AudioTextToSpeech", "TimePosition") => {
+                let position = f64_value(value)?;
+                if position.is_nan() {
+                    return Err(AudioServiceError::NotANumber);
+                }
+                self.sync_node(&instance);
+                if let Some(player) = self
+                    .graph
+                    .node_mut(instance.referent().get())
+                    .and_then(GraphNode::player_mut)
+                {
+                    player
+                        .set_time_position(position)
+                        .map_err(|_| AudioServiceError::NotANumber)?;
+                }
+                Ok(true)
+            }
+            ("AudioPlayer" | "AudioTextToSpeech", "Volume") => {
+                let volume = f32_value(value)?.clamp(0.0, 10.0);
+                self.store(&instance, property, Variant::Float32(volume))?;
+                Ok(true)
+            }
+            ("AudioPlayer" | "AudioTextToSpeech", "PlaybackSpeed") => {
+                let speed = f64_value(value)?.clamp(0.0, 20.0);
+                self.store(&instance, property, Variant::Float64(speed))?;
+                Ok(true)
+            }
+            ("AudioFader", "Volume") => {
+                let volume = f32_value(value)?.clamp(0.0, 10.0);
+                self.store(&instance, property, Variant::Float32(volume))?;
+                Ok(true)
+            }
+            ("AudioDeviceInput", "Volume") => {
+                let volume = f32_value(value)?.clamp(0.0, 3.0);
+                self.store(&instance, property, Variant::Float32(volume))?;
+                Ok(true)
+            }
+            (
+                "Wire",
+                "SourceInstance" | "SourceName" | "TargetInstance" | "TargetName" | "Parent",
+            ) => {
+                self.store(&instance, property, value.clone())?;
+                self.sync_wire(&instance);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn call(
+        &mut self,
+        instance: Ref,
+        method: &str,
+        args: &[AudioArgument],
+    ) -> Result<Option<AudioResultValue>, AudioServiceError> {
+        let Some(instance) = self.dom.instance(instance) else {
+            return Err(AudioServiceError::MissingInstance);
+        };
+        match instance.class_name().as_str() {
+            "Sound" => Ok(self.sound_method(&instance, method)),
+            "SoundService" => self.sound_service_method(&instance, method, args),
+            "AudioPlayer" | "AudioTextToSpeech" => self.player_method(&instance, method, args),
+            "Wire" => {
+                if method != "RenameToDefault" {
+                    return Ok(None);
+                }
+                self.ensure_wire(&instance);
+                let id = instance.referent().get();
+                self.graph.rename_wire_to_default(id);
+                self.store(
+                    &instance,
+                    "SourceName",
+                    Variant::String("Output".to_owned()),
+                )?;
+                self.store(&instance, "TargetName", Variant::String("Input".to_owned()))?;
+                Ok(Some(nil_result()))
+            }
+            "AudioEmitter" | "AudioListener" => self.endpoint_method(&instance, method, args),
+            class => {
+                if wirable_class(class).is_some()
+                    && matches!(
+                        method,
+                        "GetConnectedWires" | "GetInputPins" | "GetOutputPins"
+                    )
+                {
+                    self.endpoint_method(&instance, method, args)
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+}
+
+fn mix_legacy_sound(
+    output: &mut [f32],
+    sound: &EngineSound,
+    buffer: &SampleBuffer,
+    effects: &[LegacyEffect],
+    groups: &SoundGroups,
+    group: Option<Ref>,
+    rolloff_gain: f32,
+) {
+    let offset = sound.time_position() * f64::from(buffer.sample_rate());
+    let source = OffsetSource {
+        source: buffer,
+        offset,
+    };
+    let options = LegacyVoiceOptions {
+        start_group: group.map(Ref::get),
+        rolloff_gain,
+        doppler: 1.0,
+        output_sample_rate: SAMPLE_RATE as f32,
+        output_channels: CHANNELS,
+    };
+    let mut voice = LegacyVoice::for_sound(&source, sound, effects, groups, options);
+    voice.mix_into(output);
+}
+
+/// A [`SampleSource`] view starting at a playback position.
+#[derive(Debug)]
+struct OffsetSource<'a> {
+    source: &'a SampleBuffer,
+    offset: f64,
+}
+
+impl SampleSource for OffsetSource<'_> {
+    fn sample_rate(&self) -> u32 {
+        self.source.sample_rate()
+    }
+
+    fn channels(&self) -> usize {
+        self.source.channels()
+    }
+
+    fn frames(&self) -> u64 {
+        let frames = self.source.frames() as f64;
+        (frames - self.offset).max(0.0) as u64
+    }
+
+    fn sample(&self, frame: u64, channel: usize) -> f32 {
+        self.source
+            .sample_linear(self.offset + frame as f64, channel)
+    }
+}
+
+fn resolve_buffer(resolver: &dyn SoundAssetResolver, asset: &str) -> Option<SampleBuffer> {
+    let (sample_rate, channels, samples) = resolver.resolve(asset)?.into_parts();
+    SampleBuffer::new(sample_rate, channels, samples).ok()
+}
+
+fn wirable_class(class: &str) -> Option<WirableClass> {
+    Some(match class {
+        "AudioPlayer" => WirableClass::AudioPlayer,
+        "AudioEmitter" => WirableClass::AudioEmitter,
+        "AudioListener" => WirableClass::AudioListener,
+        "AudioDeviceOutput" => WirableClass::AudioDeviceOutput,
+        "AudioDeviceInput" => WirableClass::AudioDeviceInput,
+        "AudioTextToSpeech" => WirableClass::AudioTextToSpeech,
+        "AudioSpeechToText" => WirableClass::AudioSpeechToText,
+        "AudioRecorder" => WirableClass::AudioRecorder,
+        "AudioAnalyzer" => WirableClass::AudioAnalyzer,
+        "AudioFader" => WirableClass::AudioFader,
+        "AudioEqualizer" => WirableClass::AudioEqualizer,
+        "AudioCompressor" => WirableClass::AudioCompressor,
+        "AudioDistortion" => WirableClass::AudioDistortion,
+        "AudioEcho" => WirableClass::AudioEcho,
+        "AudioFlanger" => WirableClass::AudioFlanger,
+        "AudioPitchShifter" => WirableClass::AudioPitchShifter,
+        "AudioReverb" => WirableClass::AudioReverb,
+        "AudioTremolo" => WirableClass::AudioTremolo,
+        "AudioChorus" => WirableClass::AudioChorus,
+        "AudioLimiter" => WirableClass::AudioLimiter,
+        "AudioFilter" => WirableClass::AudioFilter,
+        "AudioGate" => WirableClass::AudioGate,
+        "AudioChannelMixer" => WirableClass::AudioChannelMixer,
+        "AudioChannelSplitter" => WirableClass::AudioChannelSplitter,
+        "VideoPlayer" => WirableClass::VideoPlayer,
+        "VideoDisplay" => WirableClass::VideoDisplay,
+        _ => return None,
+    })
+}
+
+fn legacy_effect_class(class: &str) -> Option<LegacyEffectClass> {
+    Some(match class {
+        "ChorusSoundEffect" => LegacyEffectClass::Chorus,
+        "CompressorSoundEffect" => LegacyEffectClass::Compressor,
+        "DistortionSoundEffect" => LegacyEffectClass::Distortion,
+        "EchoSoundEffect" => LegacyEffectClass::Echo,
+        "EqualizerSoundEffect" => LegacyEffectClass::Equalizer,
+        "FlangeSoundEffect" => LegacyEffectClass::Flange,
+        "PitchShiftSoundEffect" => LegacyEffectClass::PitchShift,
+        "ReverbSoundEffect" => LegacyEffectClass::Reverb,
+        "TremoloSoundEffect" => LegacyEffectClass::Tremolo,
+        _ => return None,
+    })
+}
+
+fn map_sound_event(event: EngineSoundEvent) -> HostSoundEvent {
+    match event {
+        EngineSoundEvent::Loaded { sound_id } => HostSoundEvent::Loaded { sound_id },
+        EngineSoundEvent::Played { sound_id } => HostSoundEvent::Played { sound_id },
+        EngineSoundEvent::Paused { sound_id } => HostSoundEvent::Paused { sound_id },
+        EngineSoundEvent::Resumed { sound_id } => HostSoundEvent::Resumed { sound_id },
+        EngineSoundEvent::Stopped { sound_id } => HostSoundEvent::Stopped { sound_id },
+        EngineSoundEvent::Ended { sound_id } => HostSoundEvent::Ended { sound_id },
+        EngineSoundEvent::DidLoop { sound_id, count } => HostSoundEvent::DidLoop {
+            sound_id,
+            count: count as i64,
+        },
+    }
+}
+
+fn nil_result() -> AudioResultValue {
+    AudioResultValue::Values(Vec::new())
+}
+
+fn values(values: Vec<AudioValue>) -> AudioResultValue {
+    AudioResultValue::Values(values)
+}
+
+fn action_result(action: Option<i64>) -> AudioResultValue {
+    match action {
+        Some(id) => values(vec![AudioValue::Variant(Variant::Int64(id))]),
+        None => nil_result(),
+    }
+}
+
+fn number(args: &[AudioArgument], index: usize) -> Result<f64, AudioServiceError> {
+    let value = match args.get(index) {
+        Some(AudioArgument::Value(Variant::Float64(value))) => *value,
+        Some(AudioArgument::Value(Variant::Float32(value))) => f64::from(*value),
+        Some(AudioArgument::Value(Variant::Int64(value))) => *value as f64,
+        Some(AudioArgument::Value(Variant::Int32(value))) => f64::from(*value),
+        _ => {
+            return Err(AudioServiceError::InvalidArgument(
+                "a number argument is required".to_owned(),
+            ));
+        }
+    };
+    if !value.is_finite() {
+        return Err(AudioServiceError::NotANumber);
+    }
+    Ok(value)
+}
+
+fn optional_number(args: &[AudioArgument], index: usize) -> Result<Option<f64>, AudioServiceError> {
+    match args.get(index) {
+        None => Ok(None),
+        Some(AudioArgument::Value(Variant::Ref(None))) => Ok(None),
+        Some(_) => Ok(Some(number(args, index)?)),
+    }
+}
+
+fn string(args: &[AudioArgument], index: usize) -> Result<String, AudioServiceError> {
+    match args.get(index) {
+        Some(AudioArgument::Value(Variant::String(value))) => Ok(value.clone()),
+        _ => Err(AudioServiceError::InvalidArgument(
+            "a string argument is required".to_owned(),
+        )),
+    }
+}
+
+fn curve(
+    args: &[AudioArgument],
+    index: usize,
+) -> Result<Option<Vec<(f32, f32)>>, AudioServiceError> {
+    match args.get(index) {
+        Some(AudioArgument::Curve(points)) => Ok(points.as_ref().map(|points| {
+            points
+                .iter()
+                .map(|(key, value)| (*key as f32, *value as f32))
+                .collect()
+        })),
+        _ => Err(AudioServiceError::InvalidArgument(
+            "a curve table or nil is required".to_owned(),
+        )),
+    }
+}
+
+fn bool_value(value: &Variant) -> Result<bool, AudioServiceError> {
+    match value {
+        Variant::Bool(value) => Ok(*value),
+        _ => Err(AudioServiceError::InvalidArgument(
+            "a boolean is required".to_owned(),
+        )),
+    }
+}
+
+fn f32_value(value: &Variant) -> Result<f32, AudioServiceError> {
+    let value = match value {
+        Variant::Float32(value) => f64::from(*value),
+        Variant::Float64(value) => *value,
+        Variant::Int32(value) => f64::from(*value),
+        Variant::Int64(value) => *value as f64,
+        _ => {
+            return Err(AudioServiceError::InvalidArgument(
+                "a number is required".to_owned(),
+            ));
+        }
+    };
+    if value.is_nan() {
+        return Err(AudioServiceError::NotANumber);
+    }
+    Ok(value as f32)
+}
+
+fn f64_value(value: &Variant) -> Result<f64, AudioServiceError> {
+    match value {
+        Variant::Float32(value) => Ok(f64::from(*value)),
+        Variant::Float64(value) => Ok(*value),
+        Variant::Int32(value) => Ok(f64::from(*value)),
+        Variant::Int64(value) => Ok(*value as f64),
+        _ => Err(AudioServiceError::InvalidArgument(
+            "a number is required".to_owned(),
+        )),
+    }
+}

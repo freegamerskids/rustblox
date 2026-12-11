@@ -66,6 +66,10 @@ pub(crate) fn run_frame(
     drain_workpoint(lua, host)?;
     crate::anim_api::apply_animation_transforms(host)?;
     run_physics(lua, host, sim_delta)?;
+    // The audio row advances the mixer by the frame's wall-clock delta. The
+    // mixer keeps its own monotonic clock and is not limited by the physics
+    // step cap, so slow frames still play audio in real time.
+    crate::audio::advance_frame(lua, host, frame_delta)?;
     if let Some(run_service) = run_service {
         fire(
             lua,
