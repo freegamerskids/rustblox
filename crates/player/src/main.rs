@@ -20,6 +20,7 @@ use player::engine::{
     ServicesConfig, ServicesHost, Session,
 };
 use rbx_assets::ClientVersion;
+use rbx_coregui::CoreScriptOrigin;
 use rbx_script::{OutputKind, ScriptContextKind};
 use rbx_services::{BudgetPolicy, MarketplacePolicy, TeleportPolicy};
 
@@ -66,6 +67,8 @@ Run options:
   --client-version-upload <HASH>  Override the pinned client deploy hash
   --corescripts-dir <DIR>  Load *.luau core scripts from DIR instead of the embedded set
   --corescripts <MODE>  Core UI source: roblox, rustblox or auto (default auto)
+  --corescripts-source <MODE>  Modules the Studio package omits: studio, compiled or auto
+                     (default auto: compiled when the player patch is present)
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
   --test-mode        Deterministic service clock and seeded randomness
@@ -109,6 +112,8 @@ Session options:
   --client-version-upload <HASH>  Override the pinned client deploy hash
   --corescripts-dir <DIR>  Load *.luau core scripts from DIR instead of the embedded set
   --corescripts <MODE>  Core UI source: roblox, rustblox or auto (default auto)
+  --corescripts-source <MODE>  Modules the Studio package omits: studio, compiled or auto
+                     (default auto: compiled when the player patch is present)
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
   --test-mode        Deterministic service clock and seeded randomness
@@ -152,6 +157,8 @@ Play options:
   --client-version-upload <HASH>  Override the pinned client deploy hash
   --corescripts-dir <DIR>  Load *.luau core scripts from DIR instead of the embedded set
   --corescripts <MODE>  Core UI source: roblox, rustblox or auto (default auto)
+  --corescripts-source <MODE>  Modules the Studio package omits: studio, compiled or auto
+                     (default auto: compiled when the player patch is present)
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
   --test-mode        Deterministic service clock and seeded randomness
@@ -310,6 +317,7 @@ struct RunOptions {
     client_version: Option<ClientVersion>,
     corescripts_dir: Option<PathBuf>,
     corescripts_source: Option<PathBuf>,
+    corescripts_origin: CoreScriptOrigin,
     services: ServiceOptions,
     strict: bool,
     verbose: bool,
@@ -383,6 +391,7 @@ struct SessionOptions {
     client_version: Option<ClientVersion>,
     corescripts_dir: Option<PathBuf>,
     corescripts_source: Option<PathBuf>,
+    corescripts_origin: CoreScriptOrigin,
     services: ServiceOptions,
     strict: bool,
     verbose: bool,
@@ -571,6 +580,7 @@ fn execute(
     } else {
         engine.set_core_scripts_dir(options.corescripts_dir.clone());
     }
+    engine.set_core_scripts_origin(options.corescripts_origin);
     engine.boot();
     emit_core_warnings(&engine, stderr)?;
     let mut uncaught = emit(&mut engine, stdout, stderr)?;
@@ -685,6 +695,7 @@ fn execute_session(
         .map_err(CliError::Engine)?;
     let corescripts_dir = options.corescripts_dir.clone();
     let corescripts_source = options.corescripts_source.clone();
+    let corescripts_origin = options.corescripts_origin;
     let mut session = Session::with_content_and_setups(
         loaded.dom,
         options.clients,
@@ -697,6 +708,7 @@ fn execute_session(
             } else {
                 client.set_core_scripts_dir(corescripts_dir.clone());
             }
+            client.set_core_scripts_origin(corescripts_origin);
         },
     )
     .map_err(EngineError::from)
@@ -961,6 +973,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut client_version: Option<ClientVersion> = None;
     let mut corescripts_dir: Option<PathBuf> = None;
     let mut corescripts_mode: Option<String> = None;
+    let mut corescripts_origin: Option<CoreScriptOrigin> = None;
     let mut services = ServiceOptions::default();
     let mut place_id = None;
     let mut credential_file = None;
@@ -1213,6 +1226,19 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         }
                         corescripts_mode = Some(value);
                     }
+                    "corescripts-source" => {
+                        let value = option_value(&mut args, inline, "--corescripts-source")?;
+                        corescripts_origin = Some(match value.as_str() {
+                            "studio" => CoreScriptOrigin::Studio,
+                            "compiled" => CoreScriptOrigin::Compiled,
+                            "auto" => CoreScriptOrigin::Auto,
+                            other => {
+                                return Err(format!(
+                                    "--corescripts-source expects studio, compiled or auto, got `{other}`"
+                                ));
+                            }
+                        });
+                    }
                     "fetch-assets" => {
                         let value = option_value(&mut args, inline, "--fetch-assets")?;
                         fetch_assets = Some(match value.to_ascii_lowercase().as_str() {
@@ -1440,6 +1466,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             if corescripts_mode.is_some() {
                 return Err("--corescripts is not valid with --join".to_owned());
             }
+            if corescripts_origin.is_some() {
+                return Err("--corescripts-source is not valid with --join".to_owned());
+            }
             let play = PlayOptions {
                 place: PathBuf::new(),
                 width,
@@ -1457,6 +1486,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 mute,
                 corescripts_dir: None,
                 corescripts_source: None,
+                corescripts_origin: CoreScriptOrigin::default(),
                 max_frames: frames,
             };
             return Ok(Invocation::PlayJoin(LivePlayOptions { ticket, play }));
@@ -1493,6 +1523,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 .to_owned(),
         );
     }
+    let corescripts_origin = corescripts_origin.unwrap_or_default();
     if command == Command::Play && headless {
         if until_input_done && frames.is_some() {
             return Err("--frames and --until-input-done cannot be combined".to_owned());
@@ -1548,6 +1579,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             mute,
             corescripts_dir,
             corescripts_source,
+            corescripts_origin,
             max_frames: None,
         };
         return Ok(Invocation::PlayHeadless(play, services, headless));
@@ -1599,6 +1631,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             client_version: client_version.clone(),
             corescripts_dir,
             corescripts_source: corescripts_source.clone(),
+            corescripts_origin,
             services,
             strict,
             verbose,
@@ -1616,6 +1649,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             client_version: client_version.clone(),
             corescripts_dir,
             corescripts_source: corescripts_source.clone(),
+            corescripts_origin,
             services,
             strict,
             verbose,
@@ -1636,6 +1670,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 mute,
                 corescripts_dir,
                 corescripts_source,
+                corescripts_origin,
                 max_frames: None,
             },
             services,
@@ -1791,6 +1826,36 @@ mod tests {
         let error = parse_args(&["play", "--join", "123", "--corescripts-dir", "my-core"])
             .expect_err("--join refuses a core script directory");
         assert!(error.contains("--corescripts-dir"), "{error}");
+    }
+
+    #[test]
+    fn corescripts_source_option_selects_the_module_origin() {
+        let Invocation::PlayHeadless(options, _, _) = parse_args(&[
+            "play",
+            "place.rbxl",
+            "--headless",
+            "--corescripts-source",
+            "compiled",
+        ])
+        .expect("parse") else {
+            panic!("expected a headless play");
+        };
+        assert_eq!(options.corescripts_origin, CoreScriptOrigin::Compiled);
+
+        let Invocation::Run(options) =
+            parse_args(&["run", "--corescripts-source=studio", "place.rbxl"]).expect("parse")
+        else {
+            panic!("expected a run");
+        };
+        assert_eq!(options.corescripts_origin, CoreScriptOrigin::Studio);
+
+        let error = parse_args(&["run", "--corescripts-source", "shipped", "place.rbxl"])
+            .expect_err("unknown origin");
+        assert!(error.contains("--corescripts-source"), "{error}");
+
+        let error = parse_args(&["play", "--join", "123", "--corescripts-source", "auto"])
+            .expect_err("--join refuses an origin");
+        assert!(error.contains("--corescripts-source"), "{error}");
     }
 
     #[test]

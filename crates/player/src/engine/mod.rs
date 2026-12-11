@@ -521,6 +521,7 @@ pub struct Engine {
     core_gui_error: Option<rbx_coregui::CoreGuiError>,
     core_scripts_dir: Option<std::path::PathBuf>,
     core_scripts_source: Option<std::path::PathBuf>,
+    core_scripts_origin: rbx_coregui::CoreScriptOrigin,
     scripted_player_module: bool,
     player_module: Option<player_module::PlayerModuleInstall>,
     player_module_error: Option<EngineError>,
@@ -687,6 +688,7 @@ impl Engine {
             core_gui_error: None,
             core_scripts_dir: None,
             core_scripts_source: None,
+            core_scripts_origin: rbx_coregui::CoreScriptOrigin::default(),
             scripted_player_module: false,
             player_module: None,
             player_module_error: None,
@@ -812,7 +814,8 @@ impl Engine {
             && self.core_gui_error.is_none()
         {
             let config = match (&self.core_scripts_source, &self.core_scripts_dir) {
-                (Some(root), _) => rbx_coregui::CoreScriptConfig::from_source_root(root.clone()),
+                (Some(root), _) => rbx_coregui::CoreScriptConfig::from_source_root(root.clone())
+                    .with_origin(self.core_scripts_origin),
                 (None, Some(directory)) => {
                     rbx_coregui::CoreScriptConfig::from_directory(directory.clone())
                 }
@@ -842,6 +845,14 @@ impl Engine {
     /// [`Self::set_core_scripts_dir`].
     pub fn set_core_scripts_source(&mut self, root: Option<std::path::PathBuf>) {
         self.core_scripts_source = root;
+    }
+
+    /// Chooses where the modules the Studio package omits come from.
+    ///
+    /// [`rbx_coregui::CoreScriptOrigin::Auto`] is the default and uses the
+    /// compiled `InExperience` patch when the version cache has it.
+    pub fn set_core_scripts_origin(&mut self, origin: rbx_coregui::CoreScriptOrigin) {
+        self.core_scripts_origin = origin;
     }
 
     /// Requests the Luau default player scripts for this client boot.

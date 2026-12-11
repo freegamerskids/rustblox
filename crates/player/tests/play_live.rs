@@ -448,6 +448,7 @@ fn a_windowed_live_play_presents_frames() {
         mute: true,
         corescripts_dir: None,
         corescripts_source: None,
+        corescripts_origin: rbx_coregui::CoreScriptOrigin::default(),
         max_frames: Some(2),
     };
     let event_loop = match test_event_loop() {

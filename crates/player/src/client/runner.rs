@@ -96,6 +96,8 @@ pub struct PlayOptions {
     pub corescripts_dir: Option<PathBuf>,
     /// Roblox's Studio source-package root to run instead of the fallback.
     pub corescripts_source: Option<PathBuf>,
+    /// Where the modules the Studio package omits come from.
+    pub corescripts_origin: rbx_coregui::CoreScriptOrigin,
     /// Stop after this many presented frames; `None` runs until the window
     /// closes.
     ///
@@ -315,6 +317,7 @@ pub(crate) fn build_play_session(
     let services = services.map(ServicesHost::new).transpose()?;
     let corescripts_dir = options.corescripts_dir.clone();
     let corescripts_source = options.corescripts_source.clone();
+    let corescripts_origin = options.corescripts_origin;
     let mut session = Session::with_content_and_setups(
         loaded.dom,
         options.session_clients,
@@ -331,6 +334,7 @@ pub(crate) fn build_play_session(
             } else {
                 client.set_core_scripts_dir(corescripts_dir.clone());
             }
+            client.set_core_scripts_origin(corescripts_origin);
         },
     )?;
     if let Some(client) = session.client_mut(0) {
@@ -369,6 +373,7 @@ pub fn run_play_with_image_resolver(
     };
     let corescripts_dir = options.corescripts_dir.clone();
     let corescripts_source = options.corescripts_source.clone();
+    let corescripts_origin = options.corescripts_origin;
     let mut session = Session::with_content_and_setups(
         loaded.dom,
         options.session_clients,
@@ -381,6 +386,7 @@ pub fn run_play_with_image_resolver(
             } else {
                 client.set_core_scripts_dir(corescripts_dir.clone());
             }
+            client.set_core_scripts_origin(corescripts_origin);
         },
     )?;
     if let Some(client) = session.client_mut(0) {
@@ -1037,6 +1043,7 @@ mod tests {
             mute: true,
             corescripts_dir: None,
             corescripts_source: None,
+            corescripts_origin: rbx_coregui::CoreScriptOrigin::default(),
             max_frames: Some(1),
         };
         let session = Session::new(camera_place(), 1, 1.0 / 60.0).expect("session");
@@ -1089,6 +1096,7 @@ mod tests {
             mute: true,
             corescripts_dir: None,
             corescripts_source: None,
+            corescripts_origin: rbx_coregui::CoreScriptOrigin::default(),
             max_frames: None,
         };
         assert!(base.validate().is_ok());
