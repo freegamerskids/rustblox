@@ -447,6 +447,7 @@ fn a_windowed_live_play_presents_frames() {
         client_version: None,
         mute: true,
         corescripts_dir: None,
+        corescripts_source: None,
         max_frames: Some(2),
     };
     let event_loop = match test_event_loop() {

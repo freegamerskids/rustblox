@@ -74,6 +74,23 @@ fn booted(source: &str) -> Engine {
     engine
 }
 
+/// Boots one server script with core identity.
+///
+/// The roll-off gain and audio-wiring probes read core-only members, as the
+/// engine's own core UI does.
+fn booted_core(source: &str) -> Engine {
+    let dom = place(source);
+    let script = dom
+        .root()
+        .find_first_child_which_is_a("Script", true)
+        .expect("script");
+    let mut engine = Engine::new(dom, ScriptContextKind::Server).expect("engine");
+    engine.context_mut().mark_core_script(&script);
+    engine.set_sound_resolver(Rc::new(TestResolver));
+    engine.boot();
+    engine
+}
+
 fn take_lines(engine: &mut Engine) -> Vec<String> {
     engine
         .take_output()
@@ -183,7 +200,7 @@ sound:Play()
 
 #[test]
 fn legacy_rolloff_matches_the_spec_vector_in_the_mix() {
-    let mut engine = booted(
+    let mut engine = booted_core(
         r#"
 local camera = Instance.new("Camera")
 camera.CFrame = CFrame.new(0, 0, 0)

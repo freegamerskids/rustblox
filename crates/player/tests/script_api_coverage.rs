@@ -20,7 +20,7 @@ use std::rc::Rc;
 
 use player::engine::{Engine, ReflectionMetadata};
 use rbx_dom::{ClassRegistry, Dom};
-use rbx_reflection::{PropertyTag, ReflectionDatabase};
+use rbx_reflection::{PropertyTag, ReflectionDatabase, Security};
 use rbx_script::{OutputKind, ScriptContextKind};
 use rbx_variant::{EnumValue, ProtectedString, Variant};
 
@@ -30,8 +30,8 @@ const END_MARKER: &str = "<!-- END GENERATED COVERAGE -->";
 /// Minimum counts the database must keep for the harness to be meaningful.
 const MIN_CLASSES: usize = 975;
 const MIN_PROPERTIES: usize = 29_937;
-const MIN_READABLE_PROPERTIES: usize = 18_362;
-const MIN_GATED_PROPERTIES: usize = 11_571;
+const MIN_READABLE_PROPERTIES: usize = 13_400;
+const MIN_GATED_PROPERTIES: usize = 16_400;
 const MIN_HOST_REFUSED_PROPERTIES: usize = 4;
 const MIN_FUNCTIONS: usize = 44_552;
 const MIN_CALLBACKS: usize = 21;
@@ -124,7 +124,11 @@ fn class_members(database: &ReflectionDatabase, class: &str) -> ClassMembers {
                 continue;
             }
             let not_scriptable = property.has_tag(PropertyTag::NotScriptable);
-            let readable = !not_scriptable && !property.has_tag(PropertyTag::WriteOnly);
+            // A non-None read security label is access-gated for an ordinary
+            // place script, exactly like `NotScriptable`.
+            let readable = !not_scriptable
+                && !property.has_tag(PropertyTag::WriteOnly)
+                && property.read_security == Security::None;
             let mode = if readable
                 && property.name == "Source"
                 && database.is_a(class, "LuaSourceContainer")
@@ -200,6 +204,12 @@ end
 
 local function noop() end
 
+-- A core-only member refuses a place-script read; that is the security
+-- contract, not a missing member.
+local function is_gated(value)
+    return string.find(tostring(value), "lacking capability", 1, true) ~= nil
+end
+
 local targets = { { instance = game, class = "DataModel" } }
 for _, child in ipairs(folder:GetChildren()) do
     targets[#targets + 1] = { instance = child, class = child.ClassName }
@@ -239,7 +249,9 @@ for _, target in ipairs(targets) do
                 gated += 1
                 if ok then
                     fail(class, "prop", name, "expected an access refusal, got a value")
-                elseif not string.find(tostring(value), "is not a valid member", 1, true) then
+                elseif not string.find(tostring(value), "is not a valid member", 1, true)
+                    and not is_gated(value)
+                then
                     fail(class, "prop", name, "wrong refusal: " .. tostring(value))
                 end
             end
@@ -265,7 +277,9 @@ for _, target in ipairs(targets) do
             functions += 1
             local ok, value = pcall(function() return instance[name] end)
             if not ok then
-                fail(class, "function", name, value)
+                if not is_gated(value) then
+                    fail(class, "function", name, value)
+                end
             elseif type(value) ~= "function" then
                 fail(class, "function", name, type(value))
             end
@@ -276,7 +290,9 @@ for _, target in ipairs(targets) do
             callbacks += 1
             local ok, value = pcall(function() return instance[name] end)
             if not ok then
-                fail(class, "callback", name, value)
+                if not is_gated(value) then
+                    fail(class, "callback", name, value)
+                end
             elseif type(value) ~= "function" then
                 fail(class, "callback", name, type(value))
             end
@@ -287,7 +303,9 @@ for _, target in ipairs(targets) do
             events += 1
             local ok, signal = pcall(function() return instance[name] end)
             if not ok then
-                fail(class, "event", name, signal)
+                if not is_gated(signal) then
+                    fail(class, "event", name, signal)
+                end
             elseif typeof(signal) ~= "RBXScriptSignal" then
                 fail(class, "event", name, "got " .. typeof(signal))
             else
@@ -733,7 +751,7 @@ fn reflected_members_are_fully_present() {
 }
 
 #[test]
-fn unimplemented_method_raises_the_typed_error() {
+fn restricted_method_raises_the_security_error() {
     let dom = Dom::new(player::engine::PlaceClasses::default());
     let script_service = dom
         .root()
@@ -750,11 +768,11 @@ local part = Instance.new("Part")
 local ok, err = pcall(function()
     return part:GetDebugId()
 end)
-print("typed", not ok, string.find(tostring(err), "Part.GetDebugId is not implemented", 1, true) ~= nil)
+print("typed", not ok, string.find(tostring(err), "lacking capability", 1, true) ~= nil)
 local ok2, err2 = pcall(function()
     return part.GetDebugId()
 end)
-print("function", not ok2, string.find(tostring(err2), "Part.GetDebugId is not implemented", 1, true) ~= nil)
+print("function", not ok2, string.find(tostring(err2), "lacking capability", 1, true) ~= nil)
 "#
                 .to_owned(),
             )),

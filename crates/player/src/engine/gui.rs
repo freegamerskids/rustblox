@@ -80,14 +80,24 @@ pub fn collect_screen_guis(roots: &[Instance]) -> Vec<Instance> {
         if root.class_name() == "ScreenGui" {
             layers.push(root.clone());
         } else {
-            for child in root.children() {
-                if child.class_name() == "ScreenGui" {
-                    layers.push(child);
-                }
-            }
+            collect_layers(root, &mut layers);
         }
     }
     layers
+}
+
+/// Collects `ScreenGui` children of `container`, descending through plain
+/// folders such as the `TopBarApp` Roact mount node. A layer's own descendants
+/// belong to it, so the walk stops at one.
+fn collect_layers(container: &Instance, layers: &mut Vec<Instance>) {
+    for child in container.children() {
+        let class = child.class_name();
+        if class == "ScreenGui" {
+            layers.push(child);
+        } else if class == "Folder" {
+            collect_layers(&child, layers);
+        }
+    }
 }
 
 /// Ensures `player` owns a `PlayerGui` and copies the direct children of the
@@ -128,6 +138,7 @@ pub struct GuiScene {
     gui: Gui,
     instances: HashMap<NodeId, Instance>,
     targets: HashMap<NodeId, GuiTarget>,
+    layers: Vec<Instance>,
 }
 
 impl fmt::Debug for GuiScene {
@@ -148,9 +159,11 @@ impl GuiScene {
             gui: Gui::new(),
             instances: HashMap::new(),
             targets: HashMap::new(),
+            layers: Vec::new(),
         };
         for layer in collect_screen_guis(roots) {
             let id = node_id(&layer);
+            scene.layers.push(layer.clone());
             let children = map_children(
                 &layer,
                 id.0,
@@ -283,6 +296,34 @@ impl GuiScene {
             }
         }
         Ok(written)
+    }
+
+    /// Writes the `ScreenGui` layers' computed viewport values back to the
+    /// tree.
+    ///
+    /// A layer's `AbsolutePosition` is the display origin and its
+    /// `AbsoluteSize` is the full viewport; core scripts read both to lay out
+    /// the top bar and the escape menu.
+    pub fn sync_layer_properties(
+        &self,
+        viewport: &rbx_gui::Viewport,
+        written: &mut usize,
+    ) -> Result<(), DomError> {
+        for layer in &self.layers {
+            write_if_changed(
+                layer,
+                "AbsolutePosition",
+                Variant::Vector2(rbx_math::Vector2::ZERO),
+                written,
+            )?;
+            write_if_changed(
+                layer,
+                "AbsoluteSize",
+                Variant::Vector2(viewport.size),
+                written,
+            )?;
+        }
+        Ok(())
     }
 
     /// Appends the gamepad selection outline for one node to a layout.

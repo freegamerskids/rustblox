@@ -5,7 +5,7 @@ mod corescripts;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use std::cell::RefCell;
@@ -65,6 +65,7 @@ Run options:
   --content-cache-dir <DIR>  Client package cache (default ./rbx-corescripts-cache)
   --client-version-upload <HASH>  Override the pinned client deploy hash
   --corescripts-dir <DIR>  Load *.luau core scripts from DIR instead of the embedded set
+  --corescripts <MODE>  Core UI source: roblox, rustblox or auto (default auto)
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
   --test-mode        Deterministic service clock and seeded randomness
@@ -107,6 +108,7 @@ Session options:
   --content-cache-dir <DIR>  Client package cache (default ./rbx-corescripts-cache)
   --client-version-upload <HASH>  Override the pinned client deploy hash
   --corescripts-dir <DIR>  Load *.luau core scripts from DIR instead of the embedded set
+  --corescripts <MODE>  Core UI source: roblox, rustblox or auto (default auto)
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
   --test-mode        Deterministic service clock and seeded randomness
@@ -149,6 +151,7 @@ Play options:
   --content-cache-dir <DIR>  Client package cache (default ./rbx-corescripts-cache)
   --client-version-upload <HASH>  Override the pinned client deploy hash
   --corescripts-dir <DIR>  Load *.luau core scripts from DIR instead of the embedded set
+  --corescripts <MODE>  Core UI source: roblox, rustblox or auto (default auto)
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
   --test-mode        Deterministic service clock and seeded randomness
@@ -306,6 +309,7 @@ struct RunOptions {
     content_cache_dir: PathBuf,
     client_version: Option<ClientVersion>,
     corescripts_dir: Option<PathBuf>,
+    corescripts_source: Option<PathBuf>,
     services: ServiceOptions,
     strict: bool,
     verbose: bool,
@@ -378,6 +382,7 @@ struct SessionOptions {
     content_cache_dir: PathBuf,
     client_version: Option<ClientVersion>,
     corescripts_dir: Option<PathBuf>,
+    corescripts_source: Option<PathBuf>,
     services: ServiceOptions,
     strict: bool,
     verbose: bool,
@@ -561,7 +566,11 @@ fn execute(
         .map_err(EngineError::from)
         .map_err(CliError::Engine)?;
     engine.install_services(services);
-    engine.set_core_scripts_dir(options.corescripts_dir.clone());
+    if let Some(source) = options.corescripts_source.clone() {
+        engine.set_core_scripts_source(Some(source));
+    } else {
+        engine.set_core_scripts_dir(options.corescripts_dir.clone());
+    }
     engine.boot();
     emit_core_warnings(&engine, stderr)?;
     let mut uncaught = emit(&mut engine, stdout, stderr)?;
@@ -675,13 +684,20 @@ fn execute_session(
         .map_err(EngineError::from)
         .map_err(CliError::Engine)?;
     let corescripts_dir = options.corescripts_dir.clone();
+    let corescripts_source = options.corescripts_source.clone();
     let mut session = Session::with_content_and_setups(
         loaded.dom,
         options.clients,
         options.dt,
         Some(content),
         |server| server.install_services(services),
-        |client| client.set_core_scripts_dir(corescripts_dir.clone()),
+        |client| {
+            if let Some(source) = corescripts_source.clone() {
+                client.set_core_scripts_source(Some(source));
+            } else {
+                client.set_core_scripts_dir(corescripts_dir.clone());
+            }
+        },
     )
     .map_err(EngineError::from)
     .map_err(CliError::Engine)?;
@@ -944,6 +960,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut content_cache_dir: Option<PathBuf> = None;
     let mut client_version: Option<ClientVersion> = None;
     let mut corescripts_dir: Option<PathBuf> = None;
+    let mut corescripts_mode: Option<String> = None;
     let mut services = ServiceOptions::default();
     let mut place_id = None;
     let mut credential_file = None;
@@ -1187,6 +1204,15 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         corescripts_dir =
                             Some(path_option(&mut args, inline, "--corescripts-dir")?);
                     }
+                    "corescripts" => {
+                        let value = path_option(&mut args, inline, "--corescripts")?
+                            .to_string_lossy()
+                            .into_owned();
+                        if !matches!(value.as_str(), "roblox" | "rustblox" | "auto") {
+                            return Err("--corescripts expects roblox, rustblox or auto".to_owned());
+                        }
+                        corescripts_mode = Some(value);
+                    }
                     "fetch-assets" => {
                         let value = option_value(&mut args, inline, "--fetch-assets")?;
                         fetch_assets = Some(match value.to_ascii_lowercase().as_str() {
@@ -1411,6 +1437,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             if corescripts_dir.is_some() {
                 return Err("--corescripts-dir is not valid with --join".to_owned());
             }
+            if corescripts_mode.is_some() {
+                return Err("--corescripts is not valid with --join".to_owned());
+            }
             let play = PlayOptions {
                 place: PathBuf::new(),
                 width,
@@ -1427,6 +1456,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 client_version: client_version.clone(),
                 mute,
                 corescripts_dir: None,
+                corescripts_source: None,
                 max_frames: frames,
             };
             return Ok(Invocation::PlayJoin(LivePlayOptions { ticket, play }));
@@ -1496,6 +1526,12 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
         };
         headless.validate().map_err(|error| error.to_string())?;
         let place = place.ok_or_else(|| "missing place file".to_owned())?;
+        let corescripts_source = core_scripts_source(
+            corescripts_mode.as_deref().unwrap_or("auto"),
+            &content_cache_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("rbx-corescripts-cache")),
+        );
         let play = PlayOptions {
             place,
             width,
@@ -1511,6 +1547,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             client_version,
             mute,
             corescripts_dir,
+            corescripts_source,
             max_frames: None,
         };
         return Ok(Invocation::PlayHeadless(play, services, headless));
@@ -1541,6 +1578,13 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let content_packages = content_packages.unwrap_or(command == Command::Play);
     let content_cache_dir =
         content_cache_dir.unwrap_or_else(|| PathBuf::from("rbx-corescripts-cache"));
+    if corescripts_dir.is_some() && corescripts_mode.as_deref() == Some("roblox") {
+        return Err("--corescripts-dir cannot be combined with --corescripts roblox".to_owned());
+    }
+    let corescripts_source = core_scripts_source(
+        corescripts_mode.as_deref().unwrap_or("auto"),
+        &content_cache_dir,
+    );
     Ok(match command {
         Command::Run => Invocation::Run(RunOptions {
             place,
@@ -1554,6 +1598,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             content_cache_dir: content_cache_dir.clone(),
             client_version: client_version.clone(),
             corescripts_dir,
+            corescripts_source: corescripts_source.clone(),
             services,
             strict,
             verbose,
@@ -1570,6 +1615,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             content_cache_dir: content_cache_dir.clone(),
             client_version: client_version.clone(),
             corescripts_dir,
+            corescripts_source: corescripts_source.clone(),
             services,
             strict,
             verbose,
@@ -1589,6 +1635,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 client_version,
                 mute,
                 corescripts_dir,
+                corescripts_source,
                 max_frames: None,
             },
             services,
@@ -1597,6 +1644,28 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             return Err(format!("`{}` does not take a place file", command.name()));
         }
     })
+}
+
+/// Resolves `--corescripts` to a Studio source root.
+///
+/// The cache layout is `rbx-corescripts-cache/<version>/source`; `auto` uses
+/// it when the `StarterScript` source is present and otherwise leaves the
+/// fallback in place.
+fn core_scripts_source(mode: &str, cache: &Path) -> Option<PathBuf> {
+    let root = cache.join(rbx_assets::PINNED_CLIENT_VERSION).join("source");
+    match mode {
+        "roblox" => Some(root),
+        "rustblox" => None,
+        _ => {
+            let starter_lua = root.join("CoreScripts").join("StarterScript.lua");
+            let starter_luau = root.join("CoreScripts").join("StarterScript.luau");
+            if starter_lua.is_file() || starter_luau.is_file() {
+                Some(root)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// A positive place-id option value.

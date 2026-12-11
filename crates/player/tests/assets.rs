@@ -250,7 +250,7 @@ fn place() -> Dom {
     dom
 }
 
-fn engine_with(dom: Dom, directory: &TempDir) -> Engine {
+fn engine_with_unbooted(dom: Dom, directory: &TempDir) -> Engine {
     let place_path = directory.path().join("place.rbxlx");
     std::fs::write(&place_path, b"<roblox version=\"4\"></roblox>").expect("place");
     let config = ContentConfig::resolve(&place_path, Some(directory.path().join("content")))
@@ -258,7 +258,11 @@ fn engine_with(dom: Dom, directory: &TempDir) -> Engine {
     let content = Rc::new(std::cell::RefCell::new(
         ContentHost::new(&config).expect("content host"),
     ));
-    let mut engine = Engine::with_content(dom, ScriptContextKind::Server, content).expect("engine");
+    Engine::with_content(dom, ScriptContextKind::Server, content).expect("engine")
+}
+
+fn engine_with(dom: Dom, directory: &TempDir) -> Engine {
+    let mut engine = engine_with_unbooted(dom, directory);
     engine.boot();
     engine
 }
@@ -272,7 +276,7 @@ fn settings() -> SceneSettings {
     }
 }
 
-fn script(dom: &Dom, source: &str) {
+fn script(dom: &Dom, source: &str) -> Instance {
     let root = dom.root();
     let service = root
         .get_service("ServerScriptService")
@@ -287,6 +291,7 @@ fn script(dom: &Dom, source: &str) {
             Variant::ProtectedString(ProtectedString(source.to_owned())),
         )
         .expect("source");
+    script
 }
 
 fn local_script(dom: &Dom, source: &str) {
@@ -781,7 +786,7 @@ fn image_status_signal_and_loaded_properties_follow_the_content_phase() {
         "Size",
         Variant::UDim2(rbx_math::UDim2::from_offset(32.0, 32.0)),
     );
-    script(
+    let script = script(
         &dom,
         r#"
 local provider = game:GetService("ContentProvider")
@@ -795,7 +800,11 @@ label.Image = "rbxassetid://100"
 print("loading", label.IsLoaded, label.ContentImageSize.X, label.ContentImageSize.Y, provider.RequestQueueSize)
 "#,
     );
-    let mut engine = engine_with(dom, &directory);
+    let mut engine = engine_with_unbooted(dom, &directory);
+    // `ContentImageSize` is a RobloxScriptSecurity member; run the probe with
+    // the core identity the core UI uses.
+    engine.context_mut().mark_core_script(&script);
+    engine.boot();
     let booted = lines(&mut engine);
     assert_eq!(booted, ["before false 0 0 0", "loading false 0 0 1",]);
     engine.advance(DT);

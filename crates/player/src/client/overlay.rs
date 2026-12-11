@@ -257,7 +257,8 @@ impl GuiFrame {
     ) -> Result<Self, rbx_dom::DomError> {
         let scene = GuiScene::from_dom(dom);
         let mut layout = scene.layout(viewport, font);
-        scene.sync_absolute_properties(&layout)?;
+        let mut written = scene.sync_absolute_properties(&layout)?;
+        scene.sync_layer_properties(viewport, &mut written)?;
         let image_owners = image_owners(&scene, &layout);
         if let Some(selected) = selected {
             scene.append_selection_outline(&mut layout, selected);

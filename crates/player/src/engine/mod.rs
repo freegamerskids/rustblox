@@ -520,6 +520,7 @@ pub struct Engine {
     core_gui: Option<rbx_coregui::CoreGui>,
     core_gui_error: Option<rbx_coregui::CoreGuiError>,
     core_scripts_dir: Option<std::path::PathBuf>,
+    core_scripts_source: Option<std::path::PathBuf>,
     scripted_player_module: bool,
     player_module: Option<player_module::PlayerModuleInstall>,
     player_module_error: Option<EngineError>,
@@ -685,6 +686,7 @@ impl Engine {
             core_gui: None,
             core_gui_error: None,
             core_scripts_dir: None,
+            core_scripts_source: None,
             scripted_player_module: false,
             player_module: None,
             player_module_error: None,
@@ -809,9 +811,12 @@ impl Engine {
             && self.core_gui.is_none()
             && self.core_gui_error.is_none()
         {
-            let config = match &self.core_scripts_dir {
-                Some(directory) => rbx_coregui::CoreScriptConfig::from_directory(directory.clone()),
-                None => rbx_coregui::CoreScriptConfig::embedded(),
+            let config = match (&self.core_scripts_source, &self.core_scripts_dir) {
+                (Some(root), _) => rbx_coregui::CoreScriptConfig::from_source_root(root.clone()),
+                (None, Some(directory)) => {
+                    rbx_coregui::CoreScriptConfig::from_directory(directory.clone())
+                }
+                (None, None) => rbx_coregui::CoreScriptConfig::embedded(),
             };
             match rbx_coregui::install(&mut self.context, &config) {
                 Ok(core) => self.core_gui = Some(core),
@@ -828,6 +833,15 @@ impl Engine {
     /// booted keeps the set it started with.
     pub fn set_core_scripts_dir(&mut self, directory: Option<std::path::PathBuf>) {
         self.core_scripts_dir = directory;
+        self.core_scripts_source = None;
+    }
+
+    /// Runs Roblox's own Studio source packages from `root` for the next boot.
+    ///
+    /// `None` restores the fallback selection. The source wins over
+    /// [`Self::set_core_scripts_dir`].
+    pub fn set_core_scripts_source(&mut self, root: Option<std::path::PathBuf>) {
+        self.core_scripts_source = root;
     }
 
     /// Requests the Luau default player scripts for this client boot.
@@ -1034,9 +1048,13 @@ impl Engine {
                 scene.layout(&viewport, &fallback)
             }
         };
-        scene
+        let mut written = scene
             .sync_absolute_properties(&layout)
-            .map_err(EngineError::Dom)
+            .map_err(EngineError::Dom)?;
+        scene
+            .sync_layer_properties(&viewport, &mut written)
+            .map_err(EngineError::Dom)?;
+        Ok(written)
     }
 
     /// The last GUI computed-property sync failure, if any.

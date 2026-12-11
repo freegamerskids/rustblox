@@ -94,6 +94,8 @@ pub struct PlayOptions {
     ///
     /// `None` uses the original modules in `rbx-corescripts`.
     pub corescripts_dir: Option<PathBuf>,
+    /// Roblox's Studio source-package root to run instead of the fallback.
+    pub corescripts_source: Option<PathBuf>,
     /// Stop after this many presented frames; `None` runs until the window
     /// closes.
     ///
@@ -312,6 +314,7 @@ pub(crate) fn build_play_session(
     let content = std::rc::Rc::new(std::cell::RefCell::new(ContentHost::new(&config)?));
     let services = services.map(ServicesHost::new).transpose()?;
     let corescripts_dir = options.corescripts_dir.clone();
+    let corescripts_source = options.corescripts_source.clone();
     let mut session = Session::with_content_and_setups(
         loaded.dom,
         options.session_clients,
@@ -322,7 +325,13 @@ pub(crate) fn build_play_session(
                 server.install_services(services);
             }
         },
-        |client| client.set_core_scripts_dir(corescripts_dir.clone()),
+        |client| {
+            if let Some(source) = corescripts_source.clone() {
+                client.set_core_scripts_source(Some(source));
+            } else {
+                client.set_core_scripts_dir(corescripts_dir.clone());
+            }
+        },
     )?;
     if let Some(client) = session.client_mut(0) {
         client.install_package_fonts();
@@ -359,13 +368,20 @@ pub fn run_play_with_image_resolver(
         None => None,
     };
     let corescripts_dir = options.corescripts_dir.clone();
+    let corescripts_source = options.corescripts_source.clone();
     let mut session = Session::with_content_and_setups(
         loaded.dom,
         options.session_clients,
         SESSION_DELTA,
         content,
         |_| {},
-        |client| client.set_core_scripts_dir(corescripts_dir.clone()),
+        |client| {
+            if let Some(source) = corescripts_source.clone() {
+                client.set_core_scripts_source(Some(source));
+            } else {
+                client.set_core_scripts_dir(corescripts_dir.clone());
+            }
+        },
     )?;
     if let Some(client) = session.client_mut(0) {
         client.install_package_fonts();
@@ -1020,6 +1036,7 @@ mod tests {
             client_version: None,
             mute: true,
             corescripts_dir: None,
+            corescripts_source: None,
             max_frames: Some(1),
         };
         let session = Session::new(camera_place(), 1, 1.0 / 60.0).expect("session");
@@ -1071,6 +1088,7 @@ mod tests {
             client_version: None,
             mute: true,
             corescripts_dir: None,
+            corescripts_source: None,
             max_frames: None,
         };
         assert!(base.validate().is_ok());

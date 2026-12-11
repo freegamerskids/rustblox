@@ -8,8 +8,8 @@
 
 use rbx_dom::{ClassRegistry, PropertyRegistry, ReflectionClasses};
 use rbx_formats::xml::PropertyType;
-use rbx_reflection::{PropertyTag, PropertyValueType, ReflectionDatabase};
-use rbx_script::{PropertySpec, ScriptMetadata};
+use rbx_reflection::{PropertyTag, PropertyValueType, ReflectionDatabase, Security};
+use rbx_script::{MemberSecurity, PropertySpec, ScriptMetadata};
 use rbx_variant::{Variant, VariantType};
 
 /// Class and enum metadata answered from the compiled-in reflection database.
@@ -132,8 +132,49 @@ impl ScriptMetadata for ReflectionMetadata {
         self.database().callback(class, callback).is_some()
     }
 
+    fn property_security(
+        &self,
+        class: &str,
+        property: &str,
+    ) -> Option<(MemberSecurity, MemberSecurity)> {
+        let descriptor = self.database().property(class, property)?;
+        Some((
+            security(descriptor.read_security),
+            security(descriptor.write_security),
+        ))
+    }
+
+    fn function_security(&self, class: &str, function: &str) -> Option<MemberSecurity> {
+        self.database()
+            .function(class, function)
+            .map(|descriptor| security(descriptor.security))
+    }
+
+    fn event_security(&self, class: &str, event: &str) -> Option<MemberSecurity> {
+        self.database()
+            .event(class, event)
+            .map(|descriptor| security(descriptor.security))
+    }
+
+    fn callback_security(&self, class: &str, callback: &str) -> Option<MemberSecurity> {
+        self.database()
+            .callback(class, callback)
+            .map(|descriptor| security(descriptor.security))
+    }
+
     fn version(&self) -> Option<String> {
         Some(self.database().provenance().client_version.clone())
+    }
+}
+
+fn security(label: Security) -> MemberSecurity {
+    match label {
+        Security::None => MemberSecurity::None,
+        Security::Plugin => MemberSecurity::Plugin,
+        Security::LocalUser => MemberSecurity::LocalUser,
+        Security::RobloxScript => MemberSecurity::RobloxScript,
+        Security::RobloxEngine => MemberSecurity::RobloxEngine,
+        Security::NotAccessible => MemberSecurity::NotAccessible,
     }
 }
 
