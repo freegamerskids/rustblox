@@ -13,6 +13,10 @@ It is not affiliated with, endorsed by, or connected to Roblox Corporation. See
 **Status:** early and incomplete. Subsystems land continuously behind one gate; treat everything as
 subject to change. See [Limitations](#limitations).
 
+Parity target: the official client at version `0.750.0.7502041`. The client application layer is our
+own Luau (core scripts plus a PlayerModule), never Roblox's; `--corescripts-dir` can load a
+user-supplied copy. Coverage is measured in [`docs/spec/script-api.md`](docs/spec/script-api.md).
+
 ## Quick start
 
 Requirements: Rust 1.100 (pinned in `rust-toolchain.toml`, edition 2024), and on Linux a C compiler
