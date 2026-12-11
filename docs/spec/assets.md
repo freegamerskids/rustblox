@@ -1688,3 +1688,207 @@ request.
 20. **Hot reload.** Content files and the manifest are read once. Should a
     developer mode watch the directory and invalidate statuses, or is a restart
     the only supported workflow?
+
+## 15. Implementation notes (`rbx-assets`)
+
+This section records the choices made by the dom-independent implementation in
+`crates/rbx-assets`. It does not change the observable rules above.
+
+### 15.1 API surface
+
+| Item | Covers |
+|:-----|:-------|
+| `ContentRef` | section 4 canonicalisation, raw and canonical keys, thumbnail fields |
+| `ContentStore` | content directory, `manifest.json`, direct-scheme resolution, hash verification |
+| `Manifest`, `ManifestEntry` | section 5.2 parsing and warnings |
+| `Image`, `Mesh`, `AudioClip`, `AssetContainer` | decoded values of section 3.2 |
+| `DecodedCache`, `Artifact`, `CacheBudgets` | section 5.4 artifacts, per-kind budgets and pinning |
+| `ContentProvider`, `AssetFetchStatus`, `ProviderEvent` | section 9 statuses, queue, events, `step`, `load_sync` and `load_untracked` |
+| `ContentStore::read` | returns the verified bytes and digest for the caller's decoder |
+| `AssetContainer` | `.rbxm`/`.rbxmx` bytes passed through for `rbx-formats` to parse |
+
+### 15.2 Canonicalisation details
+
+- A `ContentRef` keeps the trimmed raw string, an optional canonical key and a
+  source. Empty is the only reference without a key. Invalid references keep
+  the trimmed raw string; unsupported schemes keep
+  `<lowercase scheme>://<rest>`.
+- Raw ASCII space, control characters and NUL are rejected before scheme
+  dispatch. For path schemes the percent-decoded path is rejected for
+  malformed escapes, invalid UTF-8 or NUL.
+- `http`/`https` removes the fragment before percent-escape validation, so a
+  malformed escape inside a discarded fragment does not reject the URL. The
+  authority, path and query are otherwise kept byte-for-byte.
+- Manifest paths are not URIs, so they are not percent-decoded. They use `/`
+  separators; a leading `/`, a leading `\`, or a two-character drive prefix is
+  treated as absolute and is fatal.
+- `file://` parsing on Unix requires a path that starts with `/`. On Windows a
+  leading drive component is retained and the canonical key uses forward
+  slashes.
+
+### 15.3 Store and manifest details
+
+- The manifest is read once in `ContentStore::open`. A missing file is an
+  empty store; a malformed one is a `ManifestError`.
+- Symlink escapes for existing manifest targets are fatal at startup and are
+  checked again on every read. Direct schemes canonicalise the target against
+  their root and reject an escape after symlinks.
+- An explicit JSON `null` for `size` or `name` is structurally malformed and
+  fatal; it is not the same as omitting the field.
+- A `rbxthumb` manifest entry is subject to the same exact-width/height check
+  as the fallback thumbnail tree.
+- A `size` mismatch is reported before hashing; a digest mismatch is only
+  reported when the size matches.
+
+### 15.4 Decoded cache
+
+- Artifacts are `Arc` values keyed by `(kind, sha256)`. Each kind has the soft
+  budget from 5.4, evicted least-recently-used first, skipping pinned entries.
+- Status records store the kind, digest and failure category but not the
+  artifact, so eviction is real. A later `ContentProvider::artifact` call
+  reads and decodes the file again without changing the status and without
+  firing a signal. An artifact larger than its budget is returned to the
+  caller and not retained. A new request consults the cache by digest before
+  decoding, so two keys that reference byte-identical files share one `Arc`.
+- Pinning is explicit. dom integration pins while a texture, sound, animation
+  track or `InsertService` clone holds an artifact.
+
+### 15.5 Load-state machine
+
+- `ContentProvider::request` performs the `None`/`Failure` to `Loading`
+  transition synchronously, increments `RequestQueueSize`, queues one job and
+  records one `StatusChanged(Loading)` event. A request for `Loading` or
+  `Success` is a no-op.
+- `ContentProvider::step` is the content phase. It decodes every job queued
+  before the call in request order, applies terminal transitions in that
+  order, decrements the queue size before returning the events, and returns
+  the accumulated events. Section 9.2 permits worker decoding; decoding inside
+  the content phase keeps request-order application exact and deterministic
+  for the local store.
+- Events are `StatusChanged` for every transition and then, on failure,
+  `AssetFetchFailed`. Consumer events such as `Sound.Loaded` belong to the
+  later dom integration. Because events are returned as one batch after the
+  phase, a handler processing the batch observes the queue after every
+  transition of that phase.
+- `load_sync` is the synchronous test/CLI mode: it requests, runs one phase
+  and returns the artifact. It is not the script-visible `PreloadAsync`, whose
+  callback collection and yielding belong to the later integration.
+- `load_untracked` reads, verifies, decodes and caches a reference without
+  creating a status record, queue entry or event. This is the synchronous
+  path for `Animator:LoadAnimation` under 8.8: a failure is the caller's
+  error, not a `Failure` status, and a later asynchronous request for the
+  same bytes reuses the cached artifact.
+- Requests made before the first `step` complete in that first phase.
+  Requests made after a phase complete in the next phase, which matches the
+  frame rule when the caller drives one `step` per content phase.
+
+### 15.6 Image decoder details
+
+- PNG uses `png` with `EXPAND`. Palette and `tRNS` expansion, sub-byte
+  grayscale expansion and Adam7 interlacing are handled by the crate. 16-bit
+  samples round half-up with `(value + 128) / 257`.
+- JPEG uses `jpeg-decoder`. A marker scan reads the frame dimensions before
+  decoding so the 4096 limit is enforced before allocation. `L16` output is
+  native-endian. CMYK input follows the inverted Adobe convention:
+  `r = (255 - c) * (255 - k) / 255`, and likewise for green and blue.
+  EXIF orientation, ICC profiles and gamma are ignored.
+- TGA is implemented here: image types 2 and 10, 24- or 32-bit true colour,
+  bottom-left and bottom-right origins, and RLE packets that may cross
+  scanlines. TGA is only attempted when the path extension is `.tga`; PNG and
+  JPEG are recognised by their signatures regardless of extension.
+- Any other image bytes are `unsupported_format`.
+
+### 15.7 Mesh decoder details
+
+- glTF uses `gltf` without its filesystem importer. `.gltf` external buffers
+  and `data:` buffers are resolved here with the containment rule in 6.3.1.
+  All `extensionsRequired` entries fail because no extension is implemented.
+  Node-graph cycles fail. Sparse accessors, accessor bounds and component types
+  are validated by the crate reader.
+- Node normals use the inverse-transpose of the node matrix. A singular node
+  matrix produces zero normals, which are replaced by the incident flat face
+  normal. A supplied zero-length normal is replaced by the first incident
+  triangle's face normal.
+- OBJ is parsed here. Each face corner is one output vertex and polygons are
+  fanned, so shared corners are not deduplicated. Negative indices resolve
+  against the current array; a missing UV is `(0, 0)`; `v` is converted to
+  `1 - v`; the optional `w` components and smoothing groups are ignored.
+  Unknown records and `mtllib`/`usemtl` are ignored.
+- Both formats then rotate by 180 degrees about Y, compute bounds over
+  referenced vertices, and normalise with the `1e-6` degenerate-extent rule.
+  All positions must be finite. Normals are normalised after the rotation; a
+  degenerate triangle keeps zero normals.
+- `Mesh::part_local_position`/`part_local_normal` implement 7.2;
+  `special_local_position`/`special_local_normal` implement 7.3. Both clamp
+  their scale to at least `0.001`. The part normal transform is
+  `diag(extent / size)`; the special normal transform is `diag(1 / scale)`
+  because the extent cancels in 7.3. When an extent axis is degenerate the
+  unit transform is singular, so part-local normals are recomputed from the
+  triangles in part-local space; `part_local_normals` does this once for the
+  whole mesh.
+- Limits are 4,000,000 vertices, 4,000,000 triangles and the 512 MiB file
+  limit, which is checked before decoding.
+
+### 15.8 Audio decoder details
+
+- WAV is parsed here: RIFF/WAVE chunks, format 1 (PCM) or 3 (IEEE float), 8,
+  16, 24 or 32-bit integer and 32 or 64-bit float, 1-8 channels and
+  1-192,000 Hz. A trailing partial frame is ignored; non-finite float samples
+  become zero. Other format tags are `unsupported_format`.
+- Ogg, FLAC and MP3 use `symphonia` with only the `ogg`, `vorbis`, `flac` and
+  `mp3` features. The first Ogg packet must be the Vorbis identification
+  packet, so Ogg Opus, Speex and FLAC-in-Ogg are `unsupported_format` before
+  decoding. MP3 frame layer bits are checked, so Layers I and II are
+  `unsupported_format`. `ID3v2` tags are skipped before the first frame.
+- Decoded samples are clamped to `[-1, 1]`; duration is `frames / rate`.
+
+### 15.9 Container details
+
+- A `.rbxm` starts with `<roblox!`. A `.rbxmx` must have a `<roblox
+  version="4">` root after an optional UTF-8 BOM, XML declaration and
+  comments. The bytes are passed through unchanged; `rbx-formats` parses the
+  instance tree in the caller.
+- An empty file is a decode failure; bytes that match no container are
+  `unsupported_format`.
+
+### 15.10 Test fixtures
+
+Fixtures are synthetic and committed under `crates/rbx-assets/testdata`; none
+were downloaded.
+
+| File | Generation |
+|:-----|:-----------|
+| `red_8x8.jpg` | ImageMagick 8x8 solid red, 4:4:4, quality 95 |
+| `mono_44100_4410.flac` | ffmpeg sine, 44,100 Hz mono, exactly 4,410 samples |
+| `stereo_48000.ogg` | ffmpeg `libvorbis`, 48 kHz stereo, 0.1 s nominal |
+| `mono_44100.mp3` | ffmpeg `libmp3lame` 64 kbit/s mono, 3,000 input samples (0.068 s nominal); with gapless metadata ignored the decoder yields 4 frames (4,608 samples, 0.1045 s), which is inside A7's 0.09-0.12 s range |
+| `stereo_48000.opus` | ffmpeg `libopus`, used only to check that Ogg Opus is rejected |
+
+PNG, TGA, WAV, OBJ and GLB fixtures are built in test code. Tests use unique
+temporary directories for the store and manifest cases.
+
+### 15.11 Dependencies and build cost
+
+New workspace dependencies:
+
+| Crate | Version | License | Used for |
+|:------|:--------|:--------|:---------|
+| `png` | 0.18 | MIT OR Apache-2.0 | PNG decoding |
+| `jpeg-decoder` | 0.3 | MIT OR Apache-2.0 | JPEG decoding |
+| `gltf` | 1.4 | MIT OR Apache-2.0 | glTF 2.0/GLB parsing and accessor readers |
+| `symphonia` | 0.5.5 | MPL-2.0 | Ogg Vorbis, FLAC and MP3 decoding (the crate named in the assignment) |
+
+`serde_json` and `sha2` were already workspace dependencies. With `gltf`'s
+default features disabled except `utils`, a clean dev build of `rbx-assets`
+and its 65 packages took 6.2 s on the development workstation (6.8 s for the
+test build, 235-277 MiB of target artifacts); rebuilding only `rbx-assets`
+after a source edit took 0.9 s (235 MiB of library artifacts, 277 MiB with
+the test harness). These are wall-clock measurements from 2026-12-11 and are
+not part of the contract.
+
+### 15.12 Contract notes
+
+No shared contract changed. `AssetContainer` deliberately exposes opaque bytes
+plus the container format so the later `rbx-formats` integration can parse
+models and extract `KeyframeSequence`s without adding an upward dependency
+from `rbx-assets`.
