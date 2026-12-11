@@ -1,6 +1,6 @@
 //! Sparse chunked voxel storage and the cell/world coordinate conversions.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use rbx_math::{Region3int16, Vector3, Vector3int16};
 
@@ -172,7 +172,7 @@ impl Chunk {
 /// writes are bounded by [`MAX_EXTENTS`] at the API layer.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SparseGrid {
-    chunks: HashMap<ChunkKey, Chunk>,
+    chunks: BTreeMap<ChunkKey, Chunk>,
 }
 
 impl SparseGrid {
