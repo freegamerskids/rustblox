@@ -21,7 +21,7 @@
 //! mixer state to interleaved `f32` PCM without changing script-observable
 //! playback, so a later audio-device host can pull buffers from it.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -37,7 +37,7 @@ use rbx_dom::{Dom, Instance};
 use rbx_math::{CFrame, NumberRange, Vector3};
 use rbx_script::{
     AudioArgument, AudioEnumValue, AudioEvent, AudioResultValue, AudioService, AudioServiceError,
-    AudioValue, PlayerEvent as HostPlayerEvent, ScriptMetadata, SoundAssetResolver,
+    AudioValue, PlayerEvent as HostPlayerEvent, ScriptMetadata, SoundAsset, SoundAssetResolver,
     SoundEvent as HostSoundEvent, WiringEvent,
 };
 use rbx_variant::{EnumValue, Ref, Variant};
@@ -90,6 +90,17 @@ struct LocalSound {
     rolloff_gain: f32,
 }
 
+/// Reports audio that has already decoded, without starting a request.
+///
+/// Detached `Sound` and `AudioPlayer` instances named by `PreloadAsync` use
+/// this to observe an already-`Success` key. The ordinary
+/// [`SoundAssetResolver`] requests a missing key, which an unparented instance
+/// must not do on its own.
+pub trait SoundAssetProbe {
+    /// The decoded samples when `asset` has already loaded.
+    fn loaded(&self, asset: &str) -> Option<SoundAsset>;
+}
+
 /// The player asset whose load was last attempted, keyed by instance.
 type PlayerAttempts = BTreeMap<Ref, String>;
 
@@ -98,6 +109,7 @@ pub struct AudioHost {
     dom: Rc<Dom>,
     metadata: Rc<dyn ScriptMetadata>,
     resolver: Option<Rc<dyn SoundAssetResolver>>,
+    probe: Option<Rc<dyn SoundAssetProbe>>,
     sounds: BTreeMap<Ref, SoundState>,
     local_sounds: Vec<LocalSound>,
     assets: BTreeMap<Ref, Rc<SampleBuffer>>,
@@ -105,6 +117,11 @@ pub struct AudioHost {
     graph: Graph,
     player_attempts: PlayerAttempts,
     auto_played: HashSet<Ref>,
+    /// Detached `Sound`/`AudioPlayer` instances whose asset property was
+    /// written. They stay outside [`Self::sync`]'s descendant walk, but
+    /// `PreloadAsync` can still load them; the state is retained while they
+    /// remain detached.
+    detached_audio: BTreeSet<Ref>,
     local_serial: u64,
     mixer_time: f64,
     events: Vec<AudioEvent>,
@@ -133,6 +150,7 @@ impl AudioHost {
             dom,
             metadata,
             resolver: None,
+            probe: None,
             sounds: BTreeMap::new(),
             local_sounds: Vec::new(),
             assets: BTreeMap::new(),
@@ -140,6 +158,7 @@ impl AudioHost {
             graph: Graph::new(),
             player_attempts: BTreeMap::new(),
             auto_played: HashSet::new(),
+            detached_audio: BTreeSet::new(),
             local_serial: 1,
             mixer_time: 0.0,
             events: Vec::new(),
@@ -152,9 +171,15 @@ impl AudioHost {
         self.resolver = Some(resolver);
     }
 
+    /// Installs the status-only probe used for detached preload consumers.
+    pub fn set_probe(&mut self, probe: Rc<dyn SoundAssetProbe>) {
+        self.probe = Some(probe);
+    }
+
     /// Removes the content provider.
     pub fn clear_resolver(&mut self) {
         self.resolver = None;
+        self.probe = None;
     }
 
     /// Retries sounds and players whose key just became `Success`.
@@ -165,7 +190,7 @@ impl AudioHost {
         let mut retry_sounds = Vec::new();
         for (referent, state) in &self.sounds {
             let asset = state.sound.sound_id();
-            if asset_matches(keys, asset) && state.attempted == asset {
+            if asset_matches(keys, asset) && state.attempted == asset && !state.sound.is_loaded() {
                 retry_sounds.push(*referent);
             }
         }
@@ -176,11 +201,103 @@ impl AudioHost {
         let retry_players: Vec<(Ref, String)> = self
             .player_attempts
             .iter()
-            .filter(|(_, asset)| asset_matches(keys, asset))
+            .filter(|(referent, asset)| {
+                asset_matches(keys, asset)
+                    && self
+                        .graph
+                        .node(referent.get())
+                        .and_then(GraphNode::player)
+                        .is_none_or(|player| !player.is_ready())
+            })
             .map(|(referent, asset)| (*referent, asset.clone()))
             .collect();
         for (referent, asset) in retry_players {
             self.try_load_player(referent, referent.get(), &asset);
+        }
+    }
+
+    /// Loads detached `Sound` and `AudioPlayer` consumers once their key is
+    /// already decoded.
+    ///
+    /// [`Self::sync`] walks only `DataModel` descendants, but `PreloadAsync`
+    /// may name an unparented instance. The asset-property write hook records
+    /// it; this sweep applies the decoded samples without ever starting a
+    /// request, so the instance loads only because a consumer asked for it.
+    fn sync_detached_preloads(&mut self) {
+        if self.detached_audio.is_empty() {
+            return;
+        }
+        let Some(probe) = self.probe.clone() else {
+            return;
+        };
+        let referents: Vec<Ref> = self.detached_audio.iter().copied().collect();
+        for referent in referents {
+            let Some(instance) = self.dom.instance(referent) else {
+                self.detached_audio.remove(&referent);
+                continue;
+            };
+            match instance.class_name().as_str() {
+                "Sound" => self.sync_detached_sound(&instance, probe.as_ref()),
+                "AudioPlayer" | "AudioTextToSpeech" => {
+                    self.sync_detached_player(&instance, probe.as_ref());
+                }
+                _ => {
+                    self.detached_audio.remove(&referent);
+                }
+            }
+        }
+    }
+
+    fn sync_detached_sound(&mut self, instance: &Instance, probe: &dyn SoundAssetProbe) {
+        let referent = instance.referent();
+        self.sync_sound_with(instance, false);
+        let Some(state) = self.sounds.get(&referent) else {
+            return;
+        };
+        if state.sound.is_loaded() && self.assets.contains_key(&referent) {
+            return;
+        }
+        let asset = state.sound.sound_id().to_owned();
+        if asset.is_empty() {
+            return;
+        }
+        if let Some(buffer) = probe.loaded(&asset).and_then(sound_buffer) {
+            self.apply_sound_buffer(referent, buffer);
+        }
+    }
+
+    fn sync_detached_player(&mut self, instance: &Instance, probe: &dyn SoundAssetProbe) {
+        let referent = instance.referent();
+        let Some(id) = self.ensure_node(instance) else {
+            return;
+        };
+        self.sync_player_with(instance, id, false);
+        let ready = self
+            .graph
+            .node(id)
+            .and_then(GraphNode::player)
+            .is_some_and(EnginePlayer::is_ready);
+        if ready && self.assets.contains_key(&referent) {
+            return;
+        }
+        let asset = self.player_asset(instance);
+        if asset.is_empty() {
+            return;
+        }
+        if let Some(buffer) = probe.loaded(&asset).and_then(sound_buffer) {
+            let duration = buffer.duration();
+            self.assets.insert(referent, Rc::new(buffer));
+            if let Some(player) = self.graph.node_mut(id).and_then(GraphNode::player_mut) {
+                player.on_loaded(duration);
+            }
+        }
+    }
+
+    fn apply_sound_buffer(&mut self, referent: Ref, buffer: SampleBuffer) {
+        let duration = buffer.duration();
+        self.assets.insert(referent, Rc::new(buffer));
+        if let Some(state) = self.sounds.get_mut(&referent) {
+            state.sound.on_loaded(duration);
         }
     }
 
@@ -456,6 +573,9 @@ impl AudioHost {
         let root = self.dom.root();
         let instances = root.descendants();
         let present: HashSet<Ref> = instances.iter().map(Instance::referent).collect();
+        // A watched consumer that entered the tree is covered by the walk.
+        self.detached_audio
+            .retain(|referent| !present.contains(referent));
 
         // Wires first: a removed wire disconnects its endpoints without the
         // endpoint being destroyed.
@@ -507,11 +627,12 @@ impl AudioHost {
 
         // Destroyed or detached nodes lose their graph data. Their outgoing
         // disconnections were already queued by the refresh calls above.
-        let node_ids: HashSet<u64> = instances
+        let mut node_ids: HashSet<u64> = instances
             .iter()
             .filter(|instance| wirable_class(&instance.class_name()).is_some())
             .map(|instance| instance.referent().get())
             .collect();
+        node_ids.extend(self.detached_audio.iter().map(|referent| referent.get()));
         let stale_nodes: Vec<u64> = self
             .graph
             .node_ids()
@@ -522,8 +643,12 @@ impl AudioHost {
         }
         self.drain_wiring_changes();
 
-        self.sounds.retain(|referent, _| present.contains(referent));
-        self.assets.retain(|referent, _| present.contains(referent));
+        self.sounds.retain(|referent, _| {
+            present.contains(referent) || self.detached_audio.contains(referent)
+        });
+        self.assets.retain(|referent, _| {
+            present.contains(referent) || self.detached_audio.contains(referent)
+        });
         let mut reachable: HashSet<u64> = HashSet::new();
         for state in self.sounds.values() {
             let mut cursor = state.group.map(Ref::get);
@@ -541,10 +666,12 @@ impl AudioHost {
                 self.groups.remove(id);
             }
         }
-        self.player_attempts
-            .retain(|referent, _| present.contains(referent));
-        self.auto_played
-            .retain(|referent| present.contains(referent));
+        self.player_attempts.retain(|referent, _| {
+            present.contains(referent) || self.detached_audio.contains(referent)
+        });
+        self.auto_played.retain(|referent| {
+            present.contains(referent) || self.detached_audio.contains(referent)
+        });
     }
 
     /// Mirrors one `SoundGroup`: volume, direct effects and its parent group.
@@ -696,6 +823,12 @@ impl AudioHost {
     }
 
     fn sync_sound(&mut self, instance: &Instance) {
+        self.sync_sound_with(instance, true);
+    }
+
+    /// Mirrors one `Sound`; `allow_load` is false for a detached consumer
+    /// whose samples the preload sweep applies itself.
+    fn sync_sound_with(&mut self, instance: &Instance, allow_load: bool) {
         let referent = instance.referent();
         self.sounds
             .entry(referent)
@@ -770,11 +903,14 @@ impl AudioHost {
         if asset_changed {
             let asset = self.sounds[&referent].sound.sound_id().to_owned();
             self.assets.remove(&referent);
-            self.try_load_sound(referent, &asset);
+            if allow_load {
+                self.try_load_sound(referent, &asset);
+            }
             return;
         }
         let asset = self.sounds[&referent].sound.sound_id().to_owned();
-        if !asset.is_empty()
+        if allow_load
+            && !asset.is_empty()
             && !self.assets.contains_key(&referent)
             && self.sounds[&referent].attempted != asset
         {
@@ -827,11 +963,7 @@ impl AudioHost {
             }
             return;
         };
-        let duration = buffer.duration();
-        self.assets.insert(referent, Rc::new(buffer));
-        if let Some(state) = self.sounds.get_mut(&referent) {
-            state.sound.on_loaded(duration);
-        }
+        self.apply_sound_buffer(referent, buffer);
     }
 
     fn ensure_sound(&mut self, instance: &Instance) {
@@ -1044,6 +1176,12 @@ impl AudioHost {
     }
 
     fn sync_player(&mut self, instance: &Instance, id: u64) {
+        self.sync_player_with(instance, id, true);
+    }
+
+    /// Mirrors one `AudioPlayer`; `allow_load` is false for a detached
+    /// consumer whose samples the preload sweep applies itself.
+    fn sync_player_with(&mut self, instance: &Instance, id: u64, allow_load: bool) {
         let referent = instance.referent();
         let asset = self.player_asset(instance);
         let auto_load = self.read_bool(instance, "AutoLoad", true);
@@ -1084,7 +1222,8 @@ impl AudioHost {
             .node(id)
             .and_then(GraphNode::player)
             .is_some_and(EnginePlayer::is_ready);
-        let should_load = auto_load
+        let should_load = allow_load
+            && auto_load
             && !ready
             && !asset.is_empty()
             && self.player_attempts.get(&referent) != Some(&asset);
@@ -1722,6 +1861,7 @@ impl AudioService for AudioHost {
         };
         self.mixer_time += delta;
         self.sync();
+        self.sync_detached_preloads();
         if delta == 0.0 {
             return;
         }
@@ -1860,6 +2000,19 @@ impl AudioService for AudioHost {
             return Err(AudioServiceError::MissingInstance);
         };
         let class = instance.class_name();
+        if matches!(
+            (class.as_str(), property),
+            ("Sound", "SoundId" | "AudioContent")
+                | (
+                    "AudioPlayer" | "AudioTextToSpeech",
+                    "Asset" | "AudioContent"
+                )
+        ) && !instance.is_descendant_of(&self.dom.root())
+        {
+            // An unparented instance stores the reference without starting a
+            // request; `PreloadAsync` may load it later, so keep its ref.
+            self.detached_audio.insert(instance.referent());
+        }
         match (class.as_str(), property) {
             ("Sound", "Playing") => {
                 let playing = bool_value(value)?;
@@ -2059,7 +2212,12 @@ fn asset_matches(keys: &[String], asset: &str) -> bool {
 }
 
 fn resolve_buffer(resolver: &dyn SoundAssetResolver, asset: &str) -> Option<SampleBuffer> {
-    let (sample_rate, channels, samples) = resolver.resolve(asset)?.into_parts();
+    sound_buffer(resolver.resolve(asset)?)
+}
+
+/// Converts decoded samples into the mixer's buffer form.
+fn sound_buffer(asset: SoundAsset) -> Option<SampleBuffer> {
+    let (sample_rate, channels, samples) = asset.into_parts();
     SampleBuffer::new(sample_rate, channels, samples).ok()
 }
 

@@ -1922,19 +1922,32 @@ one in-process session. It does not change the observable rules above.
 
 `Engine::advance` runs the content phase once, before the scheduler frame:
 
-1. the installed `rbx_script::ContentService` steps the provider and returns
-   its events;
+1. the installed `ContextContentService` publishes the provider's new events
+   into the shared host log and returns the events at this context's cursor;
 2. `rbx-script` fires each key's `AssetFetchStatusChanged` signal, then
    `ContentProvider.AssetFetchFailed`;
 3. parked `PreloadAsync` snapshots whose keys are terminal run their callbacks
    in collection order and resume their threads;
 4. parked `InsertService:LoadAsset` calls clone their model or raise;
-5. the engine takes the keys that became `Success` and asks the audio host to
-   retry those sounds and players; the audio row later in the same frame then
-   fires `Loaded` and `TimeLength`.
+5. the engine takes the keys that became `Success` in this context's events
+   and asks its audio host to retry those sounds and players; the audio row
+   later in the same frame then fires `Loaded` and `TimeLength`.
 6. `rbx-script`'s script-facing `GetAssetFetchStatus`, `RequestQueueSize` and
    the `ImageLabel`/`ImageButton` `IsLoaded`/`ContentImageSize` values read the
    same status map, so they agree with the signals.
+
+Each context installs its own `ContextContentService` cursor over the shared
+host. The host publishes every provider event once, with a global sequence
+number; a context reads only the entries at or after its own cursor, and the
+log drops entries every live cursor has already consumed. Each context's
+content phase steps the provider before reading its cursor, so the first step
+of a session frame publishes that frame's transitions and a later step in the
+same frame is a no-op for an empty queue. Every context therefore observes
+each `Loading` and terminal transition exactly once, even when only the server
+requested the key. A request made after a context's content phase can be
+applied by a later context's step of the same session frame and is observed by
+the requesting context at its next phase. Success keys are per-context, so
+every context's audio host retries its own consumers.
 
 Requests made while loading a place are queued by `ContentHost::prime` before
 the first frame and may complete in that first content phase, as section 9.1
@@ -1967,6 +1980,13 @@ frame's content phase.
   `engine::assets::sound_resolver`. The resolver requests the key on the first
   observation and returns decoded PCM only after `Success`; the audio host
   then applies the decoded duration, `Loaded` and the playback state machine.
+  A `Sound` or `AudioPlayer` whose asset property is written while unparented
+  is recorded as a detached consumer, because the descendant walk cannot see
+  it. When a `PreloadAsync` key becomes `Success`, the audio row applies it
+  through a status-only probe that never starts a request: the sound reports
+  `IsLoaded` and fires `Loaded`, and the player reports `IsReady` and its
+  `TimeLength`. An already-successful key reaches a detached consumer the same
+  way. Assigning the reference alone still starts no request.
 - `Animator:LoadAnimation` uses an `Animation` child `KeyframeSequence` when
   present. Otherwise it resolves the effective `AnimationContent`/`AnimationId`
   synchronously through `ContentProvider::load_untracked`, parses the
@@ -2010,3 +2030,8 @@ It asserts the normalised `MeshPart` vertex bounds, the block fallback for a
 missing mesh, an overlay image handle for an `ImageLabel`, `Sound.Loaded` and
 `Ended` timing from the decoded length, `PreloadAsync` callback order,
 `InsertService:LoadAsset`, and `LoadAnimation` from an animation container.
+It also covers the per-context event fan-out: a `Session` test subscribes the
+server and a client to one shared key and asserts each observes `Loading` and
+`Success` exactly once. Two more tests pass an unparented `Sound` and an
+unparented `AudioPlayer` to `PreloadAsync` and assert the sound's `IsLoaded`
+and `Loaded` and the player's `IsReady`/`TimeLength` without a tree position.

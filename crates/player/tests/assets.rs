@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use player::client::overlay::{GuiFrame, GuiOverlay, StoreImageResolver};
-use player::engine::{self, ContentConfig, ContentHost, Engine, SceneSettings};
+use player::engine::{self, ContentConfig, ContentHost, Engine, SceneSettings, Session};
 use rbx_dom::{Dom, Instance};
 use rbx_math::{CFrame, Vector2, Vector3};
 use rbx_render::gpu::OverlayCommand;
@@ -265,6 +265,37 @@ fn script(dom: &Dom, source: &str) {
             Variant::ProtectedString(ProtectedString(source.to_owned())),
         )
         .expect("source");
+}
+
+fn local_script(dom: &Dom, source: &str) {
+    let root = dom.root();
+    let starter_player = root
+        .get_service("StarterPlayer")
+        .expect("service")
+        .expect("StarterPlayer");
+    let scripts = dom
+        .new_instance_with_parent("StarterPlayerScripts", Some(&starter_player))
+        .expect("StarterPlayerScripts");
+    let script = dom
+        .new_instance_with_parent("LocalScript", Some(&scripts))
+        .expect("LocalScript");
+    script
+        .load_property(
+            "Source",
+            Variant::ProtectedString(ProtectedString(source.to_owned())),
+        )
+        .expect("source");
+}
+
+fn session_with(dom: Dom, directory: &TempDir) -> Session {
+    let place_path = directory.path().join("place.rbxlx");
+    std::fs::write(&place_path, b"<roblox version=\"4\"></roblox>").expect("place");
+    let config = ContentConfig::resolve(&place_path, Some(directory.path().join("content")))
+        .expect("content config");
+    let content = Rc::new(std::cell::RefCell::new(
+        ContentHost::new(&config).expect("content host"),
+    ));
+    Session::with_content(dom, 1, DT, Some(content)).expect("session")
 }
 
 fn lines(engine: &mut Engine) -> Vec<String> {
@@ -745,6 +776,181 @@ print("start")
             .warnings()
             .iter()
             .any(|warning| warning.contains("404"))
+    );
+    assert!(engine.take_errors().is_empty());
+}
+
+#[test]
+fn a_session_client_observes_every_status_transition_of_a_shared_asset() {
+    let directory = TempDir::new("session-status");
+    let image = png(2, 2, &[[0, 255, 0, 255]; 4]);
+    manifest(
+        &directory,
+        &[(
+            Entry {
+                id: "rbxassetid://700",
+                kind: "image",
+                path: "shared.png",
+                name: None,
+            },
+            image.clone(),
+        )],
+    );
+    directory.write("content/shared.png", &image);
+    let dom = place();
+    script(
+        &dom,
+        r#"
+local provider = game:GetService("ContentProvider")
+provider:GetAssetFetchStatusChangedSignal("rbxassetid://700"):Connect(function(status)
+    print("server status", status.Name)
+end)
+local label = Instance.new("ImageLabel")
+label.Image = "rbxassetid://700"
+provider:PreloadAsync({label})
+"#,
+    );
+    local_script(
+        &dom,
+        r#"
+local provider = game:GetService("ContentProvider")
+provider:GetAssetFetchStatusChangedSignal("rbxassetid://700"):Connect(function(status)
+    print("client status", status.Name)
+end)
+local label = Instance.new("ImageLabel")
+label.Image = "rbxassetid://700"
+provider:PreloadAsync({label})
+"#,
+    );
+    let mut session = session_with(dom, &directory);
+    let mut output = Vec::new();
+    for _ in 0..2 {
+        session.advance();
+        output.extend(
+            session
+                .take_outputs()
+                .into_iter()
+                .map(|record| format!("[{}] {}", record.context, record.text)),
+        );
+    }
+    let statuses = |tag: &str, label: &str| -> Vec<String> {
+        output
+            .iter()
+            .filter(|line| line.starts_with(&format!("[{tag}] {label} status ")))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(
+        statuses("server", "server"),
+        [
+            "[server] server status Loading",
+            "[server] server status Success"
+        ],
+        "the server observes both transitions: {output:?}"
+    );
+    assert_eq!(
+        statuses("client1", "client"),
+        [
+            "[client1] client status Loading",
+            "[client1] client status Success"
+        ],
+        "the client observes the transitions the server requested: {output:?}"
+    );
+    let errors = session.take_errors();
+    assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+}
+
+#[test]
+fn a_preloaded_unparented_sound_loads_and_fires_loaded() {
+    let directory = TempDir::new("preload-unparented-sound");
+    let audio = wav_pcm16(8000, &vec![0i16; 2000]);
+    manifest(
+        &directory,
+        &[(
+            Entry {
+                id: "rbxassetid://310",
+                kind: "audio",
+                path: "tone.wav",
+                name: None,
+            },
+            audio.clone(),
+        )],
+    );
+    directory.write("content/tone.wav", &audio);
+    let dom = place();
+    script(
+        &dom,
+        r#"
+local provider = game:GetService("ContentProvider")
+local sound = Instance.new("Sound")
+sound.SoundId = "rbxassetid://310"
+sound.Loaded:Connect(function(id)
+    print("loaded", id, sound.IsLoaded, sound.TimeLength)
+end)
+provider:PreloadAsync({sound}, function(id, status)
+    print("callback", id, status.Name)
+end)
+print("after preload")
+"#,
+    );
+    let mut engine = engine_with(dom, &directory);
+    let mut output = Vec::new();
+    for _ in 0..3 {
+        engine.advance(DT);
+        output.extend(lines(&mut engine));
+    }
+    assert_eq!(
+        output,
+        [
+            "callback rbxassetid://310 Success",
+            "after preload",
+            "loaded rbxassetid://310 true 0.25"
+        ],
+        "PreloadAsync must load an unparented Sound without a tree position"
+    );
+    assert!(engine.take_errors().is_empty());
+}
+
+#[test]
+fn a_preloaded_unparented_audio_player_becomes_ready() {
+    let directory = TempDir::new("preload-unparented-player");
+    let audio = wav_pcm16(8000, &vec![0i16; 2000]);
+    manifest(
+        &directory,
+        &[(
+            Entry {
+                id: "rbxassetid://311",
+                kind: "audio",
+                path: "clip.wav",
+                name: None,
+            },
+            audio.clone(),
+        )],
+    );
+    directory.write("content/clip.wav", &audio);
+    let dom = place();
+    script(
+        &dom,
+        r#"
+local provider = game:GetService("ContentProvider")
+local player = Instance.new("AudioPlayer")
+player.Asset = "rbxassetid://311"
+provider:PreloadAsync({player}, function(id, status)
+    print("callback", id, status.Name)
+end)
+task.wait()
+print("ready", player.IsReady, player.TimeLength)
+"#,
+    );
+    let mut engine = engine_with(dom, &directory);
+    let mut output = Vec::new();
+    for _ in 0..3 {
+        engine.advance(DT);
+        output.extend(lines(&mut engine));
+    }
+    assert_eq!(
+        output,
+        ["callback rbxassetid://311 Success", "ready true 0.25"]
     );
     assert!(engine.take_errors().is_empty());
 }

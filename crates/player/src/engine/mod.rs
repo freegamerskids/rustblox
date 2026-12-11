@@ -26,8 +26,12 @@ mod scene;
 mod services;
 mod terrain;
 
-pub use assets::{ContentConfig, ContentError, ContentHost, SharedContentHost, open_shared};
-pub use audio::{AudioHost, CHANNELS as AUDIO_CHANNELS, SAMPLE_RATE as AUDIO_SAMPLE_RATE};
+pub use assets::{
+    ContentConfig, ContentError, ContentHost, ContextContentService, SharedContentHost, open_shared,
+};
+pub use audio::{
+    AudioHost, CHANNELS as AUDIO_CHANNELS, SAMPLE_RATE as AUDIO_SAMPLE_RATE, SoundAssetProbe,
+};
 pub use camera::{CameraBounds, CameraConfig, CameraController};
 pub use character::{CharacterConfig, build_default_character, build_default_character_at};
 pub use controls::{ControlConfig, PlayerController};
@@ -472,6 +476,7 @@ pub fn write_error(record: &ErrorRecord, stderr: &mut impl Write) -> io::Result<
 pub struct Engine {
     context: ScriptContext,
     content: Option<SharedContentHost>,
+    context_content: Option<Rc<RefCell<ContextContentService>>>,
     audio: Rc<RefCell<AudioHost>>,
     input: Option<Rc<input::InputRuntime>>,
     characters: Rc<RefCell<CharacterSystem>>,
@@ -558,11 +563,15 @@ impl Engine {
         )));
         let service: Rc<RefCell<dyn AudioService>> = audio.clone();
         context.set_audio_service(service);
-        if let Some(content) = &content {
-            let service: Rc<RefCell<dyn ContentService>> = content.clone();
+        let context_content = content.as_ref().map(ContextContentService::install);
+        if let Some(context_content) = &context_content {
+            let service: Rc<RefCell<dyn ContentService>> = context_content.clone();
             context.set_content_service(service);
+        }
+        if let Some(content) = &content {
             let resolver = assets::sound_resolver(content);
             audio.borrow_mut().set_resolver(resolver);
+            audio.borrow_mut().set_probe(assets::sound_probe(content));
         }
         let physics = Rc::new(RefCell::new(PhysicsWorldProvider::new(
             context.dom(),
@@ -598,6 +607,7 @@ impl Engine {
         Ok(Self {
             context,
             content,
+            context_content,
             audio,
             input: Some(runtime),
             characters,
@@ -724,7 +734,11 @@ impl Engine {
     pub fn advance(&mut self, seconds: f64) {
         if let Some(content) = &self.content {
             self.context.run_content_phase();
-            let ready = content.borrow_mut().take_ready_keys();
+            let ready = self
+                .context_content
+                .as_ref()
+                .map(|service| service.borrow_mut().take_ready_keys())
+                .unwrap_or_default();
             if !ready.is_empty() {
                 self.audio.borrow_mut().on_assets_ready(&ready);
                 let dom = self.context.dom();

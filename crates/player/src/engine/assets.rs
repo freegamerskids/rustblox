@@ -15,10 +15,11 @@
 //! No network I/O happens here. `http` and `https` references are manifest
 //! keys only, and the content directory is never created or modified.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use rbx_assets::{
@@ -36,7 +37,9 @@ use rbx_script::{
 };
 use rbx_variant::{Content, Variant};
 
-use crate::engine::{PlaceFormat, ReflectionMetadata};
+use crate::engine::PlaceFormat;
+use crate::engine::audio::SoundAssetProbe;
+use crate::engine::metadata::ReflectionMetadata;
 
 /// A fatal content-directory or manifest problem.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,9 +188,19 @@ impl ContentConfig {
 }
 
 /// The engine's content backend for one run or one shared session.
+///
+/// A session shares one host, so a status transition happens once and must be
+/// observed by every context. The host publishes each provider event with a
+/// global sequence number; each [`ContextContentService`] reads from its own
+/// cursor, so no context consumes another context's events.
 pub struct ContentHost {
     provider: ContentProvider,
-    ready_keys: Vec<String>,
+    /// Provider events published so far, with their global sequence numbers.
+    events: VecDeque<(u64, ContentEvent)>,
+    /// The sequence number the next published event receives.
+    next_event: u64,
+    /// Weak handles to every per-context cursor installed over this host.
+    cursors: Vec<Weak<RefCell<ContextContentService>>>,
     mesh_parts: HashMap<String, Arc<MeshData>>,
     special_meshes: HashMap<String, Arc<MeshData>>,
     textures: HashMap<String, Arc<TextureData>>,
@@ -215,7 +228,9 @@ impl ContentHost {
             .collect();
         Ok(Self {
             provider: ContentProvider::new(store),
-            ready_keys: Vec::new(),
+            events: VecDeque::new(),
+            next_event: 0,
+            cursors: Vec::new(),
             mesh_parts: HashMap::new(),
             special_meshes: HashMap::new(),
             textures: HashMap::new(),
@@ -316,9 +331,75 @@ impl ContentHost {
             .map(str::to_owned)
     }
 
-    /// Takes the keys that became `Success` since the previous call.
-    pub fn take_ready_keys(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.ready_keys)
+    /// Takes one content phase from the provider and publishes its events.
+    ///
+    /// Every installed context cursor reads the published events from its own
+    /// position; this method only appends, never drains for a specific reader.
+    fn publish_events(&mut self) {
+        for event in self.provider.step() {
+            let event = match event {
+                rbx_assets::ProviderEvent::StatusChanged { key, status } => {
+                    ContentEvent::StatusChanged {
+                        key,
+                        status: map_status(status),
+                    }
+                }
+                rbx_assets::ProviderEvent::AssetFetchFailed {
+                    key,
+                    reason,
+                    detail,
+                } => ContentEvent::Failed {
+                    key,
+                    detail: format!("{}: {detail}", reason.as_str()),
+                },
+            };
+            self.events.push_back((self.next_event, event));
+            self.next_event += 1;
+        }
+    }
+
+    /// The sequence number the next published event receives.
+    fn event_cursor(&self) -> u64 {
+        self.next_event
+    }
+
+    /// The published events at or after `cursor`, in sequence order.
+    fn events_since(&self, cursor: u64) -> Vec<ContentEvent> {
+        self.events
+            .iter()
+            .filter(|(sequence, _)| *sequence >= cursor)
+            .map(|(_, event)| event.clone())
+            .collect()
+    }
+
+    /// Drops log entries every live context cursor has already consumed.
+    ///
+    /// `cursor` is the calling cursor's new position; it is passed explicitly
+    /// because the caller is borrowed while the host is pruned. A cursor that
+    /// has not advanced pins the entries it still has to observe.
+    fn prune_events(&mut self, cursor: u64) {
+        let mut minimum = cursor;
+        self.cursors.retain(|weak| {
+            let Some(service) = weak.upgrade() else {
+                return false;
+            };
+            if let Ok(service) = service.try_borrow() {
+                minimum = minimum.min(service.cursor);
+            }
+            true
+        });
+        while self
+            .events
+            .front()
+            .is_some_and(|(sequence, _)| *sequence < minimum)
+        {
+            self.events.pop_front();
+        }
+    }
+
+    /// Registers one context cursor for event-log pruning.
+    fn register_cursor(&mut self, service: &Rc<RefCell<ContextContentService>>) {
+        self.cursors.push(Rc::downgrade(service));
     }
 
     /// Requests a reference only when it has never been requested.
@@ -379,6 +460,13 @@ impl ContentHost {
         }
         let artifact = self.provider.artifact_for_key(key, AssetKind::Image).ok()?;
         artifact.as_image().cloned().map(Arc::new)
+    }
+
+    /// The decoded dimensions of a successfully loaded image key.
+    fn image_size(&mut self, key: &str) -> Option<(u32, u32)> {
+        let artifact = self.provider.artifact_for_key(key, AssetKind::Image).ok()?;
+        let image = artifact.as_image()?;
+        Some((image.width(), image.height()))
     }
 
     /// The render texture of a successfully loaded image reference.
@@ -563,65 +651,102 @@ impl ContentHost {
     }
 }
 
-impl ContentService for ContentHost {
+/// One context's view of a shared [`ContentHost`].
+///
+/// Each context owns a cursor into the host's published provider events, so a
+/// session server and its clients all observe every status transition exactly
+/// once instead of racing for one drained event batch.
+pub struct ContextContentService {
+    host: SharedContentHost,
+    cursor: u64,
+    ready_keys: Vec<String>,
+}
+
+impl ContextContentService {
+    /// Installs a context cursor over `host`.
+    ///
+    /// The cursor starts at the host's current end, so a context created
+    /// after earlier phases observes only later transitions.
+    pub fn install(host: &SharedContentHost) -> Rc<RefCell<Self>> {
+        let cursor = host.borrow().event_cursor();
+        let service = Rc::new(RefCell::new(Self {
+            host: Rc::clone(host),
+            cursor,
+            ready_keys: Vec::new(),
+        }));
+        host.borrow_mut().register_cursor(&service);
+        service
+    }
+
+    /// Takes the canonical keys that became `Success` for this context's
+    /// events since the previous call.
+    pub fn take_ready_keys(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.ready_keys)
+    }
+}
+
+impl fmt::Debug for ContextContentService {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ContextContentService")
+            .field("cursor", &self.cursor)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ContentService for ContextContentService {
     fn request(&mut self, content: &str, kind: ContentKind) -> Option<String> {
-        ContentHost::request(self, content, asset_kind(kind))
+        self.host.borrow_mut().request(content, asset_kind(kind))
     }
 
     fn status(&mut self, content: &str) -> ContentStatus {
-        self.status_of(content)
+        self.host.borrow_mut().status_of(content)
     }
 
     fn canonical_key(&mut self, content: &str) -> Option<String> {
-        self.canonical(content)
+        self.host.borrow_mut().canonical(content)
     }
 
     fn key_status(&mut self, key: &str) -> ContentStatus {
-        map_status(self.provider.key_status(key))
+        map_status(self.host.borrow_mut().provider.key_status(key))
     }
 
     fn request_queue_size(&self) -> usize {
-        self.provider.request_queue_size()
+        self.host.borrow().provider.request_queue_size()
     }
 
     fn step(&mut self) -> Vec<ContentEvent> {
-        let mut events = Vec::new();
-        for event in self.provider.step() {
-            match event {
-                rbx_assets::ProviderEvent::StatusChanged { key, status } => {
-                    if status == rbx_assets::AssetFetchStatus::Success {
-                        self.ready_keys.push(key.clone());
-                    }
-                    events.push(ContentEvent::StatusChanged {
-                        key,
-                        status: map_status(status),
-                    });
-                }
-                rbx_assets::ProviderEvent::AssetFetchFailed {
-                    key,
-                    reason,
-                    detail,
-                } => events.push(ContentEvent::Failed {
-                    key,
-                    detail: format!("{}: {detail}", reason.as_str()),
-                }),
+        let mut host = self.host.borrow_mut();
+        host.publish_events();
+        let events = host.events_since(self.cursor);
+        self.cursor = host.event_cursor();
+        for event in &events {
+            if let ContentEvent::StatusChanged {
+                key,
+                status: ContentStatus::Success,
+            } = event
+            {
+                self.ready_keys.push(key.clone());
             }
         }
+        host.prune_events(self.cursor);
         events
     }
 
     fn failure(&mut self, key: &str) -> Option<String> {
-        self.provider.failure(key).map(ToString::to_string)
+        self.host
+            .borrow_mut()
+            .provider
+            .failure(key)
+            .map(ToString::to_string)
     }
 
     fn image_size(&mut self, key: &str) -> Option<(u32, u32)> {
-        let artifact = self.provider.artifact_for_key(key, AssetKind::Image).ok()?;
-        let image = artifact.as_image()?;
-        Some((image.width(), image.height()))
+        self.host.borrow_mut().image_size(key)
     }
 
     fn load_model(&mut self, id: i64, dom: &Dom) -> Result<Instance, String> {
-        ContentHost::load_model(self, id, dom)
+        self.host.borrow_mut().load_model(id, dom)
     }
 }
 
@@ -647,6 +772,23 @@ impl SoundAssetResolver for HostSoundResolver {
     fn resolve(&self, asset: &str) -> Option<SoundAsset> {
         self.host.borrow_mut().ensure_sound(asset)
     }
+}
+
+impl SoundAssetProbe for HostSoundResolver {
+    fn loaded(&self, asset: &str) -> Option<SoundAsset> {
+        self.host.borrow_mut().sound_asset(asset)
+    }
+}
+
+/// Creates a status-only probe for audio that has already decoded.
+///
+/// The probe never starts a request: a detached `Sound` or `AudioPlayer`
+/// named by `PreloadAsync` uses it to observe an already-`Success` key
+/// without loading content the instance did not ask for.
+pub fn sound_probe(host: &SharedContentHost) -> Rc<dyn SoundAssetProbe> {
+    Rc::new(HostSoundResolver {
+        host: Rc::clone(host),
+    })
 }
 
 fn asset_kind(kind: ContentKind) -> AssetKind {
