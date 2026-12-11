@@ -9,6 +9,7 @@
 //! The module is deliberately independent of the command line: the `player`
 //! binary, tests and later GUI work all drive the same [`Engine`].
 
+mod anim;
 mod gui;
 mod metadata;
 mod net;
@@ -439,6 +440,7 @@ impl Engine {
         metadata: Rc<dyn ScriptMetadata>,
     ) -> Result<Self, EngineError> {
         let mut context = ScriptContext::new(kind, dom, Rc::clone(&metadata))?;
+        context.set_anim_provider(anim::install(context.dom(), Rc::clone(&metadata)));
         let provider = Rc::new(RefCell::new(PhysicsWorldProvider::new(
             context.dom(),
             metadata,

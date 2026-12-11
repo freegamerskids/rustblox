@@ -2172,3 +2172,62 @@ spec leaves the Rust mapping open. They do not change any behaviour above.
   `KeyframeSequence`; asset resolution and the `Workspace` requirement of
   section 7.1 belong to the host. The sequence is snapshotted and validated
   (`InvalidAnimationData`) at that call.
+
+## 15. Host wiring notes (`rbx-script` and `player`)
+
+This section records how the script surface and the engine meet the behaviour
+above. It does not change any value in sections 4–11.
+
+- **Provider boundary.** `rbx-script` defines an `AnimProvider` trait, in the
+  same shape as its `WorldQueries`/`PhysicsStep` boundaries. The host supplies
+  `TweenInfo` settings, goal values and instance ids; the provider owns the
+  timelines, track state, pose evaluation and channel-conflict registry. Every
+  provider method that would write a property returns the writes with the
+  frame's events instead, and the host applies them after releasing the
+  provider borrow. A propagation script can therefore call back into
+  `TweenService` or `Animator` from a `Changed` handler without re-entering a
+  borrowed provider.
+- **`TweenInfo`.** The datatype owns construction validation (explicit `nil`,
+  `Bezier`/`Spring`, negative and non-finite numbers, repeat-count
+  truncation) and exposes read-only fields. It is a value userdata, not a tree
+  instance. `Time` and `DelayTime` are stored as `f64` at the boundary and
+  narrowed to `f32` for the timeline.
+- **Host-owned instances.** `Tween` and `AnimationTrack` are host-owned
+  userdata rather than nodes in the instance tree. They expose the documented
+  members (properties, methods and signals); the tree-only members that the
+  reference inherits from `Instance` (`Parent`, `Name`, `IsA`, …) are not
+  modelled. Signals are keyed by the provider handle, so two exposures of the
+  same `AnimationTrack` share connections and identity, and
+  `Animator.AnimationPlayed` passes the same userdata that
+  `LoadAnimation` returned.
+- **`Create` validation.** The script host resolves each goal key against the
+  class metadata, converts the value with the declared property type and checks
+  that enum goals belong to the property's enumeration. The provider repeats
+  the check against the property registry, rejects `ReadOnly`,
+  `NotScriptable` and `WriteOnly` declarations, then builds the channel. Goal
+  entries are processed in sorted property-name order so a property table's
+  Lua iteration order is not observable.
+- **Timeline placement.** The provider's tween batch runs at the start of the
+  Heartbeat phase with `frameDelta`, after timer resumption and before the
+  `Heartbeat` signal. Animation time, weight fades, pose evaluation and
+  blending run after the `PreAnimation` resumption point with `simDelta`.
+  `Motor6D.Transform` is written in that row; the joint-equation batch that
+  writes `Part1.CFrame` runs after the `PreSimulation` resumption point and
+  before the physics worldsteps. The joint batch reads the current `C0`, `C1`
+  and `Part0.CFrame` at application time and composes chains through a local
+  overlay, so a child joint sees its parent's new pose in the same batch.
+- **Rig discovery.** An `Animator`'s rig is its nearest ancestor `Model` (or,
+  without one, its parent subtree). Parts and `Motor6D`s are collected in
+  preorder; a joint is animated only when both part references resolve to
+  `BasePart`s in that subtree. The first matching joint in preorder wins. The
+  animator must be inside `Workspace` at `LoadAnimation`.
+- **Animation data.** The only supported resolution path is a
+  `KeyframeSequence` child of the `Animation`; `AnimationId` content-store
+  resolution is not implemented, so an `Animation` without a child sequence
+  raises `AnimationNotResolved`. This is the rustblox authoring path described
+  in section 7.1 and remains a compatibility difference from the engine.
+- **Tests.** `crates/player/tests/tween_animation.rs` drives the Luau surface
+  through `player::engine`: a linear `Position` tween at its midpoint and goal
+  with `Completed`, a `Color3` midpoint, pause and cancel, the "newest play
+  wins" conflict, and a locally authored sequence whose sampled pose writes
+  the expected `Motor6D.Transform` and `Part1.CFrame`.
