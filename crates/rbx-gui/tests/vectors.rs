@@ -369,6 +369,64 @@ fn hidden_objects_keep_observable_absolute_geometry() {
     );
 }
 
+#[derive(Debug, Default)]
+struct CountingMonospace {
+    calls: std::cell::Cell<u32>,
+}
+
+impl FontMetrics for CountingMonospace {
+    fn advance(&self, cluster: &str, style: &TextStyle) -> f32 {
+        self.calls.set(self.calls.get() + 1);
+        let size = style.size.unwrap_or(8.0);
+        cluster.chars().count() as f32 * size * 0.5
+    }
+}
+
+#[test]
+fn hidden_text_is_not_shaped_for_painting() {
+    // Hidden pages keep their observable absolute geometry but contribute
+    // nothing to paint, so their text must not be shaped every frame.
+    let mut hidden = text_label(2, TextProps::new("hidden text"));
+    hidden.visible = false;
+    let font = CountingMonospace::default();
+    let laid = screen(1, vec![object(hidden)]).layout(&full_viewport(), &font);
+    assert_abs(&laid, 2, (0.0, 0.0), (200.0, 50.0));
+    assert_eq!(font.calls.get(), 0);
+}
+
+#[test]
+fn hidden_automatic_text_still_measures_its_bounds() {
+    // AbsoluteSize stays observable for hidden objects, so an automatic
+    // axis still measures the text even though no glyphs are placed.
+    let mut props = TextProps::new("abc");
+    props.text_size = 10.0;
+    let mut hidden = text_label(2, props);
+    hidden.visible = false;
+    hidden.automatic_size = AutomaticSize::X;
+    hidden.size = UDim2::from_offset(0.0, 50.0);
+    let font = CountingMonospace::default();
+    let laid = screen(1, vec![object(hidden)]).layout(&full_viewport(), &font);
+    assert_abs(&laid, 2, (0.0, 0.0), (15.0, 50.0));
+    assert!(font.calls.get() > 0);
+}
+
+#[test]
+fn hidden_parents_still_lay_out_their_visibly_flagged_children() {
+    let mut parent = frame(1, 0.0, 0.0, 200.0, 100.0);
+    parent.visible = false;
+    let mut list = ListLayout::new(NodeId(9));
+    list.fill_direction = FillDirection::Horizontal;
+    list.padding = UDim::new(0.0, 10.0);
+    parent.children.push(Node::ListLayout(list));
+    parent.children.push(object(frame(2, 0.0, 0.0, 20.0, 20.0)));
+    parent
+        .children
+        .push(object(frame(3, 20.0, 0.0, 30.0, 20.0)));
+    let laid = layout(&screen(1, vec![object(parent)]));
+    assert_abs(&laid, 2, (0.0, 0.0), (20.0, 20.0));
+    assert_abs(&laid, 3, (30.0, 0.0), (30.0, 20.0));
+}
+
 #[test]
 fn flex_fill_items_keep_their_basis_during_automatic_measurement() {
     // A UIBlox snackbar: an AutomaticSize.XY row with a fixed icon and a

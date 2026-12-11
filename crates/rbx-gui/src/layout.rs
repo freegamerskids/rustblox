@@ -656,23 +656,23 @@ impl<'a> Builder<'a> {
                 // Only visible siblings are layout items, but every object
                 // child is resolved: a hidden subtree still has observable
                 // absolute geometry, it is just not laid out or painted.
-                let mut items = Vec::new();
-                let mut item_positions = Vec::new();
-                for (position, child) in node.children.iter().enumerate() {
-                    if let Node::Object(object) = child
-                        && object.visible
-                    {
-                        let natural = self.natural_abs(object, absolute_size, content_size);
-                        items.push(ItemInput {
-                            node: object,
-                            natural,
-                        });
-                        item_positions.push(position);
-                    }
-                }
                 let mut run = LayoutRun::default();
                 let mut slot_for_position: Vec<Option<Slot>> = vec![None; node.children.len()];
                 if let Some(layout) = &layout {
+                    let mut items = Vec::new();
+                    let mut item_positions = Vec::new();
+                    for (position, child) in node.children.iter().enumerate() {
+                        if let Node::Object(object) = child
+                            && object.visible
+                        {
+                            let natural = self.natural_abs(object, absolute_size, content_size);
+                            items.push(ItemInput {
+                                node: object,
+                                natural,
+                            });
+                            item_positions.push(position);
+                        }
+                    }
                     run = self.run_layout(
                         layout,
                         content_origin,
@@ -721,6 +721,14 @@ impl<'a> Builder<'a> {
     }
 
     fn finish_object(&mut self, node: &'a ObjectNode, index: usize) {
+        // Text shaping, image placement and stroke geometry are paint data.
+        // An invisible object (including one under an invisible ancestor)
+        // never paints, so only its geometry above needs resolving. This
+        // keeps AbsolutePosition/AbsoluteSize observable without shaping the
+        // hidden UI pages' text every frame.
+        if !self.nodes[index].visible {
+            return;
+        }
         let absolute_size = self.nodes[index].absolute_size;
         let scale = self.nodes[index].scale;
         let content_size = self.nodes[index].content_size;
