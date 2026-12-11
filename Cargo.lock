@@ -2249,6 +2249,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rbx-bytecode"
+version = "0.1.0"
+dependencies = [
+ "mlua",
+]
+
+[[package]]
 name = "rbx-clientpack"
 version = "0.1.0"
 dependencies = [
