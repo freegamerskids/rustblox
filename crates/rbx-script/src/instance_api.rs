@@ -255,6 +255,13 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
     let instance = &this.instance;
     let host = &this.host;
     let class = instance.class_name();
+    if crate::api::is_transform_alias(key) {
+        let metadata = host.borrow().metadata.clone();
+        if let Some(value) = crate::api::transform_property(metadata.as_ref(), instance, key) {
+            let value = crate::api::property_value(lua, host, &class, key, &value)?;
+            return Ok(Some(value));
+        }
+    }
     if let Some(value) =
         crate::net::special_property(lua, host, instance, key).map_err(mlua::Error::from)?
     {
@@ -560,6 +567,11 @@ fn write_fallback(
     name: &str,
     value: Value,
 ) -> Result<(), ScriptError> {
+    if crate::api::write_transform_property(lua, host, instance, class, name, &value)? {
+        flush(lua, host)?;
+        notify_written_part(lua, host, instance, class, "CFrame")?;
+        return Ok(());
+    }
     if crate::api::write_callback(host, instance, class, name, &value)? {
         return Ok(());
     }
@@ -606,6 +618,33 @@ fn notify_written_part(
     if base_part {
         crate::character_api::notify_part_written(lua, host, instance.referent(), name)?;
     }
+    Ok(())
+}
+
+/// Applies a property write issued by engine code rather than a script.
+///
+/// Tween channels and other host subsystems write through the tree directly.
+/// A transform alias (`Position`, `Orientation`, `Rotation` on a
+/// transform-bearing class) is redirected to the canonical `CFrame`, so the
+/// renderer and the physics mirror observe the same single transform change a
+/// script write produces.
+pub(crate) fn write_engine_property(
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+    name: &str,
+    value: &Variant,
+) -> Result<(), ScriptError> {
+    if crate::api::is_transform_alias(name) {
+        let class = instance.class_name();
+        let metadata = host.borrow().metadata.clone();
+        if let Some(cframe) =
+            crate::api::transform_cframe_write(metadata.as_ref(), instance, &class, name, value)?
+        {
+            instance.set_property("CFrame", Variant::CFrame(cframe))?;
+            return Ok(());
+        }
+    }
+    instance.set_property(name, value.clone())?;
     Ok(())
 }
 

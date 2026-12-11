@@ -240,7 +240,7 @@ pub(crate) fn clamp_property_write(
 }
 
 /// The `Camera.CFrame` value, including the documented default.
-fn camera_cframe(instance: &rbx_dom::Instance) -> CFrame {
+pub(crate) fn camera_cframe(instance: &rbx_dom::Instance) -> CFrame {
     match instance.get_property("CFrame") {
         Some(Variant::CFrame(cframe)) => cframe,
         _ => CFrame::look_at(Vector3::new(0.0, 20.0, 20.0), Vector3::ZERO),

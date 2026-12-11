@@ -469,9 +469,12 @@ fn apply_writes(host: &Rc<RefCell<HostState>>, writes: &[AnimWrite]) -> Result<(
     for write in writes {
         let instance = { host.borrow().instance(write.target) };
         if let Some(instance) = instance {
-            instance
-                .set_property(&write.property, write.value.clone())
-                .map_err(ScriptError::Dom)?;
+            crate::instance_api::write_engine_property(
+                host,
+                &instance,
+                &write.property,
+                &write.value,
+            )?;
         }
     }
     Ok(())

@@ -134,6 +134,36 @@ instance of the wrong class, an enum item the enumeration does not declare, or
 a value of the wrong type raises a typed error and leaves the stored value
 unchanged.
 
+### 4.4 Transform properties
+
+`CFrame` is the authoritative transform. On every `BasePart` subclass
+(`Part`, `MeshPart`, `Terrain`, ...), on `Attachment` and its subclass `Bone`,
+and on `Camera`, `Position`, `Orientation` and `Rotation` are live views of
+the instance's `CFrame` rather than independent stored values:
+
+- `Position` reads `CFrame.Position`; assigning a `Vector3` keeps the current
+  rotation and replaces the translation.
+- `Orientation` reads the YXZ Euler triple in degrees, the same angles as
+  `CFrame:ToOrientation()`; assigning it keeps the position and rebuilds the
+  rotation with `CFrame.fromOrientation`.
+- `Rotation` reads the XYZ Euler triple in degrees, the `CFrame.Angles` order;
+  assigning it keeps the position and rebuilds the rotation with
+  `CFrame.fromEulerAnglesXYZ`.
+- Assigning `CFrame` is the canonical write: the three alias reads reflect the
+  new frame immediately, and a stale stored alias value is ignored.
+
+A transform-alias write materialises only the new `CFrame`, so the render
+snapshot and the physics mirror observe one transform change. For a
+`BasePart`, writing `Position` moves only that part and leaves the rest of the
+assembly where it is, matching `physics.md` §3.5.5; writing `Orientation` or
+`Rotation` does the same. `Attachment.Position` and `Attachment.Orientation`
+are local to the parent part, like `Attachment.CFrame`.
+
+`Camera` has no `Position`/`Orientation`/`Rotation` rows in the pinned API
+dump; rustblox exposes the same three views for hosts that treat a camera as
+a transform-bearing instance. It is a rustblox extension beyond the dump,
+and `CFrame` remains the camera's only stored transform.
+
 ## 5. Events
 
 Every reflected event name resolves to an `RBXScriptSignal` whose `Connect`,

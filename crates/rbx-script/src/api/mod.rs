@@ -31,7 +31,7 @@ use crate::convert::{lua_to_variant, variant_to_lua};
 use crate::enum_api;
 use crate::error::ScriptError;
 use crate::host::{self, HostState, flush};
-use crate::metadata::PropertySpec;
+use crate::metadata::{PropertySpec, ScriptMetadata};
 
 /// The script access rules of a reflected property.
 pub(crate) fn property_access(
@@ -241,6 +241,199 @@ fn zero_variant(ty: VariantType) -> Option<Variant> {
         VariantType::NetAssetRef | VariantType::AssetContentMap => return None,
         _ => return None,
     })
+}
+
+/// The transform-bearing property names that alias a class's `CFrame`.
+const TRANSFORM_ALIASES: [&str; 3] = ["Position", "Orientation", "Rotation"];
+
+/// Whether `name` is a property that views a transform-bearing class's
+/// `CFrame`.
+pub(crate) fn is_transform_alias(name: &str) -> bool {
+    TRANSFORM_ALIASES.contains(&name)
+}
+
+/// The class families whose transform aliases a `CFrame`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransformKind {
+    /// `BasePart` and every part class: `MeshPart`, `Part`, `Terrain`, ...
+    BasePart,
+    /// `Attachment` and its subclass `Bone`.
+    Attachment,
+    /// `Camera`.
+    Camera,
+}
+
+/// The transform family `class` belongs to, when it has a `CFrame`.
+fn transform_kind(metadata: &dyn ScriptMetadata, class: &str) -> Option<TransformKind> {
+    if class == "BasePart" || metadata.inherits(class, "BasePart") {
+        Some(TransformKind::BasePart)
+    } else if class == "Attachment" || metadata.inherits(class, "Attachment") {
+        Some(TransformKind::Attachment)
+    } else if class == "Camera" || metadata.inherits(class, "Camera") {
+        Some(TransformKind::Camera)
+    } else {
+        None
+    }
+}
+
+/// The live `CFrame` of a transform-bearing instance.
+///
+/// A stored value wins, then the declaration default; a `Camera` with neither
+/// uses the documented rendering default. The aliases never read their own
+/// stored values, so `CFrame` is the single source of truth.
+fn transform_cframe(
+    metadata: &dyn ScriptMetadata,
+    instance: &rbx_dom::Instance,
+    kind: TransformKind,
+) -> CFrame {
+    if let Some(Variant::CFrame(cframe)) = instance.get_property("CFrame") {
+        return cframe;
+    }
+    if kind == TransformKind::Camera {
+        return crate::camera_api::camera_cframe(instance);
+    }
+    match metadata.default_property(&instance.class_name(), "CFrame") {
+        Some(Variant::CFrame(cframe)) => cframe,
+        _ => CFrame::IDENTITY,
+    }
+}
+
+/// The live value of `Position`, `Orientation` or `Rotation` for an instance
+/// whose transform is its `CFrame`.
+///
+/// `Position` is the frame's translation. `Orientation` is the YXZ Euler
+/// triple in degrees (the `CFrame:ToOrientation` order) and `Rotation` is the
+/// XYZ triple in degrees (the `CFrame.Angles` order), matching the public
+/// property semantics. Returns `None` when `name` is not a transform alias of
+/// `instance`.
+#[must_use]
+pub fn transform_property(
+    metadata: &dyn ScriptMetadata,
+    instance: &rbx_dom::Instance,
+    name: &str,
+) -> Option<Variant> {
+    if !is_transform_alias(name) {
+        return None;
+    }
+    let kind = transform_kind(metadata, &instance.class_name())?;
+    let cframe = transform_cframe(metadata, instance, kind);
+    Some(match name {
+        "Position" => Variant::Vector3(cframe.position()),
+        "Orientation" => {
+            let (rx, ry, rz) = cframe.to_orientation();
+            Variant::Vector3(Vector3::new(
+                rx.to_degrees(),
+                ry.to_degrees(),
+                rz.to_degrees(),
+            ))
+        }
+        _ => {
+            let (rx, ry, rz) = cframe.to_euler_angles_xyz();
+            Variant::Vector3(Vector3::new(
+                rx.to_degrees(),
+                ry.to_degrees(),
+                rz.to_degrees(),
+            ))
+        }
+    })
+}
+
+/// The `CFrame` a write to a transform alias produces.
+///
+/// A `Position` write keeps the current rotation and replaces the
+/// translation; an `Orientation` (YXZ) or `Rotation` (XYZ) write keeps the
+/// current position and replaces the rotation. Returns `Ok(None)` when `name`
+/// is not a transform alias of `class`, and a typed error when the value is
+/// not a `Vector3`.
+pub(crate) fn transform_cframe_write(
+    metadata: &dyn ScriptMetadata,
+    instance: &rbx_dom::Instance,
+    class: &str,
+    name: &str,
+    value: &Variant,
+) -> Result<Option<CFrame>, ScriptError> {
+    if !is_transform_alias(name) {
+        return Ok(None);
+    }
+    let Some(spec) = metadata.property_spec(class, name) else {
+        // A virtual alias: `Camera` exposes the three views even though the
+        // database declares only `CFrame`.
+        if transform_kind(metadata, class).is_none() {
+            return Ok(None);
+        }
+        return transform_cframe_value(metadata, instance, class, name, value).map(Some);
+    };
+    if !spec.writable {
+        return Ok(None);
+    }
+    transform_cframe_value(metadata, instance, class, name, value).map(Some)
+}
+
+/// Builds the canonical `CFrame` for one transform-alias write.
+fn transform_cframe_value(
+    metadata: &dyn ScriptMetadata,
+    instance: &rbx_dom::Instance,
+    class: &str,
+    name: &str,
+    value: &Variant,
+) -> Result<CFrame, ScriptError> {
+    let Variant::Vector3(vector) = value else {
+        return Err(ScriptError::InvalidPropertyType {
+            property: name.to_owned(),
+            expected: "Vector3",
+        });
+    };
+    let kind = transform_kind(metadata, class).ok_or_else(|| ScriptError::UnknownMember {
+        class: class.to_owned(),
+        member: name.to_owned(),
+    })?;
+    let current = transform_cframe(metadata, instance, kind);
+    Ok(match name {
+        "Position" => CFrame::from_position(*vector) * current.rotation(),
+        "Orientation" => {
+            CFrame::from_orientation(
+                vector.x.to_radians(),
+                vector.y.to_radians(),
+                vector.z.to_radians(),
+            ) + current.position()
+        }
+        _ => {
+            CFrame::from_euler_angles_xyz(
+                vector.x.to_radians(),
+                vector.y.to_radians(),
+                vector.z.to_radians(),
+            ) + current.position()
+        }
+    })
+}
+
+/// Converts and applies a script write to a transform alias.
+///
+/// Returns `Ok(false)` when `name` is not a `Position`, `Orientation` or
+/// `Rotation` view of `instance`'s `CFrame`. A successful write stores only
+/// the new `CFrame`, so the renderer and the physics mirror see one change.
+pub(crate) fn write_transform_property(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+    class: &str,
+    name: &str,
+    value: &Value,
+) -> Result<bool, ScriptError> {
+    if !is_transform_alias(name) {
+        return Ok(false);
+    }
+    let metadata = host.borrow().metadata.clone();
+    if transform_kind(metadata.as_ref(), class).is_none() {
+        return Ok(false);
+    }
+    let variant = lua_to_variant(lua, host, value, Some(VariantType::Vector3))?;
+    let Some(cframe) = transform_cframe_write(metadata.as_ref(), instance, class, name, &variant)?
+    else {
+        return Ok(false);
+    };
+    instance.set_property("CFrame", Variant::CFrame(cframe))?;
+    Ok(true)
 }
 
 /// Writes a reflected property, applying its access rules and declared type.
