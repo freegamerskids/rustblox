@@ -70,8 +70,11 @@ real one. The engine's job is to host them faithfully.
 - **Runtime sources, in precedence order:** `--corescripts-dir` (a user-supplied `ExtraContent`
   root), a detected local install of the official client (including Sober's data directory),
   the gitignored `/rbx-corescripts-cache`, then Roblox's setup CDN packages for the pinned
-  version, verified against the deploy manifest before use. Offline with no source: our fallback
-  chrome.
+  version, verified against the deploy manifest before use. The player ships its Lua only as
+  compiled patches (`extracontent-models.zip`); the same-version Studio packages
+  (`extracontent-scripts.zip`, `extracontent-luapackages.zip`) carry the in-experience
+  CoreScripts, CorePackages and PlayerScripts as source and are the default for running them.
+  Offline with no source: our fallback chrome.
 - **How they work** is learned from behaviour: `RobloxPlayer` via the biara MCP tools and live
   observation of the official client (Sober) for boot order, DataModel layering, security
   identities, services, flags and visuals. Findings go into `docs/spec/` as behavioural specs; never
