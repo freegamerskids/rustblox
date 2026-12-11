@@ -12,8 +12,9 @@ use crate::error::{LoadError, LoadErrorKind};
 use crate::hash::sha256;
 use crate::remote::{
     MAX_REMOTE_ASSET_BYTES, RemoteError, RemoteErrorKind, RemoteRequest, RemoteResponse,
-    RemoteSource, RemoteStatus,
+    RemoteSource, RemoteStatus, ThumbnailRequest,
 };
+use crate::uri::ThumbnailRef;
 use crate::{AssetKind, ContainerFormat, container};
 
 /// The default user agent sent by the fetch manager.
@@ -229,16 +230,39 @@ impl FetchManager {
     /// The returned bytes have passed the expected-kind content sniffing of
     /// section 5.5.2 but have not been decoded.
     pub fn fetch(&mut self, asset_id: u64, kind: AssetKind) -> Result<FetchedAsset, LoadError> {
+        let label = format!("rbxassetid://{asset_id}");
+        self.fetch_target(asset_id, kind, &label, None)
+    }
+
+    /// Fetches one thumbnail image, or serves it from cache.
+    ///
+    /// Thumbnails share the remote policy, request budget and on-disk cache
+    /// with asset bodies. The cache key is a namespaced hash of the canonical
+    /// `rbxthumb://` reference, so a thumbnail never collides with an asset
+    /// id and a cached image survives across runs.
+    pub fn fetch_thumbnail(&mut self, thumbnail: &ThumbnailRef) -> Result<FetchedAsset, LoadError> {
+        let label = thumbnail.canonical_key();
+        let key = thumbnail_cache_key(&label);
+        self.fetch_target(key, AssetKind::Image, &label, Some(thumbnail))
+    }
+
+    fn fetch_target(
+        &mut self,
+        cache_key: u64,
+        kind: AssetKind,
+        label: &str,
+        thumbnail: Option<&ThumbnailRef>,
+    ) -> Result<FetchedAsset, LoadError> {
         let now = self.clock.now_unix();
         let cached = if self.network_enabled {
-            match self.cache.lookup_fresh(asset_id, now, self.policy.ttl) {
-                Some(entry) => return self.validate_cached(asset_id, kind, entry),
-                None => self.cache.lookup_any(asset_id),
+            match self.cache.lookup_fresh(cache_key, now, self.policy.ttl) {
+                Some(entry) => return self.validate_cached(label, kind, entry),
+                None => self.cache.lookup_any(cache_key),
             }
         } else {
-            match self.cache.lookup_any(asset_id) {
-                Some(entry) => return self.validate_cached(asset_id, kind, entry),
-                None => return Err(fetch_disabled(asset_id)),
+            match self.cache.lookup_any(cache_key) {
+                Some(entry) => return self.validate_cached(label, kind, entry),
+                None => return Err(fetch_disabled(label)),
             }
         };
 
@@ -249,25 +273,39 @@ impl FetchManager {
                 return Err(LoadError::new(
                     LoadErrorKind::BudgetExhausted,
                     format!(
-                        "rbxassetid://{asset_id}: request budget of {} exhausted",
+                        "{label}: request budget of {} exhausted",
                         self.policy.request_budget
                     ),
                 ));
             }
             self.budget_used += 1;
             let request = RemoteRequest::new(
-                asset_id,
+                cache_key,
                 cached.as_ref().and_then(|entry| entry.etag.clone()),
                 self.policy.user_agent.clone(),
             );
-            match self.source.fetch(&request) {
+            let thumbnail_request = thumbnail.and_then(|thumbnail| {
+                thumbnail.id.parse::<u64>().ok().map(|id| {
+                    ThumbnailRequest::new(
+                        thumbnail.thumbnail_type,
+                        id,
+                        thumbnail.width,
+                        thumbnail.height,
+                    )
+                })
+            });
+            let response = match &thumbnail_request {
+                Some(thumbnail) => self.source.fetch_thumbnail(thumbnail),
+                None => self.source.fetch(&request),
+            };
+            match response {
                 Ok(response) => match response.status {
                     RemoteStatus::Ok => {
                         if response.bytes.len() as u64 > self.policy.max_asset_bytes {
                             return Err(LoadError::new(
                                 LoadErrorKind::TooLarge,
                                 format!(
-                                    "rbxassetid://{asset_id}: wire body is {} bytes, limit is {}",
+                                    "{label}: wire body is {} bytes, limit is {}",
                                     response.bytes.len(),
                                     self.policy.max_asset_bytes
                                 ),
@@ -280,18 +318,18 @@ impl FetchManager {
                             etag,
                             ..
                         } = response;
-                        let payload =
-                            match WireEncoding::parse(asset_id, content_encoding.as_deref())? {
-                                WireEncoding::Identity => wire,
-                                WireEncoding::Gzip => {
-                                    gunzip(asset_id, &wire, self.policy.max_asset_bytes)?
-                                }
-                            };
-                        validate_payload(asset_id, kind, &payload, content_type.as_deref())?;
+                        let payload = match WireEncoding::parse(label, content_encoding.as_deref())?
+                        {
+                            WireEncoding::Identity => wire,
+                            WireEncoding::Gzip => {
+                                gunzip(label, &wire, self.policy.max_asset_bytes)?
+                            }
+                        };
+                        validate_payload(label, kind, &payload, content_type.as_deref())?;
                         let digest = sha256(&payload);
                         let fetched_at = self.clock.now_unix();
                         let _ = self.cache.store(
-                            asset_id,
+                            cache_key,
                             CacheWrite {
                                 bytes: &payload,
                                 content_type: content_type.as_deref(),
@@ -314,18 +352,18 @@ impl FetchManager {
                     RemoteStatus::NotModified => {
                         let Some(entry) = cached else {
                             return Err(http_status(
-                                asset_id,
+                                label,
                                 RemoteStatus::NotModified,
                                 "no cached body to revalidate",
                             ));
                         };
-                        let mut fetched = self.validate_cached(asset_id, kind, entry)?;
-                        let _ = self.cache.touch(asset_id, now);
+                        let mut fetched = self.validate_cached(label, kind, entry)?;
+                        let _ = self.cache.touch(cache_key, now);
                         fetched.fetched_at = now;
                         return Ok(fetched);
                     }
                     status if status.is_retryable() => {
-                        last_error = Some(status_error(asset_id, status));
+                        last_error = Some(status_error(label, status));
                         if attempt == attempts {
                             break;
                         }
@@ -339,14 +377,14 @@ impl FetchManager {
                                 | RemoteStatus::Forbidden
                                 | RemoteStatus::NotFound
                         ) {
-                            self.cache.remove(asset_id);
+                            self.cache.remove(cache_key);
                         }
-                        return Err(status_error(asset_id, status));
+                        return Err(status_error(label, status));
                     }
                 },
                 Err(error) => {
                     let retry = error.is_retryable();
-                    last_error = Some(remote_error(asset_id, &error));
+                    last_error = Some(remote_error(label, &error));
                     if !retry || attempt == attempts {
                         break;
                     }
@@ -358,7 +396,7 @@ impl FetchManager {
         Err(last_error.unwrap_or_else(|| {
             LoadError::new(
                 LoadErrorKind::Network,
-                format!("rbxassetid://{asset_id}: no attempt was made"),
+                format!("{label}: no attempt was made"),
             )
         }))
     }
@@ -370,7 +408,7 @@ impl FetchManager {
 
     fn validate_cached(
         &self,
-        asset_id: u64,
+        label: &str,
         kind: AssetKind,
         entry: CachedAsset,
     ) -> Result<FetchedAsset, LoadError> {
@@ -378,13 +416,13 @@ impl FetchManager {
             return Err(LoadError::new(
                 LoadErrorKind::TooLarge,
                 format!(
-                    "rbxassetid://{asset_id}: cached body is {} bytes, limit is {}",
+                    "{label}: cached body is {} bytes, limit is {}",
                     entry.bytes.len(),
                     self.policy.max_asset_bytes
                 ),
             ));
         }
-        validate_payload(asset_id, kind, &entry.bytes, entry.content_type.as_deref())?;
+        validate_payload(label, kind, &entry.bytes, entry.content_type.as_deref())?;
         Ok(FetchedAsset {
             bytes: entry.bytes,
             digest: entry.digest,
@@ -397,14 +435,14 @@ impl FetchManager {
     }
 }
 
-fn fetch_disabled(asset_id: u64) -> LoadError {
+fn fetch_disabled(label: &str) -> LoadError {
     LoadError::new(
         LoadErrorKind::FetchDisabled,
-        format!("rbxassetid://{asset_id}: fetching is disabled and the cache has no entry"),
+        format!("{label}: fetching is disabled and the cache has no entry"),
     )
 }
 
-fn status_error(asset_id: u64, status: RemoteStatus) -> LoadError {
+fn status_error(label: &str, status: RemoteStatus) -> LoadError {
     let kind = match status {
         RemoteStatus::Unauthorized => LoadErrorKind::Unauthorized,
         RemoteStatus::Forbidden => LoadErrorKind::Forbidden,
@@ -414,17 +452,17 @@ fn status_error(asset_id: u64, status: RemoteStatus) -> LoadError {
         RemoteStatus::NotModified | RemoteStatus::Ok => LoadErrorKind::HttpStatus,
         RemoteStatus::Other(_) => LoadErrorKind::HttpStatus,
     };
-    LoadError::new(kind, format!("rbxassetid://{asset_id}: {status}"))
+    LoadError::new(kind, format!("{label}: {status}"))
 }
 
-fn http_status(asset_id: u64, status: RemoteStatus, detail: &str) -> LoadError {
+fn http_status(label: &str, status: RemoteStatus, detail: &str) -> LoadError {
     LoadError::new(
         LoadErrorKind::HttpStatus,
-        format!("rbxassetid://{asset_id}: {status}: {detail}"),
+        format!("{label}: {status}: {detail}"),
     )
 }
 
-fn remote_error(asset_id: u64, error: &RemoteError) -> LoadError {
+fn remote_error(label: &str, error: &RemoteError) -> LoadError {
     let kind = match error.kind() {
         RemoteErrorKind::TooLarge => LoadErrorKind::TooLarge,
         RemoteErrorKind::Timeout
@@ -432,7 +470,7 @@ fn remote_error(asset_id: u64, error: &RemoteError) -> LoadError {
         | RemoteErrorKind::RedirectRefused
         | RemoteErrorKind::TooManyRedirects => LoadErrorKind::Network,
     };
-    LoadError::new(kind, format!("rbxassetid://{asset_id}: {error}"))
+    LoadError::new(kind, format!("{label}: {error}"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -442,7 +480,7 @@ enum WireEncoding {
 }
 
 impl WireEncoding {
-    fn parse(asset_id: u64, encoding: Option<&str>) -> Result<Self, LoadError> {
+    fn parse(label: &str, encoding: Option<&str>) -> Result<Self, LoadError> {
         let Some(encoding) = encoding else {
             return Ok(Self::Identity);
         };
@@ -455,12 +493,12 @@ impl WireEncoding {
         }
         Err(LoadError::new(
             LoadErrorKind::UnsupportedEncoding,
-            format!("rbxassetid://{asset_id}: unsupported content encoding `{encoding}`"),
+            format!("{label}: unsupported content encoding `{encoding}`"),
         ))
     }
 }
 
-fn gunzip(asset_id: u64, wire: &[u8], limit: u64) -> Result<Vec<u8>, LoadError> {
+fn gunzip(label: &str, wire: &[u8], limit: u64) -> Result<Vec<u8>, LoadError> {
     let mut payload = Vec::new();
     GzDecoder::new(wire)
         .take(limit.saturating_add(1))
@@ -468,13 +506,13 @@ fn gunzip(asset_id: u64, wire: &[u8], limit: u64) -> Result<Vec<u8>, LoadError> 
         .map_err(|error| {
             LoadError::new(
                 LoadErrorKind::Decode,
-                format!("rbxassetid://{asset_id}: gzip stream: {error}"),
+                format!("{label}: gzip stream: {error}"),
             )
         })?;
     if payload.len() as u64 > limit {
         return Err(LoadError::new(
             LoadErrorKind::TooLarge,
-            format!("rbxassetid://{asset_id}: decompressed body is larger than {limit} bytes"),
+            format!("{label}: decompressed body is larger than {limit} bytes"),
         ));
     }
     Ok(payload)
@@ -559,14 +597,14 @@ fn family_matches(family: MediaFamily, kind: AssetKind, format: RemoteFormat) ->
 }
 
 fn validate_payload(
-    asset_id: u64,
+    label: &str,
     kind: AssetKind,
     bytes: &[u8],
     content_type: Option<&str>,
 ) -> Result<(), LoadError> {
     if bytes.is_empty() {
         return Err(unsupported_payload(
-            asset_id,
+            label,
             kind,
             "the response body is empty",
         ));
@@ -576,7 +614,7 @@ fn validate_payload(
         return match format {
             Some(_) => Ok(()),
             None => Err(unsupported_payload(
-                asset_id,
+                label,
                 kind,
                 "the body has no accepted signature",
             )),
@@ -585,7 +623,7 @@ fn validate_payload(
     let family = media_family(content_type);
     let Some(format) = format else {
         return Err(unsupported_payload(
-            asset_id,
+            label,
             kind,
             &format!("the body has no accepted signature for content type `{content_type}`"),
         ));
@@ -594,27 +632,38 @@ fn validate_payload(
         None => Ok(()),
         Some(family) if family_matches(family, kind, format) => Ok(()),
         Some(_) => Err(unsupported_payload(
-            asset_id,
+            label,
             kind,
             &format!("content type `{content_type}` contradicts the body"),
         )),
     }
 }
 
-fn unsupported_payload(asset_id: u64, kind: AssetKind, detail: &str) -> LoadError {
+fn unsupported_payload(label: &str, kind: AssetKind, detail: &str) -> LoadError {
     let message = if kind == AssetKind::Mesh {
         format!(
-            "rbxassetid://{asset_id}: the response is not a supported mesh \
+            "{label}: the response is not a supported mesh \
              (glTF/GLB, Wavefront OBJ or the Roblox .mesh FileMesh container is expected); \
              {detail}"
         )
     } else {
         format!(
-            "rbxassetid://{asset_id}: the response is not a supported {}; {detail}",
+            "{label}: the response is not a supported {}; {detail}",
             kind.as_str()
         )
     };
     LoadError::new(LoadErrorKind::UnsupportedFormat, message)
+}
+
+/// The on-disk cache key for a thumbnail reference.
+///
+/// The high bit separates the thumbnail namespace from asset ids, and the
+/// reference's SHA-256 gives a stable key across runs.
+fn thumbnail_cache_key(canonical: &str) -> u64 {
+    let digest = sha256(canonical.as_bytes());
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    u64::from_le_bytes(bytes) | (1 << 63)
 }
 
 fn classify(kind: AssetKind, bytes: &[u8]) -> Option<RemoteFormat> {
@@ -688,6 +737,11 @@ fn looks_like_obj(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::uri::ThumbnailType;
+
     use super::*;
 
     #[test]
@@ -728,13 +782,18 @@ mod tests {
     #[test]
     fn content_type_contradictions_are_rejected() {
         let png = RemoteResponse::ok(b"\x89PNG\r\n\x1a\nrest".to_vec(), "image/jpeg");
-        let error = validate_payload(1, AssetKind::Image, &png.bytes, png.content_type.as_deref())
-            .unwrap_err();
+        let error = validate_payload(
+            "rbxassetid://1",
+            AssetKind::Image,
+            &png.bytes,
+            png.content_type.as_deref(),
+        )
+        .unwrap_err();
         assert_eq!(error.kind(), LoadErrorKind::UnsupportedFormat);
 
         let html = RemoteResponse::ok(b"<html>".to_vec(), "text/html");
         let error = validate_payload(
-            1,
+            "rbxassetid://1",
             AssetKind::Image,
             &html.bytes,
             html.content_type.as_deref(),
@@ -747,7 +806,7 @@ mod tests {
             "application/octet-stream",
         );
         let error = validate_payload(
-            9,
+            "rbxassetid://9",
             AssetKind::Mesh,
             &mesh.bytes,
             mesh.content_type.as_deref(),
@@ -756,5 +815,105 @@ mod tests {
         assert_eq!(error.kind(), LoadErrorKind::UnsupportedFormat);
         assert!(error.detail().contains("rbxassetid://9"));
         assert!(error.detail().contains(".mesh"));
+    }
+
+    #[derive(Debug)]
+    struct FixedClock;
+
+    impl Clock for FixedClock {
+        fn now_unix(&self) -> u64 {
+            1_000
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoSleep;
+
+    impl Sleeper for NoSleep {
+        fn sleep(&mut self, _duration: Duration) {}
+    }
+
+    /// One recorded thumbnail request: type, id, width, height.
+    type ThumbnailCall = (ThumbnailType, u64, u32, u32);
+
+    #[derive(Debug)]
+    struct ThumbSource {
+        requests: Rc<RefCell<Vec<ThumbnailCall>>>,
+    }
+
+    impl RemoteSource for ThumbSource {
+        fn fetch(&self, request: &RemoteRequest) -> Result<RemoteResponse, RemoteError> {
+            assert!(
+                request.thumbnail().is_none(),
+                "the manager must use fetch_thumbnail"
+            );
+            Ok(RemoteResponse::ok(
+                b"\x89PNG\r\n\x1a\nasset".to_vec(),
+                "image/png",
+            ))
+        }
+
+        fn fetch_thumbnail(
+            &self,
+            request: &ThumbnailRequest,
+        ) -> Result<RemoteResponse, RemoteError> {
+            self.requests.borrow_mut().push((
+                request.thumbnail_type(),
+                request.id(),
+                request.width(),
+                request.height(),
+            ));
+            Ok(RemoteResponse::ok(
+                b"\x89PNG\r\n\x1a\nthumb".to_vec(),
+                "image/png",
+            ))
+        }
+    }
+
+    #[test]
+    fn thumbnails_use_the_shared_remote_cache() {
+        let directory = crate::test_support::TempDir::new("fetch-thumb");
+        let cache = DiskCache::open(directory.path().join("cache"), true).unwrap();
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let source = ThumbSource {
+            requests: Rc::clone(&requests),
+        };
+        let mut manager = FetchManager::with_io(
+            Box::new(source),
+            cache,
+            FetchPolicy {
+                max_attempts: 1,
+                ..FetchPolicy::default()
+            },
+            Box::new(FixedClock),
+            Box::new(NoSleep),
+        );
+        let reference = ThumbnailRef {
+            thumbnail_type: ThumbnailType::AvatarHeadShot,
+            id: "123".to_owned(),
+            width: 150,
+            height: 150,
+        };
+        let first = manager.fetch_thumbnail(&reference).expect("thumbnail");
+        assert!(!first.from_cache);
+        assert_eq!(requests.borrow().len(), 1);
+        assert_eq!(
+            requests.borrow()[0],
+            (ThumbnailType::AvatarHeadShot, 123, 150, 150)
+        );
+
+        // A second request inside the TTL is served from the disk cache and
+        // does not consume the transport.
+        let again = manager.fetch_thumbnail(&reference).expect("cached");
+        assert!(again.from_cache);
+        assert_eq!(again.digest, first.digest);
+        assert_eq!(requests.borrow().len(), 1);
+
+        // The cache key is namespaced away from asset ids, so the same id as
+        // a thumbnail and as an asset are separate entries.
+        let asset = manager.fetch(123, AssetKind::Image).expect("asset");
+        assert!(!asset.from_cache);
+        assert_ne!(asset.digest, first.digest);
+        assert_eq!(requests.borrow().len(), 1);
     }
 }

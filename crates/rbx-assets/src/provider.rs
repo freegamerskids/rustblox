@@ -386,8 +386,51 @@ impl ContentProvider {
             {
                 self.remote_bytes(reference, kind, error)
             }
+            Err(error)
+                if error.kind() == LoadErrorKind::Missing
+                    && matches!(reference.source(), ContentSource::Thumbnail(_)) =>
+            {
+                self.remote_thumbnail(reference, kind, error)
+            }
             Err(error) => Err(error),
         }
+    }
+
+    /// Fetches a `rbxthumb://` reference through the public thumbnails API.
+    ///
+    /// This is the offline fallback when the local thumbnail tree has no
+    /// entry: the transport resolves the type/size/id to an image URL, and the
+    /// decoded bytes must be an image of exactly the requested size. The
+    /// network manager's cache, retry policy and budget apply.
+    fn remote_thumbnail(
+        &mut self,
+        reference: &ContentRef,
+        kind: AssetKind,
+        local_error: LoadError,
+    ) -> Result<ReadBytes, LoadError> {
+        if kind != AssetKind::Image {
+            return Err(LoadError::new(
+                LoadErrorKind::KindMismatch,
+                "thumbnails are always images",
+            ));
+        }
+        let ContentSource::Thumbnail(thumbnail) = reference.source() else {
+            return Err(local_error);
+        };
+        let Some(remote) = self.remote.as_mut() else {
+            return Err(local_error);
+        };
+        let fetched = remote.fetch_thumbnail(thumbnail)?;
+        Ok(ReadBytes {
+            bytes: AssetBytes {
+                bytes: fetched.bytes,
+                digest: fetched.digest,
+                kind,
+                path_hint: None,
+            },
+            remote_id: None,
+            thumbnail_dimensions: Some((thumbnail.width, thumbnail.height)),
+        })
     }
 
     fn remote_bytes(
@@ -1331,5 +1374,95 @@ mod tests {
             AssetFetchStatus::Failure
         );
         assert_eq!(provider.request_queue_size(), 0);
+    }
+
+    #[derive(Debug)]
+    struct PngThumbSource {
+        width: u32,
+        height: u32,
+    }
+
+    impl crate::RemoteSource for PngThumbSource {
+        fn fetch(
+            &self,
+            _request: &crate::RemoteRequest,
+        ) -> Result<crate::RemoteResponse, crate::RemoteError> {
+            Err(crate::RemoteError::new(
+                crate::RemoteErrorKind::Transport,
+                "unexpected asset request",
+            ))
+        }
+
+        fn fetch_thumbnail(
+            &self,
+            request: &crate::ThumbnailRequest,
+        ) -> Result<crate::RemoteResponse, crate::RemoteError> {
+            assert_eq!(
+                request.thumbnail_type(),
+                crate::ThumbnailType::AvatarHeadShot
+            );
+            assert_eq!(request.id(), 7);
+            // The transport always answers 150x150; the 60x60 request below
+            // checks that the provider rejects a mismatched image.
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, self.width, self.height);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder.write_header().expect("png header");
+                writer
+                    .write_image_data(&vec![255u8; (self.width * self.height * 4) as usize])
+                    .expect("png data");
+                writer.finish().expect("png finish");
+            }
+            Ok(crate::RemoteResponse::ok(bytes, "image/png"))
+        }
+    }
+
+    #[test]
+    fn thumbnail_requests_fall_back_to_the_thumbnails_api() {
+        let directory = TempDir::new("provider-thumb");
+        let store = store_with(&directory, &[]);
+        let cache = crate::DiskCache::open(directory.path().join("cache"), true).unwrap();
+        let manager = crate::FetchManager::new(
+            Box::new(PngThumbSource {
+                width: 150,
+                height: 150,
+            }),
+            cache,
+            crate::FetchPolicy::default(),
+        );
+        let mut provider = ContentProvider::with_remote(store, manager);
+        let reference = "rbxthumb://type=AvatarHeadShot&id=7&w=150&h=150";
+        provider.request(reference, AssetKind::Image);
+        let events = provider.step();
+        assert_eq!(provider.status(reference), AssetFetchStatus::Success);
+        match provider.artifact(reference, AssetKind::Image).as_deref() {
+            Ok(crate::Artifact::Image(image)) => {
+                assert_eq!((image.width(), image.height()), (150, 150));
+            }
+            other => panic!("expected a decoded thumbnail image, got {other:?}"),
+        }
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::StatusChanged {
+                status: AssetFetchStatus::Success,
+                ..
+            }
+        )));
+
+        // A size mismatch is a typed failure, not a success with that image.
+        let other = "rbxthumb://type=AvatarHeadShot&id=7&w=60&h=60";
+        provider.request(other, AssetKind::Image);
+        provider.step();
+        assert_eq!(provider.status(other), AssetFetchStatus::Failure);
+        let failure = provider.failure(other).expect("failure record");
+        assert_eq!(
+            failure.kind(),
+            LoadErrorKind::Decode,
+            "{}",
+            failure.detail()
+        );
+        assert!(failure.detail().contains("150x150"), "{failure}");
     }
 }

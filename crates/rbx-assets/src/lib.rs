@@ -66,7 +66,7 @@ pub use mesh::{Mesh, MeshBounds, MeshLod, decode_mesh_bytes};
 pub use provider::{AssetFetchStatus, ContentProvider, ProviderEvent, RequestHandle};
 pub use remote::{
     ACCEPT_ENCODING, MAX_REMOTE_ASSET_BYTES, RemoteError, RemoteErrorKind, RemoteRequest,
-    RemoteResponse, RemoteSource, RemoteStatus,
+    RemoteResponse, RemoteSource, RemoteStatus, ThumbnailRequest,
 };
 pub use store::{AssetBytes, ContentStore, ResolvedAsset, ResolvedLocation};
 pub use translations::{

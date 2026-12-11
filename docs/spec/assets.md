@@ -340,9 +340,24 @@ A thumbnail key resolves in this order:
 1. a manifest entry whose canonical id is the thumbnail key;
 2. `<content-dir>/thumbnails/<CanonicalType>/<id>_<w>x<h>.<ext>`, trying the
    extensions `.png`, `.jpg`, `.jpeg`, `.tga` in that order and taking the
-   first existing file.
+   first existing file;
+3. the public thumbnails API, when a remote manager with network enabled is
+   installed: `https://thumbnails.roblox.com/v1/{users|assets|games}/...`
+   returns a JSON `data[0].imageUrl` for the first `state == "Completed"`
+   row, and that image URL is fetched from the CDN. The user families
+   (`AvatarHeadShot`, `Avatar`, `AvatarBust`), `Asset` and `GameIcon` (the
+   `GameId`/universe id) are supported; a type the public API does not expose
+   by id is a typed failure.
 
-A thumbnail image from either source whose decoded dimensions are not exactly
+The API response is never committed or cached as JSON; only the image bytes
+enter the fetch cache. Thumbnail entries share the fetch manager's request
+budget, retry policy, TTL and disk cache, keyed by a namespaced hash of the
+canonical `rbxthumb://` reference so a thumbnail id can never collide with an
+`rbxassetid://` entry. Offline, a key with no local entry fails and the
+consumer draws its own fallback (the CoreScripts' `LoadableImage` renders the
+default-user silhouette).
+
+A thumbnail image from any source whose decoded dimensions are not exactly
 `w`×`h` is a failure. Thumbnails are always `image` kind.
 
 ### 4.6 `http` and `https`

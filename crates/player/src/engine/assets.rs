@@ -27,9 +27,10 @@ use std::time::Duration;
 use rbx_assets::{
     ACCEPT_ENCODING, AssetBytes, AssetContainer, AssetKind, CLIENT_PACKAGE_USER_AGENT,
     ClientPackageError, ClientPackages, ClientVersion, ContentProvider, ContentRef, ContentStore,
-    DiskCache, FetchManager, FetchPolicy, LoadError, LoadErrorKind, MAX_REMOTE_ASSET_BYTES,
-    ManifestError, PackageRequest, PackageResponse, PackageTransport, RemoteError, RemoteErrorKind,
-    RemoteRequest, RemoteResponse, RemoteSource, RemoteStatus, Sleeper,
+    DEFAULT_USER_AGENT, DiskCache, FetchManager, FetchPolicy, LoadError, LoadErrorKind,
+    MAX_REMOTE_ASSET_BYTES, ManifestError, PackageRequest, PackageResponse, PackageTransport,
+    RemoteError, RemoteErrorKind, RemoteRequest, RemoteResponse, RemoteSource, RemoteStatus,
+    Sleeper, ThumbnailRequest, ThumbnailType,
 };
 use rbx_dom::{Dom, Instance};
 use rbx_formats::Tree;
@@ -398,15 +399,61 @@ impl UreqRemoteSource {
 
 impl RemoteSource for UreqRemoteSource {
     fn fetch(&self, request: &RemoteRequest) -> Result<RemoteResponse, RemoteError> {
-        let mut url = format!("{ASSET_DELIVERY_ENDPOINT}{}", request.asset_id());
+        if let Some(thumbnail) = request.thumbnail() {
+            return self.fetch_thumbnail(thumbnail);
+        }
+        let url = format!("{ASSET_DELIVERY_ENDPOINT}{}", request.asset_id());
+        self.get(&url, request.user_agent(), request.if_none_match())
+    }
+
+    fn fetch_thumbnail(&self, request: &ThumbnailRequest) -> Result<RemoteResponse, RemoteError> {
+        let api_url = thumbnail_api_url(request)?;
+        let api = self.get(&api_url, DEFAULT_USER_AGENT, None)?;
+        if api.status != RemoteStatus::Ok {
+            return Ok(api);
+        }
+        let image_url: String = serde_json::from_slice::<serde_json::Value>(&api.bytes)
+            .ok()
+            .and_then(|document| {
+                document
+                    .get("data")?
+                    .as_array()?
+                    .iter()
+                    .find(|entry| {
+                        entry.get("state").and_then(|state| state.as_str()) == Some("Completed")
+                    })?
+                    .get("imageUrl")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .ok_or_else(|| {
+                RemoteError::new(
+                    RemoteErrorKind::Transport,
+                    format!("thumbnails API returned no completed image for {}", api_url),
+                )
+            })?;
+        let image = self.get(&image_url, DEFAULT_USER_AGENT, None)?;
+        Ok(image)
+    }
+}
+
+impl UreqRemoteSource {
+    /// Performs one GET, following at most [`MAX_REDIRECTS`] HTTPS redirects.
+    fn get(
+        &self,
+        url: &str,
+        user_agent: &str,
+        etag: Option<&str>,
+    ) -> Result<RemoteResponse, RemoteError> {
+        let mut url = url.to_owned();
         for _ in 0..=MAX_REDIRECTS {
             let mut call = self
                 .agent
                 .get(&url)
-                .set("User-Agent", request.user_agent())
+                .set("User-Agent", user_agent)
                 .set("Accept", "*/*")
                 .set("Accept-Encoding", ACCEPT_ENCODING);
-            if let Some(etag) = request.if_none_match() {
+            if let Some(etag) = etag {
                 call = call.set("If-None-Match", etag);
             }
             let response = match call.call() {
@@ -433,6 +480,43 @@ impl RemoteSource for UreqRemoteSource {
             format!("more than {MAX_REDIRECTS} redirects"),
         ))
     }
+}
+
+/// The public thumbnails endpoint for one request.
+///
+/// The user thumbnail families are the desktop People/Gallery surfaces; the
+/// asset family covers places that ask for an asset thumbnail by id. A type
+/// the public API does not expose by id is refused rather than guessed.
+fn thumbnail_api_url(request: &ThumbnailRequest) -> Result<String, RemoteError> {
+    let id = request.id();
+    let size = request.size();
+    let url = match request.thumbnail_type() {
+        ThumbnailType::AvatarHeadShot => format!(
+            "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={id}&size={size}&format=Png&isCircular=false"
+        ),
+        ThumbnailType::Avatar => format!(
+            "https://thumbnails.roblox.com/v1/users/avatar?userIds={id}&size={size}&format=Png&isCircular=false"
+        ),
+        ThumbnailType::AvatarBust => format!(
+            "https://thumbnails.roblox.com/v1/users/avatar-bust?userIds={id}&size={size}&format=Png&isCircular=false"
+        ),
+        ThumbnailType::Asset => {
+            format!("https://thumbnails.roblox.com/v1/assets?assetIds={id}&size={size}&format=Png")
+        }
+        ThumbnailType::GameIcon => format!(
+            "https://thumbnails.roblox.com/v1/games/icons?universeIds={id}&size={size}&format=Png&isCircular=false"
+        ),
+        other => {
+            return Err(RemoteError::new(
+                RemoteErrorKind::Transport,
+                format!(
+                    "the public thumbnails API has no {} request by id {id}",
+                    other.as_str()
+                ),
+            ));
+        }
+    };
+    Ok(url)
 }
 
 fn is_redirect(status: u16) -> bool {

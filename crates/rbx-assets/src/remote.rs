@@ -16,12 +16,68 @@ pub const MAX_REMOTE_ASSET_BYTES: u64 = 512 * 1024 * 1024;
 /// transport must not decode it itself.
 pub const ACCEPT_ENCODING: &str = "gzip";
 
+/// One thumbnail request at the public thumbnails API.
+///
+/// The client resolves `rbxthumb://` references through this request rather
+/// than the asset-delivery path: the thumbnail service maps the type and user
+/// or asset id to an image URL at the requested size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThumbnailRequest {
+    thumbnail_type: crate::uri::ThumbnailType,
+    id: u64,
+    width: u32,
+    height: u32,
+}
+
+impl ThumbnailRequest {
+    /// Builds a request for one thumbnail reference.
+    pub fn new(
+        thumbnail_type: crate::uri::ThumbnailType,
+        id: u64,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        Self {
+            thumbnail_type,
+            id,
+            width,
+            height,
+        }
+    }
+
+    /// The thumbnail type.
+    pub fn thumbnail_type(&self) -> crate::uri::ThumbnailType {
+        self.thumbnail_type
+    }
+
+    /// The user or asset id, in decimal.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The requested width in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// The requested height in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The `size` query value, `<width>x<height>`.
+    pub fn size(&self) -> String {
+        format!("{}x{}", self.width, self.height)
+    }
+}
+
 /// One asset-delivery request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRequest {
     asset_id: u64,
     if_none_match: Option<String>,
     user_agent: String,
+    thumbnail: Option<ThumbnailRequest>,
 }
 
 impl RemoteRequest {
@@ -35,7 +91,23 @@ impl RemoteRequest {
             asset_id,
             if_none_match,
             user_agent: user_agent.into(),
+            thumbnail: None,
         }
+    }
+
+    /// Marks this request as a thumbnail fetch.
+    #[must_use]
+    pub fn with_thumbnail(mut self, thumbnail: ThumbnailRequest) -> Self {
+        self.thumbnail = Some(thumbnail);
+        self
+    }
+
+    /// The thumbnail requested by this call, if any.
+    ///
+    /// When set, the transport must resolve it through the thumbnails API
+    /// rather than the asset-delivery endpoint the id names.
+    pub fn thumbnail(&self) -> Option<&ThumbnailRequest> {
+        self.thumbnail.as_ref()
     }
 
     /// The decimal asset id to fetch.
@@ -285,4 +357,20 @@ impl std::error::Error for RemoteError {}
 pub trait RemoteSource: fmt::Debug {
     /// Fetches one asset.
     fn fetch(&self, request: &RemoteRequest) -> Result<RemoteResponse, RemoteError>;
+
+    /// Fetches one thumbnail image.
+    ///
+    /// The default refuses, so a transport that only speaks the
+    /// asset-delivery endpoint keeps working; the player's HTTP transport
+    /// resolves the public thumbnails API. A `fetch` that receives a request
+    /// with [`RemoteRequest::thumbnail`] set must delegate here.
+    fn fetch_thumbnail(&self, request: &ThumbnailRequest) -> Result<RemoteResponse, RemoteError> {
+        Err(RemoteError::new(
+            RemoteErrorKind::Transport,
+            format!(
+                "thumbnail transport is not installed for {} {}x{}",
+                request.id, request.width, request.height
+            ),
+        ))
+    }
 }
