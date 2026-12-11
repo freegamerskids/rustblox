@@ -19,6 +19,7 @@ rbx-formats.workspace = true
 rbx-script.workspace = true
 rbx-physics.workspace = true
 rbx-terrain.workspace = true
+rbx-effects.workspace = true
 rbx-render.workspace = true
 rbx-net.workspace = true
 rbx-audio.workspace = true

@@ -15,6 +15,7 @@ mod audio;
 mod camera;
 mod character;
 mod controls;
+mod effects;
 mod gui;
 mod gui_events;
 mod humanoid;
@@ -37,6 +38,7 @@ pub use audio::{
 pub use camera::{CameraBounds, CameraConfig, CameraController};
 pub use character::{CharacterConfig, build_default_character, build_default_character_at};
 pub use controls::{ControlConfig, PlayerController};
+pub use effects::EffectsHost;
 pub use gui::{
     DeliveredGuiAction, GuiActionKind, GuiScene, MonospaceFontMetrics, PlayerGuiHitTest,
     collect_screen_guis, player_gui_roots,
@@ -48,8 +50,9 @@ pub use physics::PhysicsWorldProvider;
 pub use procedural_anim::{AnimationConfig, CharacterPose, ProceduralAnimator};
 pub use scene::{
     SceneSettings, build_frame_input, build_frame_input_with_content,
-    build_frame_input_with_content_and_terrain, build_frame_input_with_terrain, build_snapshot,
-    build_snapshot_with_content, build_snapshot_with_terrain,
+    build_frame_input_with_content_and_terrain, build_frame_input_with_content_terrain_effects,
+    build_frame_input_with_terrain, build_snapshot, build_snapshot_with_content,
+    build_snapshot_with_terrain,
 };
 pub use services::{ServicesConfig, ServicesHost, reset_data_root};
 pub use terrain::{TerrainEligibility, TerrainEngine};
@@ -67,9 +70,9 @@ use rbx_formats::xml::{Diagnostic, XmlReader};
 use rbx_reflection::PropertyDescriptor;
 use rbx_reflection::ReflectionDatabase;
 use rbx_script::{
-    AnimProvider, AudioService, ContentService, ErrorRecord, OutputKind, OutputRecord, PhysicsStep,
-    ScriptContext, ScriptContextKind, ScriptError, ScriptMetadata, SoundAssetResolver,
-    WorldQueries,
+    AnimProvider, AudioService, ContentService, EffectService, ErrorRecord, OutputKind,
+    OutputRecord, PhysicsStep, ScriptContext, ScriptContextKind, ScriptError, ScriptMetadata,
+    SoundAssetResolver, WorldQueries,
 };
 use rbx_variant::{Ref, Variant};
 
@@ -484,6 +487,7 @@ pub struct Engine {
     characters: Rc<RefCell<CharacterSystem>>,
     physics: Rc<RefCell<PhysicsWorldProvider>>,
     terrain: Rc<RefCell<TerrainEngine>>,
+    effects: Rc<RefCell<EffectsHost>>,
     anim: Rc<RefCell<dyn AnimProvider>>,
     controller: Option<PlayerController>,
     local_player: Option<Ref>,
@@ -581,6 +585,17 @@ impl Engine {
             Rc::clone(&metadata),
         )));
         physics.borrow_mut().set_terrain(Rc::clone(&terrain));
+        let effects = Rc::new(RefCell::new(EffectsHost::new(
+            context.dom(),
+            Rc::clone(&metadata),
+            kind,
+            content.clone(),
+            0,
+        )));
+        physics.borrow_mut().set_effects(Rc::clone(&effects));
+        effects.borrow_mut().set_physics(Rc::downgrade(&physics));
+        let effect_service: Rc<RefCell<dyn EffectService>> = effects.clone();
+        context.set_effect_service(effect_service);
         let world: Rc<RefCell<dyn WorldQueries>> = physics.clone();
         context.set_world_provider(world);
         let mut characters = CharacterSystem::new(context.dom(), Rc::clone(&physics), kind);
@@ -595,9 +610,11 @@ impl Engine {
             let step: Rc<RefCell<dyn PhysicsStep>> = characters.clone();
             context.set_physics_step(step);
         } else {
-            let step: Rc<RefCell<dyn PhysicsStep>> = Rc::new(RefCell::new(
-                humanoid::ClientCharacterHook::new(Rc::clone(&characters)),
-            ));
+            let step: Rc<RefCell<dyn PhysicsStep>> =
+                Rc::new(RefCell::new(effects::ClientPhysicsStep::new(
+                    humanoid::ClientCharacterHook::new(Rc::clone(&characters)),
+                    Rc::clone(&physics),
+                )));
             context.set_physics_step(step);
         }
         // Every host keeps an input runtime so an embedding host can feed an
@@ -617,6 +634,7 @@ impl Engine {
             characters,
             physics,
             terrain,
+            effects,
             anim,
             controller,
             local_player: None,
@@ -635,6 +653,11 @@ impl Engine {
     /// The live terrain value for this engine.
     pub fn terrain(&self) -> Rc<RefCell<TerrainEngine>> {
         Rc::clone(&self.terrain)
+    }
+
+    /// The engine's effects state and script methods.
+    pub fn effects(&self) -> Rc<RefCell<EffectsHost>> {
+        Rc::clone(&self.effects)
     }
 
     /// Installs the local server data-service backends.
@@ -711,11 +734,13 @@ impl Engine {
         let dom = self.context.dom();
         let terrain = Rc::clone(&self.terrain);
         let mut terrain = terrain.borrow_mut();
-        scene::build_frame_input_with_content_and_terrain(
+        let effects = self.effects.borrow();
+        scene::build_frame_input_with_content_terrain_effects(
             &dom,
             settings,
             self.content.as_ref(),
             Some(&mut terrain),
+            Some(&effects.render_data()),
         )
     }
 
@@ -750,7 +775,12 @@ impl Engine {
                 content.borrow_mut().sync_image_consumers(&dom);
             }
         }
+        self.physics.borrow_mut().set_frame_delta(seconds);
         self.context.advance(seconds);
+        // Row 13: after the PreRender drain and before the render snapshot.
+        if self.context.kind() == ScriptContextKind::Client {
+            self.effects.borrow_mut().step_frame(seconds);
+        }
         self.dispatch_gui_events();
         let actions = self.characters.borrow_mut().take_finish_actions();
         self.apply_character_finish(actions);

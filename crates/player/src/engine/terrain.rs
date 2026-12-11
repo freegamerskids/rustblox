@@ -307,6 +307,77 @@ impl TerrainEngine {
         &self.render.draws
     }
 
+    /// Removes every non-water voxel whose centre lies within `radius` of
+    /// `center`.
+    ///
+    /// This is the row-5 `Explosion` crater request of `docs/spec/effects.md`
+    /// §3.10.5. Liquid voxels are preserved; the edit is written back into the
+    /// `Terrain` instance and invalidates the derived meshes and collider.
+    pub fn crater_sphere(&mut self, center: Vector3, radius: f32) -> Result<(), TerrainApiError> {
+        if !center.x.is_finite() || !center.y.is_finite() || !center.z.is_finite() {
+            return Err(TerrainApiError::new("crater centre must be finite"));
+        }
+        if !radius.is_finite() {
+            return Err(TerrainApiError::new("crater radius must be finite"));
+        }
+        let radius = radius.clamp(0.0, 100.0);
+        if radius <= 0.0 {
+            return Ok(());
+        }
+        let extent = Vector3::new(radius, radius, radius);
+        let region =
+            Region3::new(center - extent, center + extent).expand_to_grid(rbx_terrain::CELL_SIZE);
+        let read = self
+            .terrain
+            .read_voxel_channels(
+                region,
+                rbx_terrain::CELL_SIZE,
+                &[VoxelChannel::SolidOccupancy],
+            )
+            .map_err(Self::terrain_error)?;
+        let Some(ChannelData::Occupancies(occupancies)) = read.get(VoxelChannel::SolidOccupancy)
+        else {
+            return Ok(());
+        };
+        let mut occupancies = occupancies.clone();
+        let [nx, ny, nz] = read.size();
+        let origin = rbx_terrain::world_to_cell(region.min);
+        let radius_squared = radius * radius;
+        let mut changed = false;
+        for x in 0..nx {
+            for y in 0..ny {
+                for z in 0..nz {
+                    let index = (x * ny + y) * nz + z;
+                    if occupancies.get(index).copied().unwrap_or(0.0) <= 0.0 {
+                        continue;
+                    }
+                    let cell = rbx_math::Vector3int16::new(
+                        origin.x.saturating_add(x as i16),
+                        origin.y.saturating_add(y as i16),
+                        origin.z.saturating_add(z as i16),
+                    );
+                    let offset = rbx_terrain::cell_center_to_world(cell) - center;
+                    if offset.dot(offset) <= radius_squared {
+                        occupancies[index] = 0.0;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        let write = ChannelWrite {
+            solid_occupancy: Some(occupancies),
+            ..ChannelWrite::default()
+        };
+        self.terrain
+            .write_voxel_channels(region, rbx_terrain::CELL_SIZE, &write)
+            .map_err(Self::terrain_error)?;
+        self.after_edit()?;
+        Ok(())
+    }
+
     /// The current water appearance values.
     pub fn water_properties(&mut self) -> rbx_terrain::WaterProperties {
         self.sync_water();

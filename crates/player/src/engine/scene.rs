@@ -51,6 +51,7 @@ use rbx_render::{
 use rbx_variant::{EnumValue, Variant};
 
 use super::assets::ContentHost;
+use super::effects::EffectRenderData;
 
 /// The per-frame host inputs the scene mapper needs.
 ///
@@ -118,6 +119,22 @@ pub fn build_frame_input_with_content_and_terrain(
     content: Option<&std::rc::Rc<std::cell::RefCell<ContentHost>>>,
     terrain: Option<&mut super::TerrainEngine>,
 ) -> FrameInput {
+    build_frame_input_with_content_terrain_effects(dom, settings, content, terrain, None)
+}
+
+/// Builds the frame input with the content backend, terrain and the effects
+/// phase output.
+///
+/// This is the engine's frame hand-off: the effects draws are completed with
+/// the frame's camera before [`rbx_render::FrameInput::build`] sorts and
+/// snapshots the scene.
+pub fn build_frame_input_with_content_terrain_effects(
+    dom: &Dom,
+    settings: &SceneSettings,
+    content: Option<&std::rc::Rc<std::cell::RefCell<ContentHost>>>,
+    terrain: Option<&mut super::TerrainEngine>,
+    effects: Option<&EffectRenderData<'_>>,
+) -> FrameInput {
     let root = dom.root();
     let workspace = root.find_service("Workspace").ok().flatten();
     let lighting_instance = root.find_service("Lighting").ok().flatten();
@@ -138,6 +155,9 @@ pub fn build_frame_input_with_content_and_terrain(
     let camera = camera_instance
         .as_ref()
         .map(|instance| camera_from(instance, settings.viewport));
+    if let Some(effects) = effects {
+        scene.effects = super::effects::build_draws(dom, effects, camera.as_ref());
+    }
 
     let mut post_effects = Vec::new();
     if let Some(lighting) = &lighting_instance {

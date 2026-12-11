@@ -28,6 +28,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use rbx_dom::{Dom, Instance};
+use rbx_effects::{BlastEvent, JointKind as BlastJointKind, JointSnapshot, PartSnapshot};
 use rbx_math::{CFrame, Vector3};
 use rbx_physics::{
     ActuatorType, AlignMode, AlignOrientation, AlignPosition, AlignType, AngularVelocity,
@@ -40,9 +41,9 @@ use rbx_physics::{
     VectorForce, VelocityConstraintMode, World,
 };
 use rbx_script::{
-    AssemblyVelocity, OverlapQuery, PhysicsStep, PhysicsStepOutput, PhysicsWrite, QueryFilter,
-    RaycastQuery, ScriptMetadata, TouchKind, TouchTransition, WorldQueries, WorldQueryError,
-    WorldRaycastResult,
+    AssemblyVelocity, EventArg, OverlapQuery, PhysicsStep, PhysicsStepOutput, PhysicsWrite,
+    QueryFilter, RaycastQuery, ScriptMetadata, SignalEmission, SignalTarget, TouchKind,
+    TouchTransition, WorldQueries, WorldQueryError, WorldRaycastResult,
 };
 use rbx_variant::{Ref, Variant};
 
@@ -61,6 +62,8 @@ pub struct PhysicsWorldProvider {
     no_collisions: HashMap<Ref, MirroredNoCollision>,
     terrain: Option<Rc<RefCell<TerrainEngine>>>,
     terrain_revision: Option<u64>,
+    effects: Option<Rc<RefCell<super::effects::EffectsHost>>>,
+    frame_delta: f64,
 }
 
 impl fmt::Debug for PhysicsWorldProvider {
@@ -199,6 +202,8 @@ impl PhysicsWorldProvider {
             no_collisions: HashMap::new(),
             terrain: None,
             terrain_revision: None,
+            effects: None,
+            frame_delta: 0.0,
         }
     }
 
@@ -226,6 +231,47 @@ impl PhysicsWorldProvider {
     pub fn set_terrain(&mut self, terrain: Rc<RefCell<TerrainEngine>>) {
         self.terrain = Some(terrain);
         self.terrain_revision = None;
+    }
+
+    /// Installs the effects host that runs the row-5 blast phase.
+    pub fn set_effects(&mut self, effects: Rc<RefCell<super::effects::EffectsHost>>) {
+        self.effects = Some(effects);
+    }
+
+    /// Records the frame's wall-clock delta for the blast cleanup timer.
+    ///
+    /// The physics step receives `simDelta`; the effects spec uses
+    /// `frameDelta` for the explosion timer, so the engine sets this before
+    /// the frame advances.
+    pub fn set_frame_delta(&mut self, seconds: f64) {
+        self.frame_delta = if seconds.is_finite() && seconds > 0.0 {
+            seconds
+        } else {
+            0.0
+        };
+    }
+
+    /// The parent assembly's linear velocity at a world position.
+    ///
+    /// This is the `VelocityInheritance` input of the effects spec: the
+    /// assembly linear velocity plus the angular term about the centre of
+    /// mass. An anchored or unknown part returns zero.
+    pub fn assembly_velocity_at(&mut self, part: Ref, position: Vector3) -> Option<Vector3> {
+        let id = self.part_id(part)?;
+        let (linear, angular) = {
+            let part = self.world.part(id)?;
+            (
+                part.assembly_linear_velocity(),
+                part.assembly_angular_velocity(),
+            )
+        };
+        let Some(center) = self.world.assembly_center_of_mass(id) else {
+            return Some(linear);
+        };
+        if self.world.part(id).is_some_and(|part| part.anchored()) {
+            return Some(Vector3::ZERO);
+        }
+        Some(linear + angular.cross(position - center))
     }
 
     /// The physics part id mirrored for a tree part.
@@ -469,6 +515,7 @@ impl PhysicsWorldProvider {
         let report = self.world.step(delta);
         self.write_back(output);
         self.remove_fallen(&report.fell, output);
+        self.run_blast(output);
         for event in &report.touch_events {
             let Some(part) = self.by_id.get(&event.part).copied() else {
                 continue;
@@ -490,6 +537,182 @@ impl PhysicsWorldProvider {
             };
             output.touches.push(TouchTransition { part, other, kind });
         }
+    }
+
+    /// Runs the row-5 blast phase for a client host.
+    ///
+    /// A client does not advance the world, so the mirror is reconciled from
+    /// the replicated tree before the blast query. The returned events still
+    /// drive `Explosion.Hit` and the local visual burst.
+    pub(crate) fn client_blast(&mut self, output: &mut PhysicsStepOutput) {
+        self.sync();
+        self.run_blast(output);
+    }
+
+    /// Runs the row-5 blast phase and applies its records.
+    ///
+    /// Impulses are applied to the world at the assembly centre of mass,
+    /// joints are removed from the tree, craters are cut from terrain, and
+    /// `Explosion.Hit` emissions are queued for the host to fire before the
+    /// frame's touch transitions.
+    fn run_blast(&mut self, output: &mut PhysicsStepOutput) {
+        let Some(effects) = self.effects.clone() else {
+            return;
+        };
+        let parts = self.blast_parts();
+        let joints = self.blast_joints();
+        let frame = {
+            let mut effects = effects.borrow_mut();
+            effects.blast_phase(self.frame_delta, &parts, &joints)
+        };
+        for event in frame.events {
+            match event {
+                BlastEvent::Impulse {
+                    part,
+                    delta_velocity,
+                    ..
+                } => {
+                    let Some(referent) = Ref::new(part) else {
+                        continue;
+                    };
+                    let Some(mirrored) = self.parts.get(&referent) else {
+                        continue;
+                    };
+                    let id = mirrored.id;
+                    let Some(mass) = self.world.assembly_mass(id) else {
+                        continue;
+                    };
+                    self.world.apply_impulse(id, delta_velocity * mass);
+                }
+                BlastEvent::Hit {
+                    explosion,
+                    part,
+                    distance,
+                } => {
+                    let (Some(explosion), Some(part)) = (Ref::new(explosion.get()), Ref::new(part))
+                    else {
+                        continue;
+                    };
+                    output.blast_signals.push(SignalEmission {
+                        instance: explosion,
+                        target: SignalTarget::Named("Hit".to_owned()),
+                        args: vec![
+                            EventArg::Instance(Some(part)),
+                            EventArg::Value(Variant::Float64(f64::from(distance))),
+                        ],
+                    });
+                }
+                BlastEvent::JointBroken { joint, .. } => {
+                    let Some(referent) = Ref::new(joint) else {
+                        continue;
+                    };
+                    if let Some(mirrored) = self.joints.remove(&referent) {
+                        self.world.remove_joint(mirrored.id);
+                    }
+                    if let Some(instance) = self.dom.instance(referent) {
+                        let _ = instance.destroy();
+                    }
+                }
+                BlastEvent::Crater { center, radius, .. } => {
+                    if let Some(terrain) = &self.terrain {
+                        let _ = terrain.borrow_mut().crater_sphere(center, radius);
+                    }
+                }
+                BlastEvent::Unparent { explosion } => {
+                    if let Some(referent) = Ref::new(explosion.get()) {
+                        output.removed.push(referent);
+                    }
+                }
+                BlastEvent::Detonated { .. } | BlastEvent::BurstQueued { .. } => {}
+            }
+        }
+        // Publish the impulses as property writes before the host dispatches
+        // `Hit`, so an immediate handler observes the post-blast velocity.
+        self.write_back(output);
+    }
+
+    /// The Workspace snapshot the blast query sees, in depth-first order.
+    fn blast_parts(&mut self) -> Vec<PartSnapshot> {
+        let mut parts = Vec::new();
+        for instance in self.workspace_descendants() {
+            let class = instance.class_name();
+            if class == "Terrain" || !self.is_a(&class, "BasePart") {
+                continue;
+            }
+            let Some(id) = self.part_id(instance.referent()) else {
+                continue;
+            };
+            let Some(part) = self.world.part(id) else {
+                continue;
+            };
+            let (cframe, size, anchored, part_mass) =
+                (part.cframe(), part.size(), part.anchored(), part.mass());
+            let mass = self.world.assembly_mass(id).unwrap_or(part_mass);
+            parts.push(PartSnapshot {
+                id: instance.referent().get(),
+                cframe,
+                size,
+                mass,
+                anchored,
+                assembly: None,
+            });
+        }
+        parts
+    }
+
+    /// Every `JointInstance` and `WeldConstraint` in Workspace order.
+    fn blast_joints(&mut self) -> Vec<JointSnapshot> {
+        let mut joints = Vec::new();
+        for instance in self.workspace_descendants() {
+            let class = instance.class_name();
+            let id = instance.referent().get();
+            if class == "WeldConstraint" {
+                let (Some(part0), Some(part1)) = (
+                    self.referent_property(&instance, "Part0"),
+                    self.referent_property(&instance, "Part1"),
+                ) else {
+                    continue;
+                };
+                let (Some(a), Some(b)) = (self.part_position(part0), self.part_position(part1))
+                else {
+                    continue;
+                };
+                joints.push(JointSnapshot::new(
+                    id,
+                    BlastJointKind::WeldConstraint,
+                    (a + b) * 0.5,
+                ));
+            } else if class == "JointInstance" || self.is_a(&class, "JointInstance") {
+                let Some(part0) = self.referent_property(&instance, "Part0") else {
+                    continue;
+                };
+                let Some(id0) = self.part_id(part0) else {
+                    continue;
+                };
+                let Some(part) = self.world.part(id0) else {
+                    continue;
+                };
+                let c0 = self.cframe_property(&instance, "C0");
+                let point = part.cframe() * c0.position();
+                joints.push(JointSnapshot::new(id, BlastJointKind::JointInstance, point));
+            }
+        }
+        joints
+    }
+
+    fn part_position(&self, referent: Ref) -> Option<Vector3> {
+        let id = self.part_id(referent)?;
+        self.world.part(id).map(|part| part.cframe().position())
+    }
+
+    fn workspace_descendants(&self) -> Vec<Instance> {
+        self.dom
+            .root()
+            .find_service("Workspace")
+            .ok()
+            .flatten()
+            .map(|workspace| workspace.descendants())
+            .unwrap_or_default()
     }
 
     /// Queues every pose and velocity the world changed since the last
