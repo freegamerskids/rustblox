@@ -3230,14 +3230,11 @@ host leaves occurrences queued for it through
   A reference whose target has not arrived is retried on later batches.
 - Destroys are `0x01` delete records. Identities are retired after the last
   client that knew the instance has received the delete.
-- `Size` is `NotReplicated` and travels on the specialised `0x03` channel.
-  `Color` and `Shape` also are `NotReplicated`, but the global property table
-  is keyed by name and orders classes alphabetically: constraint classes
-  declare `Color` as `BrickColor` and another class declares `Shape` as a
-  float, so a global-index update would decode a part colour or shape with
-  the wrong type. Those two values travel in the class-relative creation and
-  state records instead, where the declared type is unambiguous. `Size` has a
-  consistent global type and uses the documented carrier.
+- `Size`, `Color` and `Shape` are `NotReplicated` and travel on the
+  specialised `0x03` channel. The global property table has one entry per
+  class declaration, so the address carries that class's own wire type
+  (`Color3` versus `Color3uint8`, `PartType` versus other enums) instead of a
+  type shared through the property name (application spec section 19.6).
 - Attributes and CollectionService tags are not carried. The public material
   leaves their wire encoding open (application spec Q14), and no script-visible
   value in the current host depends on them.

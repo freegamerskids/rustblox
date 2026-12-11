@@ -1167,15 +1167,10 @@ fn sendable_value(
         return None;
     }
     let descriptor = rbx_reflection::database().property(class, name)?;
-    // `Part.Color` shares its name with constraint and atmosphere `Color`
-    // properties whose wire types differ. The specialised `0x03` carrier
-    // addresses a property by its global name index, so it would decode the
-    // part colour with another class's type. The class-relative creation or
-    // state record has no such ambiguity, so the one specialised property
-    // travels there instead.
-    if descriptor.has_tag(rbx_reflection::PropertyTag::NotReplicated)
-        && !matches!(name, "Color" | "Shape")
-    {
+    // `NotReplicated` properties travel on the specialised channels instead
+    // (visual `0x03`, physics `0x85`); a creation or state record must not
+    // carry one (application spec section 7.2).
+    if descriptor.has_tag(rbx_reflection::PropertyTag::NotReplicated) {
         return None;
     }
     // Internal blob properties (`ModelMeshData`, `SlimHash`, `Materials`)
@@ -2060,7 +2055,7 @@ fn push_initial_visuals(
         return;
     };
     for property in VisualProperty::ALL {
-        if property != VisualProperty::Size || !property.applies_to(&class) {
+        if !property.applies_to(&class) {
             continue;
         }
         let Some(value) = instance.get_property(property.name()) else {
@@ -2089,7 +2084,7 @@ fn push_changed_visuals(
         let Some(property) = VisualProperty::from_name(name) else {
             continue;
         };
-        if property != VisualProperty::Size || !property.applies_to(&class) {
+        if !property.applies_to(&class) {
             continue;
         }
         let Some(value) = instance.get_property(property.name()) else {

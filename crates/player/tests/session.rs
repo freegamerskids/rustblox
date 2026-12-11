@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use player::engine::{self, ServicesConfig, ServicesHost, Session};
 use rbx_dom::{Dom, Instance};
-use rbx_variant::{ProtectedString, Variant};
+use rbx_math::Color3;
+use rbx_variant::{EnumValue, ProtectedString, Variant};
 
 const DT: f64 = 1.0 / 60.0;
 
@@ -579,6 +580,63 @@ impl Drop for TempRoot {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+#[test]
+fn visual_color_and_shape_reach_the_client_after_join() {
+    let dom = place(
+        "RemoteEvent",
+        r#"
+local part = workspace.VisualPart
+print("server initial", string.format("%.3f", part.Color.R), part.Shape.Name)
+task.wait(0.2)
+part.Color = Color3.new(0.9, 0.1, 0.2)
+part.Shape = Enum.PartType.Wedge
+print("server changed")
+"#,
+        r#"
+local part = workspace.VisualPart
+print("client initial", string.format("%.3f", part.Color.R), part.Shape.Name)
+task.wait(0.4)
+print("client changed", string.format("%.3f", part.Color.R), part.Shape.Name)
+"#,
+    );
+    let workspace = dom
+        .root()
+        .get_service("Workspace")
+        .expect("create Workspace")
+        .expect("Workspace is a service");
+    let part = dom
+        .new_instance_with_parent("Part", Some(&workspace))
+        .expect("create Part");
+    set(&part, "Name", Variant::String("VisualPart".to_owned()));
+    set(&part, "Color", Variant::Color3(Color3::new(0.2, 0.4, 0.6)));
+    // 1 is `Enum.PartType.Block`.
+    set(&part, "Shape", Variant::Enum(EnumValue(1)));
+
+    let mut session = Session::new(dom, 1, DT).expect("session");
+    let output = run_collect(&mut session, 60);
+    assert_no_errors(&mut session);
+
+    // `Color` and `Shape` are `NotReplicated`, so they cannot travel in the
+    // join or state records; seeing both values proves the specialised
+    // `0x03` channel carried the initial state and the post-join change.
+    assert!(
+        output
+            .iter()
+            .any(|line| line == "[client1] client initial 0.200 Block"),
+        "initial colour and shape missing: {output:?}"
+    );
+    assert!(
+        output
+            .iter()
+            .any(|line| line == "[client1] client changed 0.900 Wedge"),
+        "changed colour and shape missing: {output:?}"
+    );
+    assert!(
+        output.iter().any(|line| line == "[server] server changed"),
+        "server script did not run: {output:?}"
+    );
 }
 
 #[test]
