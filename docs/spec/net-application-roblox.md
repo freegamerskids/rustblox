@@ -1035,8 +1035,7 @@ class default and no more bytes follow. When nonzero, five `f32BE` values in
 order: density, friction, elasticity, friction weight, elasticity weight.
 There is no acoustic-absorption field on the wire. The file format's flag byte
 and optional sixth float are a different encoding; see `formats-binary.md`
-§3.23 and `net-protocol.md` §6.1 (which describes the interim rustblox value
-model, not this wire form). A server that needs to reproduce a non-default
+§3.23 for the storage form. A server that needs to reproduce a non-default
 acoustic absorption cannot do so through this property encoding; that field is
 storage-only in the public format (Q13).
 

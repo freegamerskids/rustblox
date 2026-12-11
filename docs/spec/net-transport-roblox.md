@@ -1,10 +1,9 @@
 # Roblox transport and session framing
 
-> **Status: target spec.** This is the compatibility transport for `rbx-net`.
-> It replaces the interim `RBXN` protocol described in
-> `docs/spec/net-protocol.md`. The replication layer that rides on top is
-> specified separately in `docs/spec/net-application-roblox.md`; this document
-> stops at the application-message envelope and the compression container.
+> **Status: target spec.** This is the transport `rbx-net` implements. The
+> replication layer that rides on top is specified separately in
+> `docs/spec/net-application-roblox.md`; this document stops at the
+> application-message envelope and the compression container.
 >
 > The document is a black-box specification. It contains no decompiled or
 > disassembled code, no pseudocode derived from client binaries, and no source
@@ -2732,10 +2731,8 @@ by the caller.
 
 ## 17. Implementation notes: `rbx-net` session layer (2026-12-11)
 
-These notes cover the compatible session layer added as
-`crates/rbx-net/src/roblox/`. The crate still ships the interim `RBXN`
-protocol until the switch lands; the new modules are additive and do not share
-state with the interim ones.
+These notes cover the session layer in `crates/rbx-net/src/roblox/`. It is the
+crate's only protocol layer; the host integration lives in `player`.
 
 ### 17.1 Shape
 

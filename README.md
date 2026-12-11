@@ -70,7 +70,7 @@ It runs `cargo fmt --check`, clippy with `-D warnings`, the workspace tests and 
 | `rbx-effects` | Particles, beams, trails, legacy effects, explosions |
 | `rbx-assets` | Offline content store and decoders (PNG/JPEG/TGA, glTF/OBJ, WAV/Ogg/FLAC/MP3) |
 | `rbx-services` | Local DataStore, MemoryStore, Messaging, teleport and marketplace backends |
-| `rbx-net` | Replication and remotes (interim protocol; see Limitations) |
+| `rbx-net` | Replication and remotes over the Roblox protocol |
 
 Layering rules and ownership live in [AGENTS.md](AGENTS.md).
 
@@ -88,7 +88,7 @@ test vectors and open questions:
 | World simulation | `physics`, `terrain`, `effects`, `humanoid-character`, `tween-animation` |
 | Presentation | `rendering`, `gui-layout`, `input`, `audio` |
 | Content and persistence | `assets`, `server-services` |
-| Networking | `net-replication`, `net-protocol` (interim), and the Roblox-protocol compatibility specs |
+| Networking | `net-replication` and the Roblox-protocol transport and application specs |
 | Player binary | `player-run`, `player-play` |
 
 [`docs/spec/README.md`](docs/spec/README.md) describes the required shape of a spec.
@@ -113,10 +113,11 @@ assets, and nothing here is translated from decompiled or disassembled Roblox co
 
 ## Limitations
 
-- **Networking is mid-migration.** The Roblox-protocol stack lands in pieces under `rbx-net::roblox`:
-  RakNet transport, the join handshake with ticket carriage, `0x0B` join data and the `0x83`
-  application chain. `player session` still runs the interim `RBXN` protocol
-  (`docs/spec/net-protocol.md`) until the physics/visual channels and remotes land; then it is removed.
+- **Networking has gaps inside the compatible protocol.** `player session` and `player play` run over
+  the Roblox protocol: RakNet transport, the join handshake with ticket carriage, `0x0B` join data,
+  the `0x83` application chain, remote events and functions, physics uploads and specialised visual
+  properties. Steady-state instance and property changes use join-data creation records, and
+  attributes, tags and the `0x85` server pose stream are not carried yet.
 - **Live-service joins are not wired end to end.** The ticket provider and the `player auth-ticket`
   diagnostic obtain a place ticket from a caller-supplied session cookie; a client mode that joins
   Roblox's servers and builds the world from join data is the next step. Credentials are never

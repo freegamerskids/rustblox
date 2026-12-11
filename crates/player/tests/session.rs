@@ -511,6 +511,52 @@ remote:FireServer("hello")
     );
 }
 
+#[test]
+fn cli_session_runs_two_clients_over_loopback_udp() {
+    let dom = Dom::new(engine::PlaceClasses::default());
+    let root = dom.root();
+    let server = root
+        .get_service("ServerScriptService")
+        .expect("create ServerScriptService")
+        .expect("ServerScriptService is a service");
+    make_script(
+        &dom,
+        &server,
+        "Server",
+        "Script",
+        "print(\"players\", #game:GetService(\"Players\"):GetChildren())\n",
+    );
+    let roots = root.children();
+    let tree = rbx_formats::dom::dom_to_tree(&roots).expect("export place");
+    let mut bytes = Vec::new();
+    rbx_formats::xml::write(&tree, &mut bytes).expect("write place");
+    let file = TempFile::new();
+    std::fs::write(&file.path, &bytes).expect("write temporary place");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_player"))
+        .args([
+            "session",
+            file.path.to_str().expect("path"),
+            "--clients",
+            "2",
+            "--frames",
+            "1",
+        ])
+        .output()
+        .expect("spawn player");
+    assert!(
+        output.status.success(),
+        "player session failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines: Vec<String> = String::from_utf8(output.stdout)
+        .expect("stdout is UTF-8")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines, ["[server] players 2"]);
+}
+
 /// A uniquely named temporary data root, removed on drop.
 struct TempRoot {
     path: PathBuf,

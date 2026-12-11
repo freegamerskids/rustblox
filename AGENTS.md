@@ -20,10 +20,10 @@ This project is an independent reimplementation. Roblox's code is proprietary.
 
 ### Network protocol target (owner decision, 2026-12-11)
 
-`rbx-net` will speak Roblox's own client/server wire protocol, replacing the interim `RBXN` protocol in `docs/spec/net-protocol.md`. Also will have Roblox account authentication, ticket fetching or connections to Roblox's live services.
+`rbx-net` speaks Roblox's own client/server wire protocol. Roblox account authentication and connections to Roblox's live services are outside its scope.
 
 - **Sources:** public protocol documentation and community write-ups, plus black-box observation. Never decompiled or disassembled client code, and never copied protocol-implementation source.
-- **Migration:** the interim protocol stays until the compatible transport lands, then it is deleted in the change that switches the default. No dual-protocol shims stay behind.
+- **Migration:** complete. The interim protocol was deleted when the compatible transport became the default; no dual-protocol shims remain.
 
 ### Asset fetching (owner decision, 2026-12-11)
 
@@ -49,7 +49,7 @@ This project is an independent reimplementation. Roblox's code is proprietary.
 | `rbx-physics` | mass, assemblies, queries, simulation (plain ids, dom-independent) | math |
 | `rbx-render` | rendering | dom, math |
 | `rbx-raknet` | RakNet transport: offline handshake, datagrams, reliability, ordering, splits, MTU (no sockets) | nothing internal |
-| `rbx-net` | replication over Roblox's wire protocol (interim `RBXN` until it lands) | raknet, dom, variant, reflection, formats, math |
+| `rbx-net` | replication over Roblox's wire protocol | raknet, dom, variant, reflection, formats, math |
 | `rbx-audio` | sound engine (plain ids, dom-independent) | math |
 | `rbx-input` | input pipeline (plain structs, dom-independent) | math |
 | `rbx-gui` | 2D GUI layout, paint order, hit testing (plain nodes, dom-independent) | math |

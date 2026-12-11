@@ -1,7 +1,7 @@
 //! The Roblox session layer over `rbx-raknet`.
 //!
-//! This module is the compatible-transport replacement for the interim `RBXN`
-//! protocol. It owns the application handshake above RakNet: the client's
+//! This module is `rbx-net`'s protocol layer. It owns the application
+//! handshake above RakNet: the client's
 //! `0xA7`/`0x90`/`0x92`/`0x8A`/`0x8F` join, the server's
 //! `0x93`/`0x9B`/`0x81`/`0x97`/`0x84` reply, the `0x04` marker echo, the
 //! `0x83` application chain (including the `0x16` compressed batch) and the
@@ -23,8 +23,6 @@
 //! - Application payloads are opaque. [`ApplicationHandler`] receives chain
 //!   items, decompressed batches, schemas and unknown top-level messages; the
 //!   replication grammar belongs to a higher layer.
-//! - The interim `RBXN` modules in this crate are untouched and stay in place
-//!   until the switch lands.
 //!
 //! # Confidence
 //!

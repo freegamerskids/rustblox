@@ -389,3 +389,35 @@ prints the replica root child count.
   updates, and character spawning after the join;
 - the ticket routes themselves remain the unverified surface recorded in
   `auth-ticket.md` sections 12 and 14.5.
+
+## 6. In-process session transport (2026-12-11)
+
+`player session` and the local `player play` path run over the same Roblox
+protocol as the live client. `player::engine::Session` owns one server engine
+and one client engine per player:
+
+1. The server opens one UDP `ServerSession` per client on `127.0.0.1`; each
+   client opens a `ClientSession` whose socket talks to that server address.
+2. The server joins the client, sends a `0x97` schema and a `0x0B` initial
+   snapshot built from its own tree, and the client imports the snapshot into
+   a reflection-backed replica.
+3. The server scripts boot only after every client has joined, so remote
+   handlers and callbacks cover the whole session. The client scripts then
+   boot over their replica with `StarterPlayerScripts` copied into a
+   client-only `PlayerScripts` container.
+
+Steady-state traffic follows the application spec. New instances and ordinary
+replicated property changes travel as further `0x0B` creation-record batches;
+destroys travel as `0x01` delete records; `BasePart.Size` uses the specialised
+`0x03` visual channel; remote events and functions use the `0x07` service;
+`BasePart.CFrame` carries the authoritative poses exactly. A client's
+character intent is carried as a host-private unreliable remote event, because
+the protocol has no intent message; the server validates it and resolves the
+target from the sender's own `Player.Character`.
+
+Joining and every later frame use a caller-owned simulated millisecond clock.
+The network receive point is the start of `ScriptContext::advance` and the send
+point follows the `Heartbeat` drain, so no wall clock and no background thread
+is involved. `crates/player/tests/session.rs` and
+`crates/player/tests/network_movement.rs` cover the join, remote traffic,
+property replication, player lifecycle, character movement and the CLI.
