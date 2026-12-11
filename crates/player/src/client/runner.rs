@@ -509,7 +509,11 @@ impl<'a> WindowApp<'a> {
         };
         let dom = client.context().dom();
         let font = state.gui.font();
-        let gui_frame = GuiFrame::build(&dom, font, &viewport, self.gui_inset)?;
+        let selected = client
+            .selected_gui_object()
+            .map(|referent| rbx_gui::NodeId(referent.get()));
+        let gui_frame =
+            GuiFrame::build_with_selection(&dom, font, &viewport, self.gui_inset, selected)?;
         let GuiFrame {
             draw_list,
             hit_test,

@@ -24,8 +24,8 @@ use rbx_dom::Dom;
 use rbx_gui::{
     BorderStrokePosition, ClipRegion, CornerRadii, DrawCommand, DrawList, FontMetrics,
     GradientDraw, GradientPaint, GradientType, GuiLayout, ImageDraw, LineJoinMode, MarkStyle,
-    PlacedRun, RectDraw, RotatedRect, StrokeDraw, StrokeSizingMode, TextDirection, TextDraw,
-    TextStrokeStyle, TextStyle as GuiTextStyle, TileMode, Viewport,
+    NodeId, PlacedRun, RectDraw, RotatedRect, StrokeDraw, StrokeSizingMode, TextDirection,
+    TextDraw, TextStrokeStyle, TextStyle as GuiTextStyle, TileMode, Viewport,
 };
 use rbx_math::Vector2;
 use rbx_render::gpu::{
@@ -232,17 +232,32 @@ impl GuiFrame {
     /// `viewport` is the logical client area and `inset` is the top-left GUI
     /// inset the input layer subtracts before hit testing. The returned hit
     /// tester adds it back, so input sees the same layer coordinates as the
-    /// layout.
+    /// layout. Use [`Self::build_with_selection`] to append the gamepad
+    /// selection outline.
     pub fn build(
         dom: &Dom,
         font: &dyn FontMetrics,
         viewport: &Viewport,
         inset: Vector2,
     ) -> Result<Self, rbx_dom::DomError> {
+        Self::build_with_selection(dom, font, viewport, inset, None)
+    }
+
+    /// Builds the GUI frame with the gamepad selection outline appended.
+    pub fn build_with_selection(
+        dom: &Dom,
+        font: &dyn FontMetrics,
+        viewport: &Viewport,
+        inset: Vector2,
+        selected: Option<NodeId>,
+    ) -> Result<Self, rbx_dom::DomError> {
         let scene = GuiScene::from_dom(dom);
-        let layout = scene.layout(viewport, font);
+        let mut layout = scene.layout(viewport, font);
         scene.sync_absolute_properties(&layout)?;
         let image_owners = image_owners(&scene, &layout);
+        if let Some(selected) = selected {
+            scene.append_selection_outline(&mut layout, selected);
+        }
         let draw_list = layout.draw_list();
         let hit_test =
             scene.hit_tester_with_defaults_at(layout, &ReflectionMetadata::default(), inset);
