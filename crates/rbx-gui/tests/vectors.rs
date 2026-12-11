@@ -120,6 +120,28 @@ fn g2_and_g3_nested_anchor_and_rotation() {
 }
 
 #[test]
+fn g9_ui_padding_insets_manual_children() {
+    let mut parent = frame(1, 10.0, 20.0, 200.0, 100.0);
+    parent.children.push(Node::Padding(Padding {
+        id: NodeId(9),
+        left: UDim::new(0.0, 10.0),
+        right: UDim::new(0.0, 0.0),
+        top: UDim::new(0.0, 5.0),
+        bottom: UDim::new(0.0, 0.0),
+    }));
+    parent.children.push(object(frame(2, 0.0, 0.0, 50.0, 40.0)));
+    let mut centred = frame(3, 0.0, 0.0, 50.0, 40.0);
+    centred.position = UDim2::new(0.5, 0.0, 0.5, 0.0);
+    centred.anchor_point = Vector2::new(0.5, 0.5);
+    parent.children.push(object(centred));
+    let laid = layout(&screen(1, vec![object(parent)]));
+    assert_abs(&laid, 2, (20.0, 25.0), (50.0, 40.0));
+    // The position and anchor resolve against the full parent size, then the
+    // padding origin applies.
+    assert_abs(&laid, 3, (95.0, 55.0), (50.0, 40.0));
+}
+
+#[test]
 fn g4_g5_ui_scale() {
     let mut a = frame(1, 100.0, 50.0, 400.0, 200.0);
     a.children.push(Node::Scale(rbx_gui::Scale {
@@ -313,6 +335,37 @@ fn l1_through_l5_list_layout() {
     assert_eq!(
         node(&laid, 1).layout_content_size,
         Vector2::new(100.0, 110.0)
+    );
+}
+
+#[test]
+fn hidden_objects_keep_observable_absolute_geometry() {
+    // `Visible = false` removes a subtree from layout, paint order and hit
+    // testing, but the engine still resolves `AbsolutePosition` and
+    // `AbsoluteSize` for it: core scripts read those values for pages they
+    // are about to show.
+    let mut parent = frame(1, 100.0, 50.0, 400.0, 200.0);
+    let mut hidden = frame(2, 10.0, 20.0, 100.0, 50.0);
+    hidden.visible = false;
+    hidden.children.push(object(frame(3, 5.0, 5.0, 40.0, 20.0)));
+    parent.children.push(object(hidden));
+    parent.children.push(object(frame(4, 0.0, 0.0, 50.0, 40.0)));
+    let gui = screen(1, vec![object(parent)]);
+    let laid = layout(&gui);
+    assert_abs(&laid, 2, (110.0, 70.0), (100.0, 50.0));
+    assert_abs(&laid, 3, (115.0, 75.0), (40.0, 20.0));
+    assert!(!node(&laid, 2).visible);
+    assert!(!node(&laid, 3).visible);
+    let hidden_index = laid
+        .nodes
+        .iter()
+        .position(|resolved| resolved.id == NodeId(2))
+        .expect("hidden node resolved");
+    assert!(!laid.paint_order.contains(&hidden_index));
+    assert!(
+        laid.hit_test(Vector2::new(120.0, 80.0))
+            .iter()
+            .all(|resolved| resolved.id != NodeId(2) && resolved.id != NodeId(3))
     );
 }
 
@@ -773,6 +826,52 @@ fn text_label(id: u64, text: TextProps) -> ObjectNode {
 }
 
 #[test]
+fn unwrapped_text_overflows_its_own_label_bounds() {
+    // Core UI name labels are zero-height and zero-width by design; the text
+    // renders outside the rectangle, so the engine must not drop lines or clip
+    // glyphs to the label's own bounds.
+    let mut props = TextProps::new("@Player1");
+    props.text_size = 8.0;
+    let mut label = text_label(2, props);
+    label.size = UDim2::from_offset(0.0, 0.0);
+    let laid = layout(&screen(1, vec![object(label)]));
+    let text = node(&laid, 2).text.as_ref().expect("text");
+    assert_eq!(text.lines.len(), 1);
+    assert!(text.text_bounds.x > 0.0);
+    assert!(!text.text_fits, "text taller and wider than the label");
+    let mut draws = laid.draws.iter().filter_map(|draw| match draw {
+        DrawCommand::Text(text) => Some(text),
+        _ => None,
+    });
+    let command = draws
+        .next()
+        .expect("text draw emitted for a zero-size label");
+    assert!(
+        command.clip.half_size.x >= 1024.0,
+        "the glyph element clip must not shrink to the label"
+    );
+    assert_eq!(command.runs[0].text, "@Player1");
+
+    // Two explicit lines taller than a short unwrapped label are both kept.
+    let mut props = TextProps::new("a\nb");
+    props.text_size = 20.0;
+    let mut label = text_label(2, props);
+    label.size = UDim2::from_offset(100.0, 10.0);
+    let laid = layout(&screen(1, vec![object(label)]));
+    let text = node(&laid, 2).text.as_ref().expect("text");
+    assert_eq!(text.lines.len(), 2);
+    close(text.text_bounds.y, 40.0);
+    assert!(!text.text_fits);
+    assert_eq!(
+        laid.draws
+            .iter()
+            .filter(|draw| matches!(draw, DrawCommand::Text(_)))
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn tx1_through_tx9_text_layout() {
     let mut props = TextProps::new("abc");
     props.text_size = 20.0;
@@ -1084,6 +1183,15 @@ fn sf1_through_sf4_scrolling_frames() {
     }
     let laid = layout(&screen(1, vec![object(frame_node)]));
     assert_eq!(node(&laid, 1).canvas_size, Some(Vector2::new(100.0, 590.0)));
+
+    // A manually positioned child contributes its rendered rectangle, so an
+    // anchor point moves the automatic canvas extent.
+    let mut frame_node = scrolling(1, (0.0, 0.0), (0.0, 0.0), AutomaticSize::X);
+    let mut child = frame(2, 0.0, 0.0, 100.0, 20.0);
+    child.anchor_point = Vector2::new(0.5, 0.0);
+    frame_node.children.push(object(child));
+    let laid = layout(&screen(1, vec![object(frame_node)]));
+    assert_eq!(node(&laid, 1).canvas_size, Some(Vector2::new(50.0, 0.0)));
 }
 
 #[test]

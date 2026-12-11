@@ -296,12 +296,17 @@ impl TextLayout {
             }
         }
 
+        // Wrapped text is laid out inside the box height, so lines that would
+        // fall below it are not rendered. Unwrapped text is not constrained
+        // vertically: a label may be shorter than its text (core UI name
+        // labels are zero-height by design) and the glyphs still render.
+        let clip_to_height = wrapped && !unbounded_height;
         let mut retained: Vec<(Vec<MeasuredCluster>, f32, f32)> = Vec::new();
         let mut running_height = 0.0;
         let mut dropped_lines = 0;
         for (index, line) in lines.iter().enumerate() {
             let height = line_height(line, text_size, multiplier);
-            if !unbounded_height && running_height + height > content_size.y + EPSILON {
+            if clip_to_height && running_height + height > content_size.y + EPSILON {
                 dropped_lines = lines.len() - index;
                 break;
             }
@@ -359,6 +364,7 @@ impl TextLayout {
         }
         let fits = dropped_lines == 0
             && !truncated
+            && (unbounded_height || text_height <= content_size.y + EPSILON)
             && prepared
                 .iter()
                 .all(|(width, _)| *width <= content_size.x + EPSILON);

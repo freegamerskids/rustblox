@@ -370,7 +370,12 @@ bounds = (c.X - halfX, c.Y - halfY, c.X + halfX, c.Y + halfY)
 ### 4.3 Visibility, clipping and hit-testability
 
 - `Visible = false` hides the object and its descendants and removes them from
-  layout.
+  sibling layouts, paint order and hit testing. It does **not** stop the engine
+  from resolving the subtree's `AbsolutePosition`, `AbsoluteSize` and
+  `AbsoluteRotation`: those read-only properties stay observable while the
+  object is hidden, and core scripts read them for a page they are about to
+  show. A hidden `GuiObject` that is a child of an automatic-sizing or
+  `AutomaticCanvasSize` object does not contribute to the content extent.
 - `ClipsDescendants = true` clips the rendering and hit area of every
   descendant to the object's rectangle. Clipping is cumulative through nested
   clipping ancestors.
@@ -597,9 +602,13 @@ Negative padding expands the content rectangle. `UIPadding` affects:
   rectangle, so padding moves text;
 - page sizes.
 
-`UIPadding` does **not** shift a manually positioned child `GuiObject`, does not
-change `Position` scale resolution, and does not change `ImageLabel` drawing.
-An object with more than one `UIPadding` child uses the first in child order
+`UIPadding` insets manually positioned children: a child's top-left is
+`content.origin + Position - AnchorPoint * Size`, so a child at `Position = 0`
+starts at the padding origin. `Position` scale components still resolve against
+the parent's `AbsoluteSize`, not the content size, and an `ImageLabel`'s image
+still fills its own rectangle. A `ScrollingFrame` canvas translation composes
+with the padding (`contentOrigin = F.origin - CanvasPosition + padding`). An
+object with more than one `UIPadding` child uses the first in child order
 *(Decision)*; the engine does not document a merge rule.
 
 ### 6.2 Common rules for sibling layouts
@@ -983,8 +992,10 @@ unless a subsection says otherwise.
 |:---------|:-----|:--------|
 | `Text` | string | Source string. `\n` is an explicit line break. |
 | `RichText` | boolean | Parse rich-text tags (section 7.6). |
-| `TextSize` | float | Nominal line height in pixels; ignored when `TextScaled` is true. Default `8`. |
-| `FontFace` | `Font` | Font family, weight and style; the legacy `Font` enum is kept in sync. |
+| `FontFace` | `Font` | Font family, weight and style. |
+| `Font` | enum | Deprecated view of `FontFace`. Setting it writes the matching family, weight and italic style; reading it reports the `Enum.Font` item for the current face, or `Unknown`. |
+| `TextSize` | float | Line height in offsets; ignored when `TextScaled` is true. Default `8`. |
+| `FontSize` | enum | Deprecated view of `TextSize`. Setting `Size18` writes `TextSize = 18`; reading reports the largest declared item not greater than `TextSize` (`Size8` below the range, `Size96` above it). |
 | `LineHeight` | float | Line spacing multiplier, clamped to `1.0..3.0`; default `1`. |
 | `TextScaled` | boolean | Fit text to the content box by choosing the largest font size (section 7.3). Forces wrapping. |
 | `TextWrapped` | boolean | Wrap at the content width (section 7.4). |
@@ -1076,10 +1087,19 @@ combination.
   the same "never exceed" rule but its exact handling of a dropped final line
   is not public)*.
 
+A label never clips text to its own rectangle. An unwrapped label whose text is
+wider or taller than its `AbsoluteSize` renders the overflow outside the
+rectangle; only an ancestor with `ClipsDescendants = true`, a `ScrollingFrame`
+window or the layer canvas clips it. Core UI name labels rely on this: they are
+created at `0 x 0` and sized to a width with zero height while their text still
+renders. `TextFits` reflects the overflow even though the glyphs are drawn
+*(Decision; the reference documentation only says text "fits" in
+`AbsoluteSize` and community reports show glyphs outside the rectangle)*.
+
 `TextTruncate` applies after line filling:
 
-- `None`: overflowing text is clipped to the content rectangle; `TextFits` is
-  `false`.
+- `None`: text that overflows the content rectangle is left untruncated and
+  drawn outside it where the ancestor clips allow; `TextFits` is `false`.
 - `AtEnd`: each line that overflows is cut at the last fitting word boundary
   where possible and `"..."` is appended; if the ellipsis itself does not fit,
   the line is empty.
@@ -1394,8 +1414,9 @@ extent on the enabled axes. Content extents are computed like
 
 - use `UIListLayout`/`UIGridLayout`/`UITableLayout.AbsoluteContentSize` when a
   layout controls the direct children;
-- otherwise use the union of visible children's `Position + AbsoluteSize`
-  extents, with the canvas origin as zero;
+- otherwise use the union of visible children's rendered rectangles
+  (`Position - AnchorPoint * AbsoluteSize`, extended by `AbsoluteSize`), with
+  the canvas origin as zero;
 - add `UIPadding` around the content.
 
 Then, for each enabled axis,
@@ -1445,6 +1466,7 @@ yOffset)`. "Abs" means `AbsolutePosition`; "Size" means `AbsoluteSize`.
 | G6 | Viewport `1920x1080`; `GuiService:GetGuiInset() = ((0,36),(0,0))`; `IgnoreGuiInset = false`; root frame Size `(0,100,0,100)` at `(0,0)`. | Frame abs `(0,36)`, size `100x100`. A child at Position `(0.5,0,0.5,0)`, Size `(0.25,0,0.25,0)`, AnchorPoint `(0.5,0.5)` has abs `(720,427.5)` and size `(480,261)`. |
 | G7 | `A` at `(100,100)` size `200x100`, `ClipsDescendants = true`. `B` child at `(150,50)` size `100x100`. | B abs `(250,150)`, size `100x100`; visible/hit area `(250,150)` to `(300,200)`. The point `(320,180)` is not hit; `(280,180)` is hit. |
 | G8 | `A` size `100x200` with `UICorner.CornerRadius = UDim.new(0.25, 0)`. | Radius `25`; own hit area is rounded at the corners. Same with `UDim.new(0, 60)` gives radius `50` (clamped to half the shorter side). |
+| G9 | Parent `200x100` at `(10,20)` with `UIPadding` left `10`, top `5`; child at `(0,0)` `50x40`; second child `Position (0.5,0.5)`, `AnchorPoint (0.5,0.5)`, `50x40`. | First child `(20,25)`; second child `(95,55)`: position resolves against `200x100`, then the padding origin applies. |
 
 ### 11.2 `UIListLayout`
 
@@ -1454,7 +1476,7 @@ yOffset)`. "Abs" means `AbsolutePosition`; "Size" means `AbsoluteSize`.
 | L2 | L1 with `HorizontalAlignment = Center`, `VerticalAlignment = Bottom`. | Abs positions `(50,130)`, `(50,190)`, `(50,250)`; content size unchanged `(100,170)`. |
 | L3 | Parent `300x100`; horizontal layout, Padding `UDim.new(0.1, 0)` (30 px); three children `50x20`; `VerticalAlignment = Center`; `HorizontalAlignment = Right`. | Abs positions `(90,40)`, `(170,40)`, `(250,40)`; `AbsoluteContentSize = (210,20)`. |
 | L4 | Parent `200x300` with `UIPadding` left `10`, right `20`, top `5`, bottom `15`; vertical layout Padding `10`; three children `100x50`; horizontal alignment Right, vertical alignment Center. | Content `(10,5)` size `170x280`. Abs positions `(80,60)`, `(80,120)`, `(80,180)`; `AbsoluteContentSize = (100,170)`. |
-| L5 | L1 with the middle child `Visible = false`. | Two positions `(0,0)`, `(0,60)`; `AbsoluteContentSize = (100,110)`. |
+| L5 | L1 with the middle child `Visible = false`. | Two positions `(0,0)`, `(0,60)`; `AbsoluteContentSize = (100,110)`. The hidden child is still resolved: its `AbsolutePosition`/`AbsoluteSize` are reported, but it is not painted or hit. |
 | L6 | Parent `300x100`; horizontal layout, `HorizontalFlex = Fill`, three children `50x20`. | Each child size becomes `100x20`; abs X positions `0`, `100`, `200`; Y `0`. |
 | L7 | Parent `300x100`; horizontal layout, no flex; three children `50x20`; children 1 and 2 have `UIFlexItem.FlexMode = Grow`. | Sizes `125x20`, `125x20`, `50x20`; abs X `0`, `125`, `250`; Y `0`. |
 | L8 | Parent `300x100`; horizontal layout, `HorizontalFlex = SpaceBetween`, three children `50x20`. | Sizes unchanged `50x20`; abs X `0`, `125`, `250`; Y `0`. |
@@ -1514,6 +1536,8 @@ are exact because they follow from line count and line height.
 | TX7 | `RichText = true`; `Text = "10 &lt; 100"`. | `ContentText = "10 < 100"`; one line. |
 | TX8 | `TextScaled = true`, box `200x50`, `TextSize = 8`, no size constraint, text at natural size 20. | Effective size is the largest integer `S <= 100` that fits the wrapped text in `200x50`; `TextBounds` fits the box; `TextFits = true` if `S >= 8`, otherwise `false`. |
 | TX9 | TextLabel `Size (0,200,0,0)`, `AutomaticSize = Y`, `TextWrapped = true`, `TextSize = 20`, `LineHeight = 1`, `UIPadding` all sides `10`. | Content width `180`; if the text uses `n` retained lines, final height is `20*n + 20`; width is the minimum `200`. `TextBounds` is the glyph extent inside the content box. |
+| TX10 | Box `0x0`; `Text = "@Player1"`, `TextSize = 8`, no wrap and no truncate. | One line is laid out and drawn; `TextBounds.X > 0`, `TextFits = false`; the glyph element clip does not shrink to the zero rectangle. |
+| TX11 | Box `100x10`; `Text = "a\nb"`, `TextSize = 20`, no wrap. | Both explicit lines are drawn (`2*20 = 40 > 10`); `TextBounds.Y = 40`, `TextFits = false`. Wrapped text still drops lines past the box height (TX3). |
 
 ### 11.8 Images
 
@@ -1545,6 +1569,7 @@ are exact because they follow from line count and line height.
 | SF2 | `CanvasSize = (0,400,0,500)`, window `200x100`, both bars visible, default insets `None`. | `AbsoluteCanvasSize = (400,500)`; `AbsoluteWindowSize = (200,100)` (no reserved gutter); scrollbar range X `0..200`, Y `0..400`. |
 | SF3 | Vertical `UIListLayout` with 10 children `100x50`, padding `10`; `CanvasSize = (0,0,0,100)`, `AutomaticCanvasSize = Y`. | Layout content height `10*50 + 9*10 = 590`; `AbsoluteCanvasSize.Y = max(100,590) = 590`; X is the resolved `CanvasSize.X = 0`. |
 | SF4 | SF3 with `AutomaticCanvasSize = XY`. | Content X extent `100`; `AbsoluteCanvasSize = (100,590)`. |
+| SF5 | Manual child `100x20` at `Position (0,0)` with `AnchorPoint (0.5,0)` in a `200x100` frame; `AutomaticCanvasSize = X`. | Rendered child rectangle `(-50,0)-(50,20)`; content X extent `50`; `AbsoluteCanvasSize.X = 50`. |
 
 ### 11.11 `SurfaceGui` and `BillboardGui`
 
@@ -1595,10 +1620,11 @@ what rustblox implements; the original may differ.
 
 4. **`UIPadding` scope.** The reference demonstrates padding moving text and
    describes padding as applying to the parent's contents. Canonical: padding
-   defines the layout/automatic-size content rectangle and the text content
-   rectangle; it does not move manually positioned child `GuiObject`s or the
-   image of an `ImageLabel`. The original may inset manual children or images
-   in some cases; this is unverified.
+   defines the layout/automatic-size content rectangle, insets manually
+   positioned child `GuiObject`s, and is the text content rectangle; it does
+   not change an `ImageLabel`'s own image rectangle or `Position` scale
+   resolution. The core SettingsHub relies on the inset: its page view has a
+   five-pixel top padding around the manually positioned page frame.
 
 5. **`AutomaticSize` cycles.** Canonical: one top-down measurement pass; a
    parent's automatic size is applied after its children are measured. A cycle
@@ -1844,10 +1870,11 @@ observable rules; section 11 remains the acceptance contract.
       the source rectangle, colour, transparency, corner radii and
       `ResampleMode`; tile and nine-slice layouts emit one command per piece;
     - `Text(TextDraw)` carries positioned styled runs for one line, the
-      node-relative rotation and pivot, the content clip quad with its rounded
-      corners, and an optional glyph gradient or contextual stroke. Glyphs
-      outside the content clip are not drawn, which is how `TextTruncate = None`
-      clips an overflowing line;
+      node-relative rotation and pivot, a large sentinel element clip and an
+      optional glyph gradient or contextual stroke. The label does not clip
+      its own glyphs: an overflowing run draws outside the rectangle, and the
+      draw list's preceding `Clip` command (ancestor `ClipsDescendants`, a
+      `ScrollingFrame` window and the layer) supplies the only scissor;
     - `Stroke(StrokeDraw)` carries the outer and inner rotated edges of a band,
       its join, position and optional gradient.
     Renderers composite commands in order. Text run positions are layer-space
@@ -1910,3 +1937,32 @@ observable rules; section 11 remains the acceptance contract.
     `Stroke` command. The outline has no layout or hit-test effect.
     `GuiObject.SelectionImageObject` and custom selection images are not
     modelled.
+
+## 14. Core UI parity findings (2026-12-12)
+
+These findings come from headless captures of `player play --headless
+--corescripts roblox` with the SettingsHub open, compared against
+`rbx-reference/` and the resolved core-GUI tree. The captures and dumps are
+local artefacts and are not committed.
+
+| Surface / symptom | Root cause | Fix | Regression test |
+|:---|:---|:---|:---|
+| SettingsHub People page empty: `PageViewClipper` measured `0 x 508`, its `ScrollingFrame` and every player row `0` wide | Hidden `GuiObject` subtrees were skipped entirely by the layout, so `HubBar.AbsoluteSize.X` read `0` while the menu was closed; `SettingsHub` sizes the page from that read | Resolve every object child, including invisible ones, for `AbsolutePosition`/`AbsoluteSize`/`AbsoluteRotation`; hidden nodes are not layout items, paint, or hit targets | `hidden_objects_keep_observable_absolute_geometry` |
+| People row names absent; avatar squares outlined but empty | Unwrapped text lines taller than the label were dropped, text on a zero-size (`0 x 0`) label was skipped, and glyphs were clipped to the label's content rectangle. Core UI name labels are zero-height by design and rely on overflow | Keep all explicit lines for unwrapped text; draw text regardless of the object's area; no self clipping (ancestor scissor only) | `unwrapped_text_overflows_its_own_label_bounds` |
+| `AutomaticCanvasSize` mismatch for anchored children | The manual-canvas content extent used `Position + Size` and ignored `AnchorPoint` | Measure the child's rendered rectangle | `sf1_through_sf4_scrolling_frames` (anchor case) |
+| "Too-wide text tracking" | Not a metric bug: advances equal the face's `hmtx` units scaled once by `unitsPerEm` at the requested `TextSize`, including the shaped run. The toast is BuilderSans Bold at `20.16` and the labels inherit style-sheet text sizes; the wide look comes from size/weight tokens and from raw localization keys | No metrics change; added an exact `hmtx / unitsPerEm` and double-size regression test | `advance_scales_hmtx_by_units_per_em_exactly_once` |
+| Notification toast paints over the SettingsHub tabs | The toast `ScreenGui` declares `DisplayOrder = 9` and `OnTopOfCoreBlur`; the core `RobloxGui` layer is order `0`, and core layers keep their relative `DisplayOrder` above the reserved core band | Faithful stacking; no layout change. The toast body is the Luobu warning, which should be gated by the platform/region flags (flag-parity owner) | n/a |
+| Leaderboard takes the touch presentation: a local-player row above the "People" header | The desktop host reported `UserInputService.TouchEnabled = true` at boot, so `PlayerList` selected its small-touch layout | The host now boots with desktop capabilities (`TouchEnabled`/`TouchScreenEnabled` false) and upgrades them only when a touch is observed or `--touch` is passed | `input_capabilities` tests, `InputTranslator` touch test |
+| Tab leaderboard absent in early captures | `CoreGui.PlayerList` mounts late in the session; before it mounts the layer is an empty `ScreenGui` | No engine change; captures wait longer and the list is part of the compare set | n/a |
+| Settings pages sit flush under the tab divider; the page view's `UIPadding` top `5` had no effect | Manual children ignored `UIPadding`; only layout slots and text used the content origin | A manually positioned child's origin is now the padded content origin (`Position` scale still resolves against the full parent size) | `g9_ui_padding_insets_manual_children` |
+| Legacy pages render tiny text: Help section titles and People name labels at `8 px` | `FontSize`/`TextSize` and `Font`/`FontFace` were not linked, so CoreScripts that set only the deprecated `FontSize`/`Font` enums left `TextSize = 8` and the default face. The script property path also did not derive the legacy enum reads | Added the two linked views in the property path (set and derived get) and resolve legacy-only values on file import | `font_aliases_write_the_authoritative_properties`, `legacy_file_font_properties_fill_the_modern_ones` |
+| Bottom action-bar hint icons and labels overlap neighbours | The labels are auto-sized around the raw localization keys (`CoreScripts.InGameMenu.*`); those strings are several times longer than the translated button labels, so the flex row is wider than each button. The layout itself centres and orders the row correctly | Localization/flag owners supply the localized strings; no layout change | n/a |
+| Core UI inset is `40` while the legacy topbar is `36` high | `DEFAULT_TOPBAR_HEIGHT` boots at `40`; the pinned legacy bar reports no `SetTopbarInset` update | Topbar/inset parity owner | n/a |
+
+Remaining text-measurement gap: `TextService:GetTextSize` in `rbx-script` still
+estimates widths as `0.55 em` per glyph and a `1.2 * TextSize` line height
+instead of asking the font registry. The GUI layout and `TextBounds` use the
+real face metrics, so labels themselves are correct; a script that sizes a row
+from `GetTextSize` can still disagree with the rendered label. Routing that
+call through `Engine::gui_font` is the follow-up; the API is client-only and
+already has the provider seam.

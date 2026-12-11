@@ -1088,6 +1088,44 @@ mod tests {
     }
 
     #[test]
+    fn advance_scales_hmtx_by_units_per_em_exactly_once() {
+        let registry = registry();
+        let face_request = face(
+            "rbxasset://fonts/families/OpenTestSans.json",
+            FontWeight::REGULAR,
+            false,
+        );
+        let parsed = ttf_parser::Face::parse(REGULAR, 0).expect("the test face parses");
+        let units_per_em = f32::from(parsed.units_per_em());
+        assert!(units_per_em > 0.0);
+        for character in ['A', 'e', '.'] {
+            let Some(glyph) = parsed.glyph_index(character) else {
+                continue;
+            };
+            let Some(units) = parsed.glyph_hor_advance(glyph) else {
+                continue;
+            };
+            let units = f32::from(units);
+            for size in [8.0, 14.0, 20.16] {
+                let expected = units / units_per_em * size;
+                let measured = registry
+                    .advance_char(character, &face_request, size)
+                    .expect("covered character");
+                assert!(
+                    (measured - expected).abs() < 1e-4,
+                    "{character:?} at {size}: {measured} != {expected}"
+                );
+                // The requested size is the em size: doubling it doubles the
+                // advance, so no caller may apply the size a second time.
+                let doubled = registry
+                    .advance_char(character, &face_request, size * 2.0)
+                    .expect("covered character");
+                assert!((doubled - measured * 2.0).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
     fn text_layout_and_registry_share_one_metric() {
         struct RegistryMetrics<'a>(&'a FontRegistry);
 

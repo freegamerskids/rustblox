@@ -385,9 +385,11 @@ impl<'a> Builder<'a> {
             };
             let mut roots = Vec::new();
             for node in self.gui.layers[layer_index].children() {
-                if let Node::Object(object) = node
-                    && object.visible
-                {
+                if let Node::Object(object) = node {
+                    // Invisible objects are resolved too: their
+                    // `AbsolutePosition`/`AbsoluteSize` stay observable even
+                    // though layout items, paint order and hit testing ignore
+                    // them.
                     roots.push(self.resolve_object(object, layer_slot, None, placement, false));
                 }
             }
@@ -451,7 +453,7 @@ impl<'a> Builder<'a> {
             ZIndexBehavior::Global => {
                 let start = roots.first().copied().unwrap_or(self.nodes.len());
                 let mut paint: Vec<usize> = (start..self.nodes.len())
-                    .filter(|&index| self.nodes[index].layer == layer)
+                    .filter(|&index| self.nodes[index].layer == layer && self.nodes[index].visible)
                     .collect();
                 paint.sort_by_key(|&index| self.nodes[index].z_index);
                 paint
@@ -467,6 +469,11 @@ impl<'a> Builder<'a> {
     }
 
     fn paint_sibling(&self, index: usize, paint: &mut Vec<usize>) {
+        // An invisible object removes its whole subtree from paint order, but
+        // the subtree is still resolved for script-visible absolute values.
+        if !self.nodes[index].visible {
+            return;
+        }
         paint.push(index);
         let mut children = self.nodes[index].children.clone();
         children.sort_by_key(|&child| self.nodes[child].z_index);
@@ -536,7 +543,6 @@ impl<'a> Builder<'a> {
             (absolute_size.x - padding.horizontal()).max(0.0),
             (absolute_size.y - padding.vertical()).max(0.0),
         );
-        let mut child_base = absolute_position;
         let mut canvas_size = None;
         let mut window_size = None;
         let mut canvas_position = None;
@@ -559,7 +565,6 @@ impl<'a> Builder<'a> {
                 (window.x - padding.horizontal()).max(0.0),
                 (window.y - padding.vertical()).max(0.0),
             );
-            child_base = absolute_position - position;
             child_clip = self.push_clip(
                 placement.clip,
                 Some(rotated_quad(
@@ -648,8 +653,12 @@ impl<'a> Builder<'a> {
                     },
                 );
             } else {
+                // Only visible siblings are layout items, but every object
+                // child is resolved: a hidden subtree still has observable
+                // absolute geometry, it is just not laid out or painted.
                 let mut items = Vec::new();
-                for child in &node.children {
+                let mut item_positions = Vec::new();
+                for (position, child) in node.children.iter().enumerate() {
                     if let Node::Object(object) = child
                         && object.visible
                     {
@@ -658,10 +667,11 @@ impl<'a> Builder<'a> {
                             node: object,
                             natural,
                         });
+                        item_positions.push(position);
                     }
                 }
                 let mut run = LayoutRun::default();
-                let mut slot_for_item: Vec<Option<Slot>> = vec![None; items.len()];
+                let mut slot_for_position: Vec<Option<Slot>> = vec![None; node.children.len()];
                 if let Some(layout) = &layout {
                     run = self.run_layout(
                         layout,
@@ -671,23 +681,26 @@ impl<'a> Builder<'a> {
                         &items,
                     );
                     for (item, slot) in run.slots.iter() {
-                        slot_for_item[*item] = Some(*slot);
+                        slot_for_position[item_positions[*item]] = Some(*slot);
                     }
                 }
-                for (item_index, item) in items.iter().enumerate() {
-                    let child_slot = slot_for_item[item_index];
+                for (position, child) in node.children.iter().enumerate() {
+                    let Node::Object(object) = child else {
+                        continue;
+                    };
                     let child_placement = Placement {
                         parent_abs: absolute_size,
-                        origin_base: child_base,
+                        // `UIPadding` insets manually positioned children too.
+                        origin_base: content_origin,
                         content_size,
                         rotation: absolute_rotation,
                         clip: child_clip,
-                        slot: child_slot,
+                        slot: slot_for_position[position],
                         parent_render_center: render_center,
                         parent_layout_center: layout_center,
                     };
                     child_indices.push(self.resolve_object(
-                        item.node,
+                        object,
                         layer,
                         Some(index),
                         child_placement,
@@ -975,9 +988,16 @@ impl<'a> Builder<'a> {
         }
         let mut extent = Vector2::ZERO;
         for item in &items {
-            let position = resolve_udim2(item.node.position, absolute_size);
-            extent.x = extent.x.max(position.x + item.natural.x);
-            extent.y = extent.y.max(position.y + item.natural.y);
+            // The content extent uses the child's rendered top-left, so an
+            // anchor point moves what the canvas must contain. Negative
+            // positions never move the canvas origin.
+            let position = resolve_udim2(item.node.position, absolute_size)
+                - Vector2::new(
+                    item.node.anchor_point.x * item.natural.x,
+                    item.node.anchor_point.y * item.natural.y,
+                );
+            extent.x = extent.x.max((position.x + item.natural.x).max(0.0));
+            extent.y = extent.y.max((position.y + item.natural.y).max(0.0));
         }
         extent
     }
@@ -1225,12 +1245,69 @@ impl<'a> Builder<'a> {
                 );
                 resolved_cells[cell_index] = Some(resolved);
             }
-            let cell_children: Vec<usize> = resolved_cells.into_iter().flatten().collect();
+            let mut cell_children: Vec<usize> = resolved_cells.into_iter().flatten().collect();
+            // Invisible cells are not table items, but they are still
+            // resolved against the row/column they belong to so their
+            // absolute geometry stays observable.
+            let group_abs = self.nodes[group_index].absolute_size;
+            let group_content_size = self.nodes[group_index].content_size;
+            for cell in &group.children {
+                let Node::Object(cell) = cell else {
+                    continue;
+                };
+                if cell.visible {
+                    continue;
+                }
+                let resolved = self.resolve_object(
+                    cell,
+                    context.layer,
+                    Some(group_index),
+                    Placement {
+                        parent_abs: group_abs,
+                        origin_base: self.nodes[group_index].content_origin,
+                        content_size: group_content_size,
+                        rotation: group_rotation,
+                        clip: group_clip,
+                        parent_render_center: group_render_center,
+                        parent_layout_center: group_layout_center,
+                        slot: None,
+                    },
+                    false,
+                );
+                cell_children.push(resolved);
+            }
             self.nodes[group_index].children = cell_children;
         }
         let mut result = Vec::with_capacity(groups_original.len());
         for index in resolved_groups.into_iter().flatten() {
             result.push(index);
+        }
+        // A hidden table row/column is not a layout item, but its geometry is
+        // still resolved against the table's content rectangle.
+        for child in &node.children {
+            let Node::Object(group) = child else {
+                continue;
+            };
+            if group.visible {
+                continue;
+            }
+            let resolved = self.resolve_object(
+                group,
+                context.layer,
+                Some(context.parent),
+                Placement {
+                    parent_abs: context.abs_size,
+                    origin_base: context.origin,
+                    content_size: context.content_size,
+                    rotation: context.rotation,
+                    clip: context.clip,
+                    parent_render_center: context.render_center,
+                    parent_layout_center: context.layout_center,
+                    slot: None,
+                },
+                false,
+            );
+            result.push(resolved);
         }
         result
     }
@@ -1266,13 +1343,14 @@ impl<'a> Builder<'a> {
     }
 
     fn object_draws(&self, node: &ResolvedObject, commands: &mut Vec<DrawCommand>) {
-        if node.absolute_size.x <= 0.0 || node.absolute_size.y <= 0.0 {
-            return;
-        }
         let quad = node.quad();
         let corner = node.corner.unwrap_or_default();
         let gradient = node.gradient.clone();
-        if let Some(background) = node.background
+        // A zero-sized object still draws its text: labels are allowed to be
+        // shorter or narrower than their glyphs, and the text overflows.
+        let has_area = node.absolute_size.x > 0.0 && node.absolute_size.y > 0.0;
+        if has_area
+            && let Some(background) = node.background
             && background.transparency < 1.0
         {
             {
@@ -1303,7 +1381,8 @@ impl<'a> Builder<'a> {
                     .find(|stroke| stroke.apply_mode == crate::enums::ApplyStrokeMode::Contextual)
             })
             .flatten();
-        if let Some(border) = node.border
+        if has_area
+            && let Some(border) = node.border
             && border.size > 0.0
             && border.transparency < 1.0
         {
@@ -1327,7 +1406,7 @@ impl<'a> Builder<'a> {
                 z_index: node.z_index,
             }));
         }
-        if let Some(image) = &node.image {
+        if has_area && let Some(image) = &node.image {
             for placement in &image.placements {
                 commands.push(DrawCommand::Image(ImageDraw {
                     rect: quad.map_local(placement.dest),
@@ -1379,12 +1458,14 @@ impl<'a> Builder<'a> {
                 if runs.is_empty() {
                     continue;
                 }
-                // Text is clipped to the label's content rectangle, so a
-                // run that is wider than the object cannot bleed over its
-                // neighbours.
-                let content_local = Rect::new(
-                    node.content_origin - node.absolute_position,
-                    node.content_origin + node.content_size - node.absolute_position,
+                // Text is not clipped to the label's own rectangle: an
+                // overflowing run bleeds over its neighbours exactly as the
+                // reference does. Ancestor `ClipsDescendants`, the layer and
+                // the draw list's `Clip` command still bound it, so the
+                // element clip is only a large sentinel rectangle.
+                let unclipped = Rect::new(
+                    Vector2::new(-32768.0, -32768.0),
+                    Vector2::new(32768.0, 32768.0),
                 );
                 commands.push(DrawCommand::Text(TextDraw {
                     runs,
@@ -1393,7 +1474,7 @@ impl<'a> Builder<'a> {
                     rotation: node.absolute_rotation,
                     pivot: quad.center,
                     z_index: node.z_index,
-                    clip: quad.map_local(content_local),
+                    clip: quad.map_local(unclipped),
                     corner,
                 }));
             }
@@ -1411,6 +1492,9 @@ impl<'a> Builder<'a> {
                     z_index: node.z_index,
                 }));
             }
+        }
+        if !has_area {
+            return;
         }
         for stroke in &node.strokes {
             if text_contextual_stroke.is_some_and(|contextual| contextual == stroke) {
