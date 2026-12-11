@@ -2262,6 +2262,7 @@ name = "rbx-bytecode"
 version = "0.1.0"
 dependencies = [
  "mlua",
+ "sha2",
 ]
 
 [[package]]
@@ -2421,6 +2422,7 @@ dependencies = [
  "rbx-math",
  "rbx-services",
  "rbx-variant",
+ "serde",
  "serde_json",
 ]
 

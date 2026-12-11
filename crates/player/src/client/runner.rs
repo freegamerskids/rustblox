@@ -101,6 +101,8 @@ pub struct PlayOptions {
     /// The client locale for `LocalizationService`, such as `en-us` or
     /// `pt-br`.
     pub locale: String,
+    /// `--fflag Name=Value` overrides for the Roblox core scripts.
+    pub flag_overrides: Vec<(String, String)>,
     /// Stop after this many presented frames; `None` runs until the window
     /// closes.
     ///
@@ -329,6 +331,19 @@ pub(crate) fn build_play_session(
             Vec::new()
         }
     };
+    let client_settings = options
+        .corescripts_source
+        .as_ref()
+        .map(|_| engine::load_client_flags(&client_flag_options(options)));
+    let bytecode_cache = options.corescripts_source.as_ref().map(|_| {
+        engine::bytecode_cache_dir(
+            &options.content_cache_dir,
+            &options
+                .client_version
+                .clone()
+                .unwrap_or_else(rbx_assets::ClientVersion::pinned),
+        )
+    });
     let mut session = Session::with_content_and_setups(
         loaded.dom,
         options.session_clients,
@@ -350,6 +365,10 @@ pub(crate) fn build_play_session(
             client.set_core_scripts_origin(corescripts_origin);
             client.set_locale(locale.clone());
             client.set_core_localizations(core_localizations.clone());
+            client.set_core_scripts_bytecode_cache(bytecode_cache.clone());
+            if let Some(settings) = client_settings.as_ref() {
+                client.context_mut().apply_client_settings(settings);
+            }
         },
     )?;
     if let Some(client) = session.client_mut(0) {
@@ -400,6 +419,19 @@ pub fn run_play_with_image_resolver(
         },
         None => Vec::new(),
     };
+    let client_settings = options
+        .corescripts_source
+        .as_ref()
+        .map(|_| engine::load_client_flags(&client_flag_options(&options)));
+    let bytecode_cache = options.corescripts_source.as_ref().map(|_| {
+        engine::bytecode_cache_dir(
+            &options.content_cache_dir,
+            &options
+                .client_version
+                .clone()
+                .unwrap_or_else(rbx_assets::ClientVersion::pinned),
+        )
+    });
     let mut session = Session::with_content_and_setups(
         loaded.dom,
         options.session_clients,
@@ -415,6 +447,10 @@ pub fn run_play_with_image_resolver(
             client.set_core_scripts_origin(corescripts_origin);
             client.set_locale(locale.clone());
             client.set_core_localizations(core_localizations.clone());
+            client.set_core_scripts_bytecode_cache(bytecode_cache.clone());
+            if let Some(settings) = client_settings.as_ref() {
+                client.context_mut().apply_client_settings(settings);
+            }
         },
     )?;
     if let Some(client) = session.client_mut(0) {
@@ -949,6 +985,21 @@ fn present_scene(state: &mut WindowState, snapshot: &RenderSnapshot) -> Result<(
     }
 }
 
+/// Builds the client-settings options from one play invocation.
+fn client_flag_options(options: &PlayOptions) -> engine::ClientFlagOptions {
+    engine::ClientFlagOptions {
+        place: options.place.clone(),
+        content_dir: options.content_dir.clone(),
+        content_cache_dir: options.content_cache_dir.clone(),
+        client_version: options
+            .client_version
+            .clone()
+            .unwrap_or_else(rbx_assets::ClientVersion::pinned),
+        fetch: options.fetch_assets,
+        command_line: options.flag_overrides.clone(),
+    }
+}
+
 /// Builds a window, drains boot output and lets the loop run.
 fn run_host(
     options: PlayOptions,
@@ -1073,6 +1124,7 @@ mod tests {
             corescripts_source: None,
             corescripts_origin: rbx_coregui::CoreScriptOrigin::default(),
             locale: "en-us".to_owned(),
+            flag_overrides: Vec::new(),
             max_frames: Some(1),
         };
         let session = Session::new(camera_place(), 1, 1.0 / 60.0).expect("session");
@@ -1127,6 +1179,7 @@ mod tests {
             corescripts_source: None,
             corescripts_origin: rbx_coregui::CoreScriptOrigin::default(),
             locale: "en-us".to_owned(),
+            flag_overrides: Vec::new(),
             max_frames: None,
         };
         assert!(base.validate().is_ok());

@@ -216,6 +216,8 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     }
     globals.set("Instance", instance_table)?;
 
+    install_debug_extras(lua)?;
+
     let print = make_output(lua, host, OutputKind::Print)?;
     let warn = make_output(lua, host, OutputKind::Warn)?;
     globals.set("print", print)?;
@@ -497,6 +499,28 @@ fn install_clock_globals(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(),
 }
 
 /// Installs the remaining Roblox globals that Luau does not provide.
+/// Installs the profiling and memory-category members of the `debug` library.
+///
+/// Roblox's React scheduler calls `debug.profilebegin`/`profileend` and the
+/// memory-category helpers. The vendored Luau `debug` table has neither, so a
+/// profiled render would fail on the first commit. These are no-ops: the host
+/// has no profiler or memory-category accounting.
+fn install_debug_extras(lua: &Lua) -> Result<(), ScriptError> {
+    let debug: Table = lua.globals().get("debug")?;
+    for name in [
+        "profilebegin",
+        "profileend",
+        "setmemorycategory",
+        "resetmemorycategory",
+        "dumpheap",
+    ] {
+        if debug.get::<Value>(name)?.is_nil() {
+            debug.set(name, lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
+        }
+    }
+    Ok(())
+}
+
 fn install_global_extras(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
     let globals = lua.globals();
     let elapsed_host = Rc::clone(host);

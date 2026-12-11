@@ -15,6 +15,7 @@ mod audio;
 pub mod auth;
 mod camera;
 mod character;
+mod client_flags;
 mod controls;
 mod effects;
 pub mod font;
@@ -43,6 +44,7 @@ pub use audio::{
 };
 pub use camera::{CameraBounds, CameraConfig, CameraController};
 pub use character::{CharacterConfig, build_default_character, build_default_character_at};
+pub use client_flags::{ClientFlagOptions, bytecode_cache_dir, load_client_flags};
 pub use controls::{ControlConfig, PlayerController};
 pub use effects::EffectsHost;
 pub use font::{PackageFontSource, PackageFonts};
@@ -525,6 +527,7 @@ pub struct Engine {
     core_scripts_origin: rbx_coregui::CoreScriptOrigin,
     locale: String,
     core_localizations: Vec<rbx_services::localization::LocalizationTableData>,
+    core_scripts_bytecode_cache: Option<std::path::PathBuf>,
     scripted_player_module: bool,
     player_module: Option<player_module::PlayerModuleInstall>,
     player_module_error: Option<EngineError>,
@@ -694,6 +697,7 @@ impl Engine {
             core_scripts_origin: rbx_coregui::CoreScriptOrigin::default(),
             locale: "en-us".to_owned(),
             core_localizations: Vec::new(),
+            core_scripts_bytecode_cache: None,
             scripted_player_module: false,
             player_module: None,
             player_module_error: None,
@@ -827,7 +831,8 @@ impl Engine {
         {
             let config = match (&self.core_scripts_source, &self.core_scripts_dir) {
                 (Some(root), _) => rbx_coregui::CoreScriptConfig::from_source_root(root.clone())
-                    .with_origin(self.core_scripts_origin),
+                    .with_origin(self.core_scripts_origin)
+                    .with_bytecode_cache(self.core_scripts_bytecode_cache.clone()),
                 (None, Some(directory)) => {
                     rbx_coregui::CoreScriptConfig::from_directory(directory.clone())
                 }
@@ -882,6 +887,14 @@ impl Engine {
         tables: Vec<rbx_services::localization::LocalizationTableData>,
     ) {
         self.core_localizations = tables;
+    }
+
+    /// Chooses where translated compiled modules are cached for the next boot.
+    ///
+    /// `None` translates the compiled patch on every boot. The directory is
+    /// normally `<version-root>/cache/bytecode` under the content cache root.
+    pub fn set_core_scripts_bytecode_cache(&mut self, directory: Option<std::path::PathBuf>) {
+        self.core_scripts_bytecode_cache = directory;
     }
 
     /// Requests the Luau default player scripts for this client boot.

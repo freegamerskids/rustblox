@@ -220,3 +220,36 @@ fn generated_locales_replace_the_studio_core_table() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+#[ignore = "needs Roblox CoreScripts in rbx-corescripts-cache"]
+fn a_warm_core_load_reuses_the_translated_bytecode_cache() {
+    let Some(root) = real_source_root() else {
+        return;
+    };
+    let cache = temp_root("bytecode-cache");
+    let first = rbx_coregui::source::load_with_cache(&root, CoreScriptOrigin::Auto, Some(&cache))
+        .expect("cold load");
+    let pack = cache.join(rbx_bytecode::CACHE_FILE_NAME);
+    assert!(pack.is_file(), "cold load writes the translation pack");
+    assert_eq!(first.warnings(), &[] as &[String]);
+    let modified = fs::metadata(&pack)
+        .expect("metadata")
+        .modified()
+        .expect("time");
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let second = rbx_coregui::source::load_with_cache(&root, CoreScriptOrigin::Auto, Some(&cache))
+        .expect("warm load");
+    assert_eq!(first.compiled_modules(), second.compiled_modules());
+    assert_eq!(second.warnings(), &[] as &[String]);
+    assert_eq!(
+        modified,
+        fs::metadata(&pack)
+            .expect("metadata")
+            .modified()
+            .expect("time"),
+        "a warm load must not rewrite the pack"
+    );
+    let _ = fs::remove_dir_all(&cache);
+}

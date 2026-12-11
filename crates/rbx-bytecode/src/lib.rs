@@ -28,9 +28,11 @@
 //! and an instruction byte that does not decode to a known Luau 14 opcode is an
 //! error rather than being copied through.
 
+pub mod cache;
 mod error;
 pub mod v14;
 
+pub use cache::{CACHE_FILE_NAME, CachedTranslation, TRANSLATOR_VERSION, TranslationCache};
 pub use error::Error;
 
 /// The eight bytes that precede a compiled `Source` value.

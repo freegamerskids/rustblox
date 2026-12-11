@@ -64,6 +64,7 @@ Run options:
   --content-packages <on|off>  Fetch official client content packages on demand
                      (default on for play, off otherwise)
   --content-cache-dir <DIR>  Client package cache (default ./rbx-corescripts-cache)
+  --fflag <NAME=VALUE>  Override one fast flag (repeatable; Roblox core scripts only)
   --client-version-upload <HASH>  Override the pinned client deploy hash
   --corescripts-dir <DIR>  Load *.luau core scripts from DIR instead of the embedded set
   --corescripts <MODE>  Core UI source: roblox, rustblox or auto (default auto)
@@ -110,6 +111,7 @@ Session options:
   --content-packages <on|off>  Fetch official client content packages on demand
                      (default on for play, off otherwise)
   --content-cache-dir <DIR>  Client package cache (default ./rbx-corescripts-cache)
+  --fflag <NAME=VALUE>  Override one fast flag (repeatable; Roblox core scripts only)
   --client-version-upload <HASH>  Override the pinned client deploy hash
   --corescripts-dir <DIR>  Load *.luau core scripts from DIR instead of the embedded set
   --corescripts <MODE>  Core UI source: roblox, rustblox or auto (default auto)
@@ -156,6 +158,7 @@ Play options:
   --content-packages <on|off>  Fetch official client content packages on demand
                      (default on for play, off otherwise)
   --content-cache-dir <DIR>  Client package cache (default ./rbx-corescripts-cache)
+  --fflag <NAME=VALUE>  Override one fast flag (repeatable; Roblox core scripts only)
   --client-version-upload <HASH>  Override the pinned client deploy hash
   --corescripts-dir <DIR>  Load *.luau core scripts from DIR instead of the embedded set
   --corescripts <MODE>  Core UI source: roblox, rustblox or auto (default auto)
@@ -322,6 +325,7 @@ struct RunOptions {
     corescripts_source: Option<PathBuf>,
     corescripts_origin: CoreScriptOrigin,
     locale: String,
+    flag_overrides: Vec<(String, String)>,
     services: ServiceOptions,
     strict: bool,
     verbose: bool,
@@ -397,6 +401,7 @@ struct SessionOptions {
     corescripts_source: Option<PathBuf>,
     corescripts_origin: CoreScriptOrigin,
     locale: String,
+    flag_overrides: Vec<(String, String)>,
     services: ServiceOptions,
     strict: bool,
     verbose: bool,
@@ -592,6 +597,30 @@ fn execute(
         Ok(None) => {}
         Err(error) => eprintln!("warning: core localization tables: {error}"),
     }
+    if options.corescripts_source.is_some() {
+        let version = options
+            .client_version
+            .clone()
+            .unwrap_or_else(ClientVersion::pinned);
+        let settings = engine::load_client_flags(&engine::ClientFlagOptions {
+            place: options.place.clone(),
+            content_dir: options.content_dir.clone(),
+            content_cache_dir: options.content_cache_dir.clone(),
+            client_version: version.clone(),
+            fetch: options.fetch_assets,
+            command_line: options.flag_overrides.clone(),
+        });
+        if options.verbose {
+            for note in settings.notes() {
+                writeln!(stderr, "flags: {note}").map_err(CliError::Output)?;
+            }
+        }
+        engine.set_core_scripts_bytecode_cache(Some(engine::bytecode_cache_dir(
+            &options.content_cache_dir,
+            &version,
+        )));
+        engine.context_mut().apply_client_settings(&settings);
+    }
     engine.boot();
     emit_core_warnings(&engine, stderr)?;
     let mut uncaught = emit(&mut engine, stdout, stderr)?;
@@ -715,6 +744,31 @@ fn execute_session(
             Vec::new()
         }
     };
+    let version = options
+        .client_version
+        .clone()
+        .unwrap_or_else(ClientVersion::pinned);
+    let client_settings = options.corescripts_source.as_ref().map(|_| {
+        engine::load_client_flags(&engine::ClientFlagOptions {
+            place: options.place.clone(),
+            content_dir: options.content_dir.clone(),
+            content_cache_dir: options.content_cache_dir.clone(),
+            client_version: version.clone(),
+            fetch: options.fetch_assets,
+            command_line: options.flag_overrides.clone(),
+        })
+    });
+    if options.verbose
+        && let Some(settings) = client_settings.as_ref()
+    {
+        for note in settings.notes() {
+            writeln!(stderr, "flags: {note}").map_err(CliError::Output)?;
+        }
+    }
+    let bytecode_cache = options
+        .corescripts_source
+        .as_ref()
+        .map(|_| engine::bytecode_cache_dir(&options.content_cache_dir, &version));
     let mut session = Session::with_content_and_setups(
         loaded.dom,
         options.clients,
@@ -734,6 +788,10 @@ fn execute_session(
             client.set_core_scripts_origin(corescripts_origin);
             client.set_locale(locale.clone());
             client.set_core_localizations(core_localizations.clone());
+            client.set_core_scripts_bytecode_cache(bytecode_cache.clone());
+            if let Some(settings) = client_settings.as_ref() {
+                client.context_mut().apply_client_settings(settings);
+            }
         },
     )
     .map_err(EngineError::from)
@@ -1000,6 +1058,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut corescripts_mode: Option<String> = None;
     let mut corescripts_origin: Option<CoreScriptOrigin> = None;
     let mut locale = "en-us".to_owned();
+    let mut flag_overrides: Vec<(String, String)> = Vec::new();
     let mut services = ServiceOptions::default();
     let mut place_id = None;
     let mut credential_file = None;
@@ -1319,6 +1378,16 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                                 .map_err(|error| error.to_string())?,
                         );
                     }
+                    "fflag" => {
+                        let value = option_value(&mut args, inline, "--fflag")?;
+                        let (name, raw) = value
+                            .split_once('=')
+                            .ok_or_else(|| format!("--fflag expects Name=Value, got `{value}`"))?;
+                        if name.is_empty() {
+                            return Err("--fflag expects a non-empty flag name".to_owned());
+                        }
+                        flag_overrides.push((name.to_owned(), raw.to_owned()));
+                    }
                     "data-dir" => {
                         services.data_dir = Some(path_option(&mut args, inline, "--data-dir")?);
                     }
@@ -1529,6 +1598,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 corescripts_dir: None,
                 corescripts_source: None,
                 corescripts_origin: CoreScriptOrigin::default(),
+                flag_overrides: Vec::new(),
                 max_frames: frames,
             };
             return Ok(Invocation::PlayJoin(LivePlayOptions { ticket, play }));
@@ -1623,6 +1693,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             corescripts_dir,
             corescripts_source,
             corescripts_origin,
+            flag_overrides: flag_overrides.clone(),
             max_frames: None,
         };
         return Ok(Invocation::PlayHeadless(play, services, headless));
@@ -1676,6 +1747,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             corescripts_source: corescripts_source.clone(),
             corescripts_origin,
             locale: locale.clone(),
+            flag_overrides: flag_overrides.clone(),
             services,
             strict,
             verbose,
@@ -1695,6 +1767,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             corescripts_source: corescripts_source.clone(),
             corescripts_origin,
             locale: locale.clone(),
+            flag_overrides: flag_overrides.clone(),
             services,
             strict,
             verbose,
@@ -1717,6 +1790,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 corescripts_source,
                 corescripts_origin,
                 locale: locale.clone(),
+                flag_overrides: flag_overrides.clone(),
                 max_frames: None,
             },
             services,
@@ -1851,6 +1925,37 @@ mod tests {
 
     fn parse_args(args: &[&str]) -> Result<Invocation, String> {
         parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn fflag_overrides_are_recorded_in_order() {
+        let Invocation::Run(options) = parse_args(&[
+            "run",
+            "--fflag",
+            "EnableInGameMenuChrome=False",
+            "--fflag=FIntChromeBetaFeatureRolloutPercent=5",
+            "place.rbxlx",
+        ])
+        .expect("parse") else {
+            panic!("expected a run");
+        };
+        assert_eq!(
+            options.flag_overrides,
+            vec![
+                ("EnableInGameMenuChrome".to_owned(), "False".to_owned()),
+                (
+                    "FIntChromeBetaFeatureRolloutPercent".to_owned(),
+                    "5".to_owned()
+                ),
+            ]
+        );
+
+        let error = parse_args(&["run", "--fflag", "NoEquals", "place.rbxlx"])
+            .expect_err("a value is required");
+        assert!(error.contains("Name=Value"), "{error}");
+        let error =
+            parse_args(&["run", "--fflag", "=5", "place.rbxlx"]).expect_err("a name is required");
+        assert!(error.contains("non-empty"), "{error}");
     }
 
     #[test]

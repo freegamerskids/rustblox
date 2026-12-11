@@ -594,6 +594,28 @@ pub(crate) fn member_function(
             })
             .ok()
         }
+        ("Player", "GetMouse") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |lua, this: AnyUserData| {
+                require_core(&host, "GetMouse")?;
+                let player = instance_argument(&Value::UserData(this), "GetMouse", 1)?;
+                let signal = crate::signal_api::signal_value(
+                    lua,
+                    &host,
+                    crate::signal_api::HostSignal::Named {
+                        instance: player.referent(),
+                        name: "Move".to_owned(),
+                    },
+                )?;
+                let mouse = lua.create_table()?;
+                mouse.set("Move", Value::UserData(signal))?;
+                mouse.set("Target", Value::Nil)?;
+                mouse.set("X", 0i64)?;
+                mouse.set("Y", 0i64)?;
+                Ok(Value::Table(mouse))
+            })
+            .ok()
+        }
         ("AdService", "GetAdTeleportInfo") => {
             let host = Rc::clone(host);
             lua.create_function(move |_, _: AnyUserData| {
@@ -708,11 +730,59 @@ pub(crate) fn member_function(
             })
             .ok()
         }
+        ("TelemetryService", "LogEvent") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
+                require_core(&host, "LogEvent")?;
+                Ok(())
+            })
+            .ok()
+        }
+        ("ExperienceService", "RegisterForExperienceLeave") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
+                require_core(&host, "RegisterForExperienceLeave")?;
+                Ok(())
+            })
+            .ok()
+        }
+        ("ThirdPartyUserService", "IsChatRestrictionSupported") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _: AnyUserData| {
+                require_core(&host, "IsChatRestrictionSupported")?;
+                Ok(false)
+            })
+            .ok()
+        }
+        ("TeleportService", "GetThirdPartyTeleportInfo") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, (_, _): (AnyUserData, Value)| {
+                require_core(&host, "GetThirdPartyTeleportInfo")?;
+                Ok((0i64, 0i64))
+            })
+            .ok()
+        }
+        ("ReplicatedFirst", "IsDefaultLoadingGuiRemoved") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _: AnyUserData| {
+                require_core(&host, "IsDefaultLoadingGuiRemoved")?;
+                Ok(true)
+            })
+            .ok()
+        }
         ("VRService", "IsVRAppBuild") => {
             let host = Rc::clone(host);
             lua.create_function(move |_, _: AnyUserData| {
                 require_core(&host, "IsVRAppBuild")?;
                 Ok(false)
+            })
+            .ok()
+        }
+        ("VRService", "GetUserCFrame") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |lua, (_, _): (AnyUserData, Value)| {
+                require_core(&host, "GetUserCFrame")?;
+                crate::datatypes::create_userdata(lua, rbx_math::CFrame::IDENTITY)
             })
             .ok()
         }
@@ -822,6 +892,63 @@ pub(crate) fn member_function(
             lua.create_function(move |_, _args: mlua::Variadic<Value>| {
                 require_core(&host, &member)?;
                 Ok(())
+            })
+            .ok()
+        }
+        ("LinkingService", "RegisterLuaUrl") | ("LinkingService", "RegisterLuaUrlWithPolicy") => {
+            let host = Rc::clone(host);
+            let member = key.to_owned();
+            let policy_argument = member == "RegisterLuaUrlWithPolicy";
+            lua.create_function(move |_, args: mlua::Variadic<Value>| {
+                require_core(&host, &member)?;
+                let mut url: Option<String> = None;
+                let mut policy: Option<String> = None;
+                let mut callback: Option<mlua::Function> = None;
+                for value in args.iter().skip(1) {
+                    match value {
+                        Value::String(text) if url.is_none() => {
+                            url = Some(text.to_string_lossy().to_owned());
+                        }
+                        Value::String(text) if policy_argument && policy.is_none() => {
+                            policy = Some(text.to_string_lossy().to_owned());
+                        }
+                        Value::Function(function) => callback = Some(function.clone()),
+                        Value::Boolean(value) if policy_argument && policy.is_none() => {
+                            policy = Some(value.to_string());
+                        }
+                        Value::Integer(value) if policy_argument && policy.is_none() => {
+                            policy = Some(value.to_string());
+                        }
+                        Value::Number(value) if policy_argument && policy.is_none() => {
+                            policy = Some(value.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(url) = url else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "LinkingService.{member} expects a URL pattern"
+                    )));
+                };
+                let registration = crate::host::LuaUrlRegistration {
+                    url,
+                    policy,
+                    has_callback: callback.is_some(),
+                };
+                host.borrow_mut()
+                    .linking_urls
+                    .push((registration, callback));
+                Ok(true)
+            })
+            .ok()
+        }
+        ("AudioFocusService", "GetFocusedContextId") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _: AnyUserData| {
+                require_core(&host, "GetFocusedContextId")?;
+                // One stable context id: the desktop host has no
+                // app-versus-experience audio-focus split yet.
+                Ok(1i64)
             })
             .ok()
         }

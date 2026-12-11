@@ -886,6 +886,37 @@ sheet from opening):
   modules, and the compiled patch boots by default with captures identical to
   the Studio-source path.
 
+### 13.1 Desktop flag values and the new topbar
+
+The desktop bucket's values are loaded before the first core script (see
+`docs/spec/client-flags.md`). With those values the in-experience topbar's
+`FFlagTopBarRefactor` becomes `true`, so `TopBar/init.lua` selects
+`ComponentsV2/TopBarApp` instead of the legacy `Components/TopBarApp`. A probe
+core script confirmed the arithmetic: without the settings
+`TopBarRefactor2=false`, `EnableInGameMenuChrome=false`,
+`FFlagTopBarRefactor=false`, `Chrome.Enabled()=false`; with the settings all
+four are `true`. The legacy bar draws in the before capture; with the settings
+the V2 tree mounts a `TopBarApp` `Folder` under `CoreGui` and draws its menu,
+unibar and popup host. Its Foundation surface and grouped-pill layout are still
+incomplete compared with `rbx-reference/114-ingame-default.png`; that gap is in
+the shared style host path, not in the flag source.
+
+The V2 path needed four host calls before it would require:
+`LinkingService:RegisterLuaUrl`/`RegisterLuaUrlWithPolicy`,
+`AudioFocusService:GetFocusedContextId`, `VRService:GetUserCFrame` and
+`Player:GetMouse`. The host now records URL registrations (pattern, optional
+policy and callback) in per-context state; dispatch is not wired because the
+desktop host has no deep-link source. The other three are typed minimal
+answers: one stable audio-focus id, the identity user CFrame, and a mouse table
+with a `Move` signal, nil `Target` and zero `X`/`Y`. A full `Mouse` userdata
+remains open. Later in the mount it used `ReplicatedFirst:IsDefaultLoadingGuiRemoved`,
+`ThirdPartyUserService:IsChatRestrictionSupported`,
+`TeleportService:GetThirdPartyTeleportInfo`, `TelemetryService:LogEvent` and
+`ExperienceService:RegisterForExperienceLeave`; those are typed minimal answers
+(`true`, `false`, `(0, 0)` and two no-ops). It also needed the `debug`
+profiling and memory-category members as no-ops, `Instance:ClearAllChildren`,
+and a lowercase `displayName` read on `Player`. All of these are in the host.
+
 ## 12. Open questions
 
 - Which engine component starts `LoadingScript`, `Connection` and

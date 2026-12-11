@@ -94,3 +94,77 @@ print("blocked", ok_flag, ok_define, ok_local)
     assert_eq!(context.printed_lines(), vec!["blocked false false false"]);
     assert!(context.errors().is_empty(), "{:?}", context.errors());
 }
+
+#[test]
+fn linking_service_records_url_registrations() {
+    let mut context = new_context(ScriptContextKind::Client);
+    let core_gui = service(&mut context, "CoreGui");
+    let script = make_script(
+        &mut context,
+        &core_gui,
+        "Linking",
+        "LocalScript",
+        r#"
+local service = game:GetService("LinkingService")
+print("plain", service:RegisterLuaUrl("roblox://plain/**", function() end))
+print(
+    "policy",
+    service:RegisterLuaUrlWithPolicy(
+        "roblox://policy/**",
+        "ExternalOriginOnly",
+        function() end
+    )
+)
+"#,
+    );
+    context.mark_core_script(&script);
+    context.boot();
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+    assert_eq!(context.printed_lines(), vec!["plain true", "policy true"]);
+    let registrations = context.registered_lua_urls();
+    assert_eq!(registrations.len(), 2);
+    assert_eq!(registrations[0].url, "roblox://plain/**");
+    assert_eq!(registrations[0].policy, None);
+    assert!(registrations[0].has_callback);
+    assert_eq!(registrations[1].url, "roblox://policy/**");
+    assert_eq!(
+        registrations[1].policy.as_deref(),
+        Some("ExternalOriginOnly")
+    );
+    assert!(registrations[1].has_callback);
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+}
+
+#[test]
+fn clear_all_children_removes_every_child() {
+    let mut context = new_context(ScriptContextKind::Server);
+    let workspace = service(&mut context, "Workspace");
+    make_script(
+        &mut context,
+        &workspace,
+        "Clear",
+        "Script",
+        r#"
+local folder = Instance.new("Folder")
+folder.Name = "Parent"
+folder.Parent = workspace
+for index = 1, 3 do
+    local child = Instance.new("Folder")
+    child.Name = "Child" .. index
+    child.Parent = folder
+end
+folder:ClearAllChildren()
+local remaining = folder:GetChildren()
+print("remaining", #remaining)
+debug.profilebegin("no-op")
+debug.profileend()
+print("profiled", true)
+"#,
+    );
+    context.boot();
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+    assert_eq!(
+        context.printed_lines(),
+        vec!["remaining 0", "profiled true"]
+    );
+}

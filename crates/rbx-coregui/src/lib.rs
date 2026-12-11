@@ -94,6 +94,11 @@ pub struct CoreScriptConfig {
     pub source_root: Option<PathBuf>,
     /// The module source for the trees the Studio package omits.
     pub origin: CoreScriptOrigin,
+    /// The directory for the translated-bytecode pack.
+    ///
+    /// The pack makes a warm boot skip translation of the compiled patch. A
+    /// missing or unwritable directory is not an error.
+    pub bytecode_cache: Option<PathBuf>,
 }
 
 impl CoreScriptConfig {
@@ -109,6 +114,7 @@ impl CoreScriptConfig {
             directory: Some(directory.into()),
             source_root: None,
             origin: CoreScriptOrigin::default(),
+            bytecode_cache: None,
         }
     }
 
@@ -119,6 +125,7 @@ impl CoreScriptConfig {
             directory: None,
             source_root: Some(root.into()),
             origin: CoreScriptOrigin::default(),
+            bytecode_cache: None,
         }
     }
 
@@ -126,6 +133,13 @@ impl CoreScriptConfig {
     #[must_use]
     pub fn with_origin(mut self, origin: CoreScriptOrigin) -> Self {
         self.origin = origin;
+        self
+    }
+
+    /// Selects the translated-bytecode cache directory.
+    #[must_use]
+    pub fn with_bytecode_cache(mut self, directory: Option<PathBuf>) -> Self {
+        self.bytecode_cache = directory;
         self
     }
 }
@@ -268,7 +282,13 @@ pub fn install(
     }
 
     if let Some(source_root) = &config.source_root {
-        return install_roblox(context, source_root, config.origin, root);
+        return install_roblox(
+            context,
+            source_root,
+            config.origin,
+            root,
+            config.bytecode_cache.as_deref(),
+        );
     }
 
     let (scripts, warnings) = resolve_scripts(context, config);
@@ -304,8 +324,9 @@ fn install_roblox(
     source_root: &Path,
     origin: CoreScriptOrigin,
     root: Instance,
+    bytecode_cache: Option<&Path>,
 ) -> Result<CoreGui, CoreGuiError> {
-    let loaded = source::load(source_root, origin)?;
+    let loaded = source::load_with_cache(source_root, origin, bytecode_cache)?;
     let dom = Rc::clone(&context.dom());
     let data_model = dom.root();
     let core_packages = data_model

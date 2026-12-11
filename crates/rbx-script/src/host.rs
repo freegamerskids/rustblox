@@ -248,6 +248,21 @@ pub(crate) struct HostFunctions {
     pub(crate) enum_root: Option<AnyUserData>,
 }
 
+/// One URL pattern registered through `LinkingService:RegisterLuaUrl`.
+///
+/// The desktop host has no deep-link source yet, so a registration is recorded
+/// but never dispatched. The shape is documented in
+/// `docs/spec/corescripts-runtime.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaUrlRegistration {
+    /// The URL pattern the script registered.
+    pub url: String,
+    /// The engine-handling policy, when the script supplied one.
+    pub policy: Option<String>,
+    /// Whether a Lua callback accompanied the registration.
+    pub has_callback: bool,
+}
+
 /// Everything one script context owns besides the Luau state itself.
 pub(crate) struct HostState {
     pub(crate) kind: ScriptContextKind,
@@ -365,6 +380,8 @@ pub(crate) struct HostState {
     pub(crate) session_tag: String,
     /// Fast flags, engine features and their engine-supplied overrides.
     pub(crate) flags: crate::flags::FastFlags,
+    /// URL patterns registered through `LinkingService`, with their callbacks.
+    pub(crate) linking_urls: Vec<(LuaUrlRegistration, Option<Function>)>,
     /// Whether the core UI reports keyboard focus.
     pub(crate) gui_focused: bool,
     /// `AppStorageService`/`LocalStorageService` items.
@@ -489,6 +506,7 @@ impl HostState {
             sessions: HashMap::new(),
             session_root: "RustbloxSession".to_owned(),
             session_tag: "RustbloxSessionTag".to_owned(),
+            linking_urls: Vec::new(),
             flags: {
                 let mut flags = crate::flags::FastFlags::default();
                 flags.set_override(
@@ -1123,6 +1141,28 @@ impl ScriptContext {
     /// Marks the local client settings as applied, for `IsSFFlagsLoaded`.
     pub fn set_sfflags_loaded(&mut self, loaded: bool) {
         self.state.borrow_mut().flags.set_loaded(loaded);
+    }
+
+    /// Applies the client's application settings and command-line overrides.
+    ///
+    /// The values are installed before the first script runs, so
+    /// `DefineFastFlag` sees the server value on its first read. `loaded` is
+    /// the `IsSFFlagsLoaded` answer for this context.
+    pub fn apply_client_settings(&mut self, settings: &crate::client_settings::ClientSettings) {
+        settings.apply_to(&mut self.state.borrow_mut().flags);
+    }
+
+    /// The URL patterns registered through `LinkingService`.
+    ///
+    /// Registration is recorded for diagnostics and tests; dispatch needs a
+    /// deep-link source the desktop host does not have yet.
+    pub fn registered_lua_urls(&self) -> Vec<LuaUrlRegistration> {
+        self.state
+            .borrow()
+            .linking_urls
+            .iter()
+            .map(|(registration, _)| registration.clone())
+            .collect()
     }
 
     /// Protects an instance and its descendants from place-script deletion

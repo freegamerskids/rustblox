@@ -18,6 +18,7 @@ mod audio;
 mod camera_api;
 mod character;
 mod character_api;
+mod client_settings;
 mod content;
 mod convert;
 mod coregui_api;
@@ -62,14 +63,20 @@ pub use camera_api::{
     CameraProjection, CameraViewport, MAX_FIELD_OF_VIEW, MIN_FIELD_OF_VIEW, ProjectedCameraPoint,
 };
 pub use character::{CharacterError, CharacterService, PropertyOutcome, PropertyWrite};
+pub use client_settings::{
+    CLIENT_SETTINGS_BASE, ClientSettings, DEFAULT_SETTINGS_TTL_SECS, MAX_SETTINGS_BYTES,
+    PC_DESKTOP_CLIENT, SettingEntry, SettingsError, SettingsOptions, SettingsResponse,
+    SettingsTransport, application_url, cache_path, find_local_settings, load_local_settings,
+    parse_local_settings, parse_settings_map, parse_settings_payload, unix_now_secs,
+};
 pub use content::{ContentEvent, ContentKind, ContentService, ContentStatus};
 pub use coregui_api::{CoreGuiService, CoreGuiType, CoreNotification};
 pub use corescript::CoreScriptSource;
 pub use effects::{EffectApiError, EffectService};
 pub use error::{ErrorRecord, OutputKind, OutputRecord, ScriptError};
-pub use flags::FlagValue;
+pub use flags::{FlagSource, FlagValue};
 pub use gui_api::{GuiInputEvent, GuiInteraction, GuiMouseEvent, GuiSignal, GuiSignalSink};
-pub use host::{ScriptContext, ScriptContextKind};
+pub use host::{LuaUrlRegistration, ScriptContext, ScriptContextKind};
 pub use input::{
     ActionCallView, ActionInputView, BoundActionInfoView, CORE_ACTION_PRIORITY, InputActionHandler,
     InputEventSink, InputEventView, InputObjectView, InputProperty, InputProvider,

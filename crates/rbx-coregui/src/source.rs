@@ -172,6 +172,20 @@ impl std::error::Error for SourceError {}
 /// translated or verified is reported in [`RobloxSource::warnings`] and is
 /// never installed.
 pub fn load(root: &Path, origin: CoreScriptOrigin) -> Result<RobloxSource, SourceError> {
+    load_with_cache(root, origin, None)
+}
+
+/// Loads the source tree and caches translated compiled modules under
+/// `bytecode_cache`.
+///
+/// The cache is keyed by module path, source hash and translator version; see
+/// [`rbx_bytecode::TranslationCache`]. `None` translates every compiled
+/// module, as [`load`] does.
+pub fn load_with_cache(
+    root: &Path,
+    origin: CoreScriptOrigin,
+    bytecode_cache: Option<&Path>,
+) -> Result<RobloxSource, SourceError> {
     let core = root.join("CoreScripts");
     if !core.is_dir() {
         return Err(SourceError::Missing(core));
@@ -239,8 +253,8 @@ pub fn load(root: &Path, origin: CoreScriptOrigin) -> Result<RobloxSource, Sourc
     let mut warnings = Vec::new();
     let compiled = match origin {
         CoreScriptOrigin::Studio => None,
-        CoreScriptOrigin::Compiled => load_compiled(root)?,
-        CoreScriptOrigin::Auto => load_compiled(root).unwrap_or_else(|error| {
+        CoreScriptOrigin::Compiled => load_compiled(root, bytecode_cache)?,
+        CoreScriptOrigin::Auto => load_compiled(root, bytecode_cache).unwrap_or_else(|error| {
             // A cache with an unreadable patch falls back to the supplements
             // rather than failing the boot; the failure is still reported.
             warnings.push(error.to_string());
@@ -398,10 +412,14 @@ impl TreeBuilder {
 /// The model lives in `dl/extracontent-models.zip` in the pinned cache, or in
 /// an unpacked `ExtraContent/models` directory. A missing patch is normal for
 /// a source-only checkout.
-fn load_compiled(root: &Path) -> Result<Option<CompiledTrees>, SourceError> {
+fn load_compiled(
+    root: &Path,
+    bytecode_cache: Option<&Path>,
+) -> Result<Option<CompiledTrees>, SourceError> {
     let Some(entries) = compiled_entries(root)? else {
         return Ok(None);
     };
+    let mut cache = bytecode_cache.map(rbx_bytecode::TranslationCache::open);
     let mut gui = TreeBuilder::default();
     let mut packages = TreeBuilder::default();
     let mut registry = BTreeMap::new();
@@ -409,7 +427,7 @@ fn load_compiled(root: &Path) -> Result<Option<CompiledTrees>, SourceError> {
     let mut modules = 0usize;
     for entry in entries {
         let path = entry.path.replace('\\', "/");
-        let module = match entry_module(&entry) {
+        let module = match entry_module(&entry, cache.as_mut(), &path) {
             Ok(Some(module)) => {
                 modules += 1;
                 Some(module)
@@ -443,6 +461,10 @@ fn load_compiled(root: &Path) -> Result<Option<CompiledTrees>, SourceError> {
             };
             registry.insert(rest.to_owned(), source);
         }
+    }
+    if let Some(cache) = cache.as_mut() {
+        // A cache write failure is not a boot failure.
+        let _ = cache.flush();
     }
     Ok(Some(CompiledTrees {
         gui: gui.into_nodes(),
@@ -504,13 +526,41 @@ fn compiled_entries(root: &Path) -> Result<Option<Vec<Entry>>, SourceError> {
 ///
 /// Translation verifies the decoded instruction stream; a module that fails
 /// is returned as an error so the caller can report it and skip it.
-fn entry_module(entry: &Entry) -> Result<Option<ModuleSource>, String> {
+fn entry_module(
+    entry: &Entry,
+    cache: Option<&mut rbx_bytecode::TranslationCache>,
+    path: &str,
+) -> Result<Option<ModuleSource>, String> {
     match &entry.source {
         Some(PackSource::Text(text)) => Ok(Some(ModuleSource::Text(text.clone()))),
-        Some(PackSource::Bytecode(bytecode)) => rbx_bytecode::v14::translate(&bytecode.payload)
-            .map(ModuleSource::Bytecode)
-            .map(Some)
-            .map_err(|error| error.to_string()),
+        Some(PackSource::Bytecode(bytecode)) => {
+            let mut cache = cache;
+            if let Some(cache) = cache.as_deref_mut()
+                && let Some(cached) = cache.get(path, &bytecode.payload)
+            {
+                return match cached {
+                    rbx_bytecode::CachedTranslation::Ready(bytes) => {
+                        Ok(Some(ModuleSource::Bytecode(bytes)))
+                    }
+                    rbx_bytecode::CachedTranslation::Failed(message) => Err(message),
+                };
+            }
+            match rbx_bytecode::v14::translate(&bytecode.payload) {
+                Ok(translated) => {
+                    if let Some(cache) = cache {
+                        cache.insert(path, &bytecode.payload, translated.clone());
+                    }
+                    Ok(Some(ModuleSource::Bytecode(translated)))
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    if let Some(cache) = cache {
+                        cache.insert_failure(path, &bytecode.payload, &message);
+                    }
+                    Err(message)
+                }
+            }
+        }
         None => Ok(None),
     }
 }

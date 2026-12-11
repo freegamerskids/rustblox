@@ -352,6 +352,18 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
             },
         ));
     }
+    if class == "Player" && key == "displayName" {
+        let value = instance
+            .get_property("DisplayName")
+            .unwrap_or(Variant::String(String::new()));
+        return Ok(Some(crate::api::property_value(
+            lua,
+            host,
+            &class,
+            "DisplayName",
+            &value,
+        )?));
+    }
     if class == "Player" && key == "Character" {
         let character = match instance.get_property("Character") {
             Some(Variant::Ref(Some(referent))) => host.borrow().instance(referent),
@@ -1126,6 +1138,22 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
             )?;
         }
         Ok(table)
+    });
+    method!(state, "ClearAllChildren", |lua, this: AnyUserData| {
+        let (instance, host) = instance_self(&this)?;
+        {
+            let state = host.borrow();
+            if state.is_protected(&instance) && !state.is_core_script_current() {
+                return Err(mlua::Error::RuntimeError(
+                    "CoreGui is protected from place scripts".to_owned(),
+                ));
+            }
+        }
+        for child in instance.children() {
+            child.destroy().lua()?;
+        }
+        flush(lua, &host)?;
+        Ok(())
     });
     method!(state, "Destroy", |lua, this: AnyUserData| {
         let (instance, host) = instance_self(&this)?;

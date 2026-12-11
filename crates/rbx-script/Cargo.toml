@@ -16,4 +16,5 @@ rbx-math.workspace = true
 rbx-variant.workspace = true
 rbx-services.workspace = true
 mlua.workspace = true
+serde.workspace = true
 serde_json.workspace = true
