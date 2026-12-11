@@ -1193,12 +1193,11 @@ impl AudioHost {
     fn drain_wiring_changes(&mut self) {
         let changes = self.graph.take_wiring_changes();
         for change in changes {
-            let (Some(wire), Some(other)) = (Ref::new(change.wire), Ref::new(change.instance))
-            else {
-                continue;
-            };
-            let Some(endpoint) = self.wiring_endpoint(change.wire, change.instance, &change.pin)
-            else {
+            let (Some(wire), Some(other), Some(endpoint)) = (
+                Ref::new(change.wire),
+                Ref::new(change.instance),
+                Ref::new(change.receiver),
+            ) else {
                 continue;
             };
             self.events.push(AudioEvent::Wiring(WiringEvent {
@@ -1209,29 +1208,6 @@ impl AudioHost {
                 other,
             }));
         }
-    }
-
-    /// Attributes one `WiringChange` to its receiving endpoint.
-    ///
-    /// `WiringChange` carries the other end and the pin but not the receiver,
-    /// so the endpoint is derived from the wire's current binding. For a
-    /// retargeted wire the old endpoint may already be gone from the binding;
-    /// the fallbacks keep the event on the surviving side.
-    fn wiring_endpoint(&self, wire_id: u64, other: u64, pin: &str) -> Option<Ref> {
-        let wire = self.graph.wire(wire_id)?;
-        if wire.source_name == pin && wire.target == Some(other) {
-            return wire.source.and_then(Ref::new);
-        }
-        if wire.target_name == pin && wire.source == Some(other) {
-            return wire.target.and_then(Ref::new);
-        }
-        if wire.target == Some(other) {
-            return wire.source.and_then(Ref::new);
-        }
-        if wire.source == Some(other) {
-            return wire.target.and_then(Ref::new);
-        }
-        None
     }
 
     // -- Script-facing property access --------------------------------------
