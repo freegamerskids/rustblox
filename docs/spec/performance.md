@@ -13,8 +13,8 @@ Measured on the development machine (12-core x86-64, Vulkan adapter, headless
 
 | Metric | Target | Result |
 |---|---|---|
-| Warm boot to first frame | < 3 s | 2.81-2.87 s |
-| Steady-state frame, release, excluding readback | < 8 ms CPU | 7.3 ms |
+| Warm boot to first frame | < 3 s | 2.8-2.95 s |
+| Steady-state frame, release, excluding readback | < 8 ms CPU | 7.2-7.3 ms |
 | Debug steady state, relative to the 1 fps baseline | at least 10x faster | 32.7 ms/frame (30x) |
 | 120 frames + boot, wall clock | (baseline 25.9 s) | 4.0 s |
 
@@ -286,9 +286,9 @@ Warm release build, 1280x720 headless, CoreScripts from the version cache:
 | Metric | Before (c516021) | After |
 |---|---|---|
 | Boot (`--frames 0`) | 9.0 s | 2.13 s |
-| Boot to first frame (wall) | ~9.5 s | 2.81-2.87 s |
+| Boot to first frame (wall) | ~9.5 s | 2.81-2.95 s |
 | 120 frames + boot (wall) | 25.9 s | 3.97-4.08 s |
-| Steady frame (CPU, excl. readback) | ~136 ms | 7.3 ms |
+| Steady frame (CPU, excl. readback) | ~136 ms | 7.2-7.3 ms |
 | Debug steady frame | ~1000 ms | 32.7 ms |
 
 The "after" column is this branch rebased onto `61cfe82` with the layout
