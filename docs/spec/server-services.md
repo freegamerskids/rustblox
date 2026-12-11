@@ -3464,3 +3464,85 @@ host through `TeleportService::set_source_job_id`. Messaging cursor files hold
 the minimum acknowledged position across a process's subscriptions of a
 topic. `BindToClose` and the shutdown sequence of section 11 belong to the
 script host and are not part of this crate.
+
+### 14.7 Script-host wiring (`rbx-script`, `player`)
+
+The script-facing half lives in `crates/rbx-script/src/services.rs` (provider
+traits and value bridge) and `services_api.rs` (Luau methods, yielding and
+frame hooks), wired by `crates/player/src/engine/services.rs`.
+
+**Provider boundary.** `rbx_variant::Variant` has no table variant, so the
+provider traits exchange a dedicated JSON-shaped `ServiceValue` model instead
+of nesting tables inside `Variant`. Scalars use the same kinds as `Variant`
+(boolean, binary64 number, byte string, buffer); tables are owned
+`ServiceTable` values with numeric and byte-string keys. This preserves the
+section 3.1 rule that table identity and metatables never cross the boundary
+and keeps the provider free of Luau and DOM types. Values reach luau as fresh
+tables and buffers; `DataStoreKeyInfo` and page objects are real
+`NotCreatable` instances created by the host.
+
+**Yielding.** Each Luau method is a small trampoline calling a Rust "begin"
+function and then the host's `service_wait` resumption point. A begin
+function either returns a packed result or parks the calling thread with a
+retry record. Parked DataStore requests carry their budget ticket; the host
+retries them with the paid charge once `CallResult` reports the ticket
+complete, which happens when service time advances. Memory-store queue reads
+park with the provider's `next_poll_ms` and resume through `read_continue`
+with the original wait deadline. A retried call resumes the original script
+thread with its return values, or raises its error text unchanged; errors are
+raised with `error(text, 0)` so `pcall` observes the exact section 3.4
+string without Luau's callback prefix.
+
+**Frame placement.** The host advances the service clock from the script
+clock once per frame, before the frame phases, and services parked calls at
+the same point. After `PostSimulation` it drains teleport handoffs; the Heartbeat
+pass delivers messaging records, resolves marketplace prompts and processes
+resulting receipts. This matches 14.2. `BindToClose` and shutdown advance the
+same service clock in 1/60 s steps, resume timers and parked calls, then fire
+`Players.PlayerRemoving` and stop scripts as in 11.4.
+
+**Identity and state.** The host keeps the single instance for each
+`(name, scope, allScopes)` standard store, `(name, scope)` ordered store,
+queue `(name, timeout)`, sorted map and hash map. The provider keeps the
+matching backend object so the DataStore read cache belongs to the script
+object as 5.4 requires. Options metadata, `DataStoreKeyInfo` fields, page
+snapshots, receipts and `BindToClose` callbacks are host-side maps keyed by
+referent.
+
+**Messaging.** Delivery starts one script thread per message at Heartbeat.
+The provider cursor advances at that point, so a crash mid-callback can
+redeliver (at-least-once) and later messages are not blocked by a yielding
+callback, matching 7.4. Disconnecting the returned `RBXScriptConnection`
+marks the record dead; the next delivery pass disconnects the provider
+subscription. Cursors are persisted during shutdown.
+
+**HTTP.** `HttpService` methods never consult the gates for JSON, GUID or URL
+encoding. `RequestAsync`, `GetAsync` and `PostAsync` delegate the three gate
+checks and argument validation to the provider, so the documented order is
+kept. `player` installs a real blocking transport (the `ureq` crate, no
+redirects) only when `--http-allow` is set; with the flag off no transport is
+constructed, and tests install a fake through
+`ServicesHost::set_http_transport`.
+
+**Teleport and marketplace.** Deny is checked before request validation. The
+local policy queues teleports in the provider; the post-simulation drain
+fires `TeleportInitFailed` or removes players and fires
+`TeleportInProgress`/`PlayerRemoving`. The pending handoff file is left for a
+later run; starting the destination is a host responsibility (13 item 27).
+Marketplace prompts resolve at Heartbeat and fire the documented
+`*Finished` signals. Developer-product receipts are passed to a matching
+`BindReceiptHandler` callback, then `ProcessReceipt`, otherwise
+auto-acknowledged; `PurchaseGranted`/`Processed` acknowledges the receipt
+through the provider. The current host invokes receipt callbacks
+synchronously; a callback that yields is reported and the receipt stays open
+rather than suspending for the server lifetime (a deliberate local
+limitation of the single-threaded host).
+
+**CLI.** `player run` and `player session` accept `--data-dir` (default
+`./rbx-data`), `--data-reset`, `--test-mode`, `--seed` (decimal or `0x` hex),
+`--clock-epoch-ms`, `--budget-policy enforce|off`,
+`--memorystore-quota enforce|off`, `--http-allow`, `--http-enabled`,
+`--teleport-policy deny|local`, `--marketplace-policy deny|local`,
+`--places-manifest`, `--marketplace-catalog`, `--shutdown-timeout` and
+`--exit-on-empty`. `--data-reset` deletes only the rustblox-owned directories
+of 4.5. The windowed `play` command keeps its existing option surface.

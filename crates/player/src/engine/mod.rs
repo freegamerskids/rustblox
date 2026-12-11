@@ -23,6 +23,7 @@ mod net;
 mod physics;
 mod procedural_anim;
 mod scene;
+mod services;
 mod terrain;
 
 pub use assets::{ContentConfig, ContentError, ContentHost, SharedContentHost, open_shared};
@@ -44,6 +45,7 @@ pub use scene::{
     build_frame_input_with_content_and_terrain, build_frame_input_with_terrain, build_snapshot,
     build_snapshot_with_content, build_snapshot_with_terrain,
 };
+pub use services::{ServicesConfig, ServicesHost, reset_data_root};
 pub use terrain::{TerrainEligibility, TerrainEngine};
 
 use std::cell::RefCell;
@@ -214,6 +216,8 @@ pub enum EngineError {
     Session(Box<SessionError>),
     /// The content directory or its manifest could not be opened.
     Content(ContentError),
+    /// A local service backend could not be opened.
+    Service(rbx_services::ServiceError),
 }
 
 impl fmt::Display for EngineError {
@@ -230,6 +234,7 @@ impl fmt::Display for EngineError {
             Self::Script(error) => write!(formatter, "script host error: {error}"),
             Self::Session(error) => write!(formatter, "session error: {error}"),
             Self::Content(error) => write!(formatter, "{error}"),
+            Self::Service(error) => write!(formatter, "service backend error: {error}"),
         }
     }
 }
@@ -245,6 +250,7 @@ impl std::error::Error for EngineError {
             Self::Script(error) => Some(error),
             Self::Session(error) => Some(error.as_ref()),
             Self::Content(error) => Some(error),
+            Self::Service(error) => Some(error),
             Self::UnrecognizedFormat => None,
         }
     }
@@ -295,6 +301,12 @@ impl From<SessionError> for EngineError {
 impl From<ContentError> for EngineError {
     fn from(error: ContentError) -> Self {
         Self::Content(error)
+    }
+}
+
+impl From<rbx_services::ServiceError> for EngineError {
+    fn from(error: rbx_services::ServiceError) -> Self {
+        Self::Service(error)
     }
 }
 
@@ -468,6 +480,7 @@ pub struct Engine {
     anim: Rc<RefCell<dyn AnimProvider>>,
     controller: Option<PlayerController>,
     local_player: Option<Ref>,
+    services: Option<ServicesHost>,
     output_seen: usize,
     error_seen: usize,
 }
@@ -593,6 +606,7 @@ impl Engine {
             anim,
             controller,
             local_player: None,
+            services: None,
             output_seen: 0,
             error_seen: 0,
         })
@@ -606,6 +620,32 @@ impl Engine {
     /// The live terrain value for this engine.
     pub fn terrain(&self) -> Rc<RefCell<TerrainEngine>> {
         Rc::clone(&self.terrain)
+    }
+
+    /// Installs the local server data-service backends.
+    ///
+    /// The engine must be a server or plugin context in practice; a client
+    /// host exposes the same service objects but their server-only methods
+    /// raise the documented errors. Installing twice replaces the runtime and
+    /// keeps the older backends alive only through script-owned state.
+    pub fn install_services(&mut self, services: ServicesHost) {
+        self.context.set_service_runtime(services.runtime());
+        self.services = Some(services);
+    }
+
+    /// The installed local service backends.
+    pub fn services(&self) -> Option<&ServicesHost> {
+        self.services.as_ref()
+    }
+
+    /// Mutable access to the installed service backends.
+    pub fn services_mut(&mut self) -> Option<&mut ServicesHost> {
+        self.services.as_mut()
+    }
+
+    /// Runs the `BindToClose` and shutdown sequence with a close reason.
+    pub fn shutdown(&mut self, reason: u32) {
+        self.context.shutdown(reason);
     }
 
     /// The context kind this engine runs.

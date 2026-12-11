@@ -10,8 +10,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use player::client::{self, PlayError, PlayOptions};
-use player::engine::{self, ContentConfig, ContentHost, Engine, EngineError, Session};
+use player::engine::{
+    self, ContentConfig, ContentHost, Engine, EngineError, ServicesConfig, ServicesHost, Session,
+};
 use rbx_script::{OutputKind, ScriptContextKind};
+use rbx_services::{BudgetPolicy, MarketplacePolicy, TeleportPolicy};
 
 /// Frames advanced after boot when `--frames` is absent.
 const DEFAULT_FRAMES: u64 = 60;
@@ -39,6 +42,21 @@ Run options:
   --dt <SECONDS>     Simulated seconds per frame (default 1/60)
   --context <KIND>   Script context: server or client (default server)
   --content-dir <DIR>  Local content directory (default <place-directory>/content)
+  --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
+  --data-reset       Delete rustblox-owned service state before start
+  --test-mode        Deterministic service clock and seeded randomness
+  --seed <N>         Deterministic RNG seed (decimal or 0x hex)
+  --clock-epoch-ms <N>  Service-time origin
+  --budget-policy <enforce|off>  DataStore budget policy (default enforce)
+  --memorystore-quota <enforce|off>  MemoryStore quotas (default off)
+  --http-allow       Permit real sockets (default off)
+  --http-enabled     Initial HttpService.HttpEnabled (default off)
+  --teleport-policy <deny|local>  Teleport offline policy (default deny)
+  --marketplace-policy <deny|local>  Marketplace offline policy (default deny)
+  --places-manifest <FILE>  Local place catalogue for teleports
+  --marketplace-catalog <FILE>  Local product catalogue
+  --shutdown-timeout <SECONDS>  BindToClose wait budget (default 30)
+  --exit-on-empty    Close with ServerEmpty when the last player leaves
   --strict           Exit with status 3 when a script error was uncaught
   --verbose          Report import skips and notes on stderr
   -h, --help         Print this help
@@ -48,6 +66,21 @@ Session options:
   --frames <N>       Frames to advance (default 60)
   --dt <SECONDS>     Simulated seconds per frame (default 1/60)
   --content-dir <DIR>  Local content directory (default <place-directory>/content)
+  --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
+  --data-reset       Delete rustblox-owned service state before start
+  --test-mode        Deterministic service clock and seeded randomness
+  --seed <N>         Deterministic RNG seed (decimal or 0x hex)
+  --clock-epoch-ms <N>  Service-time origin
+  --budget-policy <enforce|off>  DataStore budget policy (default enforce)
+  --memorystore-quota <enforce|off>  MemoryStore quotas (default off)
+  --http-allow       Permit real sockets (default off)
+  --http-enabled     Initial HttpService.HttpEnabled (default off)
+  --teleport-policy <deny|local>  Teleport offline policy (default deny)
+  --marketplace-policy <deny|local>  Marketplace offline policy (default deny)
+  --places-manifest <FILE>  Local place catalogue for teleports
+  --marketplace-catalog <FILE>  Local product catalogue
+  --shutdown-timeout <SECONDS>  BindToClose wait budget (default 30)
+  --exit-on-empty    Close with ServerEmpty when the last player leaves
   --strict           Exit with status 3 when a script error was uncaught
   --verbose          Report import skips and notes on stderr
   -h, --help         Print this help
@@ -121,8 +154,62 @@ struct RunOptions {
     dt: f64,
     kind: ScriptContextKind,
     content_dir: Option<PathBuf>,
+    services: ServiceOptions,
     strict: bool,
     verbose: bool,
+}
+
+/// Host settings for the local server data services.
+#[derive(Debug, Clone, Default)]
+struct ServiceOptions {
+    data_dir: Option<PathBuf>,
+    data_reset: bool,
+    test_mode: bool,
+    seed: Option<u64>,
+    clock_epoch_ms: Option<i64>,
+    budget_policy: Option<BudgetPolicy>,
+    memorystore_quota: bool,
+    http_allow: bool,
+    http_enabled: bool,
+    teleport_policy: Option<TeleportPolicy>,
+    marketplace_policy: Option<MarketplacePolicy>,
+    places_manifest: Option<PathBuf>,
+    marketplace_catalog: Option<PathBuf>,
+    shutdown_timeout: Option<f64>,
+    exit_on_empty: bool,
+}
+
+impl ServiceOptions {
+    /// Builds the service configuration from the parsed flags.
+    fn config(&self) -> ServicesConfig {
+        let mut config = ServicesConfig::default();
+        if let Some(data_dir) = &self.data_dir {
+            config.data_dir = data_dir.clone();
+        }
+        config.test_mode = self.test_mode;
+        if let Some(seed) = self.seed {
+            config.seed = seed;
+        }
+        config.clock_epoch_ms = self.clock_epoch_ms;
+        if let Some(policy) = self.budget_policy {
+            config.budget_policy = policy;
+        }
+        config.memorystore_quota = self.memorystore_quota;
+        config.http_allow = self.http_allow;
+        config.http_enabled = self.http_enabled;
+        if let Some(policy) = self.teleport_policy {
+            config.teleport_policy = policy;
+        }
+        if let Some(policy) = self.marketplace_policy {
+            config.marketplace_policy = policy;
+        }
+        config.places_manifest = self.places_manifest.clone();
+        config.marketplace_catalog = self.marketplace_catalog.clone();
+        if let Some(timeout) = self.shutdown_timeout {
+            config.shutdown_timeout_secs = timeout;
+        }
+        config
+    }
 }
 
 /// Options for one in-process client/server session.
@@ -133,6 +220,7 @@ struct SessionOptions {
     frames: u64,
     dt: f64,
     content_dir: Option<PathBuf>,
+    services: ServiceOptions,
     strict: bool,
     verbose: bool,
 }
@@ -192,17 +280,50 @@ fn execute(
     }
     let mut engine =
         Engine::with_content(loaded.dom, options.kind, content).map_err(CliError::Engine)?;
+    let service_config = options.services.config();
+    if options.services.data_reset {
+        engine::reset_data_root(&service_config.data_dir)
+            .map_err(EngineError::from)
+            .map_err(CliError::Engine)?;
+    }
+    let services = ServicesHost::new(service_config)
+        .map_err(EngineError::from)
+        .map_err(CliError::Engine)?;
+    engine.install_services(services);
     engine.boot();
     let mut uncaught = emit(&mut engine, stdout, stderr)?;
     for _ in 0..options.frames {
         engine.advance(options.dt);
         uncaught += emit(&mut engine, stdout, stderr)?;
     }
+    let reason = close_reason(&engine, options.services.exit_on_empty);
+    engine.shutdown(reason);
+    uncaught += emit(&mut engine, stdout, stderr)?;
 
     if options.strict && uncaught > 0 {
         return Ok(ExitCode::from(3));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The close reason for an end-of-run shutdown: `ServerEmpty` only when the
+/// host asked for it and no players remain.
+fn close_reason(engine: &Engine, exit_on_empty: bool) -> u32 {
+    if !exit_on_empty {
+        return 2;
+    }
+    let data_model = engine.data_model();
+    let empty = data_model
+        .get_service("Players")
+        .ok()
+        .flatten()
+        .is_none_or(|players| {
+            !players
+                .children()
+                .iter()
+                .any(|child| child.class_name() == "Player")
+        });
+    if empty { 4 } else { 2 }
 }
 
 /// Writes every record captured since the previous call, in capture order.
@@ -262,11 +383,24 @@ fn execute_session(
     let mut session = Session::with_content(loaded.dom, options.clients, options.dt, Some(content))
         .map_err(EngineError::from)
         .map_err(CliError::Engine)?;
+    let service_config = options.services.config();
+    if options.services.data_reset {
+        engine::reset_data_root(&service_config.data_dir)
+            .map_err(EngineError::from)
+            .map_err(CliError::Engine)?;
+    }
+    let services = ServicesHost::new(service_config)
+        .map_err(EngineError::from)
+        .map_err(CliError::Engine)?;
+    session.server_mut().install_services(services);
     let mut uncaught = emit_session(&mut session, stdout, stderr)?;
     for _ in 0..options.frames {
         session.advance();
         uncaught += emit_session(&mut session, stdout, stderr)?;
     }
+    let reason = close_reason(session.server(), options.services.exit_on_empty);
+    session.server_mut().shutdown(reason);
+    uncaught += emit_session(&mut session, stdout, stderr)?;
 
     if options.strict && uncaught > 0 {
         return Ok(ExitCode::from(3));
@@ -371,6 +505,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut fps_cap = DEFAULT_FPS_CAP;
     let mut session_clients = DEFAULT_SESSION_CLIENTS;
     let mut content_dir: Option<PathBuf> = None;
+    let mut services = ServiceOptions::default();
     let mut positional_only = false;
 
     while let Some(argument) = args.next() {
@@ -387,6 +522,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                     Some((name, value)) => (name, Some(value.to_owned())),
                     None => (rest, None),
                 };
+                if command == Command::Play && service_option(name) {
+                    return Err(format!("--{name} is not valid for `play`"));
+                }
                 match name {
                     "frames" => {
                         if command == Command::Play {
@@ -497,6 +635,122 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         };
                         content_dir = Some(PathBuf::from(value));
                     }
+                    "data-dir" => {
+                        services.data_dir = Some(path_option(&mut args, inline, "--data-dir")?);
+                    }
+                    "places-manifest" => {
+                        services.places_manifest =
+                            Some(path_option(&mut args, inline, "--places-manifest")?);
+                    }
+                    "marketplace-catalog" => {
+                        services.marketplace_catalog =
+                            Some(path_option(&mut args, inline, "--marketplace-catalog")?);
+                    }
+                    "data-reset" => {
+                        no_value(inline, "--data-reset")?;
+                        services.data_reset = true;
+                    }
+                    "test-mode" => {
+                        no_value(inline, "--test-mode")?;
+                        services.test_mode = true;
+                    }
+                    "http-allow" => {
+                        no_value(inline, "--http-allow")?;
+                        services.http_allow = true;
+                    }
+                    "http-enabled" => {
+                        no_value(inline, "--http-enabled")?;
+                        services.http_enabled = true;
+                    }
+                    "exit-on-empty" => {
+                        no_value(inline, "--exit-on-empty")?;
+                        services.exit_on_empty = true;
+                    }
+                    "seed" => {
+                        let value = option_value(&mut args, inline, "--seed")?;
+                        let parsed = match value
+                            .strip_prefix("0x")
+                            .or_else(|| value.strip_prefix("0X"))
+                        {
+                            Some(hex) => u64::from_str_radix(hex, 16),
+                            None => value.parse::<u64>(),
+                        };
+                        services.seed = Some(parsed.map_err(|_| {
+                            format!("--seed expects an unsigned 64-bit integer, got `{value}`")
+                        })?);
+                    }
+                    "clock-epoch-ms" => {
+                        let value = option_value(&mut args, inline, "--clock-epoch-ms")?;
+                        let parsed = value.parse::<i64>().map_err(|_| {
+                            format!("--clock-epoch-ms expects an integer, got `{value}`")
+                        })?;
+                        if parsed < 0 {
+                            return Err(format!(
+                                "--clock-epoch-ms expects a non-negative integer, got `{value}`"
+                            ));
+                        }
+                        services.clock_epoch_ms = Some(parsed);
+                    }
+                    "budget-policy" => {
+                        let value = option_value(&mut args, inline, "--budget-policy")?;
+                        services.budget_policy = Some(match value.as_str() {
+                            "enforce" => BudgetPolicy::Enforce,
+                            "off" => BudgetPolicy::Off,
+                            other => {
+                                return Err(format!(
+                                    "--budget-policy expects `enforce` or `off`, got `{other}`"
+                                ));
+                            }
+                        });
+                    }
+                    "memorystore-quota" => {
+                        let value = option_value(&mut args, inline, "--memorystore-quota")?;
+                        services.memorystore_quota = match value.as_str() {
+                            "enforce" => true,
+                            "off" => false,
+                            other => {
+                                return Err(format!(
+                                    "--memorystore-quota expects `enforce` or `off`, got `{other}`"
+                                ));
+                            }
+                        };
+                    }
+                    "teleport-policy" => {
+                        let value = option_value(&mut args, inline, "--teleport-policy")?;
+                        services.teleport_policy = Some(match value.as_str() {
+                            "deny" => TeleportPolicy::Deny,
+                            "local" => TeleportPolicy::Local,
+                            other => {
+                                return Err(format!(
+                                    "--teleport-policy expects `deny` or `local`, got `{other}`"
+                                ));
+                            }
+                        });
+                    }
+                    "marketplace-policy" => {
+                        let value = option_value(&mut args, inline, "--marketplace-policy")?;
+                        services.marketplace_policy = Some(match value.as_str() {
+                            "deny" => MarketplacePolicy::Deny,
+                            "local" => MarketplacePolicy::Local,
+                            other => {
+                                return Err(format!(
+                                    "--marketplace-policy expects `deny` or `local`, got `{other}`"
+                                ));
+                            }
+                        });
+                    }
+                    "shutdown-timeout" => {
+                        let value = option_value(&mut args, inline, "--shutdown-timeout")?;
+                        let parsed = value.parse::<f64>().map_err(|_| {
+                            format!("--shutdown-timeout expects a number of seconds, got `{value}`")
+                        })?;
+                        if !parsed.is_finite() || parsed < 0.0 {
+                            return Err(format!(
+                                "--shutdown-timeout expects a finite non-negative number, got `{value}`"
+                            ));
+                        }
+                        services.shutdown_timeout = Some(parsed);
+                    }
                     "strict" => {
                         if command == Command::Play {
                             return Err("--strict is not valid for `play`".to_owned());
@@ -533,6 +787,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             dt,
             kind,
             content_dir,
+            services,
             strict,
             verbose,
         }),
@@ -542,6 +797,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             frames,
             dt,
             content_dir,
+            services,
             strict,
             verbose,
         }),
@@ -554,6 +810,55 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             content_dir,
         }),
     })
+}
+
+/// Whether an option configures the server data services.
+fn service_option(name: &str) -> bool {
+    matches!(
+        name,
+        "data-dir"
+            | "data-reset"
+            | "test-mode"
+            | "seed"
+            | "clock-epoch-ms"
+            | "budget-policy"
+            | "memorystore-quota"
+            | "http-allow"
+            | "http-enabled"
+            | "teleport-policy"
+            | "marketplace-policy"
+            | "places-manifest"
+            | "marketplace-catalog"
+            | "shutdown-timeout"
+            | "exit-on-empty"
+    )
+}
+
+/// A path option value.
+fn path_option(
+    args: &mut impl Iterator<Item = OsString>,
+    inline: Option<String>,
+    option: &str,
+) -> Result<PathBuf, String> {
+    let value = match inline {
+        Some(value) if !value.is_empty() => value,
+        Some(_) => return Err(format!("{option} expects a path")),
+        None => match args.next() {
+            Some(value) => value
+                .into_string()
+                .map_err(|_| format!("{option} expects a UTF-8 path"))?,
+            None => return Err(format!("{option} expects a path")),
+        },
+    };
+    Ok(PathBuf::from(value))
+}
+
+/// Rejects a value for a flag.
+fn no_value(inline: Option<String>, option: &str) -> Result<(), String> {
+    if inline.is_some() {
+        return Err(format!("{option} does not take a value"));
+    }
+    Ok(())
 }
 
 /// The value of an option, from `--name=value` or the next argument.
@@ -715,6 +1020,94 @@ mod tests {
         assert!(parse_args(&["run", "place.rbxlx", "--content-dir"]).is_err());
         assert!(parse_args(&["run", "place.rbxlx", "--content-dir="]).is_err());
         assert!(HELP.contains("--content-dir <DIR>"));
+    }
+
+    #[test]
+    fn service_options_parse_for_run_and_session() {
+        let Invocation::Run(options) = parse_args(&[
+            "run",
+            "place.rbxl",
+            "--data-dir",
+            "state",
+            "--data-reset",
+            "--test-mode",
+            "--seed",
+            "0x10",
+            "--clock-epoch-ms",
+            "1000",
+            "--budget-policy",
+            "off",
+            "--memorystore-quota",
+            "enforce",
+            "--http-allow",
+            "--http-enabled",
+            "--teleport-policy",
+            "local",
+            "--marketplace-policy=local",
+            "--places-manifest",
+            "places.json",
+            "--marketplace-catalog",
+            "catalog.json",
+            "--shutdown-timeout",
+            "5",
+            "--exit-on-empty",
+        ])
+        .expect("parse") else {
+            panic!("expected a run");
+        };
+        assert_eq!(options.services.data_dir, Some(PathBuf::from("state")));
+        assert!(options.services.data_reset);
+        assert!(options.services.test_mode);
+        assert_eq!(options.services.seed, Some(16));
+        assert_eq!(options.services.clock_epoch_ms, Some(1000));
+        assert_eq!(options.services.budget_policy, Some(BudgetPolicy::Off));
+        assert!(options.services.memorystore_quota);
+        assert!(options.services.http_allow);
+        assert!(options.services.http_enabled);
+        assert_eq!(
+            options.services.teleport_policy,
+            Some(TeleportPolicy::Local)
+        );
+        assert_eq!(
+            options.services.marketplace_policy,
+            Some(MarketplacePolicy::Local)
+        );
+        assert_eq!(
+            options.services.places_manifest,
+            Some(PathBuf::from("places.json"))
+        );
+        assert_eq!(
+            options.services.marketplace_catalog,
+            Some(PathBuf::from("catalog.json"))
+        );
+        assert_eq!(options.services.shutdown_timeout, Some(5.0));
+        assert!(options.services.exit_on_empty);
+        let config = options.services.config();
+        assert_eq!(config.data_dir, PathBuf::from("state"));
+        assert_eq!(config.budget_policy, BudgetPolicy::Off);
+        assert_eq!(config.teleport_policy, TeleportPolicy::Local);
+        assert_eq!(config.shutdown_timeout_secs, 5.0);
+
+        let Invocation::Session(options) =
+            parse_args(&["session", "place.rbxl", "--data-dir=state"]).expect("parse")
+        else {
+            panic!("expected a session");
+        };
+        assert_eq!(options.services.data_dir, Some(PathBuf::from("state")));
+    }
+
+    #[test]
+    fn service_options_reject_bad_values_and_play() {
+        assert!(parse_args(&["run", "a.rbxl", "--seed", "nope"]).is_err());
+        assert!(parse_args(&["run", "a.rbxl", "--clock-epoch-ms", "-1"]).is_err());
+        assert!(parse_args(&["run", "a.rbxl", "--budget-policy", "maybe"]).is_err());
+        assert!(parse_args(&["run", "a.rbxl", "--teleport-policy", "yes"]).is_err());
+        assert!(parse_args(&["run", "a.rbxl", "--marketplace-policy", "yes"]).is_err());
+        assert!(parse_args(&["run", "a.rbxl", "--shutdown-timeout", "-1"]).is_err());
+        assert!(parse_args(&["run", "a.rbxl", "--data-reset=1"]).is_err());
+        assert!(parse_args(&["run", "a.rbxl", "--data-dir"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--data-dir", "state"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--http-allow"]).is_err());
     }
 
     #[test]
