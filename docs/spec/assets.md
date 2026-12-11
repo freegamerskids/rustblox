@@ -399,8 +399,11 @@ directory.
 
 The `<content-dir>/rbxasset/` tree is how a user supplies files that would
 otherwise live in the original application's content folder. rustblox bundles
-none of them. `rbxasset://textures/face.png` resolves only if the user placed
-`rbxasset/textures/face.png` in the content directory.
+none of them. `rbxasset://textures/face.png` resolves from
+`rbxasset/textures/face.png` in the content directory first; when that misses,
+the official client package source is consulted (`client-content.md`), and
+then the unpacked package cache or an on-demand setup-CDN package may supply
+the file.
 
 ### 5.2 Manifest schema
 
@@ -1217,24 +1220,27 @@ is an in-memory source owned by R2; it creates no store request.
 
 ### 8.6 Fonts
 
-Fonts come from the operating system through `fontdb`; no font file is bundled
-and no font is loaded from the content store. Family resolution, the default
-family chain, style and weight distance, and fallback behaviour are R1's.
+Font data comes from the official client content packages through the
+`rbxasset://fonts/...` path described in `docs/spec/client-content.md` section
+6. When no package source is installed, or a requested family or glyph has no
+package coverage, the platform font set through `fontdb` is the fallback.
+Family resolution, style and weight distance within the fallback set are R1's;
+the package path's family JSON, face ranking and fallback chain are
+`client-content.md`'s.
 
 The `Font.family` field accepts:
 
-- one or more comma-separated family names, resolved as R1 describes;
-- `rbxasset://fonts/families/<Stem>.json`, which means the system family
-  `<Stem>`; the path is percent-decoded and the `.json` suffix removed, but the
-  JSON file itself is never read;
+- one or more comma-separated family names, tried in order;
+- `rbxasset://fonts/families/<Stem>.json`, which names the family descriptor
+  to read. The path is percent-decoded; the descriptor supplies the faces.
 - any other string containing `://`, which is treated as an unresolved family
   and skipped in favour of the next alternative or the default chain.
 
-`Font.cached_face_id` is ignored. No `Font` value creates a content request,
-changes `RequestQueueSize`, or produces `AssetFetchFailed`. **rustblox
-choice:** treating the common `rbxasset://fonts/families/...` form as a system
-family name lets existing places use installed fonts without shipping Roblox's
-font assets; see open question 17.
+`Font.cached_face_id` is ignored. A `Font` value never creates a
+`ContentProvider` request, changes `RequestQueueSize`, or produces
+`AssetFetchFailed`: package downloads happen in the package source, not in the
+script-visible content status map. See `docs/spec/client-content.md` open
+question 1 for `rbxassetid://` face assets.
 
 ### 8.7 Other image users
 
@@ -1999,10 +2005,10 @@ request.
 
 | # | Setup | Expected |
 |:-:|:------|:---------|
-| F1 | `Font.new("Arimo")` with Arimo installed | rendered with system Arimo; no content request; `RequestQueueSize` unchanged |
-| F2 | `Font.new("rbxasset://fonts/families/Arimo.json")` | system family Arimo; the JSON file is not read; no content request |
+| F1 | `Font.new("Arimo")` | the package family `Arimo.json` when the package source is installed, otherwise system Arimo; no `ContentProvider` request; `RequestQueueSize` unchanged |
+| F2 | `Font.new("rbxasset://fonts/families/Arimo.json")` | the descriptor is read and its faces render the text; the package source may fetch `content-fonts.zip`; no status entry and no `ContentProvider` request |
 | F3 | `Font.new("rbxassetid://123")` | the URI family is unresolved; the next alternative or the default chain is used; no status entry and no request |
-| F4 | `Font.new("NoSuchFamily, Arial")` | Arial is tried after the missing family, per R1's comma-separated alternatives |
+| F4 | `Font.new("NoSuchFamily, BuilderSans.json")` | the second alternative resolves after the missing family; see `client-content.md` section 6.2 |
 
 ### 13.13 Remote source, cache and policy
 
