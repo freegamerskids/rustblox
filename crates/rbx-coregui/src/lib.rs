@@ -37,6 +37,8 @@ use rbx_math::{Rect, Vector2};
 use rbx_script::{CoreGuiService, CoreGuiType, CoreNotification, ScriptContext, ScriptContextKind};
 use rbx_variant::{ProtectedString, Variant};
 
+pub mod source;
+
 /// The `DisplayOrder` offset applied to every `ScreenGui` under `CoreGui`.
 ///
 /// Place layers normally use small display orders. This reserved band keeps the
@@ -65,6 +67,13 @@ pub struct CoreScriptConfig {
     ///
     /// `None` uses the embedded original modules.
     pub directory: Option<PathBuf>,
+    /// A Roblox Studio source-package root (`CoreScripts`, `LuaPackages`,
+    /// `CorePackages` and `PlayerScripts`).
+    ///
+    /// When set, the loader builds the real `RobloxGui` and `CorePackages`
+    /// trees and registers the core-script sources instead of starting the
+    /// rustblox fallback modules.
+    pub source_root: Option<PathBuf>,
 }
 
 impl CoreScriptConfig {
@@ -78,6 +87,16 @@ impl CoreScriptConfig {
     pub fn from_directory(directory: impl Into<PathBuf>) -> Self {
         Self {
             directory: Some(directory.into()),
+            source_root: None,
+        }
+    }
+
+    /// Builds a configuration that runs Roblox's own Studio source packages
+    /// from `root`.
+    pub fn from_source_root(root: impl Into<PathBuf>) -> Self {
+        Self {
+            directory: None,
+            source_root: Some(root.into()),
         }
     }
 }
@@ -87,6 +106,8 @@ impl CoreScriptConfig {
 pub enum CoreGuiError {
     /// Core UI is only available in a client script context.
     NotClient,
+    /// The Roblox source tree could not be read.
+    Source(source::SourceError),
     /// This context already owns an installed core UI set.
     AlreadyInstalled,
     /// The instance tree did not expose a `CoreGui` service.
@@ -99,6 +120,7 @@ impl fmt::Display for CoreGuiError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotClient => formatter.write_str("CoreGui is only available on the client"),
+            Self::Source(error) => write!(formatter, "core script source: {error}"),
             Self::AlreadyInstalled => formatter.write_str("CoreGui is already installed"),
             Self::Unavailable => formatter.write_str("the CoreGui service is unavailable"),
             Self::Dom(error) => write!(formatter, "CoreGui instance error: {error}"),
@@ -110,6 +132,7 @@ impl std::error::Error for CoreGuiError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Dom(error) => Some(error),
+            Self::Source(error) => Some(error),
             Self::NotClient | Self::AlreadyInstalled | Self::Unavailable => None,
         }
     }
@@ -121,12 +144,19 @@ impl From<DomError> for CoreGuiError {
     }
 }
 
+impl From<source::SourceError> for CoreGuiError {
+    fn from(error: source::SourceError) -> Self {
+        Self::Source(error)
+    }
+}
+
 /// One installed core UI runtime.
 #[derive(Debug, Clone)]
 pub struct CoreGui {
     root: Instance,
     state: Rc<CoreGuiState>,
     warnings: Vec<String>,
+    source: Option<source::RobloxSource>,
 }
 
 impl CoreGui {
@@ -138,6 +168,12 @@ impl CoreGui {
     /// The warnings produced while loading the script set.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    /// The Roblox source tree that was installed, when this is the real
+    /// CoreScripts path rather than the embedded fallback.
+    pub fn roblox_source(&self) -> Option<&source::RobloxSource> {
+        self.source.as_ref()
     }
 
     /// The top-left GUI inset the topbar currently reserves.
@@ -202,6 +238,10 @@ pub fn install(
         return Err(CoreGuiError::AlreadyInstalled);
     }
 
+    if let Some(source_root) = &config.source_root {
+        return install_roblox(context, source_root, root);
+    }
+
     let (scripts, warnings) = resolve_scripts(context, config);
     let folder = dom.new_instance_with_parent("Folder", Some(&root))?;
     folder.set_name(CORE_SCRIPTS_FOLDER)?;
@@ -225,6 +265,52 @@ pub fn install(
         root,
         state,
         warnings,
+        source: None,
+    })
+}
+
+/// Installs the real Roblox source tree.
+fn install_roblox(
+    context: &mut ScriptContext,
+    source_root: &Path,
+    root: Instance,
+) -> Result<CoreGui, CoreGuiError> {
+    let loaded = source::load(source_root)?;
+    let dom = Rc::clone(&context.dom());
+    let data_model = dom.root();
+    let core_packages = data_model
+        .get_service("CorePackages")?
+        .ok_or(CoreGuiError::Unavailable)?;
+    let roblox_gui = match root.find_first_child("RobloxGui", false) {
+        Some(existing) => existing,
+        None => {
+            let folder = dom.new_instance_with_parent("ScreenGui", Some(&root))?;
+            folder.set_name("RobloxGui")?;
+            folder
+        }
+    };
+    roblox_gui.load_property("Archivable", Variant::Bool(false))?;
+    let scripts_folder = dom.new_instance_with_parent("Folder", Some(&root))?;
+    scripts_folder.set_name(CORE_SCRIPTS_FOLDER)?;
+    scripts_folder.load_property("Archivable", Variant::Bool(false))?;
+
+    let starters = source::install_tree(
+        context,
+        &loaded,
+        &scripts_folder,
+        &roblox_gui,
+        &core_packages,
+    )?;
+    let state = Rc::new(CoreGuiState::new());
+    context.set_core_gui_service(state.clone());
+    context.protect_subtree(&root);
+    context.protect_subtree(&core_packages);
+    let _ = starters;
+    Ok(CoreGui {
+        root,
+        state,
+        warnings: Vec::new(),
+        source: Some(loaded),
     })
 }
 

@@ -11,6 +11,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+rbx-bytecode.workspace = true
+rbx-clientpack.workspace = true
 rbx-dom.workspace = true
 rbx-math.workspace = true
 rbx-script.workspace = true
