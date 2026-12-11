@@ -328,6 +328,15 @@ Notes on the table:
   not limited by the physics 16-step cap, so `simDelta` does not move it.
   Audio is not a Luau signal and adds no row of its own; see `audio.md`
   §12.1.
+- Row 5 also contains the `Explosion` blast phase. It runs after the frame's
+  worldsteps and write-back and before the `Touched`/`TouchEnded` dispatch, on
+  both peers (`effects.md` §3.1, §3.10). `Hit` emissions raised by it are
+  dispatched before the touch transitions.
+- Row 13 contains the client visual effects phase immediately before the
+  immutable render snapshot is built. It runs after the `PreRender` dispatch
+  and its deferred drain, uses `frameDelta`, and runs no scripts; this is the
+  cross-reference from `effects.md` §3.1. A client host without a renderer,
+  and a server, run no visual effects phase.
 
 ### 3.6 Ordered timeline of one server frame
 
@@ -352,6 +361,12 @@ The server never dispatches `PreRender`, `RenderStepped` or
 `BindToRenderStep`; it has no input phase and no asynchronous render. It does
 have both replication phases, because replication logic exists on both sides of
 the boundary. [S2][S8][S14][C7]
+
+The server's row 5 includes the authoritative `Explosion` blast phase after
+the worldsteps and before touch dispatch, but no visual effects phase: it
+stores effect properties, applies blast physics and replication, and never
+creates particles, beams, trails, legacy or burst geometry (`effects.md`
+§3.1).
 
 The server advances the audio mixer in the same place as the client: after the
 physics worldsteps in row 5 and before the `PostSimulation` dispatch in row 6,

@@ -2013,3 +2013,57 @@ vector above.
   explicitly unresolved layer is skipped. `sample_layered_texture` exposes
   the §3.6.6 compositing for a renderer, with per-particle `ParticleLayers`
   carrying sampled sizes, rotations and integrated scroll offsets.
+
+### 8.1 Engine wiring (this revision)
+
+The integration lives in `player::engine`; `rbx-effects` remains
+dom-independent and `rbx-render` receives only immutable snapshot data.
+
+- **Instance mirror.** `EffectsHost` walks the DataModel preorder and maps
+  every `ParticleEmitter`, `Beam`, `Trail`, `Fire`, `Smoke`, `Sparkles` and
+  `Explosion` onto its referent-based `EffectId`. It copies the reflection
+  properties each frame, resolves each emitter's/beam's/trail's attachment
+  anchors (including `Workspace.Terrain` attachments), and supplies the parent
+  assembly velocity at the emitter point for `VelocityInheritance`. Removing
+  an instance from the tree removes its effect and its visual state. Effect
+  ids are the instance referents, so a `Hit` or impulse record maps straight
+  back to a `BasePart`.
+- **Row-5 blast.** `PhysicsWorldProvider` runs `Effects::blast_phase` after the
+  frame's worldsteps and pose/velocity write-back and before touch dispatch,
+  on both the server provider and the client's combined character/blast step.
+  It applies `BlastEvent::Impulse` as `delta_velocity * assembly mass` through
+  `World::apply_impulse` (which wakes the assembly), destroys broken
+  `JointInstance`/`WeldConstraint` instances, requests
+  `TerrainEngine::crater_sphere`, queues `Explosion.Hit` emissions in
+  `PhysicsStepOutput::blast_signals`, and unparents an expired explosion by
+  writing `Parent = nil`. The host fires `blast_signals` before the frame's
+  touch transitions, so an immediate `Hit` handler sees the post-blast
+  velocity.
+- **Row-13 visual phase.** `Engine::advance` calls `Effects::step(frameDelta)`
+  after the script scheduler's `PreRender` drain and before the render
+  snapshot is built, on client hosts only. A client without a camera still
+  advances state; a server never creates visual state. The phase is not a
+  Luau resumption point.
+- **Render hand-off.** `player::engine::scene` converts `FrameOutput` into
+  `rbx_render::EffectDraw` items: quads for every particle orientation mode
+  and explosion burst sprite, and triangle strips for beams and trails. A
+  vertex carries world position and normal, RGB/alpha, the flipbook frame pair
+  and crossfade, and `(LightEmission, LightInfluence, Brightness, ZOffset)`.
+  `rbx-render`'s authored `effects.wgsl` pass applies scene lighting scaled by
+  `LightInfluence`, the premultiplied destination-retention blend that
+  interpolates between source-over and additive `LightEmission`, and a
+  camera-space depth bias. It draws after opaque/transparent scene and terrain
+  with depth testing and no depth writes. Base particle textures and flipbook
+  atlases come from the content store when the reference resolves, otherwise
+  the procedural defaults; beams and trails draw solid when empty.
+- **Script API.** `rbx_script::EffectService` supplies
+  `ParticleEmitter:Emit(particleCount = 16)`, `ParticleEmitter:Clear`,
+  `Beam:SetTextureOffset(offset = 0)` and `Trail:Clear`; `FastForward` is not
+  exposed. `Explosion.Hit` is an ordinary named event raised through
+  `SignalEmission`, so the workspace signal behaviour and deferred queue rules
+  apply unchanged.
+- **Known rendering limit.** The GPU pass samples the base/flipbook image; the
+  per-particle Detail/Warp/AlphaErosion samples remain in `ParticleLayers` for
+  a later layered pass and are not composited by `effects.wgsl` in this
+  revision. Alpha erosion is therefore not visible yet, while the simulation
+  outputs still carry the spec values.
