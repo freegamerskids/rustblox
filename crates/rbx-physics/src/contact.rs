@@ -8,6 +8,9 @@
 //! - two balls (and a ball against a capsule) use the analytic sphere result;
 //! - a ball against any other solid uses the solid's closest surface point and
 //!   outward normal;
+//! - a penetrating pair that includes a convex hull uses GJK to find an
+//!   intersection simplex and EPA for the least-penetration direction, so the
+//!   normal comes from the exact hull geometry;
 //! - every other pair uses the separating-axis test over the face normals and
 //!   edge directions of each solid. A cylinder or capsule contributes radial
 //!   sample directions that are refined by a local search, because its curved
@@ -16,16 +19,17 @@
 //!   candidates).
 //!
 //! Contact points come from the support feature of the shape on the contact
-//! side. A point is kept when it lies on or behind the other shape's surface
-//! and inside that surface's lateral extent, which clips face contacts to the
-//! overlap region and produces the four-point manifold of a box resting on a
-//! box. Curved shapes contribute one or two feature points, which is enough
+//! side. A point is kept when it lies on or behind the reference's facing
+//! plane and inside that plane's lateral extent, which clips face contacts to
+//! the overlap region and produces the four-point manifold of a box resting on
+//! a box. Curved shapes contribute one or two feature points, which is enough
 //! for their contact.
 
 use rbx_math::Vector3;
 
+use crate::convex::penetration;
 use crate::shape::PartShape;
-use crate::solid::CollisionShape;
+use crate::solid::{CollisionShape, Solid};
 
 /// The contact tolerance of section 3.7.1, in studs.
 pub const CONTACT_TOLERANCE: f32 = 1e-4;
@@ -104,11 +108,81 @@ pub fn manifold(
     second: &CollisionShape,
     tolerance: f32,
 ) -> Option<Manifold> {
-    if first.shape == PartShape::Ball {
+    if !first.is_compound() && !second.is_compound() {
+        return convex_manifold(first, second, tolerance);
+    }
+    let first_pieces = first.convex_pieces();
+    let second_pieces = second.convex_pieces();
+    let mut chosen: Option<Manifold> = None;
+    for first_piece in &first_pieces {
+        for second_piece in &second_pieces {
+            let bounds = first_piece
+                .world_aabb()
+                .expanded(tolerance + CONTACT_TOLERANCE);
+            if !bounds.intersects(second_piece.world_aabb()) {
+                continue;
+            }
+            if let Some(candidate) = convex_manifold(first_piece, second_piece, tolerance) {
+                choose_manifold(&mut chosen, candidate);
+            }
+        }
+    }
+    chosen
+}
+
+/// Keeps the deepest piece manifold and merges same-normal contact points.
+fn choose_manifold(chosen: &mut Option<Manifold>, candidate: Manifold) {
+    match chosen {
+        None => *chosen = Some(candidate),
+        Some(current) => {
+            if candidate.max_depth() > current.max_depth() + 1e-5 {
+                *current = candidate;
+            } else if candidate.normal.dot(current.normal) > 0.9987 {
+                for point in candidate.points() {
+                    current.push(*point);
+                }
+            }
+        }
+    }
+}
+
+/// The contact manifold of two convex solids.
+fn convex_manifold(
+    first: &CollisionShape,
+    second: &CollisionShape,
+    tolerance: f32,
+) -> Option<Manifold> {
+    if first.primitive() == Some(PartShape::Ball) {
         return ball_manifold(first, second, true);
     }
-    if second.shape == PartShape::Ball {
+    if second.primitive() == Some(PartShape::Ball) {
         return ball_manifold(second, first, false);
+    }
+    // A hull pair gets its penetrating normal from GJK/EPA. A separated or
+    // shallow pair has no well-defined polytope and falls through to the
+    // separating axes below.
+    let has_hull =
+        matches!(&first.solid, Solid::Hull(_)) || matches!(&second.solid, Solid::Hull(_));
+    if has_hull
+        && let Some((normal, depth)) = penetration(first, second)
+        && depth > 1e-6
+    {
+        let mut points = Manifold::new(normal);
+        let feature_first = support_feature(first, -normal);
+        collect_facing_points(&mut points, &feature_first, second, normal);
+        if points.is_empty() {
+            let feature_second = support_feature(second, normal);
+            collect_facing_points(&mut points, &feature_second, first, -normal);
+        }
+        if points.is_empty() {
+            let witness_first = first.support(-normal);
+            let witness_second = second.support(normal);
+            points.push(ContactPoint {
+                position: (witness_first + witness_second) * 0.5,
+                depth,
+            });
+        }
+        return Some(points);
     }
     let axis = best_axis(first, second)?;
     if axis.gap > tolerance {
@@ -180,10 +254,10 @@ fn best_axis(first: &CollisionShape, second: &CollisionShape) -> Option<Axis> {
         }
     };
 
-    let first_face_normals = world_directions(first, local_face_normals(*first));
-    let second_face_normals = world_directions(second, local_face_normals(*second));
-    let first_edges = world_directions(first, local_edge_directions(*first));
-    let second_edges = world_directions(second, local_edge_directions(*second));
+    let first_face_normals = world_directions(first, local_face_normals(first));
+    let second_face_normals = world_directions(second, local_face_normals(second));
+    let first_edges = world_directions(first, local_edge_directions(first));
+    let second_edges = world_directions(second, local_edge_directions(second));
     for direction in &first_face_normals {
         consider(*direction);
     }
@@ -207,7 +281,7 @@ fn best_axis(first: &CollisionShape, second: &CollisionShape) -> Option<Axis> {
 
     // Sample the radial directions of curved sides and refine the best angle.
     for shape in [first, second] {
-        if !is_curved_side(shape.shape) {
+        if !is_curved_side(shape) {
             continue;
         }
         let axis = shape.cframe.right_vector();
@@ -273,8 +347,11 @@ fn refine_angle(
     (low + high) * 0.5
 }
 
-fn is_curved_side(shape: PartShape) -> bool {
-    matches!(shape, PartShape::Cylinder | PartShape::Capsule)
+fn is_curved_side(shape: &CollisionShape) -> bool {
+    matches!(
+        shape.primitive(),
+        Some(PartShape::Cylinder | PartShape::Capsule)
+    )
 }
 
 fn perpendicular_basis(axis: Vector3) -> (Vector3, Vector3) {
@@ -309,7 +386,7 @@ fn ball_manifold(
 ) -> Option<Manifold> {
     let radius = ball.shape_radius();
     let center = ball.cframe.position();
-    let (normal_for_ball, depth, point_on_other) = if other.shape == PartShape::Ball {
+    let (normal_for_ball, depth, point_on_other) = if other.primitive() == Some(PartShape::Ball) {
         let other_center = other.cframe.position();
         let delta = center - other_center;
         let distance = delta.magnitude();
@@ -320,7 +397,7 @@ fn ball_manifold(
         };
         let depth = radius + other.shape_radius() - distance;
         (normal, depth, other_center + normal * other.shape_radius())
-    } else if other.shape == PartShape::Capsule {
+    } else if other.primitive() == Some(PartShape::Capsule) {
         let (start, end) = other.capsule_segment();
         let closest = closest_point_on_segment(center, start, end);
         let radius_other = other.capsule_radius();
@@ -399,7 +476,8 @@ fn closest_point_on_segment(point: Vector3, start: Vector3, end: Vector3) -> Vec
     start + direction * t
 }
 
-/// Adds every feature point that lies on or behind `reference`'s surface.
+/// Adds every feature point that lies on or behind `reference`'s nearest
+/// surface, as the primitive contact path has always done.
 fn collect_points(
     manifold: &mut Manifold,
     feature: &[Vector3],
@@ -427,25 +505,75 @@ fn collect_points(
     }
 }
 
+/// Adds every feature point that lies behind the reference's facing plane.
+///
+/// Hull contacts use the plane instead of the nearest surface: a deeply
+/// penetrating hull vertex can be nearest to the opposite face of a large
+/// reference box.
+fn collect_facing_points(
+    manifold: &mut Manifold,
+    feature: &[Vector3],
+    reference: &CollisionShape,
+    plane_normal: Vector3,
+) {
+    let plane_point = reference.support(plane_normal);
+    for point in feature {
+        let along = (*point - plane_point).dot(plane_normal);
+        if along > CONTACT_TOLERANCE {
+            continue;
+        }
+        let projection = *point - plane_normal * along;
+        let surface = reference.closest_surface_point(projection);
+        if (surface - projection).magnitude() > 1e-3 {
+            continue;
+        }
+        manifold.push(ContactPoint {
+            position: (*point + projection) * 0.5,
+            depth: (-along).max(0.0),
+        });
+        if manifold.len() == MAX_CONTACT_POINTS {
+            break;
+        }
+    }
+}
+
 /// The world points of the support feature of `shape` along `direction`.
 pub(crate) fn support_feature(shape: &CollisionShape, direction: Vector3) -> Vec<Vector3> {
     let local = shape.cframe.vector_to_object_space(direction);
-    let points = match shape.shape {
-        PartShape::Ball => vec![shape.shape.support(shape.size, local)],
-        PartShape::Block | PartShape::Wedge | PartShape::CornerWedge => {
-            let vertices = local_vertices(shape.shape, shape.size);
-            let mut best = f32::NEG_INFINITY;
-            for vertex in &vertices {
-                best = best.max(vertex.dot(local));
+    let points = match &shape.solid {
+        Solid::Primitive(kind) => match kind {
+            PartShape::Ball => vec![kind.support(shape.size, local)],
+            PartShape::Block | PartShape::Wedge | PartShape::CornerWedge => {
+                let vertices = local_vertices(*kind, shape.size);
+                let mut best = f32::NEG_INFINITY;
+                for vertex in &vertices {
+                    best = best.max(vertex.dot(local));
+                }
+                let tolerance = 1e-4 * (best.abs() + 1.0);
+                vertices
+                    .into_iter()
+                    .filter(|vertex| vertex.dot(local) >= best - tolerance)
+                    .collect()
             }
-            let tolerance = 1e-4 * (best.abs() + 1.0);
-            vertices
-                .into_iter()
-                .filter(|vertex| vertex.dot(local) >= best - tolerance)
-                .collect()
+            PartShape::Cylinder => cylinder_feature(shape.size, local),
+            PartShape::Capsule => capsule_feature(shape.size, local),
+        },
+        Solid::Hull(hull) => hull.support_feature(local),
+        Solid::Compound(collision) => {
+            let mut best = Vec::new();
+            let mut best_projection = f32::NEG_INFINITY;
+            for hull in collision.hulls() {
+                let feature = hull.support_feature(local);
+                let projection = feature
+                    .first()
+                    .map_or(f32::NEG_INFINITY, |point| point.dot(local));
+                if projection > best_projection {
+                    best_projection = projection;
+                    best = feature;
+                }
+            }
+            best
         }
-        PartShape::Cylinder => cylinder_feature(shape.size, local),
-        PartShape::Capsule => capsule_feature(shape.size, local),
     };
     points
         .into_iter()
@@ -552,9 +680,39 @@ fn local_vertices(shape: PartShape, size: Vector3) -> Vec<Vector3> {
     }
 }
 
-fn local_face_normals(shape: CollisionShape) -> Vec<Vector3> {
+fn local_face_normals(shape: &CollisionShape) -> Vec<Vector3> {
     let (x, y, z) = (shape.size.x * 0.5, shape.size.y * 0.5, shape.size.z * 0.5);
-    match shape.shape {
+    match &shape.solid {
+        Solid::Hull(hull) => {
+            let mut normals = Vec::with_capacity(hull.faces().len());
+            for face in hull.faces() {
+                if !normals
+                    .iter()
+                    .any(|existing: &Vector3| (existing.dot(face.normal) - 1.0).abs() <= 1e-5)
+                {
+                    normals.push(face.normal);
+                }
+            }
+            return normals;
+        }
+        Solid::Compound(collision) => {
+            let mut normals = Vec::new();
+            for hull in collision.hulls() {
+                for face in hull.faces() {
+                    if !normals
+                        .iter()
+                        .any(|existing: &Vector3| (existing.dot(face.normal) - 1.0).abs() <= 1e-5)
+                    {
+                        normals.push(face.normal);
+                    }
+                }
+            }
+            return normals;
+        }
+        Solid::Primitive(_) => {}
+    }
+    let primitive = shape.primitive().unwrap_or(PartShape::Block);
+    match primitive {
         PartShape::Block => vec![
             Vector3::X_AXIS,
             -Vector3::X_AXIS,
@@ -581,9 +739,48 @@ fn local_face_normals(shape: CollisionShape) -> Vec<Vector3> {
     }
 }
 
-fn local_edge_directions(shape: CollisionShape) -> Vec<Vector3> {
+fn local_edge_directions(shape: &CollisionShape) -> Vec<Vector3> {
     let (x, y, z) = (shape.size.x * 0.5, shape.size.y * 0.5, shape.size.z * 0.5);
-    let raw: Vec<Vector3> = match shape.shape {
+    if let Solid::Hull(hull) = &shape.solid {
+        let mut directions: Vec<Vector3> = Vec::new();
+        for face in hull.faces() {
+            let [a, b, c] = face.vertices;
+            for (start, end) in [(a, b), (b, c), (c, a)] {
+                let direction =
+                    (hull.vertices()[end as usize] - hull.vertices()[start as usize]).unit();
+                let canonical = canonical_direction(direction);
+                if !directions
+                    .iter()
+                    .any(|existing| (existing.dot(canonical) - 1.0).abs() <= 1e-4)
+                {
+                    directions.push(canonical);
+                }
+            }
+        }
+        return directions;
+    }
+    if let Solid::Compound(collision) = &shape.solid {
+        let mut directions: Vec<Vector3> = Vec::new();
+        for hull in collision.hulls() {
+            for face in hull.faces() {
+                let [a, b, c] = face.vertices;
+                for (start, end) in [(a, b), (b, c), (c, a)] {
+                    let direction =
+                        (hull.vertices()[end as usize] - hull.vertices()[start as usize]).unit();
+                    let canonical = canonical_direction(direction);
+                    if !directions
+                        .iter()
+                        .any(|existing| (existing.dot(canonical) - 1.0).abs() <= 1e-4)
+                    {
+                        directions.push(canonical);
+                    }
+                }
+            }
+        }
+        return directions;
+    }
+    let primitive = shape.primitive().unwrap_or(PartShape::Ball);
+    let raw: Vec<Vector3> = match primitive {
         PartShape::Block => vec![Vector3::X_AXIS, Vector3::Y_AXIS, Vector3::Z_AXIS],
         PartShape::Wedge => vec![
             Vector3::X_AXIS,

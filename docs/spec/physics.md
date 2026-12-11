@@ -45,9 +45,11 @@ Out of scope:
 - network ownership, replication, client prediction and rollback. The
   assembly root part is the replication and ownership unit, but the policy
   lives in `rbx-net`;
-- terrain voxels, `MeshPart` collision fidelity, CSG solids, `SpecialMesh`
+- terrain voxels, CSG import from serialized solid models, `SpecialMesh`
   collisions and surface joints (`Snap`, `Glue`, surface-type welds). Where a
-  query would need one of these, the limitation is stated;
+  query would need one of these, the limitation is stated. `MeshPart` and
+  `PartOperation` collision fidelity and the mesh geometry that feeds it are
+  specified in 3.4.3;
 - `Humanoid` movement, character controllers, buoyancy and fluid forces,
   aerodynamic drag and acoustic simulation;
 - Studio editing tools: the collision-group editor, physical-mode dragging,
@@ -87,6 +89,10 @@ rendition, `last_updated` 2026-12-10.
 | S19 | Roblox Creator Hub, *Raycasting*: <https://create.roblox.com/docs/workspace/raycasting> | Ray length limit, filtering summary, `CanQuery` exemption, streaming caveat |
 | S20 | Roblox Creator Hub, *Deferred engine events*: <https://create.roblox.com/docs/scripting/events/deferred> | Deferred dispatch rule referenced for touch signals |
 | S21 | Roblox Creator Hub, *Network ownership*: <https://create.roblox.com/docs/physics/network-ownership> | Declares ownership out of scope and names the assembly root as the unit |
+| S22 | Roblox Creator Hub, `CollisionFidelity` enum: <https://create.roblox.com/docs/reference/engine/enums/CollisionFidelity> | Fidelity values and their collision-model descriptions |
+| S23 | Roblox Creator Hub, `MeshPart`, `TriangleMeshPart` and `PartOperation` classes: <https://create.roblox.com/docs/reference/engine/classes/MeshPart>, <https://create.roblox.com/docs/reference/engine/classes/TriangleMeshPart>, <https://create.roblox.com/docs/reference/engine/classes/PartOperation> | The classes the fidelity applies to, `RenderFidelity`, `CollisionPrecision` and the runtime immutability of mesh geometry |
+| S24 | Roblox Creator Hub, `RenderFidelity` enum: <https://create.roblox.com/docs/reference/engine/enums/RenderFidelity> | Detail-level values and the camera distance table |
+| S25 | Roblox Creator Hub, *Collisions*, "Mesh and solid model collisions": <https://create.roblox.com/docs/workspace/collisions> | Fidelity ordering from lowest to highest precision and the shape each option produces |
 
 CC BY 4.0 applies to the prose and tables of the Creator Documentation
 (<https://creativecommons.org/licenses/by/4.0/>). The material table in
@@ -180,7 +186,7 @@ Unlisted visual properties (`Color`, `Transparency`, `Reflectance`,
 | `AssemblyMass` | `float` | derived | Read-only sum over the assembly; `+inf` when the assembly is anchored [S1]. |
 | `AssemblyCenterOfMass` | `Vector3` | derived | Read-only world centre of mass [S1]. |
 | `AssemblyRootPart` | `BasePart` | derived | Read-only root part [S1]. |
-| `ExtentsSize` | `Vector3` | derived | Physical size `E`; for `MeshPart` it may differ from `Size`, which is out of scope [S1]. |
+| `ExtentsSize` | `Vector3` | derived | Physical size `E`; **rustblox choice:** a `TriangleMeshPart` also reports `E` even when its collision body is smaller (3.4.3.1) [S1]. |
 | `ExtentsCFrame` | `CFrame` | derived | Physical centre frame; for the primitive shapes of this spec it equals `CFrame` [S1]. |
 | `EnableFluidForces` | `bool` | `false` | Participation in the experimental aerodynamic solver; out of scope. |
 
@@ -328,9 +334,10 @@ Notes and decisions:
 - `Capsule` is present in the `PartType` dump but not in the five-shape list
   on the public page. Decision: the formula above, with the stated
   degeneration. See open question 10.
-- `MeshPart`, CSG (`UnionOperation`/`IntersectOperation`/`SubtractOperation`)
-  and `Terrain` are not primitive shapes. Their volume comes from collision
-  geometry, which this revision does not specify; they are out of scope.
+- `MeshPart` and `PartOperation` are not primitive shapes. Their volume,
+  centre of mass, inertia and collision body come from the mesh and the
+  fidelity rules of 3.4.3. Terrain is not a part shape at all; see
+  `docs/spec/terrain.md`.
 
 #### 3.4.1 Mass
 
@@ -362,6 +369,163 @@ requirement; tests pin their mass and centre of mass, not inertia (open
 question 23). Off-diagonal terms are zero in the local frame; an assembly
 combines the rotated tensors with the parallel-axis theorem and inverts the
 sum for `ApplyImpulseAtPosition` and `ApplyAngularImpulse`.
+
+#### 3.4.3 MeshPart and PartOperation collision geometry
+
+`MeshPart` and `PartOperation` are `TriangleMeshPart`s. Their physical body is
+built from the visual mesh and the `CollisionFidelity` property rather than
+from a primitive solid [S22][S23][S25]. `CollisionFidelity` has five values;
+`Default` is `0` and is the serialized default [S22][T1].
+
+| Value | Name | Collision body |
+|:-----:|:-----|:---------------|
+| 0 | `Default` | An approximate convex decomposition that supports concavity, with at most 8 pieces (3.4.3.2) |
+| 1 | `Hull` | The single convex hull of the mesh vertices |
+| 2 | `Box` | The oriented box of the physical `Size`, identical to a `Block` of that size |
+| 3 | `PreciseConvexDecomposition` | A finer convex decomposition with at most 32 pieces; raycasts use the exact triangles |
+| 4 | `Tunable` | **rustblox choice:** treated as `PreciseConvexDecomposition` with its default precision; `CollisionPrecision` is plugin-write only [S23] and is not modelled |
+
+The fidelity order from the least to the most expensive body is `Box`,
+`Hull`, `Default`, `PreciseConvexDecomposition` [S25].
+
+**Mesh source and scale.** A `MeshPart` uses the mesh resolved from
+`MeshContent`/`MeshId` with the alias precedence and normalisation of
+`docs/spec/assets.md` §7.1–§7.2. Its unit positions in `[-0.5, 0.5]³` are
+scaled component-wise by the part's physical size `E` from 3.1, so the
+collision body is centred on the part origin and lies inside the `Size` box.
+Triangle indices are used as decoded. A mesh that is empty, missing,
+malformed, the wrong kind or could not be decoded falls back to `Box`. This
+matches the renderer's block fallback in `docs/spec/rendering.md` §3.6.1.
+
+`PartOperation` (and `UnionOperation`, `IntersectOperation` and
+`SubtractOperation`) keep their solid-model body in the original. This project
+does not import CSG geometry, so **rustblox choice:** a `PartOperation` is
+treated as a mesh part when it carries a non-empty `MeshContent`/`MeshId`, and
+otherwise as `Box`. The fidelity property is read the same way for both
+classes.
+
+**Size changes.** The unit mesh is rescaled and the collision body is rebuilt
+at the new physical size. Rebuilding at scale `E` is equivalent to scaling the
+unit-space body by `E`, so volumes scale by `Ex·Ey·Ez` and inertia follows
+the mass. **rustblox choice:** because the property mirror reads serialized
+values, assigning `CollisionFidelity` at runtime also rebuilds the body at the
+next reconciliation, although the original forbids runtime mesh changes
+[S23].
+
+##### 3.4.3.1 Mass properties
+
+Mass, centre of mass and inertia use the same resolved density, `Massless`
+rule and assembly combination as the primitive shapes (3.3, 3.4.1, 3.4.2,
+3.5). The part's volume is the volume of its collision body:
+
+- `Box`: `V = Ex·Ey·Ez`; the centre of mass is the origin and the inertia is
+  the `Block` tensor of 3.4.2.
+- `Hull`: the volume, centroid and inertia tensor of the convex hull, with
+  the origin as the tetrahedralisation apex. The hull is a solid body, so the
+  mass is `density × V`.
+- `Default`: the sum of the piece volumes. The centre of mass and inertia are
+  the mass-weighted combination of the pieces with the parallel-axis theorem.
+  **rustblox choice:** overlapping pieces are counted independently, so a
+  body may slightly overestimate the volume of the visual mesh.
+- `PreciseConvexDecomposition` / `Tunable`: the signed tetrahedron integral of
+  the exact triangle mesh when that integral is finite and at least `1e-4` of
+  the bounding-box volume; otherwise the piece sum above. The signed integral
+  treats counter-clockwise outside winding as positive and a negative total
+  as reversed geometry, whose absolute volume is used.
+
+`CenterOfMass` is the collision body's centroid in the part frame.
+`ExtentsSize` reports the physical `Size` in this revision even when the
+collision body is smaller (**rustblox choice**), and `ExtentsCFrame` remains
+the part `CFrame`.
+
+##### 3.4.3.2 Convex hull and decomposition
+
+`rustblox choice:` the hull is computed by the crate's own incremental
+convex-hull builder over the scaled mesh vertices:
+
+- Duplicate vertices (within `1e-6` of the mesh's longest extent) and
+  non-finite vertices are ignored. When more than 2,048 distinct vertices
+  remain, the builder keeps the six axis extremes plus an evenly spaced
+  deterministic subset, so the result depends only on the mesh data.
+- Fewer than four non-coplanar vertices produce no hull; the fidelity then
+  falls back to `Box`.
+- Faces are triangles wound counter-clockwise when seen from outside. Volume,
+  centroid and inertia are the signed tetrahedron sums over those faces; the
+  face normals are the outward normals used by rays and contacts.
+
+`Default` and `PreciseConvexDecomposition` decompose the triangle mesh
+recursively:
+
+1. A triangle set whose every triangle plane supports all of the set's
+   vertices within a tolerance is convex and becomes one hull.
+2. Otherwise the set is split at the median of the triangle centroids along
+   the longest centroid extent. The recursion stops at the piece or depth
+   limit; the remaining set becomes one hull.
+3. Degenerate pieces (no hull) are dropped. If no piece remains, the fidelity
+   falls back to `Box`.
+
+| Fidelity | Maximum pieces | Maximum split depth | Plane tolerance |
+|:---------|:---------------|:--------------------|:----------------|
+| `Default` | 8 | 2 | `0.05 × piece extent` |
+| `PreciseConvexDecomposition`, `Tunable` | 32 | 4 | `0.01 × piece extent` |
+
+The order of the pieces is deterministic but not observable. The decomposition
+is an approximation, not the original's HACD variant; only the properties
+above are compatibility requirements.
+
+##### 3.4.3.3 Contacts, casts and queries
+
+Every convex piece of a collision body is a collision solid in its own right.
+A pair of `TriangleMeshPart`s is tested piece-by-piece:
+
+- **Contacts.** A penetrating convex pair that includes a hull uses a
+  GJK/EPA query: GJK finds the intersection simplex and EPA expands it for the
+  least-penetration normal and depth. Pieces that are merely touching or
+  separated use the separating-axis set. The manifold with the greatest
+  penetration is reported; other piece manifolds whose normals are within
+  `0.05` radians contribute their contact points, up to the four-point
+  manifold limit. This keeps a flat bottom that was split into several pieces
+  stable. A piece pair that is farther apart than the contact tolerance
+  produces no contact.
+- **Raycasts.** A ray hits the nearest piece surface. For
+  `PreciseConvexDecomposition` and `Tunable`, triangle tests against the exact
+  scaled mesh replace the hull faces, so holes and cavities are visible to
+  rays. The outward face normal is reported; a triangle whose winding faces
+  away from the ray reports the negated normal so the result always opposes
+  the ray. A ray that starts inside any solid piece has no hit, following the
+  initial-overlap rule of 3.11.2.
+- **Shape casts and overlap queries.** `Blockcast`, `Spherecast`,
+  `Shapecast`, `GetPartsInPart`, `GetPartBoundsInBox` and
+  `GetPartBoundsInRadius` use the collision body in place of the primitive:
+  casts against every piece and keep the nearest first contact, and exact
+  overlaps are the minimum convex separation over the piece pairs. Bounds
+  queries still use the oriented `Size` box of 3.11.4.
+- **Touch.** `Touched`/`TouchEnded` follow 3.8 unchanged; a `TriangleMeshPart`
+  touches when any piece pair produces a manifold.
+
+The broadphase box of a `TriangleMeshPart` is the union of the world boxes of
+its pieces, which is at most the `Size` box.
+
+`CollisionFidelity` does not change `CanCollide`, `CanQuery`, `CanTouch`,
+`Massless`, the collision group or the material's friction and elasticity.
+It only changes the shape, mass and geometry-dependent query results.
+
+##### 3.4.3.4 `RenderFidelity`
+
+`RenderFidelity` selects the rendering detail level and has **no effect** on
+collision geometry, mass or any query [S23][S24]. Its observable behaviour is
+owned by `docs/spec/rendering.md` §3.6.1; for completeness:
+
+| Value | Name | Rendering behaviour |
+|:-----:|:-----|:--------------------|
+| 0 | `Automatic` | Distance from the camera to the bounding-box centre: below 250 studs the highest available detail, 250–500 the medium detail, 500 or more the lowest |
+| 1 | `Precise` | Always the highest available detail |
+| 2 | `Performance` | Always the lowest available detail |
+
+**rustblox choice:** the mesh pipeline of this project has one geometry detail
+level, so all three values currently draw the same geometry.
+`PartOperation.RenderFidelity` does not accept `Performance` [S23]; this
+implementation accepts the value but draws the highest detail for it.
 
 ### 3.5 Assemblies, rigid joints and root parts
 
@@ -596,8 +760,8 @@ own rules in 3.11.
 Collision shapes are the exact solids of 3.4 for `Block`, `Ball`, `Cylinder`,
 `Wedge` and `CornerWedge`. The original engine uses approximations for
 cylinder collisions [S2]; this spec chooses exact analytic cylinders for both
-collision and queries (Decision; see open question 5). `MeshPart` and CSG collision
-fidelity is out of scope.
+collision and queries (Decision; see open question 5). `MeshPart` and
+`PartOperation` use the mesh collision body of 3.4.3 instead of a primitive.
 
 #### 3.7.2 Collision groups
 
@@ -1375,6 +1539,43 @@ is stated.
 | O15 | `GetPartsInPart(Q)` with `Tolerance = 0.05` | adds `p2` (its `0.001` gap is inside the expansion); `p3`'s exact `0.5` gap, `p5`'s `0.5` gap and `p7`'s `0.5` gap remain excluded; set becomes `{p1, p2, p4, p6}` |
 | O16 | `GetPartsInPart(part_not_in_world)` | invalid-argument error (Decision) |
 
+### 4.11 Mesh collision geometry
+
+Unless stated otherwise, the part is a `MeshPart` with `Plastic` material and
+the fidelity named in the row. The mesh is given by its unit-box vertices.
+
+The **tetrahedron** mesh has vertices `(0,0,0)`, `(1,0,0)`, `(0,1,0)` and
+`(0,0,1)` in part-local studs when the part `Size` is `(1,1,1)`; its solid
+volume is `1/6`.
+
+The **octahedron** mesh has unit-box vertices on the six axes: `(±0.5,0,0)`,
+`(0,±0.5,0)` and `(0,0,±0.5)`; at `Size = (2,2,2)` the part-local vertices are `±1` and the solid volume is `4/3`.
+
+The **L prism** mesh is the L-shaped outline `(0,0)`, `(2,0)`, `(2,1)`,
+`(1,1)`, `(1,2)`, `(0,2)` in `XY`, extruded over `Z ∈ [0,1]`. Its solid
+volume is `3`. The convex hull of its vertices replaces the concave corner
+with the diagonal between `(2,1)` and `(1,2)`, so its volume is `3.5`; the
+missing corner `(2,2)` is not a mesh vertex and is not part of the hull.
+
+| ID | Setup | Expected |
+|:---|:------|:---------|
+| MC1 | Tetrahedron, `Hull`, `Size = (1,1,1)` | volume `≈ 0.1666667`; `Mass ≈ 0.1166667`; local `CenterOfMass ≈ (0.25,0.25,0.25)` |
+| MC2 | Octahedron, `Hull`, `Size = (2,2,2)` | volume `≈ 1.3333333`; `Mass ≈ 0.9333333`; `CenterOfMass ≈ (0,0,0)`; inertia is diagonal with `Ixx = Iyy = Izz ≈ 0.1866667` (`m/5` with the octahedron radius of gyration `1/√5`) |
+| MC3 | Octahedron, `Hull`, `Size = (2,2,2)`; `Raycast((0.2,10,0.2), (0,-20,0))` | hit at `(0.2,0.6,0.2)`, `Distance = 9.4`, `Normal ≈ (1,1,1)/√3` |
+| MC4 | Octahedron, `Hull`, `Size = (2,2,2)`; `Raycast((0.2,-10,0.2), (0,20,0))` | hit at `(0.2,-0.6,0.2)`, `Distance = 9.4`, `Normal ≈ (-1,-1,-1)/√3` (the face normal opposes the ray) |
+| MC5 | Block of `Size = (4,2,3)`, and an octahedron mesh with `Box` fidelity and the same `Size` | volume `24`, `Mass = 16.8`, `CenterOfMass = (0,0,0)`, inertia equal to the `Block` tensor; a downward ray at `(1.9,0.9,0)` hits the top face `y = 1` at distance `9` |
+| MC6 | Square pyramid, `Hull`, `Size = (2,1,2)` with base at local `y = -0.5`, anchored floor with top face `y = 0`; part `CFrame = (0,3,0)` | after settling the part frame `y ≈ 0.5` and the world `Y` of the hull's lowest point is `≈ 0` |
+| MC7 | Tetrahedron, `Hull`, `Size = (1,1,1)`, `Massless = true`, welded to a non-massless block | the assembly mass excludes the tetrahedron's mass; `GetMass()` of the tetrahedron still returns `0.1166667` |
+| MC8 | L prism, `Hull`, `Size = (2,2,1)` | volume `3.5` (the hull replaces the concave corner with the diagonal) |
+| MC9 | L prism, `Default`, `Size = (2,2,1)` | between `2` and `8` pieces; total volume in `[3,3.5]`; every piece has positive volume |
+| MC10 | L prism, `PreciseConvexDecomposition`, `Size = (2,2,1)` | between `2` and `32` pieces; total volume in `[3,3.6]` |
+| MC11 | L prism, `Hull`, `Size = (2,2,1)`; `Raycast((0.1,0.1,10), (0,0,-20))` | hits the hull top face at `(0.1,0.1,0.5)`, `Distance = 9.5`, `Normal = (0,0,1)` |
+| MC12 | L prism, `PreciseConvexDecomposition`, `Size = (2,2,1)`; the MC11 ray | `nil`: the ray passes through the missing quadrant of the exact mesh |
+| MC13 | Any `TriangleMeshPart` with `RenderFidelity` `Automatic`, `Precise` or `Performance` | identical collision geometry, `Mass` and raycast results; `RenderFidelity` only changes drawn detail |
+| MC14 | `MeshPart` whose mesh reference is empty or fails to load, `Size = (4,2,1)` | collision body is the `Box` of `Size`; `Mass = 5.6` |
+| MC15 | MC1 with `Size = (2,2,2)` | volume is eight times MC1; `Mass ≈ 0.9333333`; the rebuilt hull has the same shape scaled by `2` |
+| MC16 | Two `Hull` tetrahedra with `Size = (1,1,1)`, one at `(0,0,0)` and one at `(0.2,0.2,0.2)` | `GetPartsInPart` reports the pair; a `Blockcast` from the first along `+X` ignores it at travel zero (initial overlap) and hits a wall behind |
+
 ## 5. Open questions
 
 1. **Water and Air material rows.** The official default-properties table has
@@ -1508,6 +1709,19 @@ is stated.
     RMU/stud³. Canonical: `0.001225`, fixed below `Y = 0`, decaying to 5% at
     `Y = 100000`. The exact decay curve is not public and is out of scope
     until fluid forces are implemented.
+32. **Convex decomposition and fidelity tuning.** The original's `Default`
+    voxel decomposition and its HACD variant are not published, and
+    `CollisionPrecision`/`Tunable` are not script-accessible. Canonical: the
+    deterministic decomposition limits of 3.4.3.2 and `Tunable` treated as
+    `PreciseConvexDecomposition`. Only piece counts within the stated limits,
+    positive piece volumes, the qualitative concavity behaviour and the test
+    vectors are compatibility requirements; the exact piece shapes are not.
+    The hull vertex cap (2,048) is also a rustblox choice, like the original's
+    own internal limits.
+33. **`PartOperation` geometry source.** Serialized CSG bodies are not
+    imported by this project. Canonical: a `PartOperation` with a mesh
+    reference behaves as a `MeshPart`; otherwise it is a `Box` of `Size`.
+    `ExtentsSize` and mass therefore use the box for imported unions.
 
 ## 6. Non-goals and compatibility notes
 
@@ -1561,6 +1775,17 @@ half has its own notes in 7.1.
   question 23, the implementation pins mass and centre of mass for those two
   shapes, not inertia. The reserved capsule uses the section's volume with a
   closed-form cylinder-plus-hemispheres tensor.
+- **Mesh collision bodies.** 3.4.3 is implemented as a `ConvexHull` value, a
+  `TriangleMesh` value with a triangle BVH, a `CollisionFidelity` enum and a
+  `PartCollision` body holding one to 32 hulls and, for the precise
+  fidelities, the exact triangles. `PartDesc::collision` carries the body, so
+  a part with a collision body reports its hull or mesh volume, centre of mass
+  and inertia; parts without one keep the primitive path of 3.4. The builder
+  scales unit positions by the physical size, validates finite vertices and
+  indices, caps hull input at 2,048 points, and falls back to the box hull
+  when no non-degenerate piece exists. Contacts, casts and exact overlaps
+  iterate the convex pieces; rays use the exact triangles for the precise
+  fidelities. The new hull contacts use the GJK/EPA segment described in 7.1.
 - **Assemblies.** Joint activation follows 3.5.2 in ascending joint order; a
   joint made inactive by a cycle or by two anchored endpoints activates again
   once the conflict is removed. An anchored assembly's pose is projected from
@@ -1670,6 +1895,13 @@ expressed through per-collider combine rules, the rigid bodies are assemblies
 whose non-diagonal inertia and part offsets come from 3.5, and the sleep,
 touch and wake rules of 3.8 and 3.10 are observable engine behaviour rather
 than a generic rigid-body library's policy.
+
+The convex query layer is split into GJK and EPA. GJK computes separation
+distance and witness points for shape casts and exact overlaps; EPA takes an
+intersection simplex and expands it to the least-penetration face for contact
+normals. A degenerate GJK simplex (exact support ties on a box corner) falls
+back to a polytope seeded from supports in 26 directions, and the
+separating-axis path covers touching and shallow pairs (3.4.3.3).
 
 - **Worldstep and schedule.** `BASE_TIMESTEP` is `1/240 s` and a frame runs at
   most `MAX_WORLDSTEPS_PER_FRAME` (16) worldsteps. `World::step(sim_delta)`

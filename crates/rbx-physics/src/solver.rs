@@ -14,6 +14,7 @@
 //! order.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use rbx_math::{CFrame, Vector3};
 
@@ -26,6 +27,7 @@ use crate::constraint::{
 };
 use crate::contact::{self, CONTACT_TOLERANCE, Manifold};
 use crate::mat3::Mat3;
+use crate::mesh::PartCollision;
 use crate::part::{Part, PartId};
 use crate::shape::{PartShape, physical_size};
 use crate::solid::CollisionShape;
@@ -113,6 +115,8 @@ pub(crate) struct PartSlot {
     pub offset: CFrame,
     pub shape: PartShape,
     pub size: Vector3,
+    /// The mesh collision body, when the part has one.
+    pub collision: Option<Arc<PartCollision>>,
     pub can_touch: bool,
     pub can_collide: bool,
     pub anchored: bool,
@@ -184,11 +188,15 @@ impl Body {
 
     /// The world collision shape of a part.
     pub fn part_shape(&self, slot: usize) -> CollisionShape {
-        CollisionShape::new(
-            self.part_frame(slot),
-            self.parts[slot].size,
-            self.parts[slot].shape,
-        )
+        let part = &self.parts[slot];
+        match &part.collision {
+            Some(collision) => CollisionShape::from_collision(
+                self.part_frame(slot),
+                part.size,
+                Arc::clone(collision),
+            ),
+            None => CollisionShape::new(self.part_frame(slot), part.size, part.shape),
+        }
     }
 
     /// The velocity of the body at a world point.
@@ -367,6 +375,7 @@ pub(crate) fn build_bodies(
                 offset,
                 shape: part.shape,
                 size,
+                collision: part.collision.clone(),
                 can_touch: part.can_touch,
                 can_collide: part.can_collide,
                 anchored: part.anchored,

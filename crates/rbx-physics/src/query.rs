@@ -21,7 +21,7 @@ use crate::convex::{Convex, separation};
 use crate::material::Material;
 use crate::part::{Part, PartId};
 use crate::shape::PartShape;
-use crate::solid::CollisionShape;
+use crate::solid::{CollisionShape, Solid};
 use crate::world::World;
 
 /// The maximum length of a raycast, in studs.
@@ -252,7 +252,7 @@ impl World {
             let cast = CastShape {
                 cframe: CFrame::from_position(origin),
                 size: Vector3::ONE * (2.0 * params.margin),
-                shape: PartShape::Ball,
+                solid: Solid::Primitive(PartShape::Ball),
                 margin: 0.0,
                 gradient: params.size_gradient,
                 travel,
@@ -337,7 +337,7 @@ impl World {
         let cast = CastShape {
             cframe,
             size,
-            shape: PartShape::Block,
+            solid: Solid::Primitive(PartShape::Block),
             margin: params.margin,
             gradient: params.size_gradient,
             travel,
@@ -384,7 +384,7 @@ impl World {
         let cast = CastShape {
             cframe: CFrame::from_position(position),
             size: Vector3::ONE * (2.0 * (radius + params.margin)),
-            shape: PartShape::Ball,
+            solid: Solid::Primitive(PartShape::Ball),
             margin: 0.0,
             gradient: params.size_gradient,
             travel,
@@ -444,7 +444,7 @@ impl World {
         let cast = CastShape {
             cframe,
             size,
-            shape: cast_part.shape(),
+            solid: cast_part.collision_shape().solid,
             margin: params.margin,
             gradient: params.size_gradient,
             travel,
@@ -476,10 +476,6 @@ impl World {
         };
         let tolerance = validate_tolerance(params.tolerance)?;
         let query_shape = query_part.collision_shape();
-        let expanded = Expanded {
-            shape: query_shape,
-            radius: tolerance,
-        };
         let bounds = query_shape
             .world_aabb()
             .expanded(tolerance + CONTACT_TOLERANCE);
@@ -494,7 +490,7 @@ impl World {
             if !self.candidate_passes(candidate, &params.filter) {
                 return;
             }
-            if separation(&expanded, &candidate.collision_shape()).distance <= CONTACT_TOLERANCE {
+            if bodies_within(&query_shape, &candidate.collision_shape(), tolerance) {
                 results.push(id);
             }
         });
@@ -665,6 +661,40 @@ impl World {
         self.groups
             .query_collidable(part.collision_group(), &filter.collision_group)
     }
+}
+
+/// Whether two collision bodies touch within `radius`.
+///
+/// The query body is expanded uniformly; a compound body is tested piece by
+/// piece.
+fn bodies_within(first: &CollisionShape, second: &CollisionShape, radius: f32) -> bool {
+    if !first.is_compound() && !second.is_compound() {
+        let expanded = Expanded {
+            shape: first.clone(),
+            radius,
+        };
+        return separation(&expanded, second).distance <= CONTACT_TOLERANCE;
+    }
+    let first_pieces = first.convex_pieces();
+    let second_pieces = second.convex_pieces();
+    for first_piece in &first_pieces {
+        let expanded = Expanded {
+            shape: first_piece.clone(),
+            radius,
+        };
+        let bounds = first_piece
+            .world_aabb()
+            .expanded(radius + CONTACT_TOLERANCE);
+        for second_piece in &second_pieces {
+            if !bounds.intersects(second_piece.world_aabb()) {
+                continue;
+            }
+            if separation(&expanded, second_piece).distance <= CONTACT_TOLERANCE {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The support expansion used by [`World::parts_in_part`].

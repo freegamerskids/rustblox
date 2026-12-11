@@ -26,16 +26,17 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rbx_dom::{Dom, Instance};
 use rbx_effects::{BlastEvent, JointKind as BlastJointKind, JointSnapshot, PartSnapshot};
 use rbx_math::{CFrame, Vector3};
 use rbx_physics::{
     ActuatorType, AlignMode, AlignOrientation, AlignPosition, AlignType, AngularVelocity,
-    AttachmentId, BallSocket, ConstraintDesc, ConstraintId, ConstraintKind, ForceLimitMode, Hinge,
-    JointDesc, JointId, JointKind, LinearVelocity as PhysicsLinearVelocity, Material,
-    NoCollisionId, OverlapParams as PhysicsOverlapParams, PartId, PartKind, PartShape,
-    PhysicalProperties as PhysicsProperties, Prismatic, QueryError,
+    AttachmentId, BallSocket, CollisionFidelity, ConstraintDesc, ConstraintId, ConstraintKind,
+    ForceLimitMode, Hinge, JointDesc, JointId, JointKind, LinearVelocity as PhysicsLinearVelocity,
+    Material, NoCollisionId, OverlapParams as PhysicsOverlapParams, PartCollision, PartId,
+    PartKind, PartShape, PhysicalProperties as PhysicsProperties, Prismatic, QueryError,
     QueryFilter as PhysicsQueryFilter, RaycastParams as PhysicsRaycastParams, RelativeTo, Rod,
     Rope, Spring, TerrainQueryParams as PhysicsTerrainQueryParams, Torque as PhysicsTorque,
     VectorForce, VelocityConstraintMode, World,
@@ -45,8 +46,9 @@ use rbx_script::{
     QueryFilter, RaycastQuery, ScriptMetadata, SignalEmission, SignalTarget, TouchKind,
     TouchTransition, WorldQueries, WorldQueryError, WorldRaycastResult,
 };
-use rbx_variant::{Ref, Variant};
+use rbx_variant::{Content, Ref, Variant};
 
+use super::SharedContentHost;
 use super::terrain::TerrainEngine;
 
 /// The physics world mirror the host's `Workspace` methods consult.
@@ -64,6 +66,7 @@ pub struct PhysicsWorldProvider {
     terrain_revision: Option<u64>,
     effects: Option<Rc<RefCell<super::effects::EffectsHost>>>,
     frame_delta: f64,
+    content: Option<SharedContentHost>,
 }
 
 impl fmt::Debug for PhysicsWorldProvider {
@@ -115,7 +118,7 @@ struct MirroredNoCollision {
 ///
 /// Comparing the previous snapshot with the new one applies only real
 /// changes, which keeps physics-owned assembly poses stable.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct PartState {
     shape: PartShape,
     cframe: CFrame,
@@ -130,9 +133,41 @@ struct PartState {
     massless: bool,
     root_priority: i32,
     custom_physical_properties: Option<PhysicsProperties>,
+    /// The `(mesh, size, fidelity)` key the collision body was built for.
+    collision_key: Option<String>,
+    /// The mesh collision body, when the mesh had already loaded.
+    collision: Option<Arc<PartCollision>>,
     collision_group: String,
     linear_velocity: Vector3,
     angular_velocity: Vector3,
+}
+
+impl PartialEq for PartState {
+    fn eq(&self, other: &Self) -> bool {
+        let collision_equal = match (&self.collision, &other.collision) {
+            (None, None) => true,
+            (Some(first), Some(second)) => Arc::ptr_eq(first, second),
+            _ => false,
+        };
+        self.shape == other.shape
+            && self.cframe == other.cframe
+            && self.size == other.size
+            && self.material == other.material
+            && self.kind == other.kind
+            && self.name == other.name
+            && self.anchored == other.anchored
+            && self.can_collide == other.can_collide
+            && self.can_query == other.can_query
+            && self.can_touch == other.can_touch
+            && self.massless == other.massless
+            && self.root_priority == other.root_priority
+            && self.custom_physical_properties == other.custom_physical_properties
+            && self.collision_key == other.collision_key
+            && collision_equal
+            && self.collision_group == other.collision_group
+            && self.linear_velocity == other.linear_velocity
+            && self.angular_velocity == other.angular_velocity
+    }
 }
 
 impl PartState {
@@ -151,6 +186,7 @@ impl PartState {
             massless: self.massless,
             root_priority: self.root_priority.clamp(-127, 127) as i8,
             custom_physical_properties: self.custom_physical_properties,
+            collision: self.collision.clone(),
             collision_group: self.collision_group.clone(),
             assembly_linear_velocity: self.linear_velocity,
             assembly_angular_velocity: self.angular_velocity,
@@ -204,7 +240,13 @@ impl PhysicsWorldProvider {
             terrain_revision: None,
             effects: None,
             frame_delta: 0.0,
+            content: None,
         }
+    }
+
+    /// Installs the shared content host used to build mesh collision bodies.
+    pub fn set_content(&mut self, content: SharedContentHost) {
+        self.content = Some(content);
     }
 
     /// The live physics world, for integration tests and later systems.
@@ -376,14 +418,11 @@ impl PhysicsWorldProvider {
         }
         self.sync_terrain();
 
-        let states: Vec<(Ref, Instance, PartState)> = collected
-            .parts
-            .into_iter()
-            .map(|instance| {
-                let state = self.part_state(&instance);
-                (instance.referent(), instance, state)
-            })
-            .collect();
+        let mut states: Vec<(Ref, Instance, PartState)> = Vec::with_capacity(collected.parts.len());
+        for instance in collected.parts {
+            let state = self.part_state(&instance);
+            states.push((instance.referent(), instance, state));
+        }
 
         let frames_changed = states.iter().any(|(referent, _, state)| {
             self.parts
@@ -456,6 +495,14 @@ impl PhysicsWorldProvider {
         }
         if old.size != new.size {
             self.world.set_size(id, new.size);
+        }
+        let collision_changed = match (&old.collision, &new.collision) {
+            (None, None) => false,
+            (Some(first), Some(second)) => !Arc::ptr_eq(first, second),
+            _ => true,
+        };
+        if collision_changed {
+            self.world.set_collision(id, new.collision.clone());
         }
         if old.material != new.material {
             self.world.set_material(id, new.material);
@@ -1416,12 +1463,14 @@ impl PhysicsWorldProvider {
     }
 
     /// Reads one part's physical state from the tree.
-    fn part_state(&self, instance: &Instance) -> PartState {
+    fn part_state(&mut self, instance: &Instance) -> PartState {
         let class = instance.class_name();
+        let size = self.vector_property(instance, "Size");
+        let (collision_key, collision) = self.part_collision(instance, &class, size);
         PartState {
             shape: self.part_shape(instance, &class),
             cframe: self.cframe_property(instance, "CFrame"),
-            size: self.vector_property(instance, "Size"),
+            size,
             material: self.material_property(instance),
             kind: self.part_kind(&class),
             name: instance.name(),
@@ -1432,12 +1481,74 @@ impl PhysicsWorldProvider {
             massless: self.bool_property(instance, "Massless"),
             root_priority: self.integer_property(instance, "RootPriority"),
             custom_physical_properties: self.custom_properties(instance),
+            collision_key,
+            collision,
             collision_group: self
                 .string_property(instance, "CollisionGroup")
                 .unwrap_or_default(),
             linear_velocity: self.vector_property(instance, "AssemblyLinearVelocity"),
             angular_velocity: self.vector_property(instance, "AssemblyAngularVelocity"),
         }
+    }
+
+    /// Builds or reuses the mesh collision body of a `TriangleMeshPart`.
+    ///
+    /// `Box` fidelity, a missing mesh reference and a failed load leave the
+    /// body `None`, which keeps the primitive box fallback. The returned key
+    /// changes when the mesh, size or fidelity changes, so the world rebuilds
+    /// the body exactly once per change.
+    fn part_collision(
+        &mut self,
+        instance: &Instance,
+        class: &str,
+        size: Vector3,
+    ) -> (Option<String>, Option<Arc<PartCollision>>) {
+        if !self.is_a(class, "MeshPart") && !self.is_a(class, "PartOperation") {
+            return (None, None);
+        }
+        let Some(mesh) = self.content_ref(instance, &["MeshContent", "MeshId"]) else {
+            return (None, None);
+        };
+        let fidelity = self
+            .enum_property(instance, "CollisionFidelity")
+            .and_then(CollisionFidelity::from_enum_value)
+            .unwrap_or_default();
+        if fidelity == CollisionFidelity::Box {
+            return (None, None);
+        }
+        let key = format!(
+            "{mesh}|{}|{:08x}|{:08x}|{:08x}",
+            fidelity.enum_value(),
+            size.x.to_bits(),
+            size.y.to_bits(),
+            size.z.to_bits()
+        );
+        let collision = self
+            .content
+            .clone()
+            .and_then(|content| content.borrow_mut().mesh_collision(&mesh, size, fidelity));
+        (Some(key), collision)
+    }
+
+    /// The first non-empty content reference among `properties`.
+    fn content_ref(&self, instance: &Instance, properties: &[&str]) -> Option<String> {
+        for property in properties {
+            let Some(value) = self.variant(instance, property) else {
+                continue;
+            };
+            match value {
+                Variant::Content(Content::None) => continue,
+                Variant::Content(Content::Object(_)) => return None,
+                Variant::Content(Content::Uri(uri)) if uri.is_empty() => continue,
+                Variant::Content(Content::Uri(uri)) => return Some(uri),
+                Variant::ContentId(content) if content.0.is_empty() => continue,
+                Variant::ContentId(content) => return Some(content.0),
+                Variant::String(text) if text.is_empty() => continue,
+                Variant::String(text) => return Some(text),
+                _ => continue,
+            }
+        }
+        None
     }
 
     fn part_shape(&self, instance: &Instance, class: &str) -> PartShape {

@@ -711,6 +711,15 @@ child `SurfaceAppearance`.
 `MeshPart.InitialSize`, `VertexCount` and `PhysicsData` are not modified by
 content loading. They remain authored metadata; see open question 8.
 
+The same unit positions feed collision geometry. `docs/spec/physics.md`
+§3.4.3 builds the `CollisionFidelity` body from `unit(p) * physical_size` and
+its triangle indices, with the per-fidelity hull, decomposition and box rules
+there. `ContentHost::mesh_collision` caches one `Arc<PartCollision>` per
+`(mesh key, physical size, fidelity)`, so a physics part and the renderer
+share the decoded mesh but do not recompute a hull when only the frame moves.
+The `0.001` drawing clamp above is not used for physics; the physics clamp
+raises every component to `0.05`.
+
 ### 7.3 `SpecialMesh`
 
 A `FileMesh` `SpecialMesh` uses the same unit-normalised geometry but scales
@@ -2000,12 +2009,16 @@ frame's content phase.
 
 ### 16.4 Physics collision choice
 
-`docs/spec/physics.md` explicitly leaves `MeshPart` collision fidelity and
-`SpecialMesh` collisions out of scope. The player therefore keeps the physics
-shape of a `MeshPart` and of a `SpecialMesh` parent as the primitive box of the
-part's physical `Size`; the rendered geometry is independent of that choice.
-No convex hull is generated. A later collision-fidelity implementation can
-replace the box without changing the content pipeline.
+`docs/spec/physics.md` §3.4.3 owns `MeshPart` and `PartOperation` collision
+geometry. The player mirrors the serialized `CollisionFidelity` of a
+`TriangleMeshPart` and asks the shared `ContentHost` for the matching
+`PartCollision` body at the physical `Size`. `Box` fidelity, a missing or
+invalid mesh, and a `PartOperation` without a mesh reference keep the primitive
+box of `Size`. `SpecialMesh` still does not change collision; it remains a
+render-only child, as in physics §3.4.3 and rendering §3.6.2. The mesh asset is
+requested by the same content phase as the rendered mesh, so the physics body
+appears only once the mesh is terminal; the renderer's block fallback is
+mirrored by the box collision body.
 
 ### 16.5 Snapshot texture data
 

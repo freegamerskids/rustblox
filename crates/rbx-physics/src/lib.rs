@@ -8,6 +8,10 @@
 //!   [`blended_elasticity`]);
 //! - per-shape volume, centre of mass, mass and inertia for the six primitive
 //!   solids ([`PartShape`], [`CollisionShape`]);
+//! - `MeshPart` and `PartOperation` collision bodies: a convex hull, an
+//!   approximate convex decomposition and exact triangle raycasts, selected by
+//!   [`CollisionFidelity`] ([`PartCollision`], [`ConvexHull`],
+//!   [`TriangleMesh`]);
 //! - rigid joints, assembly activation, root selection and assembly mass,
 //!   centre of mass and inertia ([`World`], [`Assembly`], [`Joint`]);
 //! - collision groups and no-collision pair filtering ([`CollisionGroups`]);
@@ -33,9 +37,12 @@ mod collision;
 mod constraint;
 mod contact;
 mod convex;
+mod hull;
 mod joint;
+mod mass;
 mod mat3;
 mod material;
+mod mesh;
 mod part;
 mod query;
 mod shape;
@@ -69,6 +76,7 @@ pub fn contact_manifold(
 ) -> Option<Manifold> {
     contact::manifold(first, second, tolerance)
 }
+pub use hull::{ConvexHull, HullFace, MAX_HULL_VERTICES};
 pub use joint::{Joint, JointDesc, JointId, JointKind};
 pub use mat3::Mat3;
 pub use material::{
@@ -76,6 +84,7 @@ pub use material::{
     MIN_FRICTION, MIN_WEIGHT, Material, PhysicalProperties, blended_elasticity, blended_friction,
     resolve_physical_properties,
 };
+pub use mesh::{CollisionFidelity, PartCollision, TriangleMesh};
 pub use part::{Part, PartDesc, PartId, PartKind};
 pub use query::{
     MAX_CAST_RADIUS, MAX_CAST_SIDE, MAX_OVERLAP_TOLERANCE, OverlapParams, QueryError, QueryFilter,
@@ -91,7 +100,7 @@ pub use simulation::{
     PhysicsError, PhysicsSteppingMethod, SolverRate, StepReport, TouchEvent, TouchKind,
     hinge_angle_degrees,
 };
-pub use solid::CollisionShape;
+pub use solid::{CollisionShape, Solid};
 pub use solver::{
     BASE_TIMESTEP, MAX_WORLDSTEPS_PER_FRAME, RESTITUTION_VELOCITY_THRESHOLD, SLEEP_DWELL_SECONDS,
     SLEEP_LINEAR_ACCELERATION, SLEEP_LINEAR_VELOCITY, SLEEP_NEIGHBOUR_LINEAR_VELOCITY,

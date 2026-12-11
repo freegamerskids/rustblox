@@ -4,11 +4,14 @@
 //! record keyed by a [`PartId`]. The later `rbx-dom` integration maps
 //! `BasePart` instances to these ids.
 
+use std::sync::Arc;
+
 use rbx_math::{CFrame, Vector3};
 
 use crate::aabb::Aabb;
 use crate::mat3::Mat3;
 use crate::material::{Material, PhysicalProperties, resolve_physical_properties};
+use crate::mesh::PartCollision;
 use crate::shape::{PartShape, clamp_size, physical_size};
 use crate::solid::CollisionShape;
 
@@ -90,6 +93,12 @@ pub struct PartDesc {
     pub root_priority: i8,
     /// Per-part physical properties overriding the material row.
     pub custom_physical_properties: Option<PhysicalProperties>,
+    /// Mesh collision body for a `MeshPart` or `PartOperation` (3.4.3).
+    ///
+    /// When present it replaces `shape` and supplies the volume, centre of
+    /// mass, inertia and exact query geometry. Its coordinates are
+    /// part-local and already scaled to the physical size.
+    pub collision: Option<Arc<PartCollision>>,
     /// Collision-group name.
     pub collision_group: String,
     /// Linear velocity of the assembly's centre of mass.
@@ -114,6 +123,7 @@ impl Default for PartDesc {
             massless: false,
             root_priority: 0,
             custom_physical_properties: None,
+            collision: None,
             collision_group: crate::collision::DEFAULT_GROUP.to_string(),
             assembly_linear_velocity: Vector3::ZERO,
             assembly_angular_velocity: Vector3::ZERO,
@@ -138,6 +148,7 @@ pub struct Part {
     pub(crate) massless: bool,
     pub(crate) root_priority: i8,
     pub(crate) custom_physical_properties: Option<PhysicalProperties>,
+    pub(crate) collision: Option<Arc<PartCollision>>,
     pub(crate) collision_group: String,
     pub(crate) linear_velocity: Vector3,
     pub(crate) angular_velocity: Vector3,
@@ -167,6 +178,7 @@ impl Part {
             massless: desc.massless,
             root_priority: desc.root_priority.clamp(-127, 127),
             custom_physical_properties: desc.custom_physical_properties.map(|p| p.clamped()),
+            collision: desc.collision.clone(),
             collision_group: desc.collision_group.clone(),
             linear_velocity: if anchored {
                 Vector3::ZERO
@@ -292,9 +304,20 @@ impl Part {
         resolve_physical_properties(self.custom_physical_properties, self.material)
     }
 
-    /// The solid volume in studs³, using the physical size.
+    /// The mesh collision body, when the part has one.
+    pub fn collision(&self) -> Option<&Arc<PartCollision>> {
+        self.collision.as_ref()
+    }
+
+    /// The solid volume in studs³.
+    ///
+    /// A part with a collision body uses the body's volume (3.4.3.1);
+    /// otherwise the primitive volume of the physical size.
     pub fn volume(&self) -> f32 {
-        self.shape.volume(self.physical_size())
+        match &self.collision {
+            Some(collision) => collision.volume(),
+            None => self.shape.volume(self.physical_size()),
+        }
     }
 
     /// The part's own mass in RMU: resolved density times volume.
@@ -304,7 +327,10 @@ impl Part {
 
     /// The local centre of mass.
     pub fn center_of_mass(&self) -> Vector3 {
-        self.shape.center_of_mass(self.physical_size())
+        match &self.collision {
+            Some(collision) => collision.center_of_mass(),
+            None => self.shape.center_of_mass(self.physical_size()),
+        }
     }
 
     /// The world centre of mass.
@@ -314,12 +340,22 @@ impl Part {
 
     /// The inertia tensor about the local centre of mass, in the part frame.
     pub fn inertia(&self) -> Mat3 {
-        self.shape.inertia(self.physical_size(), self.mass())
+        match &self.collision {
+            Some(collision) => collision.inertia(self.mass()),
+            None => self.shape.inertia(self.physical_size(), self.mass()),
+        }
     }
 
-    /// The collision shape in the world.
+    /// The collision body in the world.
     pub fn collision_shape(&self) -> CollisionShape {
-        CollisionShape::new(self.cframe, self.physical_size(), self.shape)
+        match &self.collision {
+            Some(collision) => CollisionShape::from_collision(
+                self.cframe,
+                self.physical_size(),
+                Arc::clone(collision),
+            ),
+            None => CollisionShape::new(self.cframe, self.physical_size(), self.shape),
+        }
     }
 
     /// The world box of the full physical size, which bounds the exact shape.

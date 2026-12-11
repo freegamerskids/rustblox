@@ -31,6 +31,7 @@ use rbx_formats::Tree;
 use rbx_formats::dom::tree_to_dom;
 use rbx_formats::xml::XmlReader;
 use rbx_math::{Vector2, Vector3};
+use rbx_physics::{CollisionFidelity, PartCollision};
 use rbx_render::{MeshData, TextureData};
 use rbx_script::{
     ContentEvent, ContentKind, ContentService, ContentStatus, SoundAsset, SoundAssetResolver,
@@ -203,6 +204,7 @@ pub struct ContentHost {
     cursors: Vec<Weak<RefCell<ContextContentService>>>,
     mesh_parts: HashMap<String, Arc<MeshData>>,
     special_meshes: HashMap<String, Arc<MeshData>>,
+    mesh_collisions: HashMap<String, Arc<PartCollision>>,
     textures: HashMap<String, Arc<TextureData>>,
     warnings: Vec<String>,
 }
@@ -233,6 +235,7 @@ impl ContentHost {
             cursors: Vec::new(),
             mesh_parts: HashMap::new(),
             special_meshes: HashMap::new(),
+            mesh_collisions: HashMap::new(),
             textures: HashMap::new(),
             warnings,
         })
@@ -495,6 +498,37 @@ impl ContentHost {
     pub fn ensure_special_mesh(&mut self, content: &str, scale: Vector3) -> Option<Arc<MeshData>> {
         self.provider.request(content, AssetKind::Mesh);
         self.special_mesh(content, scale)
+    }
+
+    /// The `CollisionFidelity` body of a mesh asset at `size`.
+    ///
+    /// The unit-box mesh is scaled and hulled by
+    /// [`rbx_physics::PartCollision::from_unit_mesh`] according to
+    /// `docs/spec/physics.md` 3.4.3. One body is cached per
+    /// `(mesh key, size, fidelity)`. A missing or malformed mesh returns
+    /// `None`, and the caller keeps the primitive box fallback.
+    pub fn mesh_collision(
+        &mut self,
+        content: &str,
+        size: Vector3,
+        fidelity: CollisionFidelity,
+    ) -> Option<Arc<PartCollision>> {
+        self.request_untracked(content, AssetKind::Mesh);
+        let key = ContentRef::parse(content).key()?.to_owned();
+        let cache_key = mesh_collision_key(&key, size, fidelity);
+        if let Some(collision) = self.mesh_collisions.get(&cache_key) {
+            return Some(Arc::clone(collision));
+        }
+        let mesh = self.mesh_artifact(&key)?;
+        let collision = Arc::new(PartCollision::from_unit_mesh(
+            mesh.positions(),
+            mesh.indices(),
+            size,
+            fidelity,
+        )?);
+        self.mesh_collisions
+            .insert(cache_key, Arc::clone(&collision));
+        Some(collision)
     }
 
     /// Requests an image if needed, then returns its render texture.
@@ -849,6 +883,16 @@ fn mesh_cache_key(key: &str, scale: Vector3) -> String {
         scale.x.to_bits(),
         scale.y.to_bits(),
         scale.z.to_bits()
+    )
+}
+
+fn mesh_collision_key(key: &str, size: Vector3, fidelity: CollisionFidelity) -> String {
+    format!(
+        "{key}|{:08x}|{:08x}|{:08x}|{}",
+        size.x.to_bits(),
+        size.y.to_bits(),
+        size.z.to_bits(),
+        fidelity.enum_value()
     )
 }
 

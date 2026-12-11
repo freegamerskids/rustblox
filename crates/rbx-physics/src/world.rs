@@ -9,6 +9,7 @@
 //! write.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use rbx_math::{CFrame, Vector3};
 
@@ -22,6 +23,7 @@ use crate::constraint::Constraint;
 use crate::joint::{Joint, JointDesc, JointId};
 use crate::mat3::Mat3;
 use crate::material::{Material, PhysicalProperties};
+use crate::mesh::PartCollision;
 use crate::part::{Part, PartDesc, PartId, PartKind};
 use crate::shape::{PartShape, clamp_size};
 
@@ -234,6 +236,10 @@ impl World {
     }
 
     /// Sets the assigned size, clamping each component to `[0.001, 2048]`.
+    ///
+    /// A mesh collision body is stored already scaled to its size; changing
+    /// `Size` does not rescale it. The integration layer rebuilds the body and
+    /// calls [`World::set_collision`] (3.4.3).
     pub fn set_size(&mut self, id: PartId, size: Vector3) -> bool {
         match self.parts.get_mut(id.slot()).and_then(Option::as_mut) {
             Some(part) => {
@@ -255,6 +261,23 @@ impl World {
                 self.mark_spatial();
                 self.wake_part(id);
                 self.mark_silent(id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Replaces a part's mesh collision body (3.4.3).
+    ///
+    /// `None` returns the part to its primitive shape. A new body changes the
+    /// part's volume, centre of mass, inertia and bounds, so the assemblies
+    /// and the broadphase are rebuilt and the part wakes.
+    pub fn set_collision(&mut self, id: PartId, collision: Option<Arc<PartCollision>>) -> bool {
+        match self.parts.get_mut(id.slot()).and_then(Option::as_mut) {
+            Some(part) => {
+                part.collision = collision;
+                self.mark_spatial();
+                self.wake_part(id);
                 true
             }
             None => false,

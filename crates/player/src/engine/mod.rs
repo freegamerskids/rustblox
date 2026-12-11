@@ -585,6 +585,9 @@ impl Engine {
             Rc::clone(&metadata),
         )));
         physics.borrow_mut().set_terrain(Rc::clone(&terrain));
+        if let Some(content) = &content {
+            physics.borrow_mut().set_content(Rc::clone(content));
+        }
         let effects = Rc::new(RefCell::new(EffectsHost::new(
             context.dom(),
             Rc::clone(&metadata),

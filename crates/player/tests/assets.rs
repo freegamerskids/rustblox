@@ -15,7 +15,7 @@ use rbx_math::{CFrame, Vector2, Vector3};
 use rbx_render::gpu::OverlayCommand;
 use rbx_render::{Geometry, Viewport};
 use rbx_script::ScriptContextKind;
-use rbx_variant::{ContentId, ProtectedString, Variant};
+use rbx_variant::{ContentId, EnumValue, ProtectedString, Variant};
 use sha2::{Digest, Sha256};
 
 const DT: f64 = 1.0 / 64.0;
@@ -151,6 +151,28 @@ fn gltf() -> (Vec<u8>, Vec<u8>) {
         buffer.extend_from_slice(&value.to_le_bytes());
     }
     let json = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[0,0,0],"max":[2,4,6]},{"bufferView":1,"componentType":5125,"count":6,"type":"SCALAR"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":48},{"buffer":0,"byteOffset":48,"byteLength":24}],"buffers":[{"uri":"mesh.bin","byteLength":72}]}"#
+        .as_bytes()
+        .to_vec();
+    (json, buffer)
+}
+
+/// A closed tetrahedron glTF, used for the collision-hull path.
+fn gltf_tetrahedron() -> (Vec<u8>, Vec<u8>) {
+    let positions: [f32; 12] = [
+        0.0, 0.0, 0.0, // A
+        2.0, 0.0, 0.0, // B
+        0.0, 4.0, 0.0, // C
+        0.0, 0.0, 6.0, // D
+    ];
+    let indices: [u32; 12] = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3];
+    let mut buffer = Vec::new();
+    for value in positions {
+        buffer.extend_from_slice(&value.to_le_bytes());
+    }
+    for value in indices {
+        buffer.extend_from_slice(&value.to_le_bytes());
+    }
+    let json = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[0,0,0],"max":[2,4,6]},{"bufferView":1,"componentType":5125,"count":12,"type":"SCALAR"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":48},{"buffer":0,"byteOffset":48,"byteLength":48}],"buffers":[{"uri":"tetra.bin","byteLength":96}]}"#
         .as_bytes()
         .to_vec();
     (json, buffer)
@@ -359,6 +381,75 @@ fn mesh_part_snapshot_has_the_normalised_vertex_bounds() {
     assert!((mesh.bounds.max.x - 5.0).abs() < 1e-5);
     assert!((mesh.bounds.max.y - 4.0).abs() < 1e-5);
     assert!((mesh.bounds.max.z - 2.0).abs() < 1e-5);
+    assert!(engine.take_errors().is_empty());
+}
+
+#[test]
+fn a_mesh_part_hull_reaches_the_physics_world() {
+    let directory = TempDir::new("mesh-hull");
+    let (gltf, buffer) = gltf_tetrahedron();
+    directory.write("content/tetra.bin", &buffer);
+    manifest(
+        &directory,
+        &[(
+            Entry {
+                id: "rbxassetid://20",
+                kind: "mesh",
+                path: "tetra.gltf",
+                name: None,
+            },
+            gltf.clone(),
+        )],
+    );
+    directory.write("content/tetra.gltf", &gltf);
+    let dom = place();
+    let workspace = dom
+        .root()
+        .get_service("Workspace")
+        .expect("workspace")
+        .expect("workspace");
+    let part = dom
+        .new_instance_with_parent("MeshPart", Some(&workspace))
+        .expect("mesh part");
+    set(
+        &part,
+        "Size",
+        Variant::Vector3(Vector3::new(10.0, 8.0, 4.0)),
+    );
+    set(
+        &part,
+        "MeshId",
+        Variant::ContentId(ContentId("rbxassetid://20".to_owned())),
+    );
+    set(&part, "Anchored", Variant::Bool(true));
+    set(
+        &part,
+        "CollisionFidelity",
+        Variant::Enum(EnumValue(1)), // Hull
+    );
+    let mut engine = engine_with(dom, &directory);
+    let mut mirrored = None;
+    for _ in 0..8 {
+        engine.advance(DT);
+        let physics = engine.physics();
+        let provider = physics.borrow();
+        if let Some(id) = provider.part_id(part.referent())
+            && let Some(world_part) = provider.world().part(id)
+        {
+            mirrored = Some((world_part.volume(), world_part.mass()));
+            if world_part.volume() < 100.0 {
+                break;
+            }
+        }
+    }
+    let (volume, mass) = mirrored.expect("the mesh part is mirrored");
+    let unit_volume = 2.0 * 4.0 * 6.0 / 6.0;
+    let expected = unit_volume / (2.0 * 4.0 * 6.0) * (10.0 * 8.0 * 4.0);
+    assert!(
+        (volume - expected).abs() <= 0.05,
+        "hull volume {volume}, expected {expected}"
+    );
+    assert!((mass / volume - 0.7).abs() <= 1e-3, "mass {mass}");
     assert!(engine.take_errors().is_empty());
 }
 

@@ -361,6 +361,13 @@ impl TerrainCollider {
         if !self.can_collide {
             return Vec::new();
         }
+        if shape.is_compound() {
+            let mut contacts = Vec::new();
+            for piece in shape.convex_pieces() {
+                contacts.extend(self.contacts(&piece));
+            }
+            return contacts;
+        }
         let bounds = shape.world_aabb().expanded(1e-3);
         let mut contacts = Vec::new();
         self.for_each_candidate(bounds, |triangle| {
@@ -382,6 +389,12 @@ impl TerrainCollider {
     pub(crate) fn touches(&self, shape: &CollisionShape) -> bool {
         if !self.can_touch {
             return false;
+        }
+        if shape.is_compound() {
+            return shape
+                .convex_pieces()
+                .iter()
+                .any(|piece| self.touches(piece));
         }
         let bounds = shape.world_aabb().expanded(1e-3);
         let mut touching = false;
@@ -529,7 +542,7 @@ fn box_triangle_overlap(cframe: CFrame, size: Vector3, triangle: &TerrainTriangl
 
 /// Builds the contact manifold of a part shape against one triangle.
 fn triangle_contact(shape: &CollisionShape, triangle: &TerrainTriangle) -> Option<Manifold> {
-    if shape.shape == PartShape::Ball {
+    if shape.primitive() == Some(PartShape::Ball) {
         let center = shape.cframe.position();
         let radius = shape.shape_radius();
         let point = closest_point_on_triangle(center, triangle.vertices);
