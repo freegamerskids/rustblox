@@ -319,8 +319,11 @@ player run|session|play --join <PLACE_ID> [options]
    is reported as unsupported.
 3. The server's `0x97` schema is decoded, the received `0x0B` bodies are
    decoded against it, and the resulting `rbx_formats::Tree` is imported into a
-   `Dom` whose roots resolve through `GetService`. Import skips are available
-   from `LiveClient::import_report`.
+   `Dom` whose roots resolve through `GetService` with
+   `rbx_formats::dom::tree_to_dom_with_refs`. The returned serialized-referent
+   to live-referent map is the binding used for `0x85`, `0x03` and remote
+   instance referents. Import skips are available from
+   `LiveClient::import_report`.
 4. The client `Engine` boots with `ScriptContextKind::Client`. The local
    `Player` is matched by replicated `UserId`; a single `Player` child is the
    fallback. `StarterPlayer.StarterPlayerScripts` contents are copied into the

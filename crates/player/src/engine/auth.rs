@@ -2580,10 +2580,10 @@ impl std::error::Error for LiveJoinError {}
 
 /// The `rbx-net` session configuration for one live join.
 ///
-/// The inner `ClientConfig` is not exposed because `rbx-net` derives `Debug`
-/// on it and its ticket field would then be printable. This wrapper's `Debug`
-/// prints only the claimed player id and ticket length, and its accessors
-/// compare rather than expose the ticket bytes.
+/// [`LiveJoinConfig::into_client_config`] hands the configuration to the
+/// session. Both this wrapper's and `rbx-net`'s `Debug` print the ticket,
+/// security key and session id as redacted markers; the accessors expose only
+/// lengths and comparisons until the caller consumes the value.
 pub struct LiveJoinConfig {
     config: ClientConfig,
 }
@@ -2620,7 +2620,14 @@ impl LiveJoinConfig {
         self.config.session_id.len()
     }
 
-    fn into_client_config(mut self) -> ClientConfig {
+    /// Consumes the wrapper and returns the join-ready session configuration.
+    ///
+    /// The returned [`ClientConfig`] keeps the wrapper's redaction contract:
+    /// its own `Debug` prints the ticket, security key and session id as
+    /// redacted markers. The caller must move the value into
+    /// [`rbx_net::roblox::ClientSession`], which wipes those secrets when it
+    /// drops.
+    pub fn into_client_config(mut self) -> ClientConfig {
         // Take the config out so its secrets move to the session, which wipes
         // them when it drops; this wrapper's own drop then sees a default.
         std::mem::take(&mut self.config)

@@ -1752,9 +1752,10 @@ These notes extend section 14. The ticket boundary itself is unchanged.
 
 - `player::engine::live::LiveClient` is the first consumer that keeps the
   session after `ClientEvent::Joined`. `PendingJoin::connect` validates the
-  join metadata with the same size rules as `live_join_config`, copies the
-  opaque ticket once into `ClientConfig`, resolves the advertised game-server
-  address, and binds a non-blocking UDP socket. `LiveClient::connect` polls a
+  join metadata through `auth::live_join_config` and takes its public
+  `into_client_config`, copies the opaque ticket once into `ClientConfig`,
+  resolves the advertised game-server address, and binds a non-blocking UDP
+  socket. `LiveClient::connect` polls a
   wall clock for at most 45 seconds; tests drive `PendingJoin::poll` with their
   own millisecond clock.
 - `player join <PLACE_ID>` (or `join --place <ID>`) and `--join <PLACE_ID>` on

@@ -22,7 +22,6 @@
 mod net;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -33,19 +32,17 @@ use rbx_dom::{Dom, Instance};
 use rbx_formats::dom::ImportReport;
 use rbx_net::roblox::join::NetValueLimits;
 use rbx_net::roblox::{
-    ApplicationMessage, ClientConfig, ClientEvent, ClientInfo, ClientSession, JoinError,
-    JoinLimits, JoinRejection, JoinSchema, PlaceNonce, Referent, UdpTransport, with_remote_events,
+    ApplicationMessage, ClientEvent, ClientSession, JoinError, JoinRejection, JoinSchema, Referent,
+    UdpTransport, with_remote_events,
 };
 use rbx_raknet::{Address, DisconnectReason};
 use rbx_script::{ErrorRecord, NetworkError, NetworkService, OutputRecord, ScriptContextKind};
 use rbx_variant::{Ref, Variant};
 
-use super::auth::{PlaceJoin, PlaceTicket};
+use super::auth::{PlaceJoin, PlaceTicket, live_join_config};
 use super::{Engine, EngineError, PlaceClasses};
 use net::{LiveMessage, LiveNetwork, LiveNetworkSetup};
 
-/// The application protocol version the live client claims.
-pub const LIVE_PROTOCOL_VERSION: u32 = 36;
 /// The real-time budget for a command-line join, in milliseconds.
 pub const LIVE_JOIN_TIMEOUT_MS: u64 = 45_000;
 /// The delay between polls of the wall-clock join loop.
@@ -217,10 +214,6 @@ impl PendingJoin {
     /// error message.
     pub fn connect(ticket: &PlaceTicket) -> Result<Self, LiveError> {
         let join = ticket.join();
-        let player_id = join
-            .user_id
-            .filter(|user_id| *user_id > 0)
-            .ok_or(LiveError::MissingMetadata("UserId"))?;
         if ticket.is_empty()
             || ticket
                 .as_bytes()
@@ -231,23 +224,10 @@ impl PendingJoin {
                 "the place ticket contains an invalid byte".to_owned(),
             ));
         }
-        if ticket.len() > JoinLimits::DEFAULT.max_ticket_bytes {
-            return Err(LiveError::Config(
-                "the place ticket is longer than the join limit".to_owned(),
-            ));
-        }
-        let join_data = join.join_data_json();
-        if join_data.len() > JoinLimits::DEFAULT.max_client_info_bytes {
-            return Err(LiveError::MissingMetadata("join data size"));
-        }
-        let session_id = join.session_id().unwrap_or_default().to_vec();
-        if session_id.len() > JoinLimits::DEFAULT.max_session_id_bytes
-            || session_id
-                .iter()
-                .any(|byte| matches!(*byte, 0 | b'\r' | b'\n'))
-        {
-            return Err(LiveError::MissingMetadata("SessionId"));
-        }
+        let live =
+            live_join_config(ticket).map_err(|error| LiveError::Config(error.to_string()))?;
+        let player_id = live.player_id();
+        let config = live.into_client_config();
         let server = server_address(join)?;
         let bind = match server {
             Address::V4 { .. } => "0.0.0.0:0",
@@ -257,22 +237,6 @@ impl PendingJoin {
             rbx_net::roblox::TransportError::Io { kind, .. } => LiveError::Bind(kind),
             _ => LiveError::Bind(io::ErrorKind::Other),
         })?;
-        let config = ClientConfig {
-            ticket: ticket.as_bytes().to_vec(),
-            player_id,
-            protocol_version: LIVE_PROTOCOL_VERSION,
-            platform: b"rustblox".to_vec(),
-            product_name: b"rustblox".to_vec(),
-            session_id,
-            client_info: ClientInfo::new(join_data),
-            place_nonce: Some(PlaceNonce {
-                value: join.place_id,
-            }),
-            spawn_name: Vec::new(),
-            early_data: None,
-            challenge_answer: None,
-            ..ClientConfig::default()
-        };
         let mut session = ClientSession::new(Box::new(transport), server, client_guid(), config);
         let payloads = Rc::new(RefCell::new(Vec::new()));
         let queue = Rc::clone(&payloads);
@@ -390,8 +354,20 @@ impl PendingJoin {
             .ok_or(LiveError::MissingMetadata("peer id"))?;
         let tree = join.to_tree().map_err(LiveError::Join)?;
         let dom = Dom::new(PlaceClasses::default());
-        let report = rbx_formats::dom::tree_to_dom(&tree, &dom, Some(&dom.root()));
-        let bindings = snapshot_bindings(&tree, &report.imported, peer);
+        let (report, referents) =
+            rbx_formats::dom::tree_to_dom_with_refs(&tree, &dom, Some(&dom.root()));
+        let bindings: Vec<(Referent, Ref)> = referents
+            .into_iter()
+            .filter_map(|(serialized, live)| {
+                let raw = serialized.get();
+                let (peer, instance) = if raw >> 32 == 0 {
+                    (peer, u32::try_from(raw).ok()?)
+                } else {
+                    ((raw >> 32) as u32, raw as u32)
+                };
+                Some((Referent { peer, instance }, live))
+            })
+            .collect();
         let local_player = find_local_player(&dom, self.player_id);
         copy_starter_player_scripts(&dom, local_player.as_ref())?;
         let mut engine = Engine::new(dom, ScriptContextKind::Client)?;
@@ -580,57 +556,6 @@ impl LiveClient {
         self.network_seen = records.len();
         records[start..].to_vec()
     }
-}
-
-/// Pairs each serialized snapshot referent with the live reference the import
-/// allocated for it.
-///
-/// `tree_to_dom` allocates fresh live references, so a `0x85` or `0x03`
-/// referent cannot be resolved by instance id alone. The importer visits the
-/// tree breadth-first in the same order as this function; a length mismatch
-/// means an instance was skipped and no confident binding exists.
-fn snapshot_bindings(
-    tree: &rbx_formats::Tree,
-    imported: &[Instance],
-    server_peer: u32,
-) -> Vec<(Referent, Ref)> {
-    let mut order = Vec::with_capacity(tree.items.len());
-    let mut queue: std::collections::VecDeque<Ref> = tree.roots.iter().copied().collect();
-    let mut seen = HashSet::new();
-    while let Some(referent) = queue.pop_front() {
-        if !seen.insert(referent) {
-            continue;
-        }
-        let Some(item) = tree.items.get(&referent) else {
-            continue;
-        };
-        order.push(referent);
-        for child in &item.children {
-            queue.push_back(*child);
-        }
-    }
-    if order.len() != imported.len() {
-        return Vec::new();
-    }
-    order
-        .into_iter()
-        .zip(imported)
-        .filter_map(|(serialized, instance)| {
-            let raw = serialized.get();
-            let (peer, instance_id) = if raw >> 32 == 0 {
-                (server_peer, u32::try_from(raw).ok()?)
-            } else {
-                ((raw >> 32) as u32, raw as u32)
-            };
-            Some((
-                Referent {
-                    peer,
-                    instance: instance_id,
-                },
-                instance.referent(),
-            ))
-        })
-        .collect()
 }
 
 /// Finds the local `Player` by its replicated `UserId`.
