@@ -9,21 +9,98 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use rbx_dom::{Dom, Instance};
-use rbx_math::{CFrame, Vector3};
-use rbx_script::{QueryFilter, WorldRaycastResult};
-use rbx_variant::Variant;
+use rbx_math::{CFrame, Ray, Vector2, Vector3};
+use rbx_script::{
+    CameraProjection, CameraViewport, ProjectedCameraPoint, QueryFilter, WorldRaycastResult,
+};
+use rbx_variant::{Ref, Variant};
 
 use super::character;
 use super::physics::PhysicsWorldProvider;
 
+/// `Workspace.CurrentCamera`'s camera type value for `Fixed`.
+pub const CAMERA_TYPE_FIXED: u32 = 0;
 /// `Workspace.CurrentCamera`'s camera type value for `Custom`.
 pub const CAMERA_TYPE_CUSTOM: u32 = 5;
 /// `Workspace.CurrentCamera`'s camera type value for `Scriptable`.
 pub const CAMERA_TYPE_SCRIPTABLE: u32 = 6;
 /// `Workspace.CurrentCamera`'s camera type value for `Orbital`.
 pub const CAMERA_TYPE_ORBITAL: u32 = 7;
+
+/// The `rbx-script` camera projection provider over the client's tree.
+///
+/// `rbx-script` does not depend on `rbx-render`, so `player` installs this
+/// adapter. It builds the renderer's camera description from the instance on
+/// every call, so a script write to `CFrame`, `FieldOfView`, the projection
+/// properties or `ViewportSize` is visible to the next screen-space method.
+#[derive(Debug, Clone)]
+pub(crate) struct CameraProjectionHost {
+    dom: Rc<Dom>,
+}
+
+impl CameraProjectionHost {
+    /// Wraps the client's instance tree.
+    pub(crate) fn new(dom: Rc<Dom>) -> Self {
+        Self { dom }
+    }
+
+    fn render_camera(&self, camera: Ref, client: CameraViewport) -> Option<rbx_render::Camera> {
+        let instance = self.dom.instance(camera)?;
+        if !instance.is_a("Camera") {
+            return None;
+        }
+        let inset = client.gui_inset;
+        let viewport = rbx_render::Viewport::with_insets(
+            client.size,
+            rbx_render::Insets::ZERO,
+            rbx_render::Insets::new(inset.x, inset.y),
+        );
+        Some(super::scene::camera_from(&instance, viewport))
+    }
+}
+
+impl CameraProjection for CameraProjectionHost {
+    fn project(
+        &self,
+        camera: Ref,
+        point: Vector3,
+        viewport: CameraViewport,
+        screen: bool,
+    ) -> Option<ProjectedCameraPoint> {
+        let camera = self.render_camera(camera, viewport)?;
+        let projected = if screen {
+            camera.world_to_screen_point(point)
+        } else {
+            camera.world_to_viewport_point(point)
+        };
+        Some(ProjectedCameraPoint {
+            x: projected.x,
+            y: projected.y,
+            depth: projected.depth,
+            on_screen: projected.on_screen,
+        })
+    }
+
+    fn ray(
+        &self,
+        camera: Ref,
+        x: f32,
+        y: f32,
+        depth: f32,
+        viewport: CameraViewport,
+        screen: bool,
+    ) -> Option<Ray> {
+        let camera = self.render_camera(camera, viewport)?;
+        Some(if screen {
+            camera.screen_point_to_ray(x, y, depth)
+        } else {
+            camera.viewport_point_to_ray(x, y, depth)
+        })
+    }
+}
 
 /// Ensures `Workspace.CurrentCamera` names a `Camera`, creating and
 /// parenting the default camera when it does not.
@@ -39,6 +116,7 @@ pub(crate) fn ensure_current_camera(dom: &Dom) -> Result<Option<Instance>, rbx_d
         && let Some(camera) = dom.instance(referent)
         && camera.is_a("Camera")
     {
+        ensure_default_viewport(&camera);
         return Ok(Some(camera));
     }
     let camera = dom.create_for_load("Camera")?;
@@ -48,9 +126,39 @@ pub(crate) fn ensure_current_camera(dom: &Dom) -> Result<Option<Instance>, rbx_d
             "CameraType",
             Variant::Enum(rbx_variant::EnumValue(CAMERA_TYPE_CUSTOM)),
         );
+        let _ = camera.load_property("ViewportSize", Variant::Vector2(Vector2::new(1.0, 1.0)));
         let _ = workspace.load_property("CurrentCamera", Variant::Ref(Some(camera.referent())));
     });
     Ok(Some(camera))
+}
+
+/// Writes the current camera's script-visible `ViewportSize`.
+///
+/// The client host calls this on window creation and every resize, before the
+/// frame that reads the camera. A tree without a `Workspace` or a current
+/// camera is not an error: the place may legitimately not render.
+pub(crate) fn write_viewport(dom: &Dom, size: Vector2) -> Result<(), rbx_dom::DomError> {
+    let Some(workspace) = character::workspace(dom) else {
+        return Ok(());
+    };
+    let Some(Variant::Ref(Some(referent))) = workspace.get_property("CurrentCamera") else {
+        return Ok(());
+    };
+    let Some(camera) = dom.instance(referent) else {
+        return Ok(());
+    };
+    if !camera.is_a("Camera") {
+        return Ok(());
+    }
+    camera.load_property("ViewportSize", Variant::Vector2(size))
+}
+
+/// Gives a camera that has never been current the documented initial
+/// `ViewportSize` of `(1, 1)`.
+fn ensure_default_viewport(camera: &Instance) {
+    if camera.get_property("ViewportSize").is_none() {
+        let _ = camera.load_property("ViewportSize", Variant::Vector2(Vector2::new(1.0, 1.0)));
+    }
 }
 
 /// The numeric constants of the default camera.
@@ -383,11 +491,20 @@ impl CameraController {
             if let Some(model) = local_character
                 && let Some(humanoid) = character::find_humanoid(model)
             {
+                // The default controller claims the camera only while it is
+                // still at its untouched `Fixed` default. A script that set
+                // `Scriptable` (or any other mode) before the character
+                // spawned keeps its choice; the controller resumes as soon as
+                // the script sets `Custom` again.
+                let camera_type =
+                    enum_property(&camera, "CameraType").unwrap_or(CAMERA_TYPE_CUSTOM);
                 dom.without_event_observer(|| {
-                    let _ = camera.load_property(
-                        "CameraType",
-                        Variant::Enum(rbx_variant::EnumValue(CAMERA_TYPE_CUSTOM)),
-                    );
+                    if camera_type == CAMERA_TYPE_FIXED {
+                        let _ = camera.load_property(
+                            "CameraType",
+                            Variant::Enum(rbx_variant::EnumValue(CAMERA_TYPE_CUSTOM)),
+                        );
+                    }
                     let _ = camera
                         .load_property("CameraSubject", Variant::Ref(Some(humanoid.referent())));
                 });

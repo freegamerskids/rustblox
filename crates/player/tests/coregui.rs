@@ -486,7 +486,7 @@ fn gpu_screenshots_the_topbar_and_escape_menu() {
         .load_property("CurrentCamera", Variant::Ref(Some(camera.referent())))
         .expect("current camera");
     let mut engine = Engine::new(dom, ScriptContextKind::Client).expect("client engine");
-    engine.set_client_size(size);
+    engine.set_client_size(size).expect("client size");
     engine.boot();
     assert!(engine.errors().is_empty(), "{:?}", engine.errors());
 
@@ -573,7 +573,7 @@ fn the_leave_button_requests_a_session_exit() {
 
     let size = Vector2::new(1280.0, 720.0);
     let inset = engine.gui_inset();
-    engine.set_client_size(size);
+    engine.set_client_size(size).expect("client size");
     engine.set_gui_inset(inset);
     let scene = GuiScene::from_dom(&engine.context().dom());
     let viewport = GuiViewport::desktop(size, inset);

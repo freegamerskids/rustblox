@@ -345,9 +345,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | Callbacks | 21 |
 | Events | 11133 |
 | Reflected function/callback members | 44573 |
-| Members with dedicated behaviour | 17672 |
-| Members with the not-implemented placeholder | 26901 |
-| Distinct implemented member names | 226 |
+| Members with dedicated behaviour | 17682 |
+| Members with the not-implemented placeholder | 26891 |
+| Distinct implemented member names | 231 |
 
 
 | Class | Properties | Readable | Gated | Refused | Functions | Callbacks | Events | Implemented |
@@ -505,7 +505,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `CacheableContentProvider` | 23 | 12 | 11 | 0 | 42 | 0 | 10 | 18 |
 | `CallingService` | 23 | 12 | 11 | 0 | 47 | 0 | 12 | 18 |
 | `CalloutService` | 23 | 12 | 11 | 0 | 45 | 0 | 10 | 18 |
-| `Camera` | 44 | 31 | 13 | 0 | 62 | 0 | 12 | 20 |
+| `Camera` | 44 | 31 | 13 | 0 | 62 | 0 | 12 | 25 |
 | `CanvasGroup` | 82 | 61 | 21 | 0 | 48 | 0 | 29 | 18 |
 | `Capture` | 8 | 8 | 0 | 0 | 3 | 0 | 1 | 2 |
 | `CaptureService` | 23 | 12 | 11 | 0 | 101 | 0 | 24 | 18 |
@@ -1294,7 +1294,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `VideoSampler` | 4 | 4 | 0 | 0 | 4 | 0 | 1 | 2 |
 | `VideoScreenCaptureService` | 23 | 12 | 11 | 0 | 42 | 0 | 10 | 18 |
 | `VideoService` | 23 | 12 | 11 | 0 | 44 | 0 | 12 | 18 |
-| `ViewportCamera` | 44 | 31 | 13 | 0 | 62 | 0 | 12 | 20 |
+| `ViewportCamera` | 44 | 31 | 13 | 0 | 62 | 0 | 12 | 25 |
 | `ViewportFrame` | 88 | 65 | 23 | 0 | 49 | 0 | 29 | 18 |
 | `VirtualFileSystem` | 23 | 12 | 11 | 0 | 54 | 0 | 10 | 18 |
 | `VirtualInput` | 3 | 3 | 0 | 0 | 10 | 0 | 1 | 2 |

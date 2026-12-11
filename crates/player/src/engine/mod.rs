@@ -650,6 +650,7 @@ impl Engine {
             // line runs; scripts read `workspace.CurrentCamera` immediately.
             camera::ensure_current_camera(context.dom().as_ref()).map_err(EngineError::Dom)?;
         }
+        context.set_camera_projection(Rc::new(camera::CameraProjectionHost::new(context.dom())));
         Ok(Self {
             context,
             content,
@@ -987,11 +988,20 @@ impl Engine {
         }
     }
 
-    /// Sets the client-area size used by input layout and mouse locking.
-    pub fn set_client_size(&mut self, size: rbx_math::Vector2) {
+    /// Sets the client-area size used by input layout and the camera viewport.
+    ///
+    /// Writes the current camera's `Camera.ViewportSize`, so scripts and the
+    /// screen-space `Camera` methods see the same client viewport the renderer
+    /// uses. A tree without a camera accepts the write without error.
+    pub fn set_client_size(
+        &mut self,
+        size: rbx_math::Vector2,
+    ) -> Result<(), crate::engine::EngineError> {
         if let Some(input) = &self.input {
             input.set_client_size(size);
         }
+        let dom = self.context.dom();
+        camera::write_viewport(&dom, size).map_err(EngineError::Dom)
     }
 
     /// Sets the top-left GUI inset used by input coordinate conversion.

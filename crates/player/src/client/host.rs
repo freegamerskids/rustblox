@@ -13,7 +13,6 @@
 
 use rbx_math::Vector2;
 use rbx_script::OutputKind;
-use rbx_variant::Variant;
 
 use super::runner::PlayError;
 use crate::engine::live::LiveClient;
@@ -135,8 +134,9 @@ impl PlayHost for SessionClientView {
     }
 
     fn set_client_size(&mut self, size: Vector2) -> Result<(), PlayError> {
-        self.displayed_mut().set_client_size(size);
-        write_camera_viewport(self.displayed(), size)
+        self.displayed_mut()
+            .set_client_size(size)
+            .map_err(PlayError::Engine)
     }
 
     fn set_gui_inset(&mut self, inset: Vector2) {
@@ -208,8 +208,9 @@ impl PlayHost for LiveClient {
     }
 
     fn set_client_size(&mut self, size: Vector2) -> Result<(), PlayError> {
-        self.engine_mut().set_client_size(size);
-        write_camera_viewport(self.engine(), size)
+        self.engine_mut()
+            .set_client_size(size)
+            .map_err(PlayError::Engine)
     }
 
     fn set_gui_inset(&mut self, inset: Vector2) {
@@ -256,35 +257,9 @@ impl PlayHost for LiveClient {
     }
 }
 
-/// Writes `Camera.ViewportSize` for the workspace's current camera.
-///
-/// `ViewportSize` is read-only to scripts, so this is an engine-side update
-/// through [`rbx_dom::Instance::load_property`]; script reads and
-/// `GetPropertyChangedSignal` still observe it. A tree without a `Workspace`
-/// or a current camera is not an error: the place may legitimately not render.
-pub(crate) fn write_camera_viewport(engine: &Engine, size: Vector2) -> Result<(), PlayError> {
-    let dom = engine.context().dom();
-    let root = dom.root();
-    let Some(workspace) = root.find_service("Workspace").map_err(PlayError::Dom)? else {
-        return Ok(());
-    };
-    let Some(Variant::Ref(Some(referent))) = workspace.get_property("CurrentCamera") else {
-        return Ok(());
-    };
-    let Some(camera) = dom.instance(referent) else {
-        return Ok(());
-    };
-    if camera.class_name() != "Camera" {
-        return Ok(());
-    }
-    camera
-        .load_property("ViewportSize", Variant::Vector2(size))
-        .map_err(PlayError::Dom)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{PlayHost, SessionClientView, write_camera_viewport};
+    use super::{PlayHost, SessionClientView};
     use crate::engine::{Engine, PlaceClasses, Session};
     use rbx_dom::Dom;
     use rbx_math::Vector2;
@@ -311,8 +286,10 @@ mod tests {
 
     #[test]
     fn a_resize_writes_the_current_camera_viewport_size() {
-        let engine = Engine::new(camera_place(), ScriptContextKind::Client).expect("engine");
-        write_camera_viewport(&engine, Vector2::new(800.0, 600.0)).expect("viewport write");
+        let mut engine = Engine::new(camera_place(), ScriptContextKind::Client).expect("engine");
+        engine
+            .set_client_size(Vector2::new(800.0, 600.0))
+            .expect("viewport write");
         let dom = engine.context().dom();
         let workspace = dom
             .root()
@@ -336,8 +313,10 @@ mod tests {
             .get_service("Workspace")
             .expect("workspace lookup")
             .expect("workspace service");
-        let engine = Engine::new(dom, ScriptContextKind::Client).expect("engine");
-        write_camera_viewport(&engine, Vector2::new(320.0, 200.0)).expect("no camera is fine");
+        let mut engine = Engine::new(dom, ScriptContextKind::Client).expect("engine");
+        engine
+            .set_client_size(Vector2::new(320.0, 200.0))
+            .expect("no camera is fine");
     }
 
     #[test]

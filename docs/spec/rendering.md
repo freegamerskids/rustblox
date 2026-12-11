@@ -2291,6 +2291,16 @@ leaves implicit. They do not change the contract above.
   are evaluated in `f64`. V1's tangent tolerance is `1e-9`, which `f32` cannot
   represent, and the extra precision also keeps the V2/V5 pixel expectations
   exact. `Projection` therefore exposes `f64` tangent and half-extent fields.
+- **Script projection surface.** `rbx-script` cannot depend on `rbx-render`,
+  so `player` installs a `CameraProjection` adapter that rebuilds the camera
+  description from the instance on every `Camera:WorldToViewportPoint`,
+  `WorldToScreenPoint`, `ViewportPointToRay` and `ScreenPointToRay` call. The
+  adapter passes the instance's `ViewportSize` as the fullscreen size (the
+  client has no device cutout) and `GuiService:GetGuiInset()` as the core
+  inset, so the V2/V3 sign rules above are reused unchanged. The client host
+  writes `ViewportSize` through `Engine::set_client_size` before the frame
+  that reads it. `WorldTo*Point` return `(Vector3, boolean)`, with the depth
+  in the vector's Z component.
 - **Screen-point rays.** The formula block in §3.3.6 writes `fx = x + cl + dl`
   for `ScreenPointToRay`, but the surrounding prose ("subtracts the core inset
   first") and vector V3 require the core inset to be removed. The

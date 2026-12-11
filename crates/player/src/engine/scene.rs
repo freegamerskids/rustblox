@@ -752,7 +752,7 @@ fn current_camera_instance(dom: &Dom, workspace: &Instance) -> Option<Instance> 
 }
 
 /// Builds a camera description, using the supplied viewport for projection.
-fn camera_from(instance: &Instance, viewport: Viewport) -> Camera {
+pub(crate) fn camera_from(instance: &Instance, viewport: Viewport) -> Camera {
     let default = Camera::default();
     Camera {
         cframe: cframe_property(instance, "CFrame").unwrap_or(default.cframe),
