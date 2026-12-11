@@ -2348,6 +2348,9 @@ impl CharacterSystem {
                 }
             }
         }
+        // A respawn repopulates `PlayerGui` from `StarterGui`; the initial
+        // player creation does the same before the join snapshot.
+        super::gui::copy_starter_gui(&dom, player).map_err(character::reject)?;
 
         let starter_player = dom.root().find_service("StarterPlayer").ok().flatten();
         let starter_character = starter_player

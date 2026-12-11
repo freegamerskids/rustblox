@@ -663,6 +663,7 @@ fn create_player(dom: &Dom, players: &Instance, index: usize) -> Result<Instance
         Variant::BrickColor(BrickColor::from_name("White").unwrap_or(BrickColor::DEFAULT)),
     )?;
     player.set_parent(Some(players))?;
+    super::gui::copy_starter_gui(dom, &player)?;
     Ok(player)
 }
 

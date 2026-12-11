@@ -85,6 +85,39 @@ pub fn collect_screen_guis(roots: &[Instance]) -> Vec<Instance> {
     layers
 }
 
+/// Ensures `player` owns a `PlayerGui` and copies the direct children of the
+/// `StarterGui` service into it.
+///
+/// A missing `PlayerGui` is created first, so a player created before the
+/// client joins still has the container the client replica expects. Each
+/// `StarterGui` child is cloned with its descendants; a non-`Archivable`
+/// child is skipped. Returns the number of direct children copied, or zero
+/// when the tree has no `StarterGui` service.
+pub(crate) fn copy_starter_gui(dom: &Dom, player: &Instance) -> Result<usize, DomError> {
+    if player.class_name() != "Player" {
+        return Ok(0);
+    }
+    let player_gui = match player.find_first_child_of_class("PlayerGui") {
+        Some(existing) => existing,
+        None => {
+            let created = dom.create_for_load("PlayerGui")?;
+            created.set_parent(Some(player))?;
+            created
+        }
+    };
+    let Some(starter_gui) = dom.root().find_service("StarterGui")? else {
+        return Ok(0);
+    };
+    let mut copied = 0;
+    for child in starter_gui.children() {
+        if let Some(copy) = child.clone_instance()? {
+            copy.set_parent(Some(&player_gui))?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
 /// The GUI tree mapped from the DOM, plus its instance and input-target maps.
 pub struct GuiScene {
     gui: Gui,

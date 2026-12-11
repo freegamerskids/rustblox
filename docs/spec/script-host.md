@@ -2589,3 +2589,72 @@ service that reports `consumes_dom_events` (the replication server does) makes
 observer dispatched them; that service drains the queue at its send point.
 The default is `false`, so a client context or a context without a network
 service keeps the previous flush behaviour.
+
+### 14.8 Instance waits, player references and the `StarterGui` copy
+
+The live-GUI gaps closed on 2026-12-11 are recorded here as canonical host
+behaviour. Test coverage is `crates/player/tests/script_api_gaps.rs`.
+
+**`Instance:WaitForChild(name, timeout?)`.** A child with an exact,
+case-sensitive name that already exists is returned immediately and the thread
+does not yield, including when the timeout is zero or negative. Otherwise the
+calling thread parks on a host-owned child wait:
+
+- a non-positive timeout returns `nil` without yielding;
+- a positive timeout registers a timer in the ordinary task timer queue, so it
+  is measured on the simulated clock and expires in the waiting phase of the
+  frame whose simulated time reaches the deadline (the deterministic harness
+  therefore measures it in frames);
+- an omitted or infinite timeout parks the thread with no timer;
+- a NaN timeout raises an argument error.
+
+When a `ChildAdded` occurrence names the waited-for child, the waiter is
+removed, its timeout timer is cancelled, and the resumption is appended to the
+deferred queue as a runnable thread. The waiter therefore resumes at the next
+resumption point, never nested inside the parenting operation; the same rule
+applies under `Immediate` and `Deferred` signal behaviour. This is what makes a
+creation-then-`WaitForChild` sequence see the completed tree state.
+
+`Instance:WaitForDescendant(name, timeout?)` uses the same machinery over
+`DescendantAdded`: a matching node anywhere below the receiver satisfies it,
+closest in the tree's occurrence order. Its immediate search is the canonical
+breadth-first `FindFirstChild(name, true)`.
+
+**Destroy and boot order.** Destroying the waited-on instance does not resume
+an infinite wait, matching the reference behaviour that `WaitForChild` keeps
+yielding; a waiter with a timeout still times out. Destroying or disabling the
+waiting script removes its parked wait, its timer and any queued resumption.
+Because a wait is registered only after the immediate lookup fails, a child
+created before the calling script starts (the `PlayerGui` of a client, for
+example) never yields. A child added by a delayed callback, another thread or
+replication wakes the waiter through the occurrence path above.
+
+**Lookup family.** `FindFirstChild` (with the recursive form),
+`FindFirstChildOfClass`, `FindFirstChildWhichIsA` (with the recursive form) and
+`GetChildren` were already present and delegate to the DOM queries of
+`docs/spec/dom-instance.md` section 5; the new tests pin their return values and
+child order from a script.
+
+**Player references.** `Player.PlayerGui` is a host-owned, read-only property
+that resolves the player's `PlayerGui` child by class and returns `nil` when the
+container has not arrived yet; assigning it raises a read-only-property error.
+It is not a reflected property in the pinned API dump, so without this special
+case the name was not a valid member. `Player.Character` is the ordinary
+reflected `Ref` property: it reads `nil` before a character is assigned and the
+player's current `Model` afterwards. The engine stores the link before it emits
+`CharacterAdded` and `Changed("Character")`, so a handler or a
+`CharacterAdded:Wait` resumption always observes `Player.Character ==
+character`; the model is still unparented at that point, as
+`docs/spec/humanoid-character.md` section 3.10.3 requires. Character assignment
+remains supported through the ordinary property write.
+
+**`StarterGui` copy.** A server session now creates one `PlayerGui` per `Player`
+when the player joins and clones every direct `StarterGui` child (with
+descendants and reference properties remapped) into it. This happens before the
+initial join snapshot, so the owner's client replica already carries
+`PlayerGui` and its screens at boot; the container replicates only to its owner,
+as `docs/spec/net-replication.md` section 3.4 requires. `LoadCharacterAsync`
+still empties `PlayerGui` as part of its container reset, then repopulates it
+from `StarterGui` with fresh clones for the new spawn. `PlayerGui` remains the
+preferred GUI scene root (`player::engine::gui::player_gui_roots`), with
+`StarterGui` as the headless fallback.
