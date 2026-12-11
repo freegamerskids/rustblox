@@ -101,12 +101,12 @@ fn instance_self(this: &AnyUserData) -> mlua::Result<(rbx_dom::Instance, Rc<RefC
 /// Reads a script-visible member of an instance.
 fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value> {
     let class = this.instance.class_name();
-    check_member_security(&this.host, &class, key, MemberAccess::Read)?;
-    let property = crate::api::property_access(&this.host, &class, key);
+    check_member_security(&this.host, class, key, MemberAccess::Read)?;
+    let property = crate::api::property_access(&this.host, class, key);
     if let Some(spec) = property
         && !spec.readable
     {
-        return Err(unknown_member(&class, key));
+        return Err(unknown_member(class, key));
     }
     if let Some(value) = special_property(lua, this, key)? {
         return Ok(value);
@@ -130,17 +130,17 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
         return Ok(Value::Function(function));
     }
     if let Some(function) =
-        crate::world_api::member_function(&this.host, &this.instance.class_name(), key)
+        crate::world_api::member_function(&this.host, this.instance.class_name(), key)
     {
         return Ok(Value::Function(function));
     }
     if let Some(function) =
-        crate::spatial_api::member_function(&this.host, &this.instance.class_name(), key)
+        crate::spatial_api::member_function(&this.host, this.instance.class_name(), key)
     {
         return Ok(Value::Function(function));
     }
     if let Some(function) =
-        crate::anim_api::member_function(&this.host, &this.instance.class_name(), key)
+        crate::anim_api::member_function(&this.host, this.instance.class_name(), key)
     {
         return Ok(Value::Function(function));
     }
@@ -182,7 +182,7 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
         return Ok(Value::Function(function));
     }
     if let Some(value) =
-        crate::api::generic_member_function(lua, &this.host, &this.instance, &class, key)
+        crate::api::generic_member_function(lua, &this.host, &this.instance, class, key)
             .map_err(mlua::Error::from)?
     {
         return Ok(value);
@@ -204,7 +204,7 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
         return Ok(value);
     }
     if let Some(spec) = property {
-        return crate::api::default_property_value(lua, &this.host, &class, key, spec)
+        return crate::api::default_property_value(lua, &this.host, class, key, spec)
             .map_err(mlua::Error::from);
     }
     if let Some(child) = this.instance.find_first_child(key, false) {
@@ -213,7 +213,7 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     if let Some(value) = metatable_index(lua, this, key)? {
         return Ok(value);
     }
-    Err(unknown_member(&class, key))
+    Err(unknown_member(class, key))
 }
 
 /// Calls the per-instance `__index` metatable hook, when one is installed.
@@ -278,7 +278,7 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
     if crate::api::is_transform_alias(key) {
         let metadata = host.borrow().metadata.clone();
         if let Some(value) = crate::api::transform_property(metadata.as_ref(), instance, key) {
-            let value = crate::api::property_value(lua, host, &class, key, &value)?;
+            let value = crate::api::property_value(lua, host, class, key, &value)?;
             return Ok(Some(value));
         }
     }
@@ -309,12 +309,12 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
     {
         return Ok(Some(value));
     }
-    if let Some(value) = crate::camera_api::special_property(lua, host, instance, &class, key)
+    if let Some(value) = crate::camera_api::special_property(lua, host, instance, class, key)
         .map_err(mlua::Error::from)?
     {
         return Ok(Some(value));
     }
-    if let Some(value) = crate::world_api::derived_property(lua, host, instance, &class, key)
+    if let Some(value) = crate::world_api::derived_property(lua, host, instance, class, key)
         .map_err(mlua::Error::from)?
     {
         return Ok(Some(value));
@@ -366,7 +366,7 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
         return Ok(Some(crate::api::property_value(
             lua,
             host,
-            &class,
+            class,
             "DisplayName",
             &value,
         )?));
@@ -389,19 +389,19 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
                 None => Value::Nil,
             }));
         }
-        "ClassName" => return Ok(Some(Value::String(lua.create_string(&class)?))),
+        "ClassName" => return Ok(Some(Value::String(lua.create_string(class)?))),
         "Archivable" => {
             return Ok(Some(Value::Boolean(instance.archivable())));
         }
-        "Enabled" | "Disabled" if is_a(host.borrow().metadata.as_ref(), &class, "BaseScript") => {
+        "Enabled" | "Disabled" if is_a(host.borrow().metadata.as_ref(), class, "BaseScript") => {
             let enabled = host.borrow().script_enabled(instance.referent());
             let value = if key == "Enabled" { enabled } else { !enabled };
             return Ok(Some(Value::Boolean(value)));
         }
         "Source" => {
             let metadata = host.borrow().metadata.clone();
-            if is_a(metadata.as_ref(), &class, "LuaSourceContainer")
-                && metadata.property_spec(&class, "Source").is_some()
+            if is_a(metadata.as_ref(), class, "LuaSourceContainer")
+                && metadata.property_spec(class, "Source").is_some()
             {
                 return Err(mlua::Error::RuntimeError(
                     "Source is not accessible from a game script".to_owned(),
@@ -411,8 +411,8 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
         }
         "RunContext" => {
             let metadata = host.borrow().metadata.clone();
-            let is_local = is_a(metadata.as_ref(), &class, "LocalScript") || class == "LocalScript";
-            let is_script = is_a(metadata.as_ref(), &class, "Script") && !is_local;
+            let is_local = is_a(metadata.as_ref(), class, "LocalScript") || class == "LocalScript";
+            let is_script = is_a(metadata.as_ref(), class, "Script") && !is_local;
             if !is_script && !is_local {
                 return Ok(None);
             }
@@ -424,7 +424,7 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
             let enum_name = host
                 .borrow()
                 .metadata
-                .property_enum(&class, "RunContext")
+                .property_enum(class, "RunContext")
                 .unwrap_or_else(|| "RunContext".to_owned());
             return Ok(Some(crate::api::enum_value_for(
                 lua, host, &enum_name, value,
@@ -505,7 +505,7 @@ fn instance_signal(this: &InstanceData, key: &str) -> Option<HostSignal> {
         _ => {
             let class = instance.class_name();
             let metadata = this.host.borrow().metadata.clone();
-            if !metadata.has_event(&class, key) {
+            if !metadata.has_event(class, key) {
                 return None;
             }
             HostSignal::Named {
@@ -523,15 +523,15 @@ fn stored_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Op
     let class = instance.class_name();
     if let Some(value) = instance.get_property(key) {
         return Ok(Some(crate::api::property_value(
-            lua, &this.host, &class, key, &value,
+            lua, &this.host, class, key, &value,
         )?));
     }
     let metadata = this.host.borrow().metadata.clone();
-    let Some(value) = metadata.default_property(&class, key) else {
+    let Some(value) = metadata.default_property(class, key) else {
         return Ok(None);
     };
     Ok(Some(crate::api::property_value(
-        lua, &this.host, &class, key, &value,
+        lua, &this.host, class, key, &value,
     )?))
 }
 
@@ -551,7 +551,7 @@ pub(crate) fn write_property(
         eprintln!("[write-fn] {class}.{name} from_script={from_script}");
     }
     if from_script {
-        check_member_security(host, &class, name, MemberAccess::Write)?;
+        check_member_security(host, class, name, MemberAccess::Write)?;
     }
     if class == "Player" && name == "PlayerGui" {
         return Err(ScriptError::ReadOnlyProperty(name.to_owned()));
@@ -586,7 +586,7 @@ pub(crate) fn write_property(
     if crate::terrain_api::write_property(instance, name) {
         return Err(ScriptError::ReadOnlyProperty(name.to_owned()));
     }
-    if crate::world_api::is_derived_property(host, &class, name) {
+    if crate::world_api::is_derived_property(host, class, name) {
         return Err(ScriptError::ReadOnlyProperty(name.to_owned()));
     }
     match name {
@@ -643,10 +643,10 @@ pub(crate) fn write_property(
         "ClassName" => Err(ScriptError::ReadOnlyProperty(name.to_owned())),
         "Source" => {
             let metadata = host.borrow().metadata.clone();
-            if !is_a(metadata.as_ref(), &class, "LuaSourceContainer")
-                || metadata.property_spec(&class, "Source").is_none()
+            if !is_a(metadata.as_ref(), class, "LuaSourceContainer")
+                || metadata.property_spec(class, "Source").is_none()
             {
-                return write_fallback(lua, host, instance, &class, name, value);
+                return write_fallback(lua, host, instance, class, name, value);
             }
             if from_script {
                 return Err(ScriptError::ReadOnlyProperty(name.to_owned()));
@@ -656,7 +656,7 @@ pub(crate) fn write_property(
             flush(lua, host)?;
             Ok(())
         }
-        "Enabled" | "Disabled" if is_a(host.borrow().metadata.as_ref(), &class, "BaseScript") => {
+        "Enabled" | "Disabled" if is_a(host.borrow().metadata.as_ref(), class, "BaseScript") => {
             let written = match &value {
                 Value::Boolean(value) => *value,
                 _ => {
@@ -671,14 +671,14 @@ pub(crate) fn write_property(
         }
         "RunContext" => {
             let metadata = host.borrow().metadata.clone();
-            let is_local = is_a(metadata.as_ref(), &class, "LocalScript") || class == "LocalScript";
-            let is_script = is_a(metadata.as_ref(), &class, "Script") && !is_local;
+            let is_local = is_a(metadata.as_ref(), class, "LocalScript") || class == "LocalScript";
+            let is_script = is_a(metadata.as_ref(), class, "Script") && !is_local;
             if !is_script && !is_local {
-                return write_fallback(lua, host, instance, &class, name, value);
+                return write_fallback(lua, host, instance, class, name, value);
             }
-            write_run_context(lua, host, instance, &class, name, &value)
+            write_run_context(lua, host, instance, class, name, &value)
         }
-        _ => write_fallback(lua, host, instance, &class, name, value),
+        _ => write_fallback(lua, host, instance, class, name, value),
     }
 }
 
@@ -784,7 +784,7 @@ pub(crate) fn write_engine_property(
         let class = instance.class_name();
         let metadata = host.borrow().metadata.clone();
         if let Some(cframe) =
-            crate::api::transform_cframe_write(metadata.as_ref(), instance, &class, name, value)?
+            crate::api::transform_cframe_write(metadata.as_ref(), instance, class, name, value)?
         {
             instance.set_property("CFrame", Variant::CFrame(cframe))?;
             return Ok(());
@@ -1367,7 +1367,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     )| {
         let (instance, host) = instance_self(&this)?;
         let class = instance.class_name();
-        if !is_a(host.borrow().metadata.as_ref(), &class, "BindableEvent") {
+        if !is_a(host.borrow().metadata.as_ref(), class, "BindableEvent") {
             return Err(mlua::Error::RuntimeError(format!(
                 "{class} has no Fire method"
             )));

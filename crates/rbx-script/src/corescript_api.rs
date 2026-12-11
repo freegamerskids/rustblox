@@ -41,7 +41,7 @@ pub(crate) fn member_function(
     key: &str,
 ) -> Option<Function> {
     let class = instance.class_name();
-    match (class.as_str(), key) {
+    match (class, key) {
         ("DataModel", "DefineFastFlag") => {
             let host = Rc::clone(host);
             lua.create_function(move |_, (_, name, default): (AnyUserData, String, bool)| {
@@ -1031,7 +1031,7 @@ pub(crate) fn property(
 ) -> Result<Option<Value>, ScriptError> {
     let class = instance.class_name();
     let metadata = host.borrow().metadata.clone();
-    if is_a(metadata.as_ref(), &class, "DataModel") && key == "IsSFFlagsLoaded" {
+    if is_a(metadata.as_ref(), class, "DataModel") && key == "IsSFFlagsLoaded" {
         if !host.borrow().is_core_script_current() {
             return Ok(None);
         }
@@ -1099,7 +1099,7 @@ pub(crate) fn write_property(
     value: &Value,
 ) -> Result<bool, ScriptError> {
     let class = instance.class_name();
-    match (class.as_str(), name) {
+    match (class, name) {
         (
             "LocalizationService",
             "RobloxForcePlayModeRobloxLocaleId"
@@ -1108,7 +1108,7 @@ pub(crate) fn write_property(
         ) => {
             if !host.borrow().is_core_script_current() {
                 return Err(ScriptError::NotPermitted {
-                    class,
+                    class: class.to_owned(),
                     member: name.to_owned(),
                 });
             }

@@ -687,7 +687,7 @@ pub(crate) fn member_function(
     key: &str,
 ) -> Option<Function> {
     let class = instance.class_name();
-    let allowed = match class.as_str() {
+    let allowed = match class {
         "RemoteEvent" | "UnreliableRemoteEvent" => {
             matches!(key, "FireServer" | "FireClient" | "FireAllClients")
         }
@@ -821,7 +821,7 @@ pub(crate) fn refresh_event_handler(
             return Ok(());
         };
         let class = remote.class_name();
-        if !matches!(class.as_str(), "RemoteEvent" | "UnreliableRemoteEvent") {
+        if !matches!(class, "RemoteEvent" | "UnreliableRemoteEvent") {
             return Ok(());
         }
         let side = match name.as_str() {
@@ -1179,7 +1179,10 @@ fn remote_of(this: &AnyUserData, member: &str) -> mlua::Result<(Ref, String)> {
     let data = this
         .borrow::<InstanceData>()
         .map_err(|_| mlua::Error::RuntimeError(format!("{member} expects an Instance")))?;
-    Ok((data.instance.referent(), data.instance.class_name()))
+    Ok((
+        data.instance.referent(),
+        data.instance.class_name().to_owned(),
+    ))
 }
 
 fn make_fire(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<Function, ScriptError> {
@@ -1341,7 +1344,7 @@ fn expect_player(
     {
         let data = userdata.borrow::<InstanceData>()?;
         let class = data.instance.class_name();
-        let is_player = class == "Player" || host.borrow().metadata.inherits(&class, "Player");
+        let is_player = class == "Player" || host.borrow().metadata.inherits(class, "Player");
         if is_player {
             return Ok(data.instance.referent());
         }

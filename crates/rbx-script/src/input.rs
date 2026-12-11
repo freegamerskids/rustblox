@@ -1037,7 +1037,7 @@ pub(crate) fn member_function(
     instance: &rbx_dom::Instance,
     key: &str,
 ) -> Option<Function> {
-    let allowed = match instance.class_name().as_str() {
+    let allowed = match instance.class_name() {
         "UserInputService" => UIS_METHODS.contains(&key),
         "ContextActionService" => CAS_METHODS.contains(&key),
         _ => false,

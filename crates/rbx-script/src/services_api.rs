@@ -466,7 +466,7 @@ fn options_metadata(
         Value::UserData(userdata) if userdata.is::<InstanceData>() => {
             let data = userdata.borrow::<InstanceData>()?;
             let class = data.instance.class_name();
-            if !allowed.contains(&class.as_str()) {
+            if !allowed.contains(&class) {
                 return Err(mlua::Error::RuntimeError(format!(
                     "invalid argument to '{method}' ({class} is not an options object)"
                 )));
@@ -2379,7 +2379,7 @@ pub(crate) fn member_function(
         state
             .functions
             .service_methods
-            .get(&(class.clone(), key.to_owned()))?
+            .get(&(class.to_owned(), key.to_owned()))?
             .clone()
     };
     let _ = class;
@@ -2394,7 +2394,7 @@ pub(crate) fn property(
     key: &str,
 ) -> Result<Option<Value>, ScriptError> {
     let class = instance.class_name();
-    match (class.as_str(), key) {
+    match (class, key) {
         ("HttpService", "HttpEnabled") => {
             let enabled = runtime(host)
                 .and_then(|runtime| runtime.http())
@@ -2442,7 +2442,7 @@ pub(crate) fn write_member(
     from_script: bool,
 ) -> Result<bool, ScriptError> {
     let class = instance.class_name();
-    match (class.as_str(), name) {
+    match (class, name) {
         ("DataStoreService", "AutomaticRetry" | "LegacyNamingScheme") => {
             let _ = (lua, host);
             if from_script {

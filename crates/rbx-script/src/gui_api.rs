@@ -458,7 +458,7 @@ pub(crate) fn write_member(
             drop(data);
             let gui_object = {
                 let metadata = host.borrow().metadata.clone();
-                crate::host::is_a(metadata.as_ref(), &target.class_name(), "GuiObject")
+                crate::host::is_a(metadata.as_ref(), target.class_name(), "GuiObject")
                     || target.class_name() == "GuiObject"
             };
             if !gui_object {

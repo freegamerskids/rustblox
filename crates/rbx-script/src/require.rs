@@ -56,7 +56,7 @@ fn instance_self(this: &AnyUserData) -> mlua::Result<(Instance, Rc<RefCell<HostS
 
 fn is_module(host: &HostState, module: &Instance) -> bool {
     let class = module.class_name();
-    host.metadata.inherits(&class, "ModuleScript") || class == "ModuleScript"
+    host.metadata.inherits(class, "ModuleScript") || class == "ModuleScript"
 }
 
 fn resolve_target(

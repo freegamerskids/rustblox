@@ -78,6 +78,7 @@ pub use corescript::CoreScriptSource;
 pub use effects::{EffectApiError, EffectService};
 pub use error::{ErrorRecord, OutputKind, OutputRecord, ScriptError};
 pub use flags::{FlagSource, FlagValue};
+pub use frame::ScriptFramePhases;
 pub use gui_api::{GuiInputEvent, GuiInteraction, GuiMouseEvent, GuiSignal, GuiSignalSink};
 pub use host::{LuaUrlRegistration, ScriptContext, ScriptContextKind};
 pub use input::{

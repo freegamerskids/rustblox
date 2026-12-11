@@ -1279,6 +1279,20 @@ impl ScriptContext {
     /// `RunService` signals for the context kind and drains every resumption
     /// point in the canonical order.
     pub fn advance(&mut self, seconds: f64) {
+        self.advance_profiled(seconds, None);
+    }
+
+    /// Advances simulated time by `seconds` and runs one scheduler frame,
+    /// filling the optional phase timings.
+    ///
+    /// The clocks are only read when `phases` is `Some`, so an unprofiled
+    /// frame pays nothing beyond one option check per signal and resumption
+    /// point.
+    pub fn advance_profiled(
+        &mut self,
+        seconds: f64,
+        phases: Option<&mut crate::frame::ScriptFramePhases>,
+    ) {
         let delta = if seconds.is_finite() && seconds > 0.0 {
             seconds
         } else {
@@ -1288,7 +1302,7 @@ impl ScriptContext {
             let mut host = self.state.borrow_mut();
             host.time += delta;
         }
-        let _ = frame::run_frame(&self.lua, &self.state, delta);
+        let _ = frame::run_frame(&self.lua, &self.state, delta, phases);
     }
 
     /// Creates an instance in the context's tree and flushes its events.
@@ -1367,29 +1381,29 @@ pub(crate) fn is_a(metadata: &dyn ScriptMetadata, class: &str, base: &str) -> bo
 
 pub(crate) fn is_script_class(host: &HostState, instance: &Instance) -> bool {
     let class = instance.class_name();
-    is_a(host.metadata.as_ref(), &class, "BaseScript")
-        || is_a(host.metadata.as_ref(), &class, "ModuleScript")
+    is_a(host.metadata.as_ref(), class, "BaseScript")
+        || is_a(host.metadata.as_ref(), class, "ModuleScript")
 }
 
 /// Whether `instance` may start in `host`'s context right now.
 pub(crate) fn is_eligible(host: &HostState, instance: &Instance) -> bool {
     let class = instance.class_name();
-    if is_a(host.metadata.as_ref(), &class, "ModuleScript")
-        || !is_a(host.metadata.as_ref(), &class, "BaseScript")
+    if is_a(host.metadata.as_ref(), class, "ModuleScript")
+        || !is_a(host.metadata.as_ref(), class, "BaseScript")
     {
         return false;
     }
-    if host.metadata.inherits(&class, "LocalScript") || class == "LocalScript" {
+    if host.metadata.inherits(class, "LocalScript") || class == "LocalScript" {
         if host.kind != ScriptContextKind::Client {
             return false;
         }
         let mut current = instance.parent();
         while let Some(node) = current {
             let node_class = node.class_name();
-            if is_a(host.metadata.as_ref(), &node_class, "ReplicatedFirst") {
+            if is_a(host.metadata.as_ref(), node_class, "ReplicatedFirst") {
                 return true;
             }
-            if is_a(host.metadata.as_ref(), &node_class, "CoreGui") || node_class == "CoreGui" {
+            if is_a(host.metadata.as_ref(), node_class, "CoreGui") || node_class == "CoreGui" {
                 return true;
             }
             let node_name = node.name();
@@ -1414,16 +1428,16 @@ pub(crate) fn is_eligible(host: &HostState, instance: &Instance) -> bool {
         if node.referent() == host.data_model.referent() {
             in_tree = true;
         }
-        if is_a(host.metadata.as_ref(), &node_class, "ServerStorage") {
+        if is_a(host.metadata.as_ref(), node_class, "ServerStorage") {
             in_server_storage = true;
         }
-        if is_a(host.metadata.as_ref(), &node_class, "Workspace") {
+        if is_a(host.metadata.as_ref(), node_class, "Workspace") {
             in_workspace = true;
         }
-        if is_a(host.metadata.as_ref(), &node_class, "ServerScriptService") {
+        if is_a(host.metadata.as_ref(), node_class, "ServerScriptService") {
             in_server_script_service = true;
         }
-        if is_a(host.metadata.as_ref(), &node_class, "Actor") {
+        if is_a(host.metadata.as_ref(), node_class, "Actor") {
             in_actor = true;
         }
         current = node.parent();

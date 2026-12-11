@@ -74,7 +74,7 @@ pub(crate) fn member_function(
     let referent = instance.referent();
     let class = instance.class_name();
     let known = matches!(
-        (class.as_str(), key),
+        (class, key),
         ("ParticleEmitter", "Emit" | "Clear") | ("Beam", "SetTextureOffset") | ("Trail", "Clear")
     );
     if !known {
@@ -133,7 +133,7 @@ fn call_method(
 fn service_kind(host: &Rc<RefCell<HostState>>, referent: Ref) -> Option<String> {
     host.borrow()
         .instance(referent)
-        .map(|instance| instance.class_name())
+        .map(|instance| instance.class_name().to_owned())
 }
 
 fn effect_error(error: EffectApiError) -> mlua::Error {

@@ -199,8 +199,8 @@ pub(crate) fn member_function(
 ) -> Option<Function> {
     let class = instance.class_name();
     let metadata = host.borrow().metadata.clone();
-    let humanoid = is_a(metadata.as_ref(), &class, "Humanoid") || class == "Humanoid";
-    let player = is_a(metadata.as_ref(), &class, "Player") || class == "Player";
+    let humanoid = is_a(metadata.as_ref(), class, "Humanoid") || class == "Humanoid";
+    let player = is_a(metadata.as_ref(), class, "Player") || class == "Player";
     let allowed = (humanoid && HUMANOID_METHODS.contains(&key))
         || (player && matches!(key, "LoadCharacter" | "LoadCharacterAsync"));
     if !allowed {
@@ -222,15 +222,15 @@ pub(crate) fn write_member(
 ) -> Result<bool, ScriptError> {
     let class = instance.class_name();
     let metadata = host.borrow().metadata.clone();
-    let humanoid = is_a(metadata.as_ref(), &class, "Humanoid") || class == "Humanoid";
-    let player = is_a(metadata.as_ref(), &class, "Player") || class == "Player";
+    let humanoid = is_a(metadata.as_ref(), class, "Humanoid") || class == "Humanoid";
+    let player = is_a(metadata.as_ref(), class, "Player") || class == "Player";
     if !humanoid && !player {
         return Ok(false);
     }
     let Some(service) = service(host) else {
         return Ok(false);
     };
-    let expected = metadata.property_type(&class, name);
+    let expected = metadata.property_type(class, name);
     let variant = lua_to_variant(lua, host, value, expected)?;
     let referent = instance.referent();
     let outcome = {

@@ -20,11 +20,81 @@ const WORLDS_PER_SECOND: f64 = 240.0;
 /// The per-frame worldstep ceiling.
 const MAX_WORLDSTEPS: f64 = 16.0;
 
+/// Wall-clock cost of the script-host phases of one scheduler frame.
+///
+/// Filled only when the host asks for profiling; the frame loop otherwise
+/// skips every clock read.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptFramePhases {
+    /// Time spent in `RunService` signal handlers and render bindings.
+    pub signals: std::time::Duration,
+    /// Time spent resuming coroutines, timers and deferred jobs.
+    pub resume: std::time::Duration,
+    /// The physics step and its tree writes.
+    pub physics: std::time::Duration,
+    /// The audio row.
+    pub audio: std::time::Duration,
+    /// Network receive and send.
+    pub network: std::time::Duration,
+    /// Animation and tween advancement.
+    pub animations: std::time::Duration,
+    /// The client input row.
+    pub input: std::time::Duration,
+    /// Service frame phases (`begin_frame`, `post_simulation`,
+    /// `heartbeat`).
+    pub services: std::time::Duration,
+}
+
+/// Runs a closure while attributing its wall time to one phase, if profiling
+/// is enabled.
+fn timed<T>(
+    profile: &mut Option<&mut ScriptFramePhases>,
+    select: impl FnOnce(&mut ScriptFramePhases) -> &mut std::time::Duration,
+    run: impl FnOnce() -> T,
+) -> T {
+    let start = profile.as_ref().map(|_| std::time::Instant::now());
+    let output = run();
+    if let (Some(phases), Some(start)) = (profile.as_deref_mut(), start) {
+        *select(phases) += start.elapsed();
+    }
+    output
+}
+
+/// Fires one `RunService` signal, attributing it to the signal phase.
+fn fire_timed(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    run_service: Ref,
+    name: &str,
+    args: Vec<Value>,
+    profile: &mut Option<&mut ScriptFramePhases>,
+) -> Result<(), ScriptError> {
+    timed(
+        profile,
+        |phases| &mut phases.signals,
+        || fire(lua, host, run_service, name, args),
+    )
+}
+
+/// Drains every pending resumption point, attributing it to the resume phase.
+fn drain_timed(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    profile: &mut Option<&mut ScriptFramePhases>,
+) -> Result<(), ScriptError> {
+    timed(
+        profile,
+        |phases| &mut phases.resume,
+        || drain_workpoint(lua, host),
+    )
+}
+
 /// Runs one scheduler frame and every resumption point in canonical order.
 pub(crate) fn run_frame(
     lua: &Lua,
     host: &Rc<RefCell<HostState>>,
     frame_delta: f64,
+    mut profile: Option<&mut ScriptFramePhases>,
 ) -> Result<(), ScriptError> {
     let (sim_time, sim_delta, run_service, kind) = {
         let state = host.borrow();
@@ -35,100 +105,167 @@ pub(crate) fn run_frame(
             state.kind,
         )
     };
-    crate::services_api::begin_frame(lua, host)?;
-    crate::net::receive_phase(lua, host)?;
+    timed(
+        &mut profile,
+        |phases| &mut phases.services,
+        || crate::services_api::begin_frame(lua, host),
+    )?;
+    timed(
+        &mut profile,
+        |phases| &mut phases.network,
+        || crate::net::receive_phase(lua, host),
+    )?;
     if let Some(run_service) = run_service {
-        fire(
+        fire_timed(
             lua,
             host,
             run_service,
             "PreAnimation",
             vec![Value::Number(sim_delta)],
+            &mut profile,
         )?;
     }
-    drain_workpoint(lua, host)?;
-    crate::anim_api::advance_animations(lua, host, sim_delta)?;
+    drain_timed(lua, host, &mut profile)?;
+    timed(
+        &mut profile,
+        |phases| &mut phases.animations,
+        || crate::anim_api::advance_animations(lua, host, sim_delta),
+    )?;
     if let Some(run_service) = run_service {
-        fire(
+        fire_timed(
             lua,
             host,
             run_service,
             "Stepped",
             vec![Value::Number(sim_time), Value::Number(sim_delta)],
+            &mut profile,
         )?;
-        fire(
+        fire_timed(
             lua,
             host,
             run_service,
             "PreSimulation",
             vec![Value::Number(sim_delta)],
+            &mut profile,
         )?;
     }
-    drain_workpoint(lua, host)?;
-    crate::anim_api::apply_animation_transforms(host)?;
-    run_physics(lua, host, sim_delta)?;
+    drain_timed(lua, host, &mut profile)?;
+    timed(
+        &mut profile,
+        |phases| &mut phases.animations,
+        || crate::anim_api::apply_animation_transforms(host),
+    )?;
+    timed(
+        &mut profile,
+        |phases| &mut phases.physics,
+        || run_physics(lua, host, sim_delta),
+    )?;
     // The audio row advances the mixer by the frame's wall-clock delta. The
     // mixer keeps its own monotonic clock and is not limited by the physics
     // step cap, so slow frames still play audio in real time.
-    crate::audio::advance_frame(lua, host, frame_delta)?;
+    timed(
+        &mut profile,
+        |phases| &mut phases.audio,
+        || crate::audio::advance_frame(lua, host, frame_delta),
+    )?;
     if let Some(run_service) = run_service {
-        fire(
+        fire_timed(
             lua,
             host,
             run_service,
             "PostSimulation",
             vec![Value::Number(sim_delta)],
+            &mut profile,
         )?;
     }
-    drain_workpoint(lua, host)?;
-    crate::services_api::post_simulation(lua, host)?;
+    drain_timed(lua, host, &mut profile)?;
+    timed(
+        &mut profile,
+        |phases| &mut phases.services,
+        || crate::services_api::post_simulation(lua, host),
+    )?;
 
     match kind {
         ScriptContextKind::Server | ScriptContextKind::Plugin => {
-            resume_due_timers(lua, host, true)?;
+            timed(
+                &mut profile,
+                |phases| &mut phases.resume,
+                || resume_due_timers(lua, host, true),
+            )?;
         }
         ScriptContextKind::Client => {
-            resume_due_task_timers(lua, host)?;
+            timed(
+                &mut profile,
+                |phases| &mut phases.resume,
+                || resume_due_task_timers(lua, host),
+            )?;
         }
     }
 
-    crate::services_api::heartbeat(lua, host)?;
-    crate::anim_api::advance_tweens(lua, host, frame_delta)?;
+    timed(
+        &mut profile,
+        |phases| &mut phases.services,
+        || crate::services_api::heartbeat(lua, host),
+    )?;
+    timed(
+        &mut profile,
+        |phases| &mut phases.animations,
+        || crate::anim_api::advance_tweens(lua, host, frame_delta),
+    )?;
     if let Some(run_service) = run_service {
-        fire(
+        fire_timed(
             lua,
             host,
             run_service,
             "Heartbeat",
             vec![Value::Number(frame_delta)],
+            &mut profile,
         )?;
     }
-    drain_workpoint(lua, host)?;
-    crate::net::send_phase(host);
+    drain_timed(lua, host, &mut profile)?;
+    timed(
+        &mut profile,
+        |phases| &mut phases.network,
+        || crate::net::send_phase(host),
+    );
     if kind == ScriptContextKind::Client {
-        crate::input::run_frame_input(lua, host)?;
+        timed(
+            &mut profile,
+            |phases| &mut phases.input,
+            || crate::input::run_frame_input(lua, host),
+        )?;
     }
 
     if kind == ScriptContextKind::Client {
-        run_render_bindings(lua, host, frame_delta)?;
+        timed(
+            &mut profile,
+            |phases| &mut phases.signals,
+            || run_render_bindings(lua, host, frame_delta),
+        )?;
         if let Some(run_service) = run_service {
-            fire(
+            fire_timed(
                 lua,
                 host,
                 run_service,
                 "RenderStepped",
                 vec![Value::Number(frame_delta)],
+                &mut profile,
             )?;
-            fire(
+            fire_timed(
                 lua,
                 host,
                 run_service,
                 "PreRender",
                 vec![Value::Number(frame_delta)],
+                &mut profile,
             )?;
         }
-        drain_workpoint(lua, host)?;
-        resume_due_legacy_timers(lua, host)?;
+        drain_timed(lua, host, &mut profile)?;
+        timed(
+            &mut profile,
+            |phases| &mut phases.resume,
+            || resume_due_legacy_timers(lua, host),
+        )?;
     }
 
     host.borrow_mut().sim_time += sim_delta;
@@ -239,7 +376,7 @@ fn apply_physics_write(
     let metadata = host.borrow().metadata.clone();
     let current = instance
         .get_property(property)
-        .or_else(|| metadata.default_property(&instance.class_name(), property))
+        .or_else(|| metadata.default_property(instance.class_name(), property))
         .unwrap_or_else(|| previous.clone());
     if current != previous {
         return Ok(());

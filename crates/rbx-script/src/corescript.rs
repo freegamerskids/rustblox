@@ -21,7 +21,7 @@ use crate::globals;
 use crate::host::{self, HostState};
 
 /// One engine-held core-script source.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CoreScriptSource {
     /// Luau source text.
     Text(String),

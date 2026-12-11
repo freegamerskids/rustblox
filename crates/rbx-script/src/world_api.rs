@@ -195,7 +195,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
             let (instance, host) = instance_self(&this)?;
             let class = instance.class_name();
             let metadata = host.borrow().metadata.clone();
-            if !host::is_a(metadata.as_ref(), &class, "BasePart") {
+            if !host::is_a(metadata.as_ref(), class, "BasePart") {
                 return Err(mlua::Error::RuntimeError(format!(
                     "GetMass is not a valid member of {class}"
                 )));
@@ -476,7 +476,7 @@ fn require_base_part(
 ) -> mlua::Result<()> {
     let class = instance.class_name();
     let metadata = host.borrow().metadata.clone();
-    if host::is_a(metadata.as_ref(), &class, "BasePart") {
+    if host::is_a(metadata.as_ref(), class, "BasePart") {
         Ok(())
     } else {
         Err(mlua::Error::RuntimeError(format!(
@@ -492,7 +492,7 @@ fn require_world_root(
 ) -> mlua::Result<()> {
     let class = instance.class_name();
     let metadata = host.borrow().metadata.clone();
-    if host::is_a(metadata.as_ref(), &class, "WorldRoot") {
+    if host::is_a(metadata.as_ref(), class, "WorldRoot") {
         Ok(())
     } else {
         Err(mlua::Error::RuntimeError(format!(

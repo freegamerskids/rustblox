@@ -579,7 +579,6 @@ pub(crate) fn member_function(
     key: &str,
 ) -> Option<Function> {
     let class = instance.class_name();
-    let class = class.as_str();
     match (class, key) {
         ("StyleRule", "SetProperties") => {
             let host = Rc::clone(host);

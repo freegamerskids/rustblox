@@ -288,7 +288,7 @@ pub(crate) fn member_function(
         let functions = &state.functions;
         functions
             .content_methods
-            .get(&(class.clone(), key.to_owned()))?
+            .get(&(class.to_owned(), key.to_owned()))?
             .clone()
     };
     Some(function)
@@ -330,13 +330,13 @@ pub(crate) fn property(
     key: &str,
 ) -> Result<Option<Value>, ScriptError> {
     let class = instance.class_name();
-    if !content_property(&class, key) {
+    if !content_property(class, key) {
         return Ok(None);
     }
     let Some(service) = content_service(host) else {
         return Ok(None);
     };
-    match (class.as_str(), key) {
+    match (class, key) {
         ("ContentProvider", "RequestQueueSize") => Ok(Some(Value::Integer(
             service.borrow().request_queue_size() as i64,
         ))),
@@ -403,7 +403,7 @@ pub(crate) fn write_property(
             }
         }
     }
-    match (class.as_str(), name) {
+    match (class, name) {
         ("ImageLabel" | "ImageButton", "IsLoaded" | "ContentImageSize") => Ok(true),
         ("Sound", "SoundId" | "AudioContent") | ("AudioPlayer", "Asset" | "AudioContent") => {
             let Some(content) = content_string(lua, host, value) else {
@@ -574,7 +574,7 @@ fn collect_keys(
             out.push((asset, kind));
         }
     };
-    if is_a(metadata, &class, "Decal") {
+    if is_a(metadata, class, "Decal") {
         push(
             effective_ref(
                 instance,

@@ -325,9 +325,9 @@ pub(crate) fn member_function(
 fn pivot_kind(host: &Rc<RefCell<HostState>>, instance: &Instance) -> Option<bool> {
     let class = instance.class_name();
     let metadata = host.borrow().metadata.clone();
-    if host::is_a(metadata.as_ref(), &class, "Model") {
+    if host::is_a(metadata.as_ref(), class, "Model") {
         Some(true)
-    } else if host::is_a(metadata.as_ref(), &class, "BasePart") {
+    } else if host::is_a(metadata.as_ref(), class, "BasePart") {
         Some(false)
     } else {
         None
@@ -338,7 +338,7 @@ fn pivot_kind(host: &Rc<RefCell<HostState>>, instance: &Instance) -> Option<bool
 fn property(host: &Rc<RefCell<HostState>>, instance: &Instance, name: &str) -> Option<Variant> {
     instance.get_property(name).or_else(|| {
         let class = instance.class_name();
-        host.borrow().metadata.default_property(&class, name)
+        host.borrow().metadata.default_property(class, name)
     })
 }
 
@@ -387,7 +387,7 @@ fn model_parts(host: &Rc<RefCell<HostState>>, model: &Instance) -> Vec<Instance>
         .into_iter()
         .filter(|descendant| {
             let class = descendant.class_name();
-            class != "Terrain" && host::is_a(metadata.as_ref(), &class, "BasePart")
+            class != "Terrain" && host::is_a(metadata.as_ref(), class, "BasePart")
         })
         .collect()
 }
@@ -400,7 +400,7 @@ fn primary_part(host: &Rc<RefCell<HostState>>, model: &Instance) -> Option<Insta
     let part = host.borrow().instance(referent)?;
     let class = part.class_name();
     let metadata = host.borrow().metadata.clone();
-    host::is_a(metadata.as_ref(), &class, "BasePart").then_some(part)
+    host::is_a(metadata.as_ref(), class, "BasePart").then_some(part)
 }
 
 /// The model's pivot.
@@ -458,7 +458,7 @@ pub(crate) fn notify_property_written(
     }
     let class = instance.class_name();
     let metadata = host.borrow().metadata.clone();
-    if host::is_a(metadata.as_ref(), &class, "Model") {
+    if host::is_a(metadata.as_ref(), class, "Model") {
         host.borrow_mut()
             .explicit_world_pivots
             .insert(instance.referent());
@@ -477,7 +477,7 @@ pub(crate) fn special_property(
     }
     let class = instance.class_name();
     let metadata = host.borrow().metadata.clone();
-    if !host::is_a(metadata.as_ref(), &class, "Model") {
+    if !host::is_a(metadata.as_ref(), class, "Model") {
         return Ok(None);
     }
     if primary_part(host, instance).is_none() && !world_pivot_explicit(host, instance) {
@@ -659,7 +659,7 @@ fn move_stored_pivots(
         model
             .descendants()
             .into_iter()
-            .filter(|descendant| host::is_a(metadata.as_ref(), &descendant.class_name(), "Model")),
+            .filter(|descendant| host::is_a(metadata.as_ref(), descendant.class_name(), "Model")),
     );
     for nested in models {
         if !world_pivot_explicit(host, &nested) {
@@ -810,7 +810,7 @@ fn scale_model(host: &Rc<RefCell<HostState>>, model: &Instance, scale: f32) -> m
         model
             .descendants()
             .into_iter()
-            .filter(|descendant| host::is_a(metadata.as_ref(), &descendant.class_name(), "Model")),
+            .filter(|descendant| host::is_a(metadata.as_ref(), descendant.class_name(), "Model")),
     );
     for nested in models {
         if !world_pivot_explicit(host, &nested) {
@@ -892,7 +892,7 @@ fn player_ref(host: &Rc<RefCell<HostState>>, value: &Value, member: &str) -> mlu
     };
     let class = player.class_name();
     let metadata = host.borrow().metadata.clone();
-    if host::is_a(metadata.as_ref(), &class, "Player") {
+    if host::is_a(metadata.as_ref(), class, "Player") {
         Ok(referent)
     } else {
         Err(mlua::Error::RuntimeError(format!(

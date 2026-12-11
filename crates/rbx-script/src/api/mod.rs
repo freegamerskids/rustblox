@@ -315,7 +315,7 @@ fn transform_cframe(
     if kind == TransformKind::Camera {
         return crate::camera_api::camera_cframe(instance);
     }
-    match metadata.default_property(&instance.class_name(), "CFrame") {
+    match metadata.default_property(instance.class_name(), "CFrame") {
         Some(Variant::CFrame(cframe)) => cframe,
         _ => CFrame::IDENTITY,
     }
@@ -338,7 +338,7 @@ pub fn transform_property(
     if !is_transform_alias(name) {
         return None;
     }
-    let kind = transform_kind(metadata, &instance.class_name())?;
+    let kind = transform_kind(metadata, instance.class_name())?;
     let cframe = transform_cframe(metadata, instance, kind);
     Some(match name {
         "Position" => Variant::Vector3(cframe.position()),
@@ -879,7 +879,7 @@ fn validate_reference(
             "property {name} names an instance outside this tree"
         )));
     };
-    if host::is_a(metadata.as_ref(), &target.class_name(), &expected) {
+    if host::is_a(metadata.as_ref(), target.class_name(), &expected) {
         return Ok(());
     }
     Err(ScriptError::InvalidPropertyType {

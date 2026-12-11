@@ -93,7 +93,7 @@ pub(crate) fn member_function(
     let class = instance.class_name();
     let camera_class = {
         let metadata = host.borrow().metadata.clone();
-        host::is_a(metadata.as_ref(), &class, "Camera")
+        host::is_a(metadata.as_ref(), class, "Camera")
     };
     if !camera_class {
         return None;

@@ -782,7 +782,7 @@ pub(crate) fn actor_script(host: &Rc<RefCell<HostState>>) -> bool {
     let mut current = instance.parent();
     while let Some(node) = current {
         let class = node.class_name();
-        if crate::host::is_a(state.metadata.as_ref(), &class, "Actor") {
+        if crate::host::is_a(state.metadata.as_ref(), class, "Actor") {
             return true;
         }
         current = node.parent();

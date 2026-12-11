@@ -103,7 +103,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         lua.create_function(|lua, (this, animation): (AnyUserData, Value)| {
             let (instance, host) = instance_self(&this)?;
             let metadata = host.borrow().metadata.clone();
-            if !host::is_a(metadata.as_ref(), &instance.class_name(), "Animator") {
+            if !host::is_a(metadata.as_ref(), instance.class_name(), "Animator") {
                 return Err(mlua::Error::RuntimeError(format!(
                     "LoadAnimation is not a valid member of {}",
                     instance.class_name()
@@ -125,7 +125,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         lua.create_function(|lua, this: AnyUserData| {
             let (instance, host) = instance_self(&this)?;
             let metadata = host.borrow().metadata.clone();
-            if !host::is_a(metadata.as_ref(), &instance.class_name(), "Animator") {
+            if !host::is_a(metadata.as_ref(), instance.class_name(), "Animator") {
                 return Err(mlua::Error::RuntimeError(format!(
                     "GetPlayingAnimationTracks is not a valid member of {}",
                     instance.class_name()
@@ -574,16 +574,16 @@ fn goal_table(
             ));
         };
         let key = text.to_str()?.to_string();
-        let Some(value_type) = metadata.property_type(&class, &key) else {
+        let Some(value_type) = metadata.property_type(class, &key) else {
             return Err(to_lua(AnimError::UnknownProperty {
-                class: class.clone(),
+                class: class.to_owned(),
                 property: key,
             }));
         };
         if value_type == VariantType::Enum
             && let Value::UserData(userdata) = &value
             && let Ok(item) = userdata.borrow::<EnumItemData>()
-            && let Some(enum_name) = metadata.property_enum(&class, &key)
+            && let Some(enum_name) = metadata.property_enum(class, &key)
             && item.enum_name != enum_name
         {
             return Err(to_lua(AnimError::TypeMismatch {

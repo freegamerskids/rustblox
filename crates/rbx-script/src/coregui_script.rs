@@ -32,7 +32,7 @@ pub(crate) fn member_function(
 ) -> Option<Function> {
     let class = instance.class_name();
     if matches!(key, "TweenPositionInternal" | "TweenSizeInternal") {
-        let is_gui_object = crate::host::is_a(host.borrow().metadata.as_ref(), &class, "GuiObject");
+        let is_gui_object = crate::host::is_a(host.borrow().metadata.as_ref(), class, "GuiObject");
         if !is_gui_object {
             return None;
         }
@@ -70,7 +70,7 @@ pub(crate) fn member_function(
             })
             .ok();
     }
-    match (class.as_str(), key) {
+    match (class, key) {
         ("GuiService", "GetGuiInset") => {
             let lua = lua.clone();
             lua.create_function(
