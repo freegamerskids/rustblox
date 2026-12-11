@@ -474,6 +474,15 @@ impl Inner {
         }
     }
 
+    fn get_property_for_load(&self, id: Ref, name: &str) -> Option<Variant> {
+        match name {
+            "ClassName" => Some(Variant::String(self.slot(id).class.clone())),
+            "Parent" => Some(Variant::Ref(self.slot(id).parent)),
+            "Archivable" => Some(Variant::Bool(self.slot(id).archivable())),
+            _ => self.slot(id).properties.get(name).cloned(),
+        }
+    }
+
     fn duplicate_slot(&mut self, source: Ref) -> Ref {
         let slot = {
             let source = self.slot(source);
@@ -1596,6 +1605,20 @@ impl Instance {
     /// properties return `None`.
     pub fn get_property(&self, name: &str) -> Option<Variant> {
         self.inner.borrow().get_property(self.id, name)
+    }
+
+    /// Reads a stored property without the script-access filter.
+    ///
+    /// This is the read counterpart of [`Instance::load_property`]. It
+    /// synthesizes `ClassName`, `Parent` and `Archivable` like
+    /// [`Instance::get_property`], but it returns the stored value of a
+    /// property tagged `NotScriptable` or `WriteOnly` instead of `None`.
+    /// Engine host code uses it to observe values the native controllers own,
+    /// such as `Humanoid.RotationType` and
+    /// `Humanoid.NetworkHumanoidState`, without weakening the script-facing
+    /// read rules.
+    pub fn get_property_for_load(&self, name: &str) -> Option<Variant> {
+        self.inner.borrow().get_property_for_load(self.id, name)
     }
 
     /// Writes a property variant by name.
