@@ -204,6 +204,27 @@ pub trait GuiSignalSink {
     fn deliver(&self, signals: Vec<GuiSignal>) -> Result<(), ScriptError>;
 }
 
+/// The script host's GUI-signal sink.
+struct HostSignalSink {
+    lua: Lua,
+    host: Rc<RefCell<HostState>>,
+}
+
+impl GuiSignalSink for HostSignalSink {
+    fn deliver(&self, signals: Vec<GuiSignal>) -> Result<(), ScriptError> {
+        dispatch(&self.lua, &self.host, signals)?;
+        crate::host::flush(&self.lua, &self.host)
+    }
+}
+
+/// Builds the sink the input frame installs for one dispatch.
+pub(crate) fn host_signal_sink(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Rc<dyn GuiSignalSink> {
+    Rc::new(HostSignalSink {
+        lua: lua.clone(),
+        host: Rc::clone(host),
+    })
+}
+
 /// The signal name and arguments for one occurrence.
 fn signal_parts(
     lua: &Lua,

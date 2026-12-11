@@ -3169,11 +3169,26 @@ are descriptive, not additional behaviour.
   traversal; `Sink`, any other value, `nil`, an error and a yield all sink the
   input. A yielded handler thread continues under the normal scheduler, but
   its eventual return does not change the already-recorded sink.
-- **GUI script signals.** `PlayerGuiHitTest` records every hit test and every
-  GUI-layer delivery in one ordered buffer. After the client frame's input
-  row, the player translates the buffer into `GuiObject` signals and hands
-  them to the script host. Signals fire in the relative order section 3.10.4
-  gives for button activation.
+- **Synchronous GUI signals.** `rbx-input` exposes `GuiLayerObserver`; the
+  service calls it for every pointer hit test and every `GuiDelivery` from
+  inside `dispatch_batch`. The player installs one observer and installs a
+  `GuiSignalSink` on the provider for the duration of the dispatch. The
+  observer translates each delivery immediately and fires its class signals
+  through the sink, so section 3.6.4's per-event order holds: GUI handler,
+  then `ContextActionService`, then `UserInputService`. A handler that changes
+  a GUI object or binds an action affects later events only; service
+  mutations made from a handler are queued by the existing rule.
+  `PlayerGuiHitTest` still records the deliveries, and any that arrive outside
+  the dispatch (for example a queued focus pair applied after the batch) are
+  translated by the player after the input row. Signals still fire in the
+  relative order section 3.10.4 gives for button activation.
+- **Sink plumbing.** `rbx_script::InputProvider::set_gui_signal_sink` is the
+  additive bridge (`gui_api::GuiSignalSink`); the client input row installs
+  the host sink before `dispatch_frame` and clears it afterwards. The sink
+  fires signals with the normal named-event path and flushes the DOM
+  occurrences caused by the same action; deferred handlers still wait for the
+  frame's deferred drain, and a handler error is reported without aborting
+  the input dispatch.
 - **Hover.** A mouse hit test updates the hover set for every batch, including
   a hit test with an empty list. The first object in each set difference gets
   `MouseEnter` and the last gets `MouseLeave` at the current GUI-space

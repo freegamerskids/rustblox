@@ -594,3 +594,121 @@ end)
     engine.advance(DT);
     assert_eq!(lines(&mut engine), [] as [&str; 0]);
 }
+
+#[test]
+fn v2_gui_cas_uis_interleaving_vector() {
+    let mut engine = client(
+        r#"
+local UIS = game:GetService("UserInputService")
+local CAS = game:GetService("ContextActionService")
+
+local screen = Instance.new("ScreenGui")
+screen.Parent = game:GetService("StarterGui")
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(400, 400)
+frame.Position = UDim2.fromOffset(0, 0)
+frame.InputSink = Enum.InputSink.None
+frame.Parent = screen
+
+local button = Instance.new("TextButton")
+button.Size = UDim2.fromOffset(100, 50)
+button.Position = UDim2.fromOffset(400, 0)
+button.Parent = screen
+
+frame.InputBegan:Connect(function(input)
+    print("frame.InputBegan:" .. input.UserInputType.Name)
+end)
+frame.InputChanged:Connect(function(input)
+    print("frame.InputChanged:" .. input.UserInputType.Name)
+end)
+frame.InputEnded:Connect(function(input)
+    print("frame.InputEnded:" .. input.UserInputType.Name)
+end)
+button.InputBegan:Connect(function(input)
+    print("button.InputBegan:" .. input.UserInputType.Name)
+end)
+button.InputEnded:Connect(function(input)
+    print("button.InputEnded:" .. input.UserInputType.Name)
+end)
+button.MouseButton1Click:Connect(function()
+    print("button.MouseButton1Click")
+end)
+button.Activated:Connect(function()
+    print("button.Activated")
+end)
+
+CAS:BindAction("MouseAction", function(_, state)
+    print("CAS:" .. state.Name)
+    return Enum.ContextActionResult.Sink
+end, false, Enum.UserInputType.MouseButton1)
+
+UIS.InputBegan:Connect(function(_, processed)
+    print("UIS.InputBegan:" .. tostring(processed))
+end)
+UIS.InputChanged:Connect(function(_, processed)
+    print("UIS.InputChanged:" .. tostring(processed))
+end)
+UIS.InputEnded:Connect(function(_, processed)
+    print("UIS.InputEnded:" .. tostring(processed))
+end)
+"#,
+    );
+
+    let batches = [
+        vec![HostEvent::CursorMove {
+            x: 50.0,
+            y: 50.0,
+            dx: 0.0,
+            dy: 0.0,
+        }],
+        vec![HostEvent::MouseButton {
+            button: HostMouseButton::Left,
+            state: HostButtonState::Down,
+        }],
+        vec![HostEvent::MouseButton {
+            button: HostMouseButton::Left,
+            state: HostButtonState::Up,
+        }],
+        vec![HostEvent::CursorMove {
+            x: 450.0,
+            y: 25.0,
+            dx: 400.0,
+            dy: -25.0,
+        }],
+        vec![HostEvent::MouseButton {
+            button: HostMouseButton::Left,
+            state: HostButtonState::Down,
+        }],
+        vec![HostEvent::MouseButton {
+            button: HostMouseButton::Left,
+            state: HostButtonState::Up,
+        }],
+    ];
+    let expected = [
+        vec!["frame.InputChanged:MouseMovement", "UIS.InputChanged:false"],
+        vec![
+            "frame.InputBegan:MouseButton1",
+            "CAS:Begin",
+            "UIS.InputBegan:true",
+        ],
+        vec![
+            "frame.InputEnded:MouseButton1",
+            "CAS:End",
+            "UIS.InputEnded:true",
+        ],
+        vec!["UIS.InputChanged:false"],
+        vec!["button.InputBegan:MouseButton1", "UIS.InputBegan:true"],
+        vec![
+            "button.InputEnded:MouseButton1",
+            "button.MouseButton1Click",
+            "button.Activated",
+            "UIS.InputEnded:true",
+        ],
+    ];
+    for (events, expected_lines) in batches.into_iter().zip(expected) {
+        engine.push_input(events);
+        engine.advance(DT);
+        assert_eq!(lines(&mut engine), expected_lines);
+    }
+}

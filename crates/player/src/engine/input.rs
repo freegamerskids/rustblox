@@ -600,6 +600,10 @@ impl InputProvider for InputRuntime {
         result.map(|_| !events.is_empty())
     }
 
+    fn set_gui_signal_sink(&self, sink: Option<Rc<dyn GuiSignalSink>>) {
+        *self.shared.gui_sink.borrow_mut() = sink;
+    }
+
     fn drain_events(&self, sink: &mut dyn InputEventSink) -> Result<(), InputProviderError> {
         let events = self.service.borrow_mut().drain_events();
         *self.last_events.borrow_mut() = events.clone();

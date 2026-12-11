@@ -350,6 +350,20 @@ pub trait InputProvider {
     /// batch. Returns whether a batch ran.
     fn dispatch_frame(&self, time_ms: f32) -> Result<bool, InputProviderError>;
 
+    /// Installs the sink that receives GUI-object signals synchronously from
+    /// inside [`Self::dispatch_frame`].
+    ///
+    /// A provider that supports the synchronous GUI sequence stores the sink
+    /// and delivers each GUI-layer action through it while the input is in
+    /// the GUI layer, before `ContextActionService` and `UserInputService`.
+    /// The default implementation ignores the sink, leaving the provider's
+    /// GUI signals to the host's post-batch delivery.
+    ///
+    /// The sink runs Luau handlers. Those handlers must not re-enter the
+    /// provider's dispatch; mutations of service state follow the queued
+    /// mutation rule of input.md section 3.13.7.
+    fn set_gui_signal_sink(&self, _sink: Option<Rc<dyn crate::gui_api::GuiSignalSink>>) {}
+
     /// Drains the ordered script-visible signals accumulated by the provider.
     fn drain_events(&self, sink: &mut dyn InputEventSink) -> Result<(), InputProviderError>;
 
@@ -889,7 +903,9 @@ pub(crate) fn run_frame_input(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Resul
         (state.time * 1000.0) as f32
     };
     host.borrow_mut().input_dispatching = true;
+    provider.set_gui_signal_sink(Some(crate::gui_api::host_signal_sink(lua, host)));
     let dispatched = provider.dispatch_frame(time_ms);
+    provider.set_gui_signal_sink(None);
     host.borrow_mut().input_dispatching = false;
     apply_pending_ops(host)?;
     let delivery = {
