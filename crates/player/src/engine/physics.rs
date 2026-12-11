@@ -23,7 +23,7 @@
 //! skips a physics write whose previous value no longer matches the tree.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -56,12 +56,12 @@ pub struct PhysicsWorldProvider {
     dom: Rc<Dom>,
     metadata: Rc<dyn ScriptMetadata>,
     world: World,
-    parts: HashMap<Ref, MirroredPart>,
-    by_id: HashMap<PartId, Ref>,
-    joints: HashMap<Ref, MirroredJoint>,
-    attachments: HashMap<Ref, MirroredAttachment>,
-    constraints: HashMap<Ref, MirroredConstraint>,
-    no_collisions: HashMap<Ref, MirroredNoCollision>,
+    parts: BTreeMap<Ref, MirroredPart>,
+    by_id: BTreeMap<PartId, Ref>,
+    joints: BTreeMap<Ref, MirroredJoint>,
+    attachments: BTreeMap<Ref, MirroredAttachment>,
+    constraints: BTreeMap<Ref, MirroredConstraint>,
+    no_collisions: BTreeMap<Ref, MirroredNoCollision>,
     terrain: Option<Rc<RefCell<TerrainEngine>>>,
     terrain_revision: Option<u64>,
     effects: Option<Rc<RefCell<super::effects::EffectsHost>>>,
@@ -230,12 +230,12 @@ impl PhysicsWorldProvider {
             dom,
             metadata,
             world: World::new(),
-            parts: HashMap::new(),
-            by_id: HashMap::new(),
-            joints: HashMap::new(),
-            attachments: HashMap::new(),
-            constraints: HashMap::new(),
-            no_collisions: HashMap::new(),
+            parts: BTreeMap::new(),
+            by_id: BTreeMap::new(),
+            joints: BTreeMap::new(),
+            attachments: BTreeMap::new(),
+            constraints: BTreeMap::new(),
+            no_collisions: BTreeMap::new(),
             terrain: None,
             terrain_revision: None,
             effects: None,
