@@ -2,11 +2,11 @@
 
 use rbx_dom::{Dom, Instance, SignalKind, SignalTarget};
 use rbx_net::{
-    ClientConfig, ClientEvent, LoopbackTransport, NetError, NetValue, ReceiveOrder,
-    ReplicationClient, ReplicationServer, ServerConfig, ServerEvent, StreamOutBehavior,
-    StreamingConfig,
+    ClientConfig, ClientEvent, LoopbackTransport, NetError, NetValue, ProtocolVersion,
+    ReceiveOrder, ReplicationClient, ReplicationServer, ServerConfig, ServerEvent,
+    StreamOutBehavior, StreamingConfig,
 };
-use rbx_variant::{Ref, Variant};
+use rbx_variant::{CustomPhysicalProperties, Ref, Variant};
 
 struct TestClient {
     client: ReplicationClient,
@@ -156,6 +156,64 @@ fn creation_applies_state_before_parenting() {
     assert!(
         changed.is_some() && added.is_some() && changed < added,
         "property events precede the parent event: {events:?}"
+    );
+}
+
+fn custom_physics(acoustic_absorption: f32) -> Variant {
+    Variant::PhysicalProperties(Some(CustomPhysicalProperties {
+        density: 2.5,
+        friction: 0.2,
+        elasticity: 0.6,
+        friction_weight: 1.25,
+        elasticity_weight: 0.75,
+        acoustic_absorption,
+    }))
+}
+
+#[test]
+fn physical_properties_acoustic_absorption_round_trips() {
+    let mut world = World::new(1);
+    let workspace = world.service("Workspace");
+    let part = world.new_instance("Part");
+    part.set_name("Muffled").expect("name");
+    part.set_property("CustomPhysicalProperties", custom_physics(0.25))
+        .expect("physical properties");
+    part.set_parent(Some(&workspace)).expect("parent");
+
+    world.server_send();
+    let net_id = world.net_id(&part);
+    let replica = world.clients[0].client.replica(net_id).expect("replica");
+    assert_eq!(
+        replica.get_property("CustomPhysicalProperties"),
+        Some(custom_physics(0.25)),
+        "a non-default acoustic absorption survives the round trip"
+    );
+}
+
+#[test]
+fn physical_properties_keep_the_five_field_body_before_minor_two() {
+    let config = ClientConfig {
+        version: ProtocolVersion::new(1, 1),
+        ..ClientConfig::default()
+    };
+    let mut world = World::with_config(ServerConfig::default(), config, 1);
+    let workspace = world.service("Workspace");
+    let part = world.new_instance("Part");
+    part.set_name("Muffled").expect("name");
+    part.set_property("CustomPhysicalProperties", custom_physics(0.25))
+        .expect("physical properties");
+    part.set_parent(Some(&workspace)).expect("parent");
+
+    world.server_send();
+    let net_id = world.net_id(&part);
+    let replica = world.clients[0]
+        .client
+        .replica(net_id)
+        .expect("the five-field body decodes");
+    assert_eq!(
+        replica.get_property("CustomPhysicalProperties"),
+        Some(custom_physics(1.0)),
+        "a minor-1 session reads the acoustic-absorption default"
     );
 }
 

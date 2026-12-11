@@ -13,8 +13,9 @@ use crate::error::{DiscardReason, NetError, ProtocolError, TransportError};
 use crate::ids::{CallId, ClientId, NetId};
 use crate::message::{
     CHARACTER_INTENT_BURST, CHARACTER_INTENT_MINOR, CHARACTER_INTENTS_PER_SECOND, CharacterIntent,
-    CharacterRotation, InstanceState, Message, PROTOCOL_VERSION, ParentRef, ProtocolVersion,
-    RejectCode, ReplicationOp, decode_message, encode_message, encode_replication_frames,
+    CharacterRotation, InstanceState, Message, PROTOCOL_MINOR, PROTOCOL_VERSION, ParentRef,
+    ProtocolVersion, RejectCode, ReplicationOp, decode_message_minor, encode_message,
+    encode_message_minor, encode_replication_frames_minor,
 };
 use crate::rate::TokenBucket;
 use crate::remote::{BoundedQueue, payload_size};
@@ -642,7 +643,11 @@ impl ReplicationServer {
                 "the remote instance has the wrong class for this method",
             ));
         }
-        let size = payload_size(&args)?;
+        let minor = self
+            .clients
+            .get(&client)
+            .map_or(PROTOCOL_MINOR, |slot| slot.minor);
+        let size = payload_size(&args, minor)?;
         if reliable {
             if size > crate::MAX_RELIABLE_PAYLOAD {
                 return Err(NetError::MessageTooLarge {
@@ -687,7 +692,11 @@ impl ReplicationServer {
                 "the instance is not a RemoteFunction",
             ));
         }
-        let size = payload_size(&args)?;
+        let minor = self
+            .clients
+            .get(&client)
+            .map_or(PROTOCOL_MINOR, |slot| slot.minor);
+        let size = payload_size(&args, minor)?;
         if size > crate::MAX_RELIABLE_PAYLOAD {
             return Err(NetError::MessageTooLarge {
                 limit: crate::MAX_RELIABLE_PAYLOAD,
@@ -727,7 +736,11 @@ impl ReplicationServer {
     ) -> Result<(), NetError> {
         let (result, graph) = match result {
             Ok(args) => {
-                let size = payload_size(&args)?;
+                let minor = self
+                    .clients
+                    .get(&client)
+                    .map_or(PROTOCOL_MINOR, |slot| slot.minor);
+                let size = payload_size(&args, minor)?;
                 if size > crate::MAX_RELIABLE_PAYLOAD {
                     return Err(NetError::MessageTooLarge {
                         limit: crate::MAX_RELIABLE_PAYLOAD,
@@ -1168,7 +1181,15 @@ impl ReplicationServer {
                 },
             ));
         }
-        let (message, graph) = match decode_message(frame.payload) {
+        let minor = if slot.handshaken {
+            slot.minor
+        } else {
+            // The negotiated minor is not known before the hello; a hello
+            // carries no values and every other pre-handshake message is a
+            // protocol violation.
+            PROTOCOL_MINOR
+        };
+        let (message, graph) = match decode_message_minor(frame.payload, minor) {
             Ok(decoded) => decoded,
             Err(error) => {
                 return FrameOutcome::Disconnect(DisconnectReason::Protocol(
@@ -1384,7 +1405,7 @@ impl ReplicationServer {
             graph,
             values: std::mem::take(&mut args),
         };
-        match payload_size(&resolved) {
+        match payload_size(&resolved, slot.minor) {
             Ok(size) if size > limit_for(reliable) => {
                 self.discard(slot.id, DiscardReason::TooLarge);
                 return;
@@ -1412,7 +1433,7 @@ impl ReplicationServer {
             self.discard(slot.id, DiscardReason::NoHandler);
         } else {
             let key = (remote, slot.id);
-            let size = resolved.encoded_len().unwrap_or(0);
+            let size = resolved.encoded_len_for(slot.minor).unwrap_or(0);
             let queue = slot.event_queues.entry(key).or_default();
             if !queue.push(resolved, size) {
                 self.discard(slot.id, DiscardReason::QueueFull);
@@ -1448,7 +1469,7 @@ impl ReplicationServer {
             values: args,
         };
         if resolved
-            .encoded_len()
+            .encoded_len_for(slot.minor)
             .map(|size| size > crate::MAX_RELIABLE_PAYLOAD)
             .unwrap_or(true)
         {
@@ -1469,7 +1490,7 @@ impl ReplicationServer {
                 args: resolved,
             });
         } else {
-            let size = resolved.encoded_len().unwrap_or(0);
+            let size = resolved.encoded_len_for(slot.minor).unwrap_or(0);
             let queue = slot.invocation_queues.entry(remote).or_default();
             if !queue.push(
                 QueuedInvocation {
@@ -1499,7 +1520,7 @@ impl ReplicationServer {
             Ok(values) => {
                 let mut args = RemoteArgs { graph, values };
                 if args
-                    .encoded_len()
+                    .encoded_len_for(slot.minor)
                     .map(|size| size > crate::MAX_RELIABLE_PAYLOAD)
                     .unwrap_or(true)
                 {
@@ -1539,7 +1560,7 @@ impl ReplicationServer {
             send_control(&mut *slot.transport, &welcome)?;
         }
         let (ops, initial) = self.build_client_ops(slot)?;
-        for payload in encode_replication_frames(&NetGraph::new(), &ops)? {
+        for payload in encode_replication_frames_minor(&NetGraph::new(), &ops, slot.minor)? {
             let frame = encode_frame(Lane::Replication, &payload)?;
             slot.transport
                 .send(Reliability::ReliableOrdered, &frame)
@@ -1569,14 +1590,14 @@ impl ReplicationServer {
             } else {
                 Lane::Unreliable
             };
-            let payload = encode_message(&message, &remote.args.graph)?;
+            let payload = encode_message_minor(&message, &remote.args.graph, slot.minor)?;
             let frame = encode_frame(lane, &payload)?;
             slot.transport
                 .send(lane.reliability(), &frame)
                 .map_err(NetError::Transport)?;
         }
         while let Some(function) = slot.outbound_functions.pop_front() {
-            let payload = encode_message(&function.message, &function.graph)?;
+            let payload = encode_message_minor(&function.message, &function.graph, slot.minor)?;
             let frame = encode_frame(Lane::Function, &payload)?;
             slot.transport
                 .send(Reliability::ReliableOrdered, &frame)

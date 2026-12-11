@@ -15,11 +15,19 @@ use crate::wire::{Lane, MAX_FRAME_PAYLOAD, Reader, Writer};
 pub const PROTOCOL_MAJOR: u16 = 1;
 /// The protocol minor version this crate implements.
 ///
-/// Minor `1` adds the client-to-server `CharacterIntent` message. A peer that
-/// negotiated an older minor never sends it and rejects it as unknown.
-pub const PROTOCOL_MINOR: u16 = 1;
+/// Minor `1` adds the client-to-server `CharacterIntent` message. Minor `2`
+/// adds the acoustic-absorption field to `PhysicalProperties` values. A peer
+/// that negotiated an older minor never sends either addition.
+pub const PROTOCOL_MINOR: u16 = 2;
 /// The minor version that introduced [`Message::CharacterIntent`].
 pub const CHARACTER_INTENT_MINOR: u16 = 1;
+/// The minor version that introduced the acoustic-absorption field of a
+/// `PhysicalProperties` value.
+///
+/// A session that negotiated an older minor keeps the five-field
+/// `PhysicalProperties` body: the encoder omits the field and the decoder
+/// reads the `1.0` default.
+pub const PHYSICAL_PROPERTIES_ABSORPTION_MINOR: u16 = 2;
 /// The largest burst of character intents one client may send between server
 /// receive phases.
 pub const CHARACTER_INTENT_BURST: u32 = 16;
@@ -409,8 +417,22 @@ const OP_SET_TAGS: u8 = 0x06;
 const OP_RESYNC: u8 = 0x07;
 const OP_OWNERSHIP: u8 = 0x08;
 
-/// Encodes one message, using `graph` for any table values.
+/// Encodes one message at the current protocol minor, using `graph` for any
+/// table values.
 pub fn encode_message(message: &Message, graph: &NetGraph) -> Result<Vec<u8>, CodecError> {
+    encode_message_minor(message, graph, PROTOCOL_MINOR)
+}
+
+/// Encodes one message for a session that negotiated `minor`.
+///
+/// A value introduced after `minor` is never written in its newer form: the
+/// five-field `PhysicalProperties` body is used below
+/// [`PHYSICAL_PROPERTIES_ABSORPTION_MINOR`].
+pub fn encode_message_minor(
+    message: &Message,
+    graph: &NetGraph,
+    minor: u16,
+) -> Result<Vec<u8>, CodecError> {
     let mut writer = Writer::new();
     writer.u8(message.tag());
     match message {
@@ -442,10 +464,10 @@ pub fn encode_message(message: &Message, graph: &NetGraph) -> Result<Vec<u8>, Co
             writer.string(detail)?;
         }
         Message::SnapshotComplete => {}
-        Message::Replication(ops) => encode_ops_into(ops, graph, &mut writer)?,
+        Message::Replication(ops) => encode_ops_into(ops, graph, &mut writer, minor)?,
         Message::RemoteEvent { remote, args } | Message::UnreliableEvent { remote, args } => {
             writer.u64(remote.get());
-            encode_values_into(graph, args, &mut writer)?;
+            encode_values_into(graph, args, &mut writer, minor)?;
         }
         Message::CharacterIntent(intent) => {
             writer.u32(intent.sequence);
@@ -465,14 +487,14 @@ pub fn encode_message(message: &Message, graph: &NetGraph) -> Result<Vec<u8>, Co
         Message::RemoteFunctionInvoke { call, remote, args } => {
             writer.u64(call.get());
             writer.u64(remote.get());
-            encode_values_into(graph, args, &mut writer)?;
+            encode_values_into(graph, args, &mut writer, minor)?;
         }
         Message::RemoteFunctionResult { call, result } => {
             writer.u64(call.get());
             match result {
                 Ok(values) => {
                     writer.u8(0);
-                    encode_values_into(graph, values, &mut writer)?;
+                    encode_values_into(graph, values, &mut writer, minor)?;
                 }
                 Err(detail) => {
                     writer.u8(1);
@@ -484,11 +506,17 @@ pub fn encode_message(message: &Message, graph: &NetGraph) -> Result<Vec<u8>, Co
     Ok(writer.into_inner())
 }
 
-/// Decodes one message and its table graph.
+/// Decodes one message and its table graph at the current protocol minor.
 pub fn decode_message(bytes: &[u8]) -> Result<(Message, NetGraph), CodecError> {
+    decode_message_minor(bytes, PROTOCOL_MINOR)
+}
+
+/// Decodes one message and its table graph for a session that negotiated
+/// `minor`.
+pub fn decode_message_minor(bytes: &[u8], minor: u16) -> Result<(Message, NetGraph), CodecError> {
     let mut reader = Reader::new(bytes);
     let tag = reader.u8()?;
-    let mut decoder = Decoder::new(&mut reader);
+    let mut decoder = Decoder::new(&mut reader, minor);
     let message = match tag {
         TAG_HELLO => Message::ClientHello {
             version: ProtocolVersion::new(decoder.reader().u16()?, decoder.reader().u16()?),
@@ -523,7 +551,10 @@ pub fn decode_message(bytes: &[u8]) -> Result<(Message, NetGraph), CodecError> {
             }
         }
         TAG_SNAPSHOT_COMPLETE => Message::SnapshotComplete,
-        TAG_REPLICATION => Message::Replication(decode_ops(decoder.reader())?),
+        TAG_REPLICATION => {
+            let minor = decoder.minor();
+            Message::Replication(decode_ops(decoder.reader(), minor)?)
+        }
         TAG_REMOTE_EVENT => {
             let remote = decode_net_id(decoder.reader())?;
             let args = decoder.values()?;
@@ -603,6 +634,7 @@ fn encode_ops_into(
     ops: &[ReplicationOp],
     graph: &NetGraph,
     writer: &mut Writer,
+    minor: u16,
 ) -> Result<(), CodecError> {
     if ops.len() > crate::value::MAX_TABLE_ENTRIES {
         return Err(CodecError::LimitExceeded {
@@ -611,7 +643,7 @@ fn encode_ops_into(
     }
     writer.count(ops.len())?;
     for op in ops {
-        encode_op_into(op, graph, writer)?;
+        encode_op_into(op, graph, writer, minor)?;
     }
     Ok(())
 }
@@ -620,6 +652,7 @@ fn encode_op_into(
     op: &ReplicationOp,
     graph: &NetGraph,
     writer: &mut Writer,
+    minor: u16,
 ) -> Result<(), CodecError> {
     match op {
         ReplicationOp::Create {
@@ -632,7 +665,7 @@ fn encode_op_into(
             writer.u64(id.get());
             writer.string(class)?;
             encode_parent(writer, *parent);
-            encode_state(writer, graph, state)?;
+            encode_state(writer, graph, state, minor)?;
         }
         ReplicationOp::Destroy { ids } => {
             writer.u8(OP_DESTROY);
@@ -655,7 +688,7 @@ fn encode_op_into(
             writer.u8(OP_SET_PROPERTY);
             writer.u64(id.get());
             writer.string(name)?;
-            Encoder::new(graph, writer).value(value, 0)?;
+            Encoder::new(graph, writer, minor).value(value, 0)?;
         }
         ReplicationOp::SetAttribute { id, name, value } => {
             writer.u8(OP_SET_ATTRIBUTE);
@@ -664,7 +697,7 @@ fn encode_op_into(
             match value {
                 Some(value) => {
                     writer.bool(true);
-                    Encoder::new(graph, writer).value(value, 0)?;
+                    Encoder::new(graph, writer, minor).value(value, 0)?;
                 }
                 None => writer.bool(false),
             }
@@ -683,7 +716,7 @@ fn encode_op_into(
         ReplicationOp::Resync { id, state } => {
             writer.u8(OP_RESYNC);
             writer.u64(id.get());
-            encode_state(writer, graph, state)?;
+            encode_state(writer, graph, state, minor)?;
         }
         ReplicationOp::Ownership {
             id,
@@ -734,6 +767,7 @@ fn encode_state(
     writer: &mut Writer,
     graph: &NetGraph,
     state: &InstanceState,
+    minor: u16,
 ) -> Result<(), CodecError> {
     if state.properties.len() > crate::value::MAX_TABLE_ENTRIES
         || state.attributes.len() > crate::value::MAX_TABLE_ENTRIES
@@ -746,12 +780,12 @@ fn encode_state(
     writer.count(state.properties.len())?;
     for (name, value) in &state.properties {
         writer.string(name)?;
-        Encoder::new(graph, writer).value(value, 0)?;
+        Encoder::new(graph, writer, minor).value(value, 0)?;
     }
     writer.count(state.attributes.len())?;
     for (name, value) in &state.attributes {
         writer.string(name)?;
-        Encoder::new(graph, writer).value(value, 0)?;
+        Encoder::new(graph, writer, minor).value(value, 0)?;
     }
     writer.count(state.tags.len())?;
     for tag in &state.tags {
@@ -761,20 +795,21 @@ fn encode_state(
 }
 
 fn decode_state(decoder: &mut Decoder<'_, '_>) -> Result<InstanceState, CodecError> {
+    let minor = decoder.minor();
     let property_count = decoder.reader().count(crate::value::MAX_TABLE_ENTRIES)?;
     let mut properties = Vec::with_capacity(property_count.min(1024));
     for _ in 0..property_count {
         let name = decoder.reader().string()?;
         // Each property value is its own encoding scope, so its table
         // numbering restarts at zero.
-        let value = Decoder::new(decoder.reader()).value(0)?;
+        let value = Decoder::new(decoder.reader(), minor).value(0)?;
         properties.push((name, value));
     }
     let attribute_count = decoder.reader().count(crate::value::MAX_TABLE_ENTRIES)?;
     let mut attributes = Vec::with_capacity(attribute_count.min(1024));
     for _ in 0..attribute_count {
         let name = decoder.reader().string()?;
-        let value = Decoder::new(decoder.reader()).value(0)?;
+        let value = Decoder::new(decoder.reader(), minor).value(0)?;
         attributes.push((name, value));
     }
     let tag_count = decoder.reader().count(crate::value::MAX_TABLE_ENTRIES)?;
@@ -789,11 +824,11 @@ fn decode_state(decoder: &mut Decoder<'_, '_>) -> Result<InstanceState, CodecErr
     })
 }
 
-fn decode_ops(reader: &mut Reader<'_>) -> Result<Vec<ReplicationOp>, CodecError> {
+fn decode_ops(reader: &mut Reader<'_>, minor: u16) -> Result<Vec<ReplicationOp>, CodecError> {
     let count = reader.count(crate::value::MAX_TABLE_ENTRIES)?;
     let mut ops = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        let mut decoder = Decoder::new(reader);
+        let mut decoder = Decoder::new(reader, minor);
         let op = decode_op(&mut decoder)?;
         ops.push(op);
     }
@@ -885,13 +920,26 @@ pub fn encode_replication_frames(
     graph: &NetGraph,
     ops: &[ReplicationOp],
 ) -> Result<Vec<Vec<u8>>, CodecError> {
+    encode_replication_frames_minor(graph, ops, PROTOCOL_MINOR)
+}
+
+/// Encodes a replication batch for a session that negotiated `minor`.
+///
+/// Each returned payload is one `Replication` message that fits
+/// [`MAX_FRAME_PAYLOAD`]. A single operation that does not fit returns
+/// [`CodecError::LengthTooLong`].
+pub fn encode_replication_frames_minor(
+    graph: &NetGraph,
+    ops: &[ReplicationOp],
+    minor: u16,
+) -> Result<Vec<Vec<u8>>, CodecError> {
     if ops.is_empty() {
         return Ok(Vec::new());
     }
     let mut encoded_ops = Vec::with_capacity(ops.len());
     for op in ops {
         let mut writer = Writer::new();
-        encode_op_into(op, graph, &mut writer)?;
+        encode_op_into(op, graph, &mut writer, minor)?;
         encoded_ops.push(writer.into_inner());
     }
     let mut frames = Vec::new();
@@ -1102,6 +1150,10 @@ mod tests {
             ProtocolVersion::negotiate(local, ProtocolVersion::new(1, 1)),
             Ok(ProtocolVersion::new(1, 1))
         );
-        assert!(ProtocolVersion::negotiate(local, ProtocolVersion::new(1, 2)).is_err());
+        assert_eq!(
+            ProtocolVersion::negotiate(local, ProtocolVersion::new(1, 2)),
+            Ok(ProtocolVersion::new(1, 2))
+        );
+        assert!(ProtocolVersion::negotiate(local, ProtocolVersion::new(1, 3)).is_err());
     }
 }

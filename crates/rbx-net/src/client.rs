@@ -12,7 +12,7 @@ use crate::error::{DiscardReason, NetError, ProtocolError};
 use crate::ids::{CallId, ClientId, NetId};
 use crate::message::{
     CHARACTER_INTENT_MINOR, CharacterIntent, Message, PROTOCOL_VERSION, ParentRef, ProtocolVersion,
-    RejectCode, ReplicationOp, decode_message, encode_message,
+    RejectCode, ReplicationOp, decode_message_minor, encode_message_minor,
 };
 use crate::rate::RemoteRate;
 use crate::remote::{BoundedQueue, payload_size};
@@ -498,8 +498,8 @@ impl ReplicationClient {
                 reliability,
             });
         }
-        let (message, graph) =
-            decode_message(frame.payload).map_err(ProtocolError::MalformedMessage)?;
+        let (message, graph) = decode_message_minor(frame.payload, self.session_minor())
+            .map_err(ProtocolError::MalformedMessage)?;
         if message.lane() != frame.lane {
             return Err(ProtocolError::WrongLane {
                 expected: message.lane(),
@@ -507,6 +507,20 @@ impl ReplicationClient {
             });
         }
         Ok((frame.lane, message, graph))
+    }
+
+    /// The minor a value codec must use for this session.
+    ///
+    /// Before the welcome arrives the client has not learned the server's
+    /// answer, but the protocol guarantees the server never negotiates a
+    /// minor above the one the client offered, so its own offered minor is
+    /// the correct bound for frames that share a batch with the welcome.
+    fn session_minor(&self) -> u16 {
+        if matches!(self.phase, Phase::Active) {
+            self.negotiated_minor
+        } else {
+            self.config.version.minor
+        }
     }
 
     fn fail<T>(&mut self, error: ProtocolError) -> Result<T, NetError> {
@@ -579,7 +593,7 @@ impl ReplicationClient {
 
     fn send_message(&mut self, message: &Message, graph: &NetGraph) -> Result<(), NetError> {
         let lane = message.lane();
-        let payload = encode_message(message, graph)?;
+        let payload = encode_message_minor(message, graph, self.session_minor())?;
         let frame = encode_frame(lane, &payload)?;
         self.transport
             .send(lane.reliability(), &frame)
@@ -618,7 +632,7 @@ impl ReplicationClient {
         if class != "RemoteEvent" {
             return Err(NetError::InvalidState("the instance is not a RemoteEvent"));
         }
-        let size = payload_size(&args)?;
+        let size = payload_size(&args, self.session_minor())?;
         if size > crate::MAX_RELIABLE_PAYLOAD {
             return Err(NetError::MessageTooLarge {
                 limit: crate::MAX_RELIABLE_PAYLOAD,
@@ -654,7 +668,7 @@ impl ReplicationClient {
                 "the instance is not an UnreliableRemoteEvent",
             ));
         }
-        let size = payload_size(&args)?;
+        let size = payload_size(&args, self.session_minor())?;
         if size > crate::MAX_UNRELIABLE_PAYLOAD {
             self.diagnostics.push(format!(
                 "unreliable remote event dropped: {size} bytes exceeds {}",
@@ -689,7 +703,7 @@ impl ReplicationClient {
                 "the instance is not a RemoteFunction",
             ));
         }
-        let size = payload_size(&args)?;
+        let size = payload_size(&args, self.session_minor())?;
         if size > crate::MAX_RELIABLE_PAYLOAD {
             return Err(NetError::MessageTooLarge {
                 limit: crate::MAX_RELIABLE_PAYLOAD,
@@ -723,7 +737,7 @@ impl ReplicationClient {
         }
         let (result, graph) = match result {
             Ok(args) => {
-                let size = payload_size(&args)?;
+                let size = payload_size(&args, self.session_minor())?;
                 if size > crate::MAX_RELIABLE_PAYLOAD {
                     return Err(NetError::MessageTooLarge {
                         limit: crate::MAX_RELIABLE_PAYLOAD,
@@ -1208,7 +1222,7 @@ impl ReplicationClient {
             graph,
             values: args,
         };
-        let size = match args.encoded_len() {
+        let size = match args.encoded_len_for(self.session_minor()) {
             Ok(size) => size,
             Err(_) => {
                 self.discard(DiscardReason::TooLarge);
@@ -1267,7 +1281,7 @@ impl ReplicationClient {
             graph,
             values: args,
         };
-        let size = match args.encoded_len() {
+        let size = match args.encoded_len_for(self.session_minor()) {
             Ok(size) => size,
             Err(_) => {
                 self.discard(DiscardReason::TooLarge);
@@ -1308,7 +1322,7 @@ impl ReplicationClient {
             Ok(values) => {
                 let mut args = RemoteArgs { graph, values };
                 if args
-                    .encoded_len()
+                    .encoded_len_for(self.session_minor())
                     .map(|size| size > crate::MAX_RELIABLE_PAYLOAD)
                     .unwrap_or(true)
                 {

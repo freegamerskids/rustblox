@@ -5,9 +5,9 @@ use std::collections::VecDeque;
 use crate::error::CodecError;
 use crate::value::RemoteArgs;
 
-/// The encoded argument tuple size in bytes.
-pub(crate) fn payload_size(args: &RemoteArgs) -> Result<usize, CodecError> {
-    args.encoded_len()
+/// The encoded argument tuple size in bytes at a session's negotiated minor.
+pub(crate) fn payload_size(args: &RemoteArgs, minor: u16) -> Result<usize, CodecError> {
+    args.encoded_len_for(minor)
 }
 
 /// A FIFO with the documented count and byte bounds.

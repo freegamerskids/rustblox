@@ -163,7 +163,7 @@ Luau tables, buffers, functions or threads.
 | `0x10` | `SharedString` | `Bytes` |
 | `0x11` | `SecurityCapabilities` | `u64` |
 | `0x12` | `OptionalCFrame` | `u8` presence, then twelve `f32` |
-| `0x13` | `PhysicalProperties` | `u8` presence, then five `f32` |
+| `0x13` | `PhysicalProperties` | `u8` presence; when present five `f32`, then from minor `2` a sixth `f32` |
 | `0x14` | `Font` | `String` family, `u16` weight, `u8` style, `u8` face presence, optional `String` |
 | `0x15` | `Unsupported` | none; behaves as `Nil` |
 
@@ -180,10 +180,13 @@ only produce `Number` from Luau numbers. Likewise `BinaryString`,
 `SecurityCapabilities`, `OptionalCFrame`, `PhysicalProperties` and `Font` are
 property-only values.
 
-The `PhysicalProperties` body carries the five documented physical values.
-Acoustic absorption is not part of this value model: a decoder sets it to the
-`1.0` default, and a non-default value is not sent. It is a hidden,
-non-scriptable field of the storage format rather than a replicated property.
+The `PhysicalProperties` body carries the five documented physical values:
+density, friction, elasticity, friction weight and elasticity weight. Minor
+`2` appends the acoustic absorption as a sixth `f32`. A session that
+negotiated minor `0` or `1` keeps the five-field body: the encoder omits the
+field and the decoder reads the `1.0` default. Acoustic absorption is a
+hidden, non-scriptable field of the storage format, and it travels only
+inside this value; it is not a separate replicated property.
 
 ### 6.2 Datatypes
 
@@ -274,13 +277,17 @@ instance that has one; an instance that has never been replicated is encoded as
 ## 7. Versioning and handshake
 
 The protocol version is a major/minor pair. This document defines major `1`,
-minor `1`:
+minor `2`:
 
-- `PROTOCOL_MAJOR = 1`, `PROTOCOL_MINOR = 1`.
+- `PROTOCOL_MAJOR = 1`, `PROTOCOL_MINOR = 2`.
 - Minor `1` introduces the client-to-server `CharacterIntent` message. A
   session that negotiated minor `0` never sends it: the client drops the
   queued intent, and a server that receives one anyway treats it as an
   unknown message and disconnects the peer.
+- Minor `2` adds the acoustic-absorption field to a `PhysicalProperties`
+  value. A session that negotiated minor `0` or `1` keeps the five-field
+  body: the encoder writes only the five documented values and the decoder
+  reads the `1.0` default.
 - Majors are incompatible. A peer that receives a different major sends
   `ServerReject` with `IncompatibleVersion` and closes.
 - Minors are additive. A server accepts a client whose minor is less than or
@@ -696,7 +703,7 @@ unreliable transform message and would not change the ownership messages.
 | Constant | Value | Applies to |
 |:---------|:------|:-----------|
 | `MAX_FRAME_PAYLOAD` | 4,194,304 bytes | Every frame |
-| `PROTOCOL_MAJOR`, `PROTOCOL_MINOR` | `1`, `1` | Handshake |
+| `PROTOCOL_MAJOR`, `PROTOCOL_MINOR` | `1`, `2` | Handshake |
 | `CHARACTER_INTENT_BURST` | 16 | Accepted character intents between two server receive phases |
 | `CHARACTER_INTENTS_PER_SECOND` | 240 | Character-intent refill at the 60 Hz tick rate |
 | `MAX_RELIABLE_PAYLOAD` | 65,536 bytes | Reliable remote event, function invocation and response |
@@ -778,6 +785,11 @@ never evicted.
     create/property path carries it with no extra wire shape and no lifetime
     to manage. The client's host-side read supplies the state to remote
     procedural animation.
+14. **Acoustic absorption rides the physical-properties value.** The field is
+    appended only when both peers negotiated minor `2`, so an older session
+    keeps the five-field body and reads the default. A non-default absorption
+    therefore survives replication between current peers without adding a
+    property, attribute or message.
 
 ### 14.2 Open questions
 
@@ -830,3 +842,5 @@ The implementation tests live in `crates/rbx-net/tests/loopback.rs` and
 | P18 | Intent with a long movement vector, a `NaN` component, a stale sequence and a camera yaw | Vector clamped to unit length, `NaN` becomes zero, stale intent ignored, yaw normalized; a movement-relative yaw is cleared |
 | P19 | 30 intents buffered before one server receive | `CHARACTER_INTENT_BURST` accepted, the rest dropped with a rate-limit diagnostic |
 | P20 | Intent from a client that negotiated minor `0` | The client queues nothing and the server receives no intent |
+| P21 | `CustomPhysicalProperties` with acoustic absorption `0.25` on a minor-`2` session | The replica carries `0.25` |
+| P22 | The same value on a minor-`1` session | The five-field body decodes and the replica reads the `1.0` default |

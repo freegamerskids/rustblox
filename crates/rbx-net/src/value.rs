@@ -25,6 +25,7 @@ use rbx_variant::{
 
 use crate::error::CodecError;
 use crate::ids::NetId;
+use crate::message::{PHYSICAL_PROPERTIES_ABSORPTION_MINOR, PROTOCOL_MINOR};
 use crate::wire::{Reader, Writer};
 
 /// The maximum number of tables one message may introduce.
@@ -311,6 +312,10 @@ pub enum NetValue {
     /// An optional coordinate frame.
     OptionalCFrame(Option<CFrame>),
     /// Custom physical properties; `None` means material defaults.
+    ///
+    /// The acoustic-absorption field is carried only when the session
+    /// negotiated [`PHYSICAL_PROPERTIES_ABSORPTION_MINOR`] or newer; an older
+    /// session keeps the five-field body and reads the `1.0` default.
     PhysicalProperties(Option<CustomPhysicalProperties>),
     /// A font face.
     Font(Font),
@@ -627,9 +632,15 @@ impl RemoteArgs {
         }
     }
 
-    /// The encoded payload size in bytes.
+    /// The encoded payload size in bytes at the current protocol minor.
     pub fn encoded_len(&self) -> Result<usize, CodecError> {
-        encode_tuple(&self.graph, &self.values).map(|bytes| bytes.len())
+        self.encoded_len_for(PROTOCOL_MINOR)
+    }
+
+    /// The encoded payload size in bytes for a session that negotiated
+    /// `minor`.
+    pub(crate) fn encoded_len_for(&self, minor: u16) -> Result<usize, CodecError> {
+        encode_tuple_with_minor(&self.graph, &self.values, minor).map(|bytes| bytes.len())
     }
 }
 
@@ -685,6 +696,7 @@ pub(crate) fn encode_values_into(
     graph: &NetGraph,
     values: &[NetValue],
     writer: &mut Writer,
+    minor: u16,
 ) -> Result<(), CodecError> {
     if values.len() > MAX_TABLE_ENTRIES {
         return Err(CodecError::LimitExceeded {
@@ -692,7 +704,7 @@ pub(crate) fn encode_values_into(
         });
     }
     writer.count(values.len())?;
-    let mut encoder = Encoder::new(graph, writer);
+    let mut encoder = Encoder::new(graph, writer, minor);
     for value in values {
         encoder.value(value, 0)?;
     }
@@ -701,22 +713,42 @@ pub(crate) fn encode_values_into(
 
 /// Encodes a tuple: a `u32` count followed by each value.
 pub fn encode_tuple(graph: &NetGraph, values: &[NetValue]) -> Result<Vec<u8>, CodecError> {
+    encode_tuple_with_minor(graph, values, PROTOCOL_MINOR)
+}
+
+fn encode_tuple_with_minor(
+    graph: &NetGraph,
+    values: &[NetValue],
+    minor: u16,
+) -> Result<Vec<u8>, CodecError> {
     let mut writer = Writer::new();
-    encode_values_into(graph, values, &mut writer)?;
+    encode_values_into(graph, values, &mut writer, minor)?;
     Ok(writer.into_inner())
 }
 
 /// Encodes one value without a tuple prefix.
 pub fn encode_value(graph: &NetGraph, value: &NetValue) -> Result<Vec<u8>, CodecError> {
+    encode_value_with_minor(graph, value, PROTOCOL_MINOR)
+}
+
+fn encode_value_with_minor(
+    graph: &NetGraph,
+    value: &NetValue,
+    minor: u16,
+) -> Result<Vec<u8>, CodecError> {
     let mut writer = Writer::new();
-    Encoder::new(graph, &mut writer).value(value, 0)?;
+    Encoder::new(graph, &mut writer, minor).value(value, 0)?;
     Ok(writer.into_inner())
 }
 
 /// Decodes a tuple and the tables it references.
 pub fn decode_tuple(bytes: &[u8]) -> Result<RemoteArgs, CodecError> {
+    decode_tuple_with_minor(bytes, PROTOCOL_MINOR)
+}
+
+fn decode_tuple_with_minor(bytes: &[u8], minor: u16) -> Result<RemoteArgs, CodecError> {
     let mut reader = Reader::new(bytes);
-    let mut decoder = Decoder::new(&mut reader);
+    let mut decoder = Decoder::new(&mut reader, minor);
     let values = decoder.values()?;
     let graph = decoder.finish();
     reader.finish()?;
@@ -725,8 +757,12 @@ pub fn decode_tuple(bytes: &[u8]) -> Result<RemoteArgs, CodecError> {
 
 /// Decodes one value and the tables it references.
 pub fn decode_value(bytes: &[u8]) -> Result<(NetGraph, NetValue), CodecError> {
+    decode_value_with_minor(bytes, PROTOCOL_MINOR)
+}
+
+fn decode_value_with_minor(bytes: &[u8], minor: u16) -> Result<(NetGraph, NetValue), CodecError> {
     let mut reader = Reader::new(bytes);
-    let mut decoder = Decoder::new(&mut reader);
+    let mut decoder = Decoder::new(&mut reader, minor);
     let value = decoder.value(0)?;
     let graph = decoder.finish();
     reader.finish()?;
@@ -743,15 +779,18 @@ pub(crate) struct Encoder<'a, 'w> {
     writer: &'w mut Writer,
     tables: HashMap<TableId, TableState>,
     next_table: u32,
+    minor: u16,
 }
 
 impl<'a, 'w> Encoder<'a, 'w> {
-    pub(crate) fn new(graph: &'a NetGraph, writer: &'w mut Writer) -> Self {
+    /// Creates an encoder for a session that negotiated `minor`.
+    pub(crate) fn new(graph: &'a NetGraph, writer: &'w mut Writer, minor: u16) -> Self {
         Self {
             graph,
             writer,
             tables: HashMap::new(),
             next_table: 0,
+            minor,
         }
     }
 
@@ -846,6 +885,9 @@ impl<'a, 'w> Encoder<'a, 'w> {
                         self.writer.f32(value.elasticity);
                         self.writer.f32(value.friction_weight);
                         self.writer.f32(value.elasticity_weight);
+                        if self.minor >= PHYSICAL_PROPERTIES_ABSORPTION_MINOR {
+                            self.writer.f32(value.acoustic_absorption);
+                        }
                     }
                     None => self.writer.bool(false),
                 }
@@ -915,19 +957,27 @@ pub(crate) struct Decoder<'r, 'b> {
     reader: &'r mut Reader<'b>,
     tables: Vec<NetTable>,
     complete: usize,
+    minor: u16,
 }
 
 impl<'r, 'b> Decoder<'r, 'b> {
-    pub(crate) fn new(reader: &'r mut Reader<'b>) -> Self {
+    /// Creates a decoder for a session that negotiated `minor`.
+    pub(crate) fn new(reader: &'r mut Reader<'b>, minor: u16) -> Self {
         Self {
             reader,
             tables: Vec::new(),
             complete: 0,
+            minor,
         }
     }
 
     pub(crate) fn reader(&mut self) -> &mut Reader<'b> {
         self.reader
+    }
+
+    /// The protocol minor this decoder was created for.
+    pub(crate) fn minor(&self) -> u16 {
+        self.minor
     }
 
     pub(crate) fn values(&mut self) -> Result<Vec<NetValue>, CodecError> {
@@ -997,15 +1047,26 @@ impl<'r, 'b> Decoder<'r, 'b> {
             }
             TAG_PHYSICAL_PROPERTIES => {
                 if self.reader.bool()? {
+                    let density = self.reader.f32()?;
+                    let friction = self.reader.f32()?;
+                    let elasticity = self.reader.f32()?;
+                    let friction_weight = self.reader.f32()?;
+                    let elasticity_weight = self.reader.f32()?;
+                    // Older minors carry the five documented physical values
+                    // only; an absent acoustic field reads its file default.
+                    let acoustic_absorption = if self.minor >= PHYSICAL_PROPERTIES_ABSORPTION_MINOR
+                    {
+                        self.reader.f32()?
+                    } else {
+                        1.0
+                    };
                     NetValue::PhysicalProperties(Some(CustomPhysicalProperties {
-                        density: self.reader.f32()?,
-                        friction: self.reader.f32()?,
-                        elasticity: self.reader.f32()?,
-                        friction_weight: self.reader.f32()?,
-                        elasticity_weight: self.reader.f32()?,
-                        // The acoustic field is not part of this protocol's
-                        // value model; its default matches an absent file field.
-                        acoustic_absorption: 1.0,
+                        density,
+                        friction,
+                        elasticity,
+                        friction_weight,
+                        elasticity_weight,
+                        acoustic_absorption,
                     }))
                 } else {
                     NetValue::PhysicalProperties(None)
