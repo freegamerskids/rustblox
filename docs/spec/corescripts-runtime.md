@@ -880,6 +880,20 @@ sheet from opening):
   pinned Windows layout in this build is the legacy bar. Images and icon-font
   glyphs now draw; the remaining visible difference from the reference
   capture is the pill layout and the Foundation style tokens (previous gap).
+- **Core identity through signal connections.** Resolved: a connection now
+  records whether it was made with core identity and its handler thread
+  inherits that even when the firing thread is a host thread with no owning
+  script. This removed the repeated `GetFastFlag`/`CoreGui`/`SelectedCoreObject`
+  "lacking capability" failures from the new menu's React handlers.
+- `Instance:GetStyled(name, selector?)` is not implemented. Foundation's
+  interactable sidebar controls call it while rendering, and the failure
+  leaves the icon controls absent; the modern in-game menu's sidebar page
+  navigation (Settings, Help, ...) is therefore not reachable headlessly from
+  the interim host. The escape menu itself mounts and the People page renders.
+  The reference `115-menu-people.png` was captured with the tabbed (legacy)
+  in-game menu; the pinned desktop settings select the modern sidebar
+  (`FFlagEnableInGameMenuModernization`/`EnableInGameMenuChrome`), so the
+  layout family differs independently of the style-token gap.
 - **Compiled-patch translation.** Resolved. The discrepancy was `FASTCALL`
   (opcode 68) being walked as a two-word instruction: stock `getOpLength`
   treats it as one word, so the following `GETIMPORT`/`GETUPVAL` kept its
@@ -979,6 +993,13 @@ the world raycast with `TargetFilter` excluded, and the `Move`,
 the same input batch as `UserInputService`. `Icon` is a writable content
 string.
 
+**Connection identity.** A signal connection records the identity it was made
+under. Handlers fired by a host thread that has no owning script (input
+dispatch, a timer, a GUI action) still run as core when the connection was made
+by a core script, so `GetFastFlag`, `CoreGui` parenting and
+`GuiService.SelectedCoreObject` keep working inside the core UI's React event
+handlers.
+
 **Thumbnails.** `rbxthumb://type=AvatarHeadShot|Avatar|AvatarBust|Asset|GameIcon`
 resolves from the local thumbnail tree first, then through the public
 thumbnails API (`thumbnails.roblox.com/v1/...`, `imageUrl`, then the CDN image)
@@ -988,6 +1009,16 @@ apply, and the decoded image must match the requested size. Offline, no key
 resolves and the scripts' `LoadableImage` fallback draws its silhouette.
 `Players:GetUserThumbnailAsync` returns the canonical reference and whether the
 image is already loaded.
+
+**Capture status at the end of this burn-down.** With the desktop settings,
+`114`-style join capture shows no Luobu warning toast and no Cloud Play
+snackbar, and the leaderboard is hidden. Tab shows it. The modern escape menu
+mounts the People page (sidebar + page panel) but the sidebar's page switching
+is blocked by the `Instance:GetStyled` gap above, so the Settings and Help
+pages have no capture yet. A synthetic `rbxthumb://type=AvatarHeadShot&#38;id=1&#38;w=150&#38;h=150`
+image resolves through the public API and draws; the local offline player has
+`UserId = 0`, so its People row correctly draws the fallback silhouette
+instead of a stranger's avatar.
 
 ## 12. Open questions
 
