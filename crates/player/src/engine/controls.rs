@@ -20,7 +20,7 @@ use rbx_math::{CFrame, Vector2, Vector3};
 use rbx_script::{AnimProvider, CharacterService, QueryFilter};
 use rbx_variant::{EnumValue, Ref, Variant};
 
-use super::camera::{CameraBounds, CameraController};
+use super::camera::{CameraBounds, CameraController, player_occlusion_mode};
 use super::character::{self, state};
 use super::humanoid::CharacterSystem;
 use super::input::InputRuntime;
@@ -500,7 +500,7 @@ impl PlayerController {
         let max_zoom = float_property(&player, "CameraMaxZoomDistance")
             .filter(|value| *value > 0.0)
             .unwrap_or(128.0);
-        let occlusion_mode = enum_property(&player, "OcclusionMode").unwrap_or(0);
+        let occlusion_mode = player_occlusion_mode(&player);
         let bounds = CameraBounds::new(min_zoom, max_zoom, occlusion_mode);
         // A freshly constructed Player carries the reflection default `false`
         // for `DevEnableMouseLock`; the public rule copies

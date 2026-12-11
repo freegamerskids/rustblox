@@ -1003,7 +1003,18 @@ fn camera_offset_and_bounds_come_from_the_player() {
     let (mut engine, player, _humanoid) = preset_character(CFrame::new(0.0, 3.0, 0.0));
     set(&player, "CameraMinZoomDistance", Variant::Float32(2.0));
     set(&player, "CameraMaxZoomDistance", Variant::Float32(6.0));
+    set(
+        &player,
+        "DevCameraOcclusionMode",
+        Variant::Enum(EnumValue(1)),
+    );
     engine.advance(DT);
-    let distance = engine.player_controller().unwrap().camera().distance();
+    let controller = engine.player_controller().unwrap();
+    let distance = controller.camera().distance();
     assert!((distance - 6.0).abs() < 1.0e-5, "distance {distance}");
+    assert_eq!(
+        controller.camera().bounds().occlusion_mode,
+        1,
+        "Player.DevCameraOcclusionMode reaches the camera"
+    );
 }

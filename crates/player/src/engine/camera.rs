@@ -83,8 +83,18 @@ pub struct CameraBounds {
     pub min_distance: f32,
     /// `Player.CameraMaxZoomDistance`.
     pub max_distance: f32,
-    /// `Player.OcclusionMode` (`Zoom` or `Invisicam`).
+    /// `Player.DevCameraOcclusionMode` (`Zoom` or `Invisicam`).
     pub occlusion_mode: u32,
+}
+
+/// Reads the local player's occlusion mode.
+///
+/// The dump's member is `DevCameraOcclusionMode` (`Zoom` = 0,
+/// `Invisicam` = 1); `Player.OcclusionMode` does not exist. `Player` itself
+/// carries no default for the property, so a missing value falls back to
+/// `Zoom`.
+pub(crate) fn player_occlusion_mode(player: &Instance) -> u32 {
+    enum_property(player, "DevCameraOcclusionMode").unwrap_or(0)
 }
 
 impl CameraBounds {
@@ -883,4 +893,23 @@ fn transparency(part: &Instance) -> f32 {
     float_property(part, "Transparency")
         .or_else(|| float_property(part, "LocalTransparencyModifier"))
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom::ReflectionClasses;
+    use rbx_variant::EnumValue;
+
+    #[test]
+    fn player_occlusion_mode_reads_dev_camera_occlusion_mode() {
+        let dom = Dom::new(ReflectionClasses::default());
+        let player = dom.create_for_load("Player").expect("Player loads");
+        assert_eq!(player_occlusion_mode(&player), 0);
+        assert_eq!(player.get_property("OcclusionMode"), None);
+        player
+            .set_property("DevCameraOcclusionMode", Variant::Enum(EnumValue(1)))
+            .expect("DevCameraOcclusionMode is settable");
+        assert_eq!(player_occlusion_mode(&player), 1);
+    }
 }
