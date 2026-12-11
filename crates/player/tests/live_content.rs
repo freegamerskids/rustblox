@@ -31,7 +31,7 @@ use rbx_net::roblox::{
 use rbx_raknet::Address;
 use rbx_render::Geometry;
 use rbx_render::gpu::OverlayCommand;
-use rbx_variant::{Content, ContentId, ProtectedString, Variant};
+use rbx_variant::{Content, ContentId, EnumValue, ProtectedString, Variant};
 use sha2::{Digest, Sha256};
 
 const DT: f64 = 1.0 / 60.0;
@@ -49,7 +49,9 @@ const CLASSES: &[&str] = &[
     "StarterGui",
     "ScreenGui",
     "ImageLabel",
+    "Part",
     "MeshPart",
+    "SpecialMesh",
     "SurfaceAppearance",
     "Decal",
     "Sound",
@@ -153,6 +155,13 @@ fn gltf() -> (Vec<u8>, Vec<u8>) {
         .as_bytes()
         .to_vec();
     (json, buffer)
+}
+
+/// A synthetic version 1.01 one-triangle FileMesh from the spec text form.
+fn filemesh_triangle() -> Vec<u8> {
+    let mut bytes = b"version 1.01\n1\n".to_vec();
+    bytes.extend_from_slice(b"[0,0,0][0,0,1][0,0,0][1,0,0][0,0,1][1,0,0][0,1,0][0,0,1][0,1,0]");
+    bytes
 }
 
 fn animation_container() -> Vec<u8> {
@@ -260,6 +269,11 @@ fn server_place(texture: &str, with_surface: bool) -> Dom {
         set(&surface, "NormalMapContent", content_uri("rbxassetid://11"));
         let decal = make(&dom, "Decal", &part, "Decal");
         set(&decal, "Texture", content_id("rbxassetid://12"));
+
+        let holder = make(&dom, "Part", &workspace, "MeshHolder");
+        let special = make(&dom, "SpecialMesh", &holder, "Mesh");
+        set(&special, "MeshType", Variant::Enum(EnumValue(5)));
+        set(&special, "MeshId", content_id("rbxassetid://13"));
     }
 
     let sound = make(&dom, "Sound", &workspace, "Sound");
@@ -500,6 +514,14 @@ fn a_live_join_primes_textures_meshes_images_sounds_and_animation() {
             ),
             (
                 Entry {
+                    id: "rbxassetid://13",
+                    kind: "mesh",
+                    path: "triangle.mesh",
+                },
+                filemesh_triangle(),
+            ),
+            (
+                Entry {
                     id: "rbxassetid://300",
                     kind: "audio",
                     path: "tone.wav",
@@ -520,6 +542,7 @@ fn a_live_join_primes_textures_meshes_images_sounds_and_animation() {
     directory.write("content/quad.gltf", &gltf);
     directory.write("content/normal.png", &image);
     directory.write("content/decal.png", &image);
+    directory.write("content/triangle.mesh", &filemesh_triangle());
     directory.write("content/tone.wav", &audio);
     directory.write("content/wave.rbxmx", &animation);
     directory.write("content/mesh.bin", &buffer);
@@ -561,6 +584,16 @@ fn a_live_join_primes_textures_meshes_images_sounds_and_animation() {
     assert!((mesh.bounds.max.y - 0.5).abs() < 1e-5);
     let texture = part.texture.as_ref().expect("the primed TextureID loads");
     assert_eq!((texture.width, texture.height), (2, 2));
+    let special = input
+        .scene
+        .parts
+        .iter()
+        .find(|part| part.path.ends_with("MeshHolder"))
+        .expect("the FileMesh part reaches the scene");
+    assert!(
+        matches!(special.geometry, Geometry::Mesh { .. }),
+        "the primed FileMesh must replace the block fallback"
+    );
 
     let dom = client.engine().context().dom();
     let viewport = rbx_gui::Viewport::new(Vector2::new(200.0, 200.0), rbx_gui::Insets::default());
@@ -587,6 +620,7 @@ fn a_live_join_primes_textures_meshes_images_sounds_and_animation() {
         "rbxassetid://10",
         "rbxassetid://11",
         "rbxassetid://12",
+        "rbxassetid://13",
         "rbxassetid://100",
         "rbxassetid://300",
         "rbxassetid://400",
