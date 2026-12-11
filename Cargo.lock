@@ -2238,6 +2238,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rbx-coregui"
+version = "0.1.0"
+dependencies = [
+ "rbx-gui",
+ "rbx-math",
+]
+
+[[package]]
 name = "rbx-dom"
 version = "0.1.0"
 dependencies = [

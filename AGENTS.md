@@ -53,6 +53,7 @@ This project is an independent reimplementation. Roblox's code is proprietary.
 | `rbx-audio` | sound engine (plain ids, dom-independent) | math |
 | `rbx-input` | input pipeline (plain structs, dom-independent) | math |
 | `rbx-gui` | 2D GUI layout, paint order, hit testing (plain nodes, dom-independent) | math |
+| `rbx-coregui` | native core UI: topbar, player list, backpack, chat, escape menu, notifications (own designs) | gui, math |
 | `rbx-anim` | tween timelines, easing, keyframe pose evaluation and blending (dom-independent) | math |
 | `rbx-assets` | local content store, URI resolution, open-format decoding (dom-independent) | math |
 | `rbx-services` | local DataStore/MemoryStore/Messaging/teleport/marketplace backends (dom-independent) | math |
