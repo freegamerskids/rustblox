@@ -304,6 +304,11 @@ impl Session {
         self.clients.get(index).map(|client| &client.engine)
     }
 
+    /// Mutable access to one client script host, by zero-based index.
+    pub fn client_mut(&mut self, index: usize) -> Option<&mut Engine> {
+        self.clients.get_mut(index).map(|client| &mut client.engine)
+    }
+
     /// Advances every context by one frame.
     ///
     /// The server frame runs first, then each client frame in connection

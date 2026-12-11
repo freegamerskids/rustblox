@@ -1162,3 +1162,39 @@ and 3.6. It complements section 3.7 and changes no delta semantics.
 - **Determinism.** The frame performs the same tree walk in the same order on
   every run; frame timing never enters the simulation because the hook only
   sees `simDelta`.
+
+## 8. Windowed client host (this revision)
+
+This section records how `player play` drives the same scheduler from a winit
+window. It adds no events and changes no ordering.
+
+- **Frame driver.** Each presented window frame calls the server's `advance`
+  first and then every client's `advance` in connection order, with the real
+  wall-clock seconds measured since the previous frame start. This is the same
+  order `Session::advance` uses; the window host advances the engines itself
+  only so it can pass the measured delta instead of the session's fixed
+  configured delta. The first frame reports `0.0`.
+- **Frame cap.** The redraw loop waits until `1 / fps_cap` seconds after the
+  previous frame start, and `0` disables the cap. The cap decides when a frame
+  starts; it never scales the delta handed to the scheduler. A late frame still
+  reports its full lateness, as section 3.1 requires.
+- **Input row.** Window events accumulate between frames and are pushed for
+  client 1 immediately before that client's `advance`. They are therefore
+  dispatched at row 10 of the client table, after `Heartbeat` and replication
+  send, exactly once per client frame. Additional session clients receive no
+  window input.
+- **Render rows.** The host builds the immutable render snapshot after all
+  advances of the frame, so `PreRender`, `RenderStepped` and
+  `BindToRenderStep` writes are visible to the presented image. Rows 10-13 run
+  inside the client `advance`; the GPU present follows the scheduler frame.
+- **Resize.** A resize is not a scheduler event. The host reconfigures the
+  surface, writes the new logical size to client input layout and to
+  `Camera.ViewportSize`, and lets the next capped frame use the new viewport.
+- **Failure before the loop.** The place is loaded and the session is built
+  before the window is opened. A missing display or GPU adapter then stops the
+  host with a typed error before any scheduler frame runs; the session has
+  booted but no `advance` is performed.
+
+The scheduling contract is unchanged: the window host is another way to call
+`Engine::advance(measured_delta)` once per client frame, not a new scheduler
+mode.

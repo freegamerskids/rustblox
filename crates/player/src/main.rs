@@ -1,10 +1,12 @@
-//! The `player` command line: a headless rustblox place runner.
+//! The `player` command line: a headless rustblox place runner and the
+//! windowed `play` client.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use player::client::{self, PlayError, PlayOptions};
 use player::engine::{self, Engine, EngineError, Session};
 use rbx_script::{OutputKind, ScriptContextKind};
 
@@ -12,13 +14,22 @@ use rbx_script::{OutputKind, ScriptContextKind};
 const DEFAULT_FRAMES: u64 = 60;
 /// Simulated seconds per frame when `--dt` is absent.
 const DEFAULT_DT: f64 = 1.0 / 60.0;
+/// Window client width when `--width` is absent.
+const DEFAULT_WIDTH: u32 = 1280;
+/// Window client height when `--height` is absent.
+const DEFAULT_HEIGHT: u32 = 720;
+/// Frame-rate cap when `--fps-cap` is absent.
+const DEFAULT_FPS_CAP: u32 = client::timing::DEFAULT_FPS_CAP;
+/// In-process clients when `--session-clients` is absent.
+const DEFAULT_SESSION_CLIENTS: usize = 1;
 
 const HELP: &str = "\
-rustblox player: headless place runner
+rustblox player: headless place runner and windowed client
 
 Usage:
   player run <place.rbxl|place.rbxlx|model.rbxm|model.rbxmx> [options]
   player session <place> [options]
+  player play <place> [options]
 
 Run options:
   --frames <N>       Frames to advance after boot (default 60)
@@ -34,6 +45,14 @@ Session options:
   --dt <SECONDS>     Simulated seconds per frame (default 1/60)
   --strict           Exit with status 3 when a script error was uncaught
   --verbose          Report import skips and notes on stderr
+  -h, --help         Print this help
+
+Play options:
+  --width <PIXELS>   Window client width in logical pixels (default 1280)
+  --height <PIXELS>  Window client height in logical pixels (default 720)
+  --fps-cap <N>      Frames per second cap; 0 disables the cap (default 60)
+  --session-clients <N>
+                     Client contexts to join; at least 1 (default 1)
   -h, --help         Print this help
 ";
 
@@ -51,6 +70,10 @@ fn main() -> ExitCode {
             let _ = writeln!(stderr, "error: {error}");
             ExitCode::from(1)
         }
+        Err(CliError::Play(error)) => {
+            let _ = writeln!(stderr, "error: {error}");
+            ExitCode::from(1)
+        }
         Err(CliError::Output(error)) => {
             let _ = writeln!(stderr, "error: {error}");
             ExitCode::from(1)
@@ -65,6 +88,8 @@ enum CliError {
     Usage(String),
     /// Loading or booting the place failed.
     Engine(EngineError),
+    /// The windowed client could not open or run.
+    Play(PlayError),
     /// Writing host output failed.
     Output(io::Error),
 }
@@ -78,6 +103,8 @@ enum Invocation {
     Run(RunOptions),
     /// Run one server and its clients in-process.
     Session(SessionOptions),
+    /// Open a window over an in-process client session.
+    Play(PlayOptions),
 }
 
 /// Options for one headless run.
@@ -116,6 +143,7 @@ fn dispatch(
         }
         Invocation::Run(options) => execute(options, stdout, stderr),
         Invocation::Session(options) => execute_session(options, stdout, stderr),
+        Invocation::Play(options) => execute_play(options, stdout, stderr),
     }
 }
 
@@ -243,7 +271,28 @@ fn emit_session(
     Ok(uncaught)
 }
 
-/// Parses `run <place> [options]` or `session <place> [options]`.
+/// Opens a window over an in-process client session and runs until it closes.
+fn execute_play(
+    options: PlayOptions,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<ExitCode, CliError> {
+    client::run_play(options, stdout, stderr).map_err(CliError::Play)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The subcommand selected on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    /// Headless single-context run.
+    Run,
+    /// Headless server and client session.
+    Session,
+    /// Windowed client over a session.
+    Play,
+}
+
+/// Parses `run`, `session` or `play` with its options.
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String> {
     let mut args = args.into_iter();
     let Some(command) = args.next() else {
@@ -252,13 +301,14 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let command = command
         .to_str()
         .ok_or_else(|| "the command must be valid UTF-8".to_owned())?;
-    let session = match command {
+    let command = match command {
         "-h" | "--help" | "help" => return Ok(Invocation::Help),
-        "run" => false,
-        "session" => true,
+        "run" => Command::Run,
+        "session" => Command::Session,
+        "play" => Command::Play,
         other => {
             return Err(format!(
-                "unknown command `{other}`; expected `run` or `session`"
+                "unknown command `{other}`; expected `run`, `session` or `play`"
             ));
         }
     };
@@ -271,6 +321,10 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut clients = 1usize;
     let mut strict = false;
     let mut verbose = false;
+    let mut width = DEFAULT_WIDTH;
+    let mut height = DEFAULT_HEIGHT;
+    let mut fps_cap = DEFAULT_FPS_CAP;
+    let mut session_clients = DEFAULT_SESSION_CLIENTS;
     let mut positional_only = false;
 
     while let Some(argument) = args.next() {
@@ -289,12 +343,18 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 };
                 match name {
                     "frames" => {
+                        if command == Command::Play {
+                            return Err("--frames is not valid for `play`".to_owned());
+                        }
                         let value = option_value(&mut args, inline, "--frames")?;
                         frames = value.parse::<u64>().map_err(|_| {
                             format!("--frames expects a non-negative integer, got `{value}`")
                         })?;
                     }
                     "dt" => {
+                        if command == Command::Play {
+                            return Err("--dt is not valid for `play`".to_owned());
+                        }
                         let value = option_value(&mut args, inline, "--dt")?;
                         dt = value.parse::<f64>().map_err(|_| {
                             format!("--dt expects a number of seconds, got `{value}`")
@@ -306,8 +366,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         }
                     }
                     "context" => {
-                        if session {
-                            return Err("--context is not valid for `session`".to_owned());
+                        if command != Command::Run {
+                            return Err("--context is only valid for `run`".to_owned());
                         }
                         let value = option_value(&mut args, inline, "--context")?;
                         kind = match value.to_ascii_lowercase().as_str() {
@@ -321,7 +381,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         };
                     }
                     "clients" => {
-                        if !session {
+                        if command != Command::Session {
                             return Err("--clients is only valid for `session`".to_owned());
                         }
                         let value = option_value(&mut args, inline, "--clients")?;
@@ -329,13 +389,64 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                             format!("--clients expects a non-negative integer, got `{value}`")
                         })?;
                     }
+                    "width" => {
+                        if command != Command::Play {
+                            return Err("--width is only valid for `play`".to_owned());
+                        }
+                        let value = option_value(&mut args, inline, "--width")?;
+                        width = value.parse::<u32>().map_err(|_| {
+                            format!("--width expects a positive integer, got `{value}`")
+                        })?;
+                        if width == 0 {
+                            return Err("--width must be at least 1".to_owned());
+                        }
+                    }
+                    "height" => {
+                        if command != Command::Play {
+                            return Err("--height is only valid for `play`".to_owned());
+                        }
+                        let value = option_value(&mut args, inline, "--height")?;
+                        height = value.parse::<u32>().map_err(|_| {
+                            format!("--height expects a positive integer, got `{value}`")
+                        })?;
+                        if height == 0 {
+                            return Err("--height must be at least 1".to_owned());
+                        }
+                    }
+                    "fps-cap" => {
+                        if command != Command::Play {
+                            return Err("--fps-cap is only valid for `play`".to_owned());
+                        }
+                        let value = option_value(&mut args, inline, "--fps-cap")?;
+                        fps_cap = value.parse::<u32>().map_err(|_| {
+                            format!("--fps-cap expects a non-negative integer, got `{value}`")
+                        })?;
+                    }
+                    "session-clients" => {
+                        if command != Command::Play {
+                            return Err("--session-clients is only valid for `play`".to_owned());
+                        }
+                        let value = option_value(&mut args, inline, "--session-clients")?;
+                        session_clients = value.parse::<usize>().map_err(|_| {
+                            format!("--session-clients expects a positive integer, got `{value}`")
+                        })?;
+                        if session_clients == 0 {
+                            return Err("--session-clients must be at least 1".to_owned());
+                        }
+                    }
                     "strict" => {
+                        if command == Command::Play {
+                            return Err("--strict is not valid for `play`".to_owned());
+                        }
                         if inline.is_some() {
                             return Err("--strict does not take a value".to_owned());
                         }
                         strict = true;
                     }
                     "verbose" => {
+                        if command == Command::Play {
+                            return Err("--verbose is not valid for `play`".to_owned());
+                        }
                         if inline.is_some() {
                             return Err("--verbose does not take a value".to_owned());
                         }
@@ -352,24 +463,31 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     }
 
     let place = place.ok_or_else(|| "missing place file".to_owned())?;
-    if session {
-        return Ok(Invocation::Session(SessionOptions {
+    Ok(match command {
+        Command::Run => Invocation::Run(RunOptions {
+            place,
+            frames,
+            dt,
+            kind,
+            strict,
+            verbose,
+        }),
+        Command::Session => Invocation::Session(SessionOptions {
             place,
             clients,
             frames,
             dt,
             strict,
             verbose,
-        }));
-    }
-    Ok(Invocation::Run(RunOptions {
-        place,
-        frames,
-        dt,
-        kind,
-        strict,
-        verbose,
-    }))
+        }),
+        Command::Play => Invocation::Play(PlayOptions {
+            place,
+            width,
+            height,
+            fps_cap,
+            session_clients,
+        }),
+    })
 }
 
 /// The value of an option, from `--name=value` or the next argument.
@@ -460,6 +578,51 @@ mod tests {
         assert!(parse_args(&["session", "a.rbxl", "--context", "server"]).is_err());
         assert!(parse_args(&["session", "a.rbxl", "--clients", "-1"]).is_err());
         assert!(parse_args(&["run", "a.rbxl", "--clients", "2"]).is_err());
+    }
+
+    #[test]
+    fn play_options_parse() {
+        let Invocation::Play(options) = parse_args(&[
+            "play",
+            "place.rbxl",
+            "--width",
+            "800",
+            "--height=600",
+            "--fps-cap",
+            "0",
+            "--session-clients",
+            "2",
+        ])
+        .expect("parse") else {
+            panic!("expected a play");
+        };
+        assert_eq!(options.place, PathBuf::from("place.rbxl"));
+        assert_eq!(options.width, 800);
+        assert_eq!(options.height, 600);
+        assert_eq!(options.fps_cap, 0);
+        assert_eq!(options.session_clients, 2);
+    }
+
+    #[test]
+    fn play_defaults_and_rejections() {
+        let Invocation::Play(options) = parse_args(&["play", "place.rbxl"]).expect("parse") else {
+            panic!("expected a play");
+        };
+        assert_eq!(options.width, DEFAULT_WIDTH);
+        assert_eq!(options.height, DEFAULT_HEIGHT);
+        assert_eq!(options.fps_cap, DEFAULT_FPS_CAP);
+        assert_eq!(options.session_clients, DEFAULT_SESSION_CLIENTS);
+        assert!(matches!(
+            parse_args(&["play", "a.rbxl", "--help"]).expect("parse"),
+            Invocation::Help
+        ));
+        assert!(parse_args(&["play", "a.rbxl", "--width", "0"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--height", "0"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--session-clients", "0"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--fps-cap", "fast"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--frames", "1"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--strict"]).is_err());
+        assert!(parse_args(&["run", "a.rbxl", "--width", "2"]).is_err());
     }
 
     #[test]

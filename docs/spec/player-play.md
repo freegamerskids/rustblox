@@ -1,0 +1,419 @@
+# Windowed player client (`player play`)
+
+Behavioural specification for the `player play` command and the
+`player::client` library module. It covers the window, the real-time frame
+loop, platform input translation, resize handling and the render hand-off. The
+scheduler order itself belongs to `docs/spec/frame-pipeline.md`; this document
+records how the windowed host drives it.
+
+## 1. Scope
+
+This spec covers:
+
+- the `player play <place> [options]` command line: options, defaults,
+  validation, help and exit statuses;
+- the in-process session the window shows: one server and `N` clients, with
+  client 1 displayed;
+- the real-time frame loop, the frame-rate cap and the delta passed to the
+  scheduler;
+- translation of winit keyboard, mouse, wheel, text, focus and resize events
+  into `rbx_input::HostEvent` values and `Engine::push_input` /
+  `Engine::push_input_event` / `Engine::set_client_size` calls;
+- the DPI and coordinate rules for the client area, and the `Camera.ViewportSize`
+  write on resize;
+- the per-frame render hand-off: `engine::scene`, `rbx_render`'s wgpu backend
+  and the window surface;
+- the GUI overlay seam and how a later `rbx-render` overlay backend plugs in;
+- graceful behaviour when no window system or no GPU adapter is available;
+- the host output stream and the smoke test.
+
+Out of scope:
+
+- the scheduler phase order, physics stepping and delta quantisation: see
+  `docs/spec/frame-pipeline.md`;
+- the input pipeline after `HostEvent`: `docs/spec/input.md` owns key codes,
+  `InputObject`s, signals, GUI sinking and context actions;
+- rendering internals, shaders, post effects and the render snapshot fields:
+  see `docs/spec/rendering.md`;
+- GUI layout and GUI drawing: `docs/spec/gui-layout.md` and the overlay work in
+  `rbx-render` own those;
+- the place loader, script boot and headless commands: see
+  `docs/spec/player-run.md`;
+- replication: `docs/spec/net-replication.md` owns the wire behaviour;
+- audio device output: this host does not open one.
+
+## 2. Sources
+
+| Key | Source | Used for |
+|:---:|:-------|:---------|
+| R1 | `docs/spec/frame-pipeline.md` | client and server phase sets, the input row, the render rows and `frameDelta` |
+| R2 | `docs/spec/player-run.md` | place loading, script contexts, output policy and exit-status conventions |
+| R3 | `docs/spec/rendering.md` | the immutable render snapshot and viewport rules |
+| R4 | `docs/spec/input.md` | host event semantics, DPI-scaled client pixels, physical key names |
+| W1 | winit 0.30 documentation, <https://docs.rs/winit/0.30.13> | window creation, `ApplicationHandler`, redraw scheduling, DPI events, input event fields |
+| W2 | wgpu 31 documentation, <https://docs.rs/wgpu/31.0.1> | instance, adapter, device, surface configuration and `Surface::configure` |
+| W3 | Roblox Creator Hub, `Camera` reference, <https://create.roblox.com/docs/reference/engine/classes/Camera> | `ViewportSize` is a read-only `Vector2` of the device-safe viewport |
+
+No proprietary source, decompiled output, tracker data or Roblox asset is used.
+The window title is `rustblox`; the host sets no application icon.
+
+Where this document says **Decision**, the sources do not define the
+behaviour. The decision is the canonical rustblox behaviour.
+
+## 3. Behaviour
+
+### 3.1 Command line
+
+```
+player play <place> [--width W] [--height H] [--fps-cap N]
+                    [--session-clients N]
+```
+
+- `<place>` is one positional path accepted by the loader in R2. The container
+  is sniffed from the bytes exactly as `player run` does.
+- `--width` and `--height` take a positive decimal integer of logical pixels.
+  The default is **1280 × 720**. Zero, a negative value and a non-number are
+  usage errors.
+- `--fps-cap` takes a non-negative decimal integer. The default is **60**.
+  `0` disables the cap. The option parses as `u32`; larger values are usage
+  errors.
+- `--session-clients` takes a positive decimal integer and defaults to **1**.
+  The visible client is client 1; additional clients run in the same session
+  but are not displayed. Zero is a usage error.
+- `-h` and `--help` print the help text to stdout and exit with status 0. They
+  are accepted after `play` as well as before it.
+- Options accept `--name value` and `--name=value`. `--` ends option parsing.
+  Option names and values must be valid UTF-8; the place path may be any OS
+  path.
+- Options belonging to another subcommand (`--frames`, `--dt`, `--context`,
+  `--clients`, `--strict`, `--verbose`) and unknown options are usage errors.
+  `--width`, `--height`, `--fps-cap` and `--session-clients` are rejected by
+  `run` and `session`.
+
+### 3.2 Session model
+
+The command loads the place once and builds one in-process `Session`:
+
+- the server host owns the loaded `DataModel` and runs server scripts;
+- every requested client joins through the loopback transport and receives the
+  initial replica;
+- the client hosts boot after the server, matching `Session::new`;
+- the window renders and receives input for **client 1**, the first client in
+  connection order.
+
+The server and every client are advanced once per presented frame. The order
+is server first, then clients in connection order. This is the order
+`Session::advance` uses; the window host advances the engines itself only so it
+can pass the measured real-time delta instead of the session's fixed configured
+delta.
+
+**Decision:** `--session-clients` above one is allowed. The extra clients exist
+so session behaviour can be exercised from a window; they have no window, no
+renderer and no window input. Their scripts still run and their output is
+drained like client 1's.
+
+### 3.3 Real-time frame loop
+
+One frame is one redraw of the window. The loop follows the client table of
+`docs/spec/frame-pipeline.md` and adds the window actions around it:
+
+1. **Redraw scheduling.** The loop runs from a winit redraw request. With a cap
+   greater than zero it waits until `1 / fps_cap` seconds have elapsed since
+   the previous frame start; with a cap of zero it requests the next redraw
+   immediately. The first frame starts as soon as the window is ready.
+2. **Clock.** The host takes the current `Instant`, computes the real seconds
+   since the previous frame start (the first frame reports `0.0`) and starts
+   the frame. The render snapshot's `frame_delta` is this value.
+3. **Simulation.** The server's `Engine::advance(delta)` runs first. Then each
+   client's `Engine::advance(delta)` runs in connection order. For client 1 the
+   window's queued input events are pushed before the advance, so the input
+   batch is dispatched at the client input row (row 10 of the client table),
+   after `Heartbeat` and replication send.
+4. **Render hand-off.** For client 1 the host builds `SceneSettings` with the
+   frame counter, the real delta, the logical viewport and
+   `QualityLevel::AUTOMATIC`, then calls `engine::scene::build_snapshot`. A
+   snapshot is present when the client's `Workspace.CurrentCamera` is a
+   `Camera`. The host presents the snapshot through the wgpu backend into the
+   window surface. A frame with no camera advances the scheduler but presents
+   nothing.
+5. **Output.** The session's fresh `print`, `warn`, uncaught-error and network
+   records are drained after the frame and written to the host streams.
+6. **Counter.** The monotonic render counter increments once per presented
+   scheduler frame, including a frame with no camera snapshot.
+
+The cap does not alter the delta passed to the scheduler. A frame that starts
+late reports its full lateness, as R1 requires; the cap only decides when the
+next redraw is requested.
+
+**Decision:** a cap of `0` means "uncapped", not "one frame per second" and not
+"no frames". The window then renders as fast as the platform delivers redraws.
+
+**Decision:** the very first frame's delta is `0.0`. There is no previous frame
+start to measure against; using the time since window creation would charge the
+scheduler for loading and GPU setup.
+
+**Decision:** a redraw requested by the operating system before the cap has
+elapsed (for example an expose event) does not run a scheduler frame. The frame
+is skipped and the next one is scheduled at the capped deadline. This keeps the
+cap a real cap rather than only a minimum delay.
+
+### 3.4 Input translation
+
+Window events are translated into `rbx_input::HostEvent` values and queued for
+client 1. The queue is drained at the next frame start. Ordering follows the
+operating system's event order; the host adds no reordering or coalescing.
+
+Coordinates are client-area logical pixels: winit reports physical positions,
+which the host divides by the current window scale factor. The origin is the
+top-left of the client area, Y points down. A resize changes the coordinate
+space for later events; the host generates no synthetic move on resize.
+
+#### 3.4.1 Keyboard
+
+- `KeyboardInput` uses the **physical key position**, never the logical
+  character. `Pressed` maps to `Down`, `Released` to `Up`, and winit's `repeat`
+  flag is carried through unchanged.
+- A known physical position maps to the `HostKey` of the same W3C name.
+- winit names the operating system Meta keys `SuperLeft` and `SuperRight`;
+  those map to `HostKey::MetaLeft` and `HostKey::MetaRight`. `HostKey::SuperLeft`
+  and `SuperRight` are not produced by this backend because winit reports the
+  generic Super key as unidentified.
+- winit's `KanaMode` maps to `Lang1`. `NumpadStar` maps to `NumpadMultiply`.
+  `MediaSelect` maps to `LaunchMediaPlayer`.
+- `F16`–`F24` are passed through as host keys; R4 drops them later because no
+  script `KeyCode` item exists. `F25` and above never reach the input pipeline.
+- Media, audio, browser, launch, language-editing, clipboard and other keys
+  with no `HostKey` variant are dropped. An unidentified physical key is
+  dropped.
+- Composed text arrives through winit's `Ime::Commit(text)` and becomes
+  `HostEvent::Text`; it is delivered only to a focused `TextBox`. Pre-edit text
+  and IME enable/disable events are not forwarded. Keyboard events do not
+  synthesize a second `Text` event. The window keeps winit's default
+  IME-disabled state, so a plain `player play` produces no `Commit` events in
+  this revision; a later `TextBox`-focus integration enables IME for its
+  lifetime without changing this translation layer.
+
+#### 3.4.2 Mouse and focus
+
+- `CursorMoved` becomes `CursorMove { x, y, dx, dy }`. `x`/`y` are the scaled
+  position; `dx`/`dy` are the change from the previous reported position and
+  are `0` for the first move after entering the window or after a scale-factor
+  change. `CursorLeft` clears the remembered position, so re-entry does not
+  report the jump as relative motion.
+- `MouseInput` maps `Left`, `Right` and `Middle` to the three host mouse
+  buttons. `Back`, `Forward` and `Other` are dropped, as R4 requires.
+- `MouseWheel` maps line delta `y` directly to `notches`: winit's positive
+  vertical direction is content moving down, which is a forward/away notch in
+  the host vocabulary. A pixel-precise `PixelDelta` converts at
+  **100 physical pixels per notch**. Horizontal components are dropped, zero
+  motion is not forwarded, and fractional notches are left for the input
+  pipeline to accumulate.
+- `Focused(focused)` becomes `WindowFocus { focused }`, including the false
+  edge. No keyboard state is released by the host; that is the input
+  pipeline's documented focus behaviour.
+
+**Decision:** the wheel pixel distance is `100.0`. Windows, Wayland and X11
+disagree on a native notch distance; 100 is the fixed host convention, and
+line-based devices never use it.
+
+### 3.5 Window, DPI and resize
+
+- The window title is `rustblox` and the window is resizable. No icon is set.
+  The initial inner size is the `--width`/`--height` logical size.
+- The wgpu surface is configured with the physical inner size and the adapter's
+  default format and present mode for that surface.
+- `Resized` reconfigures the surface at the new physical size and recomputes the
+  logical viewport. `ScaleFactorChanged` updates the input translator and the
+  device scale, then reconfigures using the window's current inner size.
+- The logical viewport is written to client 1's input layout with
+  `Engine::set_client_size`. It is also written to the current camera as
+  `Camera.ViewportSize`.
+- `Camera.ViewportSize` is read-only to scripts (W3), so the host writes it
+  through the tree's load-mode property update. Scripts reading the property or
+  listening to its change signal observe the new `Vector2`; a script write is
+  still refused by the tree.
+- The camera is the current camera of client 1's replica when it exists. A
+  missing `Workspace`, a missing `CurrentCamera` or a non-`Camera` referent is
+  not an error: there is simply nothing to update. A failed write of an
+  existing camera is a host error.
+- The render snapshot's viewport is the same logical size. The surface and the
+  GPU targets use the physical size, so a HiDPI window renders at native
+  resolution while scripts see logical pixels.
+- A zero-sized resize (minimised window) is ignored; the host keeps the last
+  configured size and runs no frame until a non-zero size returns.
+
+### 3.6 Rendering hand-off and GUI seam
+
+The renderer is `rbx_render::gpu::GpuRenderer`, created on the adapter and
+device that were selected with the window surface as `compatible_surface`. The
+host owns the wgpu instance, adapter, device, queue, surface configuration and
+renderer for the life of the window.
+
+Each frame with a snapshot calls `GpuRenderer::render_to_surface`. If the
+surface reports that its texture could not be acquired, the host reconfigures
+the surface once and retries the present once; a second failure or any other
+GPU error is fatal.
+
+`GpuRenderer::render_to_surface` is wrapped in a named GUI seam:
+
+- `GuiOverlayFrame` carries the frame counter, real delta, logical viewport and
+  device scale.
+- `GuiOverlayRenderer::present_frame` receives the renderer, the immutable
+  scene snapshot, the surface, the surface configuration and the frame data.
+  It owns the whole present so a GUI layer can be composited before the surface
+  texture is presented.
+- `run_play_with_gui_overlay` installs an overlay. `player play` installs none,
+  and `present_frame` then calls the scene present directly.
+- The overlay backend is `rbx_render::gpu`'s 2D pass: an implementation builds
+  an `OverlayDrawList`, prepares an `OverlayFrame` and encodes it with
+  `OverlayPass` before presenting. Supplying the GUI draw list from
+  `engine::GuiScene` belongs to that backend; this host passes only the frame
+  data.
+
+**Decision:** this host contains no GUI drawing. The trait is the only
+insertion point and the only place a frame reaches the window surface, so the
+overlay cannot accidentally present a second time.
+
+**Decision:** the scene snapshot is built for every presented scheduler frame,
+even when the scene contains no parts. The renderer owns the procedural sky,
+the clear and the post chain, so an empty place still produces a defined image.
+
+### 3.7 Failure behaviour
+
+All host failures are a typed `player::client::PlayError`. The `player` binary
+prints `error: <message>` to stderr and exits with status 1.
+
+| Failure | Message prefix | Exit |
+|:--------|:---------------|:----:|
+| place load or script host failure | the `EngineError` text | 1 |
+| session construction failure | the `SessionError` text | 1 |
+| no window system (no X11/Wayland display, no event loop) | `could not open a window system:` | 1 |
+| window creation refused | `could not create the client window:` | 1 |
+| surface creation refused | `could not create the window surface:` | 1 |
+| no matching adapter, device request failure, render failure | `GPU setup or rendering failed:` | 1 |
+| camera viewport write failure | `instance tree error:` | 1 |
+| writing stdout/stderr failed | `writing host output failed:` | 1 |
+
+A clean window close is status 0. Uncaught script errors are reported but do
+not change the status; `play` has no `--strict` mode. Usage errors print the
+message and the help text and exit with status 2.
+
+**Decision:** no display and no GPU are graceful failures, not panics and not
+silent success. The command never falls back to a headless run under the `play`
+name.
+
+### 3.8 Output
+
+Boot output is drained before the event loop starts, so an immediate close or
+a display failure loses nothing. Output is then streamed after every frame,
+using the session's context tags:
+
+| Record | Stream | Format |
+|:-------|:-------|:-------|
+| `print` | stdout | `[<context>] <text>` |
+| `warn` | stderr | `warning: [<context>] <text>` |
+| uncaught error | stderr | `error: [<context>] <message>`, then the trace lines when non-empty |
+| network failure | stderr | `warning: [<context>] network: <error>` |
+
+`<context>` is `server` or `clientN`, one-based, exactly as `player session`
+reports it. Records are drained in session order: server first, then clients in
+connection order.
+
+**Decision:** the GUI overlay and the window present no output of their own;
+all script output keeps the session tags so a windowed run can be compared with
+its headless equivalent.
+
+### 3.9 Testing
+
+- Keyboard, mouse, wheel, focus, cursor and scale-factor translation are unit
+  tests with synthetic winit events. `KeyEvent` cannot be constructed outside
+  winit, so the tests call the same `key_event` helper the window path uses
+  with a `PhysicalKey`, `ElementState` and repeat flag.
+- Frame-cap arithmetic and the real-delta rule are unit tests over explicit
+  `Instant` values; no wall-clock assertion is made.
+- The `Camera.ViewportSize` write is a unit test over a headless `Dom` and a
+  client `Engine`.
+- `windowed_client_opens_and_presents_one_frame` is `#[ignore]`d. It needs an
+  X11 or Wayland display and a GPU adapter. When `cargo test` runs it on Linux,
+  it uses the X11/Wayland `any_thread` extension because the test harness runs
+  the test on a worker thread; the production binary always creates the event
+  loop on the main thread. If no event loop, window or GPU adapter is available
+  the test prints the reason and returns instead of failing. On platforms
+  without the X11/Wayland extensions the test is not compiled and the ignore
+  reason in this section is the documentation.
+
+## 4. Test vectors
+
+### V1. Frame-cap arithmetic
+
+| Cap | Interval |
+|:---:|:---------|
+| 60 | 16 666 666 ns |
+| 30 | 33 333 333 ns |
+| 0 | none (uncapped) |
+| `u32::MAX` | 1 ns |
+
+For a 60 FPS cap and elapsed times `0`, `16 666 666 ns` and `1 s`, the time
+until the next frame is `16 666 666 ns`, `0` and `0`.
+
+### V2. Real delta is not the cap
+
+A 10 FPS cap has a 100 ms interval. If the next frame starts 16 ms after the
+previous one, the scheduler receives `0.016` seconds, not `0.1`, and the clock
+still has 84 ms to wait. The first frame of a clock receives `0.0`.
+
+### V3. Key translation
+
+| winit physical key | State | Result |
+|:-------------------|:------|:-------|
+| `KeyW` | pressed, no repeat | `Key { KeyW, Down, repeat: false }` |
+| `KeyW` | released | `Key { KeyW, Up, repeat: false }` |
+| `F5` | pressed, repeat | `Key { F5, Down, repeat: true }` |
+| `SuperLeft` | pressed | `Key { MetaLeft, Down, repeat: false }` |
+| `SuperRight` | pressed | `Key { MetaRight, Down, repeat: false }` |
+| `KanaMode` | pressed | `Key { Lang1, … }` |
+| `NumpadStar` | pressed | `Key { NumpadMultiply, … }` |
+| `F25` | pressed | dropped |
+| `AudioVolumeUp` | pressed | dropped |
+| unidentified | pressed | dropped |
+
+### V4. Mouse and wheel
+
+| Input | Result |
+|:------|:-------|
+| left button pressed | `MouseButton { Left, Down }` |
+| right button released | `MouseButton { Right, Up }` |
+| back button | dropped |
+| line wheel `(0, 2)` | `Wheel { notches: 2.0 }` |
+| line wheel `(3, 0)` | dropped (horizontal only) |
+| pixel wheel `y = 100` | `Wheel { notches: 1.0 }` |
+| line wheel `(0, 0)` | dropped |
+
+### V5. Cursor DPI and relative motion
+
+At scale factor `2.0`, physical `(100, 60)` reports logical
+`(50, 30, dx 0, dy 0)`. Physical `(120, 80)` then reports
+`(60, 40, dx 10, dy 10)`. After `CursorLeft`, the next physical `(400, 400)`
+reports `(200, 200, dx 0, dy 0)`.
+
+### V6. Camera viewport
+
+A client tree whose `Workspace.CurrentCamera` is a `Camera` receives
+`ViewportSize = (800, 600)` after a resize. A tree with no camera accepts the
+same update and changes nothing. A script write to `ViewportSize` remains a
+read-only property error.
+
+### V7. Command line
+
+| Arguments | Result |
+|:----------|:-------|
+| `play place.rbxl` | width 1280, height 720, cap 60, 1 session client |
+| `play place.rbxl --width 800 --height=600 --fps-cap 0 --session-clients 2` | those four values |
+| `play place.rbxl --width 0` | usage error |
+| `play place.rbxl --session-clients 0` | usage error |
+| `play place.rbxl --frames 1` | usage error (`--frames` is for `run`/`session`) |
+| `run place.rbxl --width 2` | usage error |
+| `play --help` | help on stdout, status 0 |
+| `play missing.rbxl` | `error:` on stderr, status 1 |
+| `play place.rbxl` with no display | `error: could not open a window system: …`, status 1 |
+| `play place.rbxl` with no GPU adapter | `error: GPU setup or rendering failed: …`, status 1 |
