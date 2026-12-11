@@ -112,7 +112,9 @@ assets, and nothing here is translated from decompiled or disassembled Roblox co
 - **Networking is not wire-compatible yet.** `rbx-net` currently speaks an original protocol
   (`docs/spec/net-protocol.md`, marked interim). Roblox-protocol compatibility is the stated target;
   the interim protocol is removed when the compatible transport lands.
-- No Roblox account authentication, ticket acquisition or connections to Roblox's live services.
+- Connecting to Roblox's live services needs account authentication and a place auth ticket. The
+  handshake carries the ticket, but ticket acquisition and login are not implemented yet; today's
+  session modes are in-process.
 - Engine parity is partial: some properties are absent or fall back to zero, surface maps beyond base
   colour shade approximately, terrain casts no sun shadows, water waves are visual-only, and a few
   subsystems (for example gamepad GUI navigation at the time of writing) are still being finished.
