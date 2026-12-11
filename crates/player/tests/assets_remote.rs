@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use player::engine::{ContentConfig, ContentHost, RemoteConfig};
 use rbx_assets::{
-    AssetKind, DiskCache, FetchPolicy, LoadErrorKind, RemoteError, RemoteRequest, RemoteResponse,
-    RemoteSource, RemoteStatus, Sleeper,
+    AssetKind, CacheWrite, DiskCache, FetchPolicy, LoadErrorKind, RemoteError, RemoteRequest,
+    RemoteResponse, RemoteSource, RemoteStatus, Sleeper,
 };
 use sha2::{Digest, Sha256};
 
@@ -258,7 +258,17 @@ fn content_directory_wins_over_cache_and_network() {
     let cached = png([1, 2, 3, 255], 1, 1);
     DiskCache::open(&cache_dir, true)
         .unwrap()
-        .store(500, &cached, Some("image/png"), None, 1_000, 0)
+        .store(
+            500,
+            CacheWrite {
+                bytes: &cached,
+                content_type: Some("image/png"),
+                content_encoding: None,
+                etag: None,
+                fetched_at: 1_000,
+            },
+            0,
+        )
         .unwrap();
 
     let config = ContentConfig::resolve(
@@ -296,4 +306,31 @@ fn fetch_off_uses_no_network() {
         .unwrap_err();
     assert_eq!(error.kind(), LoadErrorKind::FetchDisabled);
     assert_eq!(source.request_count(), 0);
+}
+
+#[test]
+#[ignore = "needs network"]
+fn live_filemesh_asset_decodes_with_non_empty_bounds() {
+    let directory = TempDir::new("live-filemesh");
+    let config = ContentConfig::empty(directory.path())
+        .with_remote(RemoteConfig::new(true, directory.path().join("cache")));
+    let mut content = ContentHost::new(&config).expect("content host");
+    let artifact = content
+        .provider()
+        .load_sync("rbxassetid://1086413449", AssetKind::Mesh)
+        .expect("live FileMesh fetch");
+    let mesh = artifact.as_mesh().expect("mesh artifact");
+    let bounds = mesh.bounds();
+    let extent = mesh.extent();
+    println!(
+        "live FileMesh bounds min={:?} max={:?} extent={:?} vertices={} triangles={}",
+        bounds.min,
+        bounds.max,
+        extent,
+        mesh.vertex_count(),
+        mesh.triangle_count()
+    );
+    assert!(mesh.vertex_count() > 0);
+    assert!(mesh.triangle_count() > 0);
+    assert!(extent.x > 0.0 || extent.y > 0.0 || extent.z > 0.0);
 }

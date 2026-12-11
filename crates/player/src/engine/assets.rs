@@ -25,10 +25,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rbx_assets::{
-    AssetBytes, AssetContainer, AssetKind, ContentProvider, ContentRef, ContentStore, DiskCache,
-    FetchManager, FetchPolicy, LoadError, LoadErrorKind, MAX_REMOTE_ASSET_BYTES, ManifestError,
-    RemoteError, RemoteErrorKind, RemoteRequest, RemoteResponse, RemoteSource, RemoteStatus,
-    Sleeper,
+    ACCEPT_ENCODING, AssetBytes, AssetContainer, AssetKind, ContentProvider, ContentRef,
+    ContentStore, DiskCache, FetchManager, FetchPolicy, LoadError, LoadErrorKind,
+    MAX_REMOTE_ASSET_BYTES, ManifestError, RemoteError, RemoteErrorKind, RemoteRequest,
+    RemoteResponse, RemoteSource, RemoteStatus, Sleeper,
 };
 use rbx_dom::{Dom, Instance};
 use rbx_formats::Tree;
@@ -309,7 +309,8 @@ impl RemoteSource for UreqRemoteSource {
                 .agent
                 .get(&url)
                 .set("User-Agent", request.user_agent())
-                .set("Accept", "*/*");
+                .set("Accept", "*/*")
+                .set("Accept-Encoding", ACCEPT_ENCODING);
             if let Some(etag) = request.if_none_match() {
                 call = call.set("If-None-Match", etag);
             }
@@ -384,6 +385,7 @@ fn remote_status_response(code: u16, response: &ureq::Response) -> RemoteRespons
         status: RemoteStatus::from_code(code),
         bytes: Vec::new(),
         content_type: response.header("Content-Type").map(str::to_owned),
+        content_encoding: response.header("Content-Encoding").map(str::to_owned),
         etag: response.header("ETag").map(str::to_owned),
     }
 }
@@ -391,12 +393,14 @@ fn remote_status_response(code: u16, response: &ureq::Response) -> RemoteRespons
 fn read_response(response: ureq::Response) -> Result<RemoteResponse, RemoteError> {
     let status = RemoteStatus::from_code(response.status());
     let content_type = response.header("Content-Type").map(str::to_owned);
+    let content_encoding = response.header("Content-Encoding").map(str::to_owned);
     let etag = response.header("ETag").map(str::to_owned);
     if status == RemoteStatus::NotModified {
         return Ok(RemoteResponse {
             status,
             bytes: Vec::new(),
             content_type,
+            content_encoding,
             etag,
         });
     }
@@ -416,6 +420,7 @@ fn read_response(response: ureq::Response) -> Result<RemoteResponse, RemoteError
         status,
         bytes,
         content_type,
+        content_encoding,
         etag,
     })
 }
