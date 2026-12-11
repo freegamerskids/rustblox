@@ -11,6 +11,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+postcard.workspace = true
+serde.workspace = true
 rbx-bytecode.workspace = true
 rbx-clientpack.workspace = true
 rbx-dom.workspace = true

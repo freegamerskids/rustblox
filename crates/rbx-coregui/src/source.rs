@@ -30,7 +30,7 @@ use rbx_script::{CoreScriptSource, ScriptContext};
 use crate::CoreScriptOrigin;
 
 /// A source module's payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ModuleSource {
     /// Luau source text.
     Text(String),
@@ -49,7 +49,7 @@ impl ModuleSource {
 }
 
 /// One node of the reconstructed tree.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SourceNode {
     /// Instance name.
     pub name: String,
@@ -61,8 +61,9 @@ pub struct SourceNode {
 }
 
 /// One resolved source tree.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct RobloxSource {
+    #[serde(skip)]
     root: PathBuf,
     /// `RobloxGui` children, normally a single `Modules` node.
     gui: Vec<SourceNode>,
@@ -161,6 +162,119 @@ impl fmt::Display for SourceError {
 
 impl std::error::Error for SourceError {}
 
+/// The on-disk cache format version. Bump when the serialized shape of
+/// [`RobloxSource`] changes.
+const SOURCE_TREE_CACHE_VERSION: u32 = 1;
+
+/// Metadata that pins a cached source tree to the packs it was built from.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct TreeStamp {
+    version: u32,
+    origin: u8,
+    /// `(name, length, mtime seconds, mtime nanos)` of every pack and the
+    /// compiled patch, sorted by name.
+    pins: Vec<(String, u64, u64, u32)>,
+}
+
+/// Returns the stamp of the packs that produce the loaded tree.
+///
+/// The cache is only used for the managed version cache: a tree without the
+/// studio packs (for example a hand-edited source directory) is loaded fresh.
+fn tree_stamp(root: &Path, origin: CoreScriptOrigin) -> Option<TreeStamp> {
+    let mut pins = Vec::new();
+    let studio = root.parent()?.join("studio");
+    let entries = fs::read_dir(&studio).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".zip") {
+            continue;
+        }
+        let metadata = entry.metadata().ok()?;
+        let modified = metadata.modified().ok()?;
+        let since = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        pins.push((name, metadata.len(), since.as_secs(), since.subsec_nanos()));
+    }
+    pins.sort();
+    if pins.is_empty() {
+        return None;
+    }
+    let version_root = root.parent()?;
+    for patch in [
+        version_root
+            .join("ExtraContent")
+            .join("models")
+            .join("InExperience.rbxm"),
+        version_root
+            .join("content")
+            .join("models")
+            .join("InExperience.rbxm"),
+    ] {
+        let Ok(metadata) = fs::metadata(&patch) else {
+            continue;
+        };
+        let modified = metadata.modified().ok()?;
+        let since = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        pins.push((
+            patch.to_string_lossy().into_owned(),
+            metadata.len(),
+            since.as_secs(),
+            since.subsec_nanos(),
+        ));
+    }
+    let origin = match origin {
+        CoreScriptOrigin::Studio => 0,
+        CoreScriptOrigin::Compiled => 1,
+        CoreScriptOrigin::Auto => 2,
+    };
+    Some(TreeStamp {
+        version: SOURCE_TREE_CACHE_VERSION,
+        origin,
+        pins,
+    })
+}
+
+/// The path of the serialized tree cache, beside the bytecode cache.
+fn tree_cache_path(bytecode_cache: Option<&Path>) -> Option<std::path::PathBuf> {
+    Some(
+        bytecode_cache?
+            .parent()?
+            .join(format!("source-tree-v{SOURCE_TREE_CACHE_VERSION}.postcard")),
+    )
+}
+
+/// Reads a cached tree that matches `stamp`.
+fn read_cached_tree(path: &Path, stamp: &TreeStamp) -> Option<RobloxSource> {
+    let bytes = fs::read(path).ok()?;
+    let (cached_stamp, mut source): (TreeStamp, RobloxSource) =
+        postcard::from_bytes(&bytes).ok()?;
+    if cached_stamp != *stamp {
+        return None;
+    }
+    source.root = PathBuf::new();
+    Some(source)
+}
+
+/// Writes the tree cache atomically; a failure is never a boot failure.
+fn write_cached_tree(path: &Path, stamp: &TreeStamp, source: &RobloxSource) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = postcard::to_stdvec(&(stamp, source)) else {
+        return;
+    };
+    let temporary = path.with_extension("postcard.tmp");
+    if fs::write(&temporary, &bytes).is_ok() {
+        let _ = fs::rename(&temporary, path);
+    }
+}
+
 /// Loads the source tree rooted at `root`.
 ///
 /// `origin` chooses what supplies the `CoreGui` and `CorePackages` modules the
@@ -189,6 +303,14 @@ pub fn load_with_cache(
     let core = root.join("CoreScripts");
     if !core.is_dir() {
         return Err(SourceError::Missing(core));
+    }
+    let stamp = tree_stamp(root, origin);
+    let cache_path = tree_cache_path(bytecode_cache);
+    if let (Some(stamp), Some(path)) = (stamp.as_ref(), cache_path.as_ref())
+        && let Some(mut cached) = read_cached_tree(path, stamp)
+    {
+        cached.root = root.to_path_buf();
+        return Ok(cached);
     }
     let core_tree = read_tree(&core, "")?;
 
@@ -287,7 +409,7 @@ pub fn load_with_cache(
         replace_locales(&mut gui, locales);
     }
 
-    Ok(RobloxSource {
+    let source = RobloxSource {
         root: root.to_path_buf(),
         gui,
         packages: merge_trees(packages, compiled_packages, extra_packages),
@@ -295,7 +417,11 @@ pub fn load_with_cache(
         player_scripts,
         warnings,
         compiled_modules,
-    })
+    };
+    if let (Some(stamp), Some(path)) = (stamp.as_ref(), cache_path.as_ref()) {
+        write_cached_tree(path, stamp, &source);
+    }
+    Ok(source)
 }
 
 /// Finds the `Modules/Common/Locales` node of a `RobloxGui` tree.
@@ -850,4 +976,66 @@ fn create_node(
         create_node(context, dom, &instance, child)?;
     }
     Ok(instance)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_source() -> RobloxSource {
+        RobloxSource {
+            root: PathBuf::from("unused"),
+            gui: vec![SourceNode {
+                name: "Modules".to_owned(),
+                source: None,
+                children: vec![SourceNode {
+                    name: "Frame".to_owned(),
+                    source: Some(ModuleSource::Text("return 1".to_owned())),
+                    children: Vec::new(),
+                }],
+            }],
+            packages: Vec::new(),
+            registry: BTreeMap::from([(
+                "StarterScript".to_owned(),
+                CoreScriptSource::text("return 2"),
+            )]),
+            player_scripts: Vec::new(),
+            warnings: vec!["kept".to_owned()],
+            compiled_modules: 7,
+        }
+    }
+
+    fn stamp(marker: u64) -> TreeStamp {
+        TreeStamp {
+            version: SOURCE_TREE_CACHE_VERSION,
+            origin: 2,
+            pins: vec![("extracontent-scripts.zip".to_owned(), marker, marker, 0)],
+        }
+    }
+
+    #[test]
+    fn the_source_tree_cache_round_trips_and_rejects_a_new_stamp() {
+        let directory =
+            std::env::temp_dir().join(format!("rustblox-source-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("tree.postcard");
+        write_cached_tree(&path, &stamp(1), &sample_source());
+
+        let cached = read_cached_tree(&path, &stamp(1)).expect("matching cache");
+        assert_eq!(cached.gui.len(), 1);
+        assert_eq!(cached.gui[0].children[0].name, "Frame");
+        assert_eq!(cached.registry.len(), 1);
+        assert_eq!(
+            cached.registry["StarterScript"],
+            CoreScriptSource::text("return 2")
+        );
+        assert_eq!(cached.warnings, ["kept"]);
+        assert_eq!(cached.compiled_modules, 7);
+
+        assert!(
+            read_cached_tree(&path, &stamp(2)).is_none(),
+            "a different pack stamp rejects the cache"
+        );
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
 }

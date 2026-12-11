@@ -269,6 +269,24 @@ pub fn install(
     context: &mut ScriptContext,
     config: &CoreScriptConfig,
 ) -> Result<CoreGui, CoreGuiError> {
+    install_profiled(context, config, None)
+}
+
+/// Wall-clock cost of installing the real Roblox core UI.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CoreInstallTimings {
+    /// Reading, caching and normalising the Studio source tree.
+    pub source_load: std::time::Duration,
+    /// Creating the `RobloxGui` and `CorePackages` instances.
+    pub tree_install: std::time::Duration,
+}
+
+/// [`install`] with optional phase timings.
+pub fn install_profiled(
+    context: &mut ScriptContext,
+    config: &CoreScriptConfig,
+    timings: Option<&mut CoreInstallTimings>,
+) -> Result<CoreGui, CoreGuiError> {
     if context.kind() != ScriptContextKind::Client {
         return Err(CoreGuiError::NotClient);
     }
@@ -288,6 +306,7 @@ pub fn install(
             config.origin,
             root,
             config.bytecode_cache.as_deref(),
+            timings,
         );
     }
 
@@ -325,8 +344,14 @@ fn install_roblox(
     origin: CoreScriptOrigin,
     root: Instance,
     bytecode_cache: Option<&Path>,
+    mut timings: Option<&mut CoreInstallTimings>,
 ) -> Result<CoreGui, CoreGuiError> {
+    let load_start = std::time::Instant::now();
     let loaded = source::load_with_cache(source_root, origin, bytecode_cache)?;
+    if let Some(timings) = timings.as_deref_mut() {
+        timings.source_load += load_start.elapsed();
+    }
+    let install_start = std::time::Instant::now();
     let dom = Rc::clone(&context.dom());
     let data_model = dom.root();
     let core_packages = data_model
@@ -352,6 +377,9 @@ fn install_roblox(
         &roblox_gui,
         &core_packages,
     )?;
+    if let Some(timings) = timings {
+        timings.tree_install += install_start.elapsed();
+    }
     let state = Rc::new(CoreGuiState::new());
     context.set_core_gui_service(state.clone());
     context.protect_subtree(&root);

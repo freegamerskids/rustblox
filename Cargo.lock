@@ -2280,6 +2280,7 @@ dependencies = [
 name = "rbx-coregui"
 version = "0.1.0"
 dependencies = [
+ "postcard",
  "rbx-bytecode",
  "rbx-clientpack",
  "rbx-corescripts",
@@ -2288,6 +2289,7 @@ dependencies = [
  "rbx-reflection",
  "rbx-script",
  "rbx-variant",
+ "serde",
 ]
 
 [[package]]
