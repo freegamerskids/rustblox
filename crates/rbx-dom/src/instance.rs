@@ -255,9 +255,56 @@ enum ParentLock {
     Service,
 }
 
+/// The reflected interfaces whose change tags the engine exposes.
+///
+/// A class carries an interface when it is the interface itself or inherits
+/// it; the mask is computed once per class.
+const INTERFACES: [&str; 8] = [
+    "BasePart",
+    "GuiObject",
+    "UIComponent",
+    "LayerCollector",
+    "Attachment",
+    "JointInstance",
+    "Constraint",
+    "Terrain",
+];
+
+fn interface_index(name: &str) -> Option<usize> {
+    INTERFACES.iter().position(|interface| *interface == name)
+}
+
+/// An interned class name.
+///
+/// Class names are process-wide constants of the engine: a given name is
+/// allocated once and shared by every instance that uses it. Making the class
+/// a `&'static str` removes the allocation and copy from every
+/// [`Instance::class_name`] call, which sits on the render and GUI hot paths.
+fn intern_class(class: &str) -> &'static str {
+    use std::sync::{Mutex, OnceLock};
+    static CLASSES: OnceLock<Mutex<std::collections::HashSet<&'static str>>> = OnceLock::new();
+    let mut classes = CLASSES
+        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = classes.get(class) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(class.to_owned().into_boxed_str());
+    classes.insert(leaked);
+    leaked
+}
+
 /// One instance's stored state. Handles are references into the arena.
 struct Slot {
-    class: String,
+    class: &'static str,
+    /// The current `Name`, mirroring the property of the same name.
+    ///
+    /// Child lookups compare names on every visited child, so the mirror
+    /// keeps that comparison out of the property map.
+    name: String,
+    /// The change epoch of the last occurrence targeting this instance.
+    last_epoch: u64,
     /// Serialized property names, including `Name`, as variants.
     properties: BTreeMap<String, Variant>,
     parent: Option<Ref>,
@@ -272,7 +319,12 @@ impl Slot {
         let mut properties = BTreeMap::new();
         properties.insert("Name".to_owned(), Variant::String(name));
         Self {
-            class: class.to_owned(),
+            class: intern_class(class),
+            name: match properties.get("Name") {
+                Some(Variant::String(name)) => name.clone(),
+                _ => String::new(),
+            },
+            last_epoch: 0,
             properties,
             parent: None,
             children: Vec::new(),
@@ -283,10 +335,7 @@ impl Slot {
     }
 
     fn name(&self) -> &str {
-        match self.properties.get("Name") {
-            Some(Variant::String(name)) => name,
-            _ => "",
-        }
+        &self.name
     }
 
     fn archivable(&self) -> bool {
@@ -303,6 +352,25 @@ struct Inner {
     slots: HashMap<Ref, Slot>,
     next_ref: u64,
     events: Vec<Event>,
+    /// Counts every recorded occurrence; hosts use it as a cheap change tag.
+    change_epoch: u64,
+    /// Counts parenting changes: the tag a subtree walk uses to know whether
+    /// the set of reachable instances changed.
+    structure_epoch: u64,
+    /// Counts tag lifetime changes, which are collection-service signals and
+    /// therefore not attributed to an instance class.
+    tags_epoch: u64,
+    /// Per-class tags: the last change epoch of any instance of the class.
+    class_epochs: HashMap<&'static str, u64>,
+    /// Per-class mask of the reflected interfaces the class carries.
+    class_interfaces: HashMap<&'static str, u8>,
+    /// Per-interface change tags, indexed like [`INTERFACES`].
+    interface_epochs: [u64; INTERFACES.len()],
+    /// Per-class declared property names and the subset a script read hides.
+    property_access: HashMap<&'static str, (HashSet<String>, HashSet<String>)>,
+    /// Per-class reflected default properties, materialized on first use.
+    default_properties: HashMap<&'static str, BTreeMap<String, Variant>>,
+
     /// Instances inside the `DataModel`, in entry order, per tag.
     tag_members: BTreeMap<String, Vec<Ref>>,
     /// Roots of reparent operations whose structural changes are in progress.
@@ -330,6 +398,14 @@ impl Inner {
             slots,
             next_ref: 2,
             events: Vec::new(),
+            change_epoch: 0,
+            structure_epoch: 0,
+            tags_epoch: 0,
+            class_epochs: HashMap::new(),
+            class_interfaces: HashMap::new(),
+            interface_epochs: [0; INTERFACES.len()],
+            property_access: HashMap::new(),
+            default_properties: HashMap::new(),
             tag_members: BTreeMap::new(),
             transit: HashSet::new(),
             destroying_now: HashSet::new(),
@@ -357,14 +433,77 @@ impl Inner {
     }
 
     fn insert_slot(&mut self, class: &str, name: String) -> Ref {
-        let defaults = reflected_defaults(&*self.classes, class);
+        self.ensure_class_interfaces(class);
+        self.ensure_property_access(class);
         let id = self.alloc_ref();
-        let mut slot = Slot::new(class, name);
-        for (property, value) in defaults {
-            slot.properties.insert(property, value);
-        }
+        let mut properties = self.default_properties_for(class).clone();
+        properties.insert("Name".to_owned(), Variant::String(name.clone()));
+        let slot = Slot {
+            class: intern_class(class),
+            name: name.clone(),
+            last_epoch: 0,
+            properties,
+            parent: None,
+            children: Vec::new(),
+            attributes: Attributes::new(),
+            tags: Vec::new(),
+            lock: ParentLock::None,
+        };
         self.slots.insert(id, slot);
         id
+    }
+
+    /// The reflected defaults of `class`, cached for later instances.
+    fn default_properties_for(&mut self, class: &str) -> &BTreeMap<String, Variant> {
+        let interned = intern_class(class);
+        self.default_properties.entry(interned).or_insert_with(|| {
+            reflected_defaults(&*self.classes, class)
+                .into_iter()
+                .collect()
+        })
+    }
+
+    /// Records the interface mask of `class`.
+    fn ensure_class_interfaces(&mut self, class: &str) {
+        let interned = intern_class(class);
+        if self.class_interfaces.contains_key(interned) {
+            return;
+        }
+        let mut mask = 0u8;
+        for (index, interface) in INTERFACES.iter().enumerate() {
+            if class == *interface || self.classes.inherits(class, interface) {
+                mask |= 1 << index;
+            }
+        }
+        self.class_interfaces.insert(interned, mask);
+    }
+
+    /// Records the declared and script-hidden property names of `class`.
+    ///
+    /// The access tags are static reflection facts, so one set per class
+    /// replaces a reflection lookup on every property read.
+    fn ensure_property_access(&mut self, class: &str) {
+        let interned = intern_class(class);
+        if self.property_access.contains_key(interned) {
+            return;
+        }
+        let Some(registry) = self.classes.property_registry() else {
+            return;
+        };
+        let mut declared = HashSet::new();
+        let mut hidden = HashSet::new();
+        for name in registry.property_names(class) {
+            declared.insert(name.to_owned());
+            let Some(descriptor) = registry.property(class, name) else {
+                continue;
+            };
+            if descriptor.has_tag(PropertyTag::NotScriptable)
+                || descriptor.has_tag(PropertyTag::WriteOnly)
+            {
+                hidden.insert(name.to_owned());
+            }
+        }
+        self.property_access.insert(interned, (declared, hidden));
     }
 
     fn ancestor_chain(&self, start: Ref) -> Vec<Ref> {
@@ -426,7 +565,7 @@ impl Inner {
             return false;
         }
         let slot = self.slot(id);
-        slot.class == class || self.classes.inherits(&slot.class, class)
+        slot.class == class || self.classes.inherits(slot.class, class)
     }
 
     fn create(&mut self, class: &str) -> Result<Ref, DomError> {
@@ -456,27 +595,24 @@ impl Inner {
 
     fn get_property(&self, id: Ref, name: &str) -> Option<Variant> {
         match name {
-            "ClassName" => Some(Variant::String(self.slot(id).class.clone())),
+            "ClassName" => Some(Variant::String(self.slot(id).class.to_owned())),
             "Parent" => Some(Variant::Ref(self.slot(id).parent)),
             "Archivable" => Some(Variant::Bool(self.slot(id).archivable())),
             _ => {
-                if let Some(registry) = self.classes.property_registry() {
-                    let class = self.slot(id).class.as_str();
-                    let property = registry.property(class, name)?;
-                    if property.has_tag(PropertyTag::NotScriptable)
-                        || property.has_tag(PropertyTag::WriteOnly)
-                    {
-                        return None;
-                    }
+                let slot = self.slot(id);
+                if let Some((declared, hidden)) = self.property_access.get(slot.class)
+                    && (!declared.contains(name) || hidden.contains(name))
+                {
+                    return None;
                 }
-                self.slot(id).properties.get(name).cloned()
+                slot.properties.get(name).cloned()
             }
         }
     }
 
     fn get_property_for_load(&self, id: Ref, name: &str) -> Option<Variant> {
         match name {
-            "ClassName" => Some(Variant::String(self.slot(id).class.clone())),
+            "ClassName" => Some(Variant::String(self.slot(id).class.to_owned())),
             "Parent" => Some(Variant::Ref(self.slot(id).parent)),
             "Archivable" => Some(Variant::Bool(self.slot(id).archivable())),
             _ => self.slot(id).properties.get(name).cloned(),
@@ -487,7 +623,9 @@ impl Inner {
         let slot = {
             let source = self.slot(source);
             Slot {
-                class: source.class.clone(),
+                class: source.class,
+                name: source.name.clone(),
+                last_epoch: 0,
                 properties: source.properties.clone(),
                 parent: None,
                 children: Vec::new(),
@@ -532,9 +670,9 @@ impl Inner {
     }
 
     fn clone_instance(&mut self, id: Ref) -> Result<Option<Ref>, DomError> {
-        let class = self.slot(id).class.clone();
-        if class == "DataModel" || self.classes.is_service(&class) {
-            return Err(DomError::NotCloneable(class));
+        let class = self.slot(id).class;
+        if class == "DataModel" || self.classes.is_service(class) {
+            return Err(DomError::NotCloneable(class.to_owned()));
         }
         if !self.slot(id).archivable() {
             return Ok(None);
@@ -548,9 +686,9 @@ impl Inner {
     }
 
     fn copy_without_descendants(&mut self, id: Ref) -> Result<Ref, DomError> {
-        let class = self.slot(id).class.clone();
-        if class == "DataModel" || self.classes.is_service(&class) {
-            return Err(DomError::NotCloneable(class));
+        let class = self.slot(id).class;
+        if class == "DataModel" || self.classes.is_service(class) {
+            return Err(DomError::NotCloneable(class.to_owned()));
         }
         Ok(self.duplicate_slot(id))
     }
@@ -568,7 +706,7 @@ impl Inner {
         let children = self.slot(provider).children.clone();
         Ok(children
             .into_iter()
-            .find(|child| self.slot(*child).class.as_str() == class))
+            .find(|child| self.slot(*child).class == class))
     }
 }
 
@@ -627,7 +765,33 @@ impl Ops {
     fn emit(&self, event: Event) {
         let observer = {
             let mut inner = self.inner.borrow_mut();
+            let epoch = inner.change_epoch.wrapping_add(1);
+            match event.signal().target() {
+                crate::event::SignalTarget::Instance { referent, .. } => {
+                    if let Some(slot) = inner.slots.get_mut(referent) {
+                        slot.last_epoch = epoch;
+                        let class = slot.class;
+                        inner.class_epochs.insert(class, epoch);
+                        let mask = inner.class_interfaces.get(class).copied().unwrap_or(0);
+                        for (index, tag) in inner.interface_epochs.iter_mut().enumerate() {
+                            if mask & (1 << index) != 0 {
+                                *tag = epoch;
+                            }
+                        }
+                    }
+                }
+                crate::event::SignalTarget::CollectionService { .. } => {
+                    if matches!(
+                        event.signal().kind(),
+                        crate::event::SignalKind::TagAdded(_)
+                            | crate::event::SignalKind::TagRemoved(_)
+                    ) {
+                        inner.tags_epoch = epoch;
+                    }
+                }
+            }
             inner.events.push(event.clone());
+            inner.change_epoch = epoch;
             self.hub.observer()
         };
         if let Some(observer) = observer {
@@ -693,6 +857,11 @@ impl Ops {
                 new_parent.map_or_else(Vec::new, |parent| inner.ancestor_chain(parent));
             (old_parent, subtree, old_ancestors, new_ancestors)
         };
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.structure_epoch = inner.change_epoch.wrapping_add(1);
+            inner.change_epoch = inner.structure_epoch;
+        }
         self.inner.borrow_mut().transit.insert(id);
         let transit = TransitGuard {
             inner: Rc::clone(&self.inner),
@@ -786,9 +955,9 @@ impl Ops {
             if inner.slot(id).name() == clipped.as_str() {
                 return;
             }
-            inner
-                .slot_mut(id)
-                .properties
+            let slot = inner.slot_mut(id);
+            slot.name = clipped.clone();
+            slot.properties
                 .insert("Name".to_owned(), Variant::String(clipped));
         }
         self.emit_on(
@@ -911,11 +1080,11 @@ impl Ops {
             _ => {}
         }
 
-        let class = self.inner.borrow().slot(id).class.clone();
+        let class = self.inner.borrow().slot(id).class;
         let (value, expected_reference_class) = {
             let inner = self.inner.borrow();
             if let Some(registry) = inner.classes.property_registry() {
-                check_property_value(registry, &class, name, value, access)?
+                check_property_value(registry, class, name, value, access)?
             } else {
                 (value, None)
             }
@@ -926,7 +1095,7 @@ impl Ops {
             let target_class = {
                 let inner = self.inner.borrow();
                 match inner.slots.get(referent) {
-                    Some(target) => target.class.clone(),
+                    Some(target) => target.class,
                     None => return Err(DomError::UnknownReferent(*referent)),
                 }
             };
@@ -934,12 +1103,12 @@ impl Ops {
                 .inner
                 .borrow()
                 .classes
-                .inherits(&target_class, &expected);
+                .inherits(target_class, &expected);
             if !inherits {
                 return Err(DomError::PropertyReferenceClass {
                     property: name.to_owned(),
                     expected,
-                    actual: target_class,
+                    actual: target_class.to_owned(),
                 });
             }
         }
@@ -955,8 +1124,8 @@ impl Ops {
             "Name" => {
                 let default = {
                     let inner = self.inner.borrow();
-                    let class = inner.slot(id).class.clone();
-                    clip_name(&inner.classes.default_name(&class))
+                    let class = inner.slot(id).class;
+                    clip_name(&inner.classes.default_name(class))
                 };
                 self.set_name(id, &default);
                 return Ok(());
@@ -983,13 +1152,13 @@ impl Ops {
 
         let default = {
             let inner = self.inner.borrow();
-            let class = inner.slot(id).class.clone();
+            let class = inner.slot(id).class;
             if let Some(registry) = inner.classes.property_registry() {
                 let property =
                     registry
-                        .property(&class, name)
+                        .property(class, name)
                         .ok_or_else(|| DomError::UnknownProperty {
-                            class: class.clone(),
+                            class: class.to_owned(),
                             property: name.to_owned(),
                         })?;
                 if access == PropertyAccess::Script {
@@ -1000,7 +1169,7 @@ impl Ops {
                         return Err(DomError::NotScriptableProperty(name.to_owned()));
                     }
                 }
-                registry.default_value(&class, name)
+                registry.default_value(class, name)
             } else {
                 None
             }
@@ -1172,8 +1341,8 @@ impl Ops {
         match lock {
             ParentLock::Destroyed => return Ok(()),
             ParentLock::DataModel | ParentLock::Service => {
-                let class = self.inner.borrow().slot(id).class.clone();
-                return Err(DomError::NotDestroyable(class));
+                let class = self.inner.borrow().slot(id).class;
+                return Err(DomError::NotDestroyable(class.to_owned()));
             }
             ParentLock::None => {}
         }
@@ -1198,8 +1367,8 @@ impl Ops {
             match lock {
                 ParentLock::Destroyed => continue,
                 ParentLock::DataModel | ParentLock::Service => {
-                    let class = self.inner.borrow().slot(current).class.clone();
-                    return Err(DomError::NotDestroyable(class));
+                    let class = self.inner.borrow().slot(current).class;
+                    return Err(DomError::NotDestroyable(class.to_owned()));
                 }
                 ParentLock::None => {}
             }
@@ -1245,7 +1414,7 @@ impl Ops {
             let children = inner.slot(provider).children.clone();
             if let Some(existing) = children
                 .into_iter()
-                .find(|child| inner.slot(*child).class.as_str() == class)
+                .find(|child| inner.slot(*child).class == class)
             {
                 return Ok(Some(existing));
             }
@@ -1343,6 +1512,54 @@ impl Dom {
     /// The `DataModel` root of this tree.
     pub fn root(&self) -> Instance {
         self.make_instance(self.root)
+    }
+
+    /// The change tag of `class`: the last epoch of any change to an
+    /// instance of exactly that class.
+    ///
+    /// Zero means no instance of the class has changed.
+    pub fn class_change_epoch(&self, class: &str) -> u64 {
+        self.inner
+            .borrow()
+            .class_epochs
+            .get(class)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The change tag of a reflected interface, such as `"BasePart"`.
+    ///
+    /// The tag follows every change to an instance of a class that carries
+    /// the interface (itself or through inheritance). Unknown names return
+    /// zero.
+    pub fn interface_change_epoch(&self, interface: &str) -> u64 {
+        let Some(index) = interface_index(interface) else {
+            return 0;
+        };
+        self.inner.borrow().interface_epochs[index]
+    }
+
+    /// The tag of the last parenting change.
+    ///
+    /// A subtree walk whose result depends on which instances are reachable
+    /// may be skipped while this tag is unchanged.
+    pub fn structure_epoch(&self) -> u64 {
+        self.inner.borrow().structure_epoch
+    }
+
+    /// The tag of the last tag-lifetime change.
+    pub fn tags_epoch(&self) -> u64 {
+        self.inner.borrow().tags_epoch
+    }
+
+    /// A monotonically increasing tag that changes with every occurrence.
+    ///
+    /// Every successful property write, parenting change, attribute or tag
+    /// update, creation and destruction records an occurrence, so a host can
+    /// compare two reads to learn whether anything observable changed. The
+    /// value wraps and must be compared for equality only.
+    pub fn change_epoch(&self) -> u64 {
+        self.inner.borrow().change_epoch
     }
 
     /// Resolves a reference recorded in an [`Event`] or in a property.
@@ -1522,6 +1739,11 @@ impl Instance {
         self.id
     }
 
+    /// The change epoch of the last occurrence targeting this instance.
+    pub fn last_change_epoch(&self) -> u64 {
+        self.inner.borrow().slot(self.id).last_epoch
+    }
+
     /// The opaque identity of the [`Dom`] this instance belongs to.
     ///
     /// Compare it with [`Dom::identity`] or with another instance's value to
@@ -1540,8 +1762,12 @@ impl Instance {
     }
 
     /// The fixed class name.
-    pub fn class_name(&self) -> String {
-        self.inner.borrow().slot(self.id).class.clone()
+    /// The reflected class name.
+    ///
+    /// Class names are process-wide interned strings, so this borrows no tree
+    /// state and allocates nothing.
+    pub fn class_name(&self) -> &'static str {
+        self.inner.borrow().slot(self.id).class
     }
 
     /// The current `Name`.

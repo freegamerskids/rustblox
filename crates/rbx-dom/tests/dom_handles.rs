@@ -47,3 +47,83 @@ fn cloned_handles_share_the_event_hub() {
         "observer registered on the first handle saw the second handle"
     );
 }
+
+#[test]
+fn change_tags_track_every_observable_mutation() {
+    let dom = Dom::with_reflection();
+    let root = dom.root();
+
+    let epoch = dom.change_epoch();
+    let structure = dom.structure_epoch();
+    let folder = dom.new_instance("Folder").expect("folder");
+    folder.set_parent(Some(&root)).expect("parent");
+    assert!(dom.change_epoch() > epoch, "parenting records a change");
+    assert!(
+        dom.structure_epoch() > structure,
+        "parenting records a structural change"
+    );
+    assert_eq!(dom.class_change_epoch("Folder"), dom.change_epoch());
+    assert_eq!(
+        folder.last_change_epoch(),
+        dom.change_epoch(),
+        "the moved instance is tagged too"
+    );
+
+    let last = folder.last_change_epoch();
+    folder
+        .set_property("Archivable", rbx_variant::Variant::Bool(false))
+        .expect("archivable");
+    assert!(folder.last_change_epoch() > last);
+    assert!(dom.change_epoch() > last);
+
+    let tags = dom.tags_epoch();
+    folder.add_tag("Selected").expect("tag");
+    assert!(dom.tags_epoch() > tags, "tag changes have their own tag");
+
+    let archived = folder.last_change_epoch();
+    folder
+        .set_property("Archivable", rbx_variant::Variant::Bool(false))
+        .expect("same value");
+    assert_eq!(
+        folder.last_change_epoch(),
+        archived,
+        "an equal-value write records no occurrence"
+    );
+
+    let structure = dom.structure_epoch();
+    folder.destroy().expect("destroy");
+    assert!(
+        dom.structure_epoch() > structure,
+        "destroying a subtree records a structural change"
+    );
+}
+
+#[test]
+fn interface_tags_follow_inheritance() {
+    let dom = Dom::with_reflection();
+    let root = dom.root();
+    let part = dom.new_instance("Part").expect("part");
+    part.set_parent(Some(&root)).expect("parent");
+    let mesh = dom.new_instance("MeshPart").expect("mesh part");
+    mesh.set_parent(Some(&root)).expect("parent");
+
+    let base_parts = dom.interface_change_epoch("BasePart");
+    assert!(base_parts > 0, "creating BasePart subclasses tags BasePart");
+    let gui = dom.interface_change_epoch("GuiObject");
+    part.set_property("Anchored", rbx_variant::Variant::Bool(true))
+        .expect("anchored");
+    assert!(dom.interface_change_epoch("BasePart") > base_parts);
+    assert_eq!(
+        dom.interface_change_epoch("GuiObject"),
+        gui,
+        "a BasePart change is not a GUI change"
+    );
+
+    let frame = dom.new_instance("Frame").expect("frame");
+    frame.set_parent(Some(&root)).expect("parent");
+    let gui = dom.interface_change_epoch("GuiObject");
+    frame
+        .set_property("Visible", rbx_variant::Variant::Bool(false))
+        .expect("visible");
+    assert!(dom.interface_change_epoch("GuiObject") > gui);
+}
