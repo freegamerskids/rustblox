@@ -366,8 +366,8 @@ struct Inner {
     class_interfaces: HashMap<&'static str, u8>,
     /// Per-interface change tags, indexed like [`INTERFACES`].
     interface_epochs: [u64; INTERFACES.len()],
-    /// Per-class declared property names and the subset a script read hides.
-    property_access: HashMap<&'static str, (HashSet<String>, HashSet<String>)>,
+    /// Per-class property names a script read hides.
+    hidden_properties: HashMap<&'static str, HashSet<String>>,
     /// Per-class reflected default properties, materialized on first use.
     default_properties: HashMap<&'static str, BTreeMap<String, Variant>>,
 
@@ -393,7 +393,7 @@ impl Inner {
         }
         let mut slots = HashMap::new();
         slots.insert(root, slot);
-        Self {
+        let mut inner = Self {
             classes,
             slots,
             next_ref: 2,
@@ -404,14 +404,16 @@ impl Inner {
             class_epochs: HashMap::new(),
             class_interfaces: HashMap::new(),
             interface_epochs: [0; INTERFACES.len()],
-            property_access: HashMap::new(),
+            hidden_properties: HashMap::new(),
             default_properties: HashMap::new(),
             tag_members: BTreeMap::new(),
             transit: HashSet::new(),
             destroying_now: HashSet::new(),
             root,
             arena,
-        }
+        };
+        inner.ensure_property_access("DataModel");
+        inner
     }
 
     fn slot(&self, id: Ref) -> &Slot {
@@ -478,22 +480,20 @@ impl Inner {
         self.class_interfaces.insert(interned, mask);
     }
 
-    /// Records the declared and script-hidden property names of `class`.
+    /// Records the property names of `class` that a script read hides.
     ///
-    /// The access tags are static reflection facts, so one set per class
-    /// replaces a reflection lookup on every property read.
+    /// Only declared properties ever enter a slot's map, so one hidden-name
+    /// set per class replaces a reflection lookup on every property read.
     fn ensure_property_access(&mut self, class: &str) {
         let interned = intern_class(class);
-        if self.property_access.contains_key(interned) {
+        if self.hidden_properties.contains_key(interned) {
             return;
         }
         let Some(registry) = self.classes.property_registry() else {
             return;
         };
-        let mut declared = HashSet::new();
         let mut hidden = HashSet::new();
         for name in registry.property_names(class) {
-            declared.insert(name.to_owned());
             let Some(descriptor) = registry.property(class, name) else {
                 continue;
             };
@@ -503,7 +503,7 @@ impl Inner {
                 hidden.insert(name.to_owned());
             }
         }
-        self.property_access.insert(interned, (declared, hidden));
+        self.hidden_properties.insert(interned, hidden);
     }
 
     fn ancestor_chain(&self, start: Ref) -> Vec<Ref> {
@@ -600,8 +600,8 @@ impl Inner {
             "Archivable" => Some(Variant::Bool(self.slot(id).archivable())),
             _ => {
                 let slot = self.slot(id);
-                if let Some((declared, hidden)) = self.property_access.get(slot.class)
-                    && (!declared.contains(name) || hidden.contains(name))
+                if let Some(hidden) = self.hidden_properties.get(slot.class)
+                    && hidden.contains(name)
                 {
                     return None;
                 }
