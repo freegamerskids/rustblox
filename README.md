@@ -101,9 +101,11 @@ assets, and nothing here is translated from decompiled or disassembled Roblox co
 - Roblox's documentation is CC BY 4.0 and some facts (the BrickColor palette, material properties,
   curated defaults) are re-expressed from it with attribution in [NOTICE.md](NOTICE.md). The
   reflection database holds interface facts only, with no description text.
+- Content resolves from `--content-dir` first, then a local cache; with fetching enabled, `rbxassetid://`
+  references are requested from Roblox's asset delivery service at runtime. Fetched content is
+  third-party material: it lives in a gitignored cache and is never committed or bundled.
 - Default assets that the original engine ships — the default character, its animations, particle
-  textures — are replaced by original designs.
-- Content is resolved from a local directory; rustblox does not fetch assets from Roblox services.
+  textures — are replaced by original designs; nothing is bundled into the repository.
 
 [AGENTS.md](AGENTS.md) is the full policy, including the list of allowed reference sources.
 

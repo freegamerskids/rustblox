@@ -1,3 +1,6 @@
 /target
 # Reference binary: proprietary, never commit.
 /RobloxPlayer
+
+# Fetched third-party assets: runtime cache, never committed.
+/rbx-assets-cache

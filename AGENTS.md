@@ -25,6 +25,16 @@ This project is an independent reimplementation. Roblox's code is proprietary.
 - **Sources:** public protocol documentation and community write-ups, plus black-box observation. Never decompiled or disassembled client code, and never copied protocol-implementation source.
 - **Migration:** the interim protocol stays until the compatible transport lands, then it is deleted in the change that switches the default. No dual-protocol shims stay behind.
 
+### Asset fetching (owner decision, 2026-12-11)
+
+`rbx-assets` may fetch content from Roblox's asset delivery service at runtime.
+
+- **Never commit fetched content.** The cache directory is gitignored; no asset bytes land in git, in test fixtures or in release bundles. Tests use synthetic fixtures or a fake transport.
+- **Precedence:** a local `--content-dir` entry wins over the cache, and the cache wins over the network.
+- **Injectable transport:** `rbx-assets` defines the request/response trait; the player supplies the HTTP client. No test touches the network.
+- **Public assets only** until account authentication lands; `401`/`403` are typed failures, not retry targets.
+- **Polite by default:** bounded concurrency, exponential backoff on `429`/`5xx`, a per-run request budget, and a user agent naming rustblox.
+
 ## Layout and layering
 
 | Crate | Owns | May depend on |
