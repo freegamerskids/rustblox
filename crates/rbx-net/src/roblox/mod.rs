@@ -37,8 +37,10 @@ pub mod application;
 pub mod error;
 pub mod join;
 pub mod messages;
+pub mod physics;
 pub mod session;
 pub mod transport;
+pub mod visual;
 
 pub use application::{
     ApplicationHandler, ApplicationMessage, BatchCompression, ID_COMPRESSED_BATCH,
@@ -57,6 +59,12 @@ pub use messages::{
     SubmitTicket, TICKET_HASH_OFFSET, decode_marker, decode_marker_ack, decode_schema_frame,
     encode_marker, encode_marker_ack, encode_schema_frame, ticket_hash,
 };
+pub use physics::{
+    AppliedMotion, ChildBody, ClientBody, HistoryFrame, HumanoidState, ID_PHYSICS, ID_TIMESTAMP,
+    Motor, NetworkStateTracker, NetworkStateUpdate, PhysicsApplyReport, PhysicsDirection,
+    PhysicsError, PhysicsFrame, PhysicsLimits, PhysicsMessage, PhysicsPacket, PhysicsReplica,
+    PhysicsSnapshot, PhysicsTimestamp, ServerBody, broadcast_physics,
+};
 pub use session::{
     ChallengePolicy, ClientConfig, ClientEvent, ClientJoinInfo, ClientSession, REJECT_LINGER_MS,
     ServerConfig, ServerEvent, ServerJoinInfo, ServerSession, SessionState, TicketRequest,
@@ -64,4 +72,8 @@ pub use session::{
 };
 pub use transport::{
     Impairment, MAX_DATAGRAM_BYTES, MemoryTransport, ReceivedDatagram, Transport, UdpTransport,
+};
+pub use visual::{
+    SPECIALIZED_PROPERTY_NAMES, VisualError, VisualProperty, VisualQueue, VisualReplica,
+    VisualUpdate, schema_with_specialized,
 };

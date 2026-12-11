@@ -2366,3 +2366,248 @@ surviving property and the live values, including enum, CFrame, Vector3,
 Color3, Content, ProtectedString and Ref. `data.rs` and `value.rs` add the T8
 vector, the two-round incremental record, deferred shared strings, nested
 containers, and tag/truncation/mutation sweeps that must stay typed.
+
+## 18. Implementation notes: physics and humanoids in `rbx-net` (2026-12-11)
+
+These notes record the concrete choices of
+`crates/rbx-net/src/roblox/physics/`. They do not change the tables above;
+they say which reading this implementation writes, which it only accepts and
+which constants are local policy.
+
+### 18.1 Shape and entry points
+
+- `PhysicsPacket` is either `Client(Vec<ClientBody>)` or
+  `Server(Vec<ServerBody>)`; the direction chooses the body layout, so a
+  client body can never be applied as a server body by accident.
+- `PhysicsMessage` adds the optional `0x1B` timestamp wrapper.
+  `PhysicsPacket::decode_body` reads the body alone; `PhysicsMessage::decode`
+  accepts either a bare `0x85` or `0x1B`. `PhysicsSnapshot::encode_packets`
+  splits a server snapshot at body boundaries and returns complete `0x85`
+  messages.
+- `ServerSession::send_physics_message` and `send_physics_snapshot` send on
+  `Reliability::Unreliable` (RakNet channel 0). `send_physics_packets` and the
+  free `broadcast_physics` let a host encode a snapshot once and send the
+  same bytes to every joined client. `ClientSession::send_physics_message`
+  has the matching client-to-server direction.
+- The decoder caps root bodies, motors, history samples, children and the
+  complete message (`PhysicsLimits`). The motor cap is the public `65,536`;
+  the other caps are rustblox policy and far above the 20 Hz transform
+  stream.
+
+### 18.2 Quantisation
+
+- Position branches, signs and the 11/17/22-bit component counts follow
+  section 12.3. The encoder picks the smallest exponent whose branch holds
+  every component and rounds to the nearest unit. That exponent policy is
+  local; the decoder accepts every exponent 0-31.
+- The published 22-bit formula has overlapping bit ranges for Y and Z
+  (`v2 >> 21` is 11 bits while Z claims bit 21). This implementation reads
+  X as 21 magnitude bits in `v1`, Y as 11 bits in `v1` plus 10 bits in `v2`,
+  and Z as 21 bits in `v2`; this is the non-overlapping reading and it
+  reproduces the T12 position.
+- The published rotation formula writes 17-bit `c1`/`c2` masks over the
+  same word as the two-bit mode. This implementation uses the
+  non-overlapping 16/15/15 layout that reproduces T12: `c0` is the signed
+  16-bit `v1`, `c1` is `v2` bits 15-29, `c2` is `v2` bits 0-14 and the mode
+  is `v2` bits 30-31. The omitted component is the largest quaternion
+  component, so the two transmitted 15-bit components are at most
+  `1/sqrt(2)`. The quaternion is converted to the row-major matrix of
+  section 9.3.
+- Velocities are exactly the documented flags/12-bit split. Zero writes one
+  zero byte. The exponent is 0-14; a larger value is a typed out-of-range
+  error, not a saturation.
+- Motor position uses the same position codec. Motor rotation uses three
+  signed 10-bit components at bits 0-9, 10-19 and 20-29 with the omitted
+  quaternion index in bits 30-31. The spec names the component count and the
+  mode but not their order, so that order is `[INFERENCE]`.
+- Encoders reject NaN and infinity for every float field. The only
+  floating-point field the decoder can reject is the history interval;
+  position, rotation and velocity payloads are integer-quantised and always
+  finite.
+
+### 18.3 Timestamp wrapper
+
+- A bare `0x85` is accepted. For `0x1B`, the decoder reads one `u64` and
+  accepts the one-timestamp form when the next byte is `0x85`; otherwise it
+  reads a second `u64` and requires `0x85` after it. A wrapper whose
+  timestamp byte happens to equal `0x85` is read as the one-timestamp form.
+  The server's default snapshot send is bare; a host that wants the
+  timestamped form constructs `PhysicsMessage::timestamped` (two zero
+  timestamps are legal).
+- Timestamps are opaque. Nothing validates, orders, echoes or uses them for
+  interpolation; a host may read them for diagnostics.
+
+### 18.4 Entry and child-list termination
+
+Section 12.3 says both the entry list and a server child list end at a null
+referent, and T12 contains exactly one trailing null for a body whose child
+bit is clear. This implementation reads one null as the child-list terminator
+and, when it is the last byte, as the packet terminator too. A server body
+with the "no child list" bit set has no child null, so the encoder appends an
+explicit packet null after the last such body. The decoder also accepts EOF
+immediately after a complete body. This is `[INFERENCE]`; it reproduces T12
+and is self-consistent between the rustblox encoder and decoder, but a stock
+peer's exact multi-root termination is not publicly documented.
+
+T12 is treated as a **client-to-server** body. Its byte layout is exactly the
+client payload of section 12.3 (motors, current CFrame and velocities, then
+`hasPlatformChild`); it has no history count and no child list. Decoding it
+as the server form would need a history count that the vector does not carry.
+
+### 18.5 Snapshot, replica and the no-echo upload
+
+- A `PhysicsSnapshot` is wire-shaped: the physics subsystem supplies
+  `ServerBody` values with a history. The host encodes once with
+  `encode_packets` and broadcasts the messages.
+- `PhysicsReplica::apply` resolves a wire referent through an explicit
+  `Referent`-to-`Ref` binding, or through the join-data convention (server
+  instance ids map to the low 32 bits) when no binding exists. It writes
+  `CFrame`, `AssemblyLinearVelocity` and `AssemblyAngularVelocity` with
+  `Instance::load_property`, inside `Dom::without_event_observer` so a host
+  that mirrors tree changes as local actions does not treat an authoritative
+  transform as a script write. The drain queue still records the change.
+- `PhysicsReplica::encode_upload` remembers the last applied remote values.
+  It emits a client body only for an owned referent whose current values
+  differ; applying a packet and immediately uploading produces nothing. This
+  is the no-echo/teleport guard: one local move produces one upload, and a
+  remote apply produces none.
+- The root entry's humanoid state is written to the `Humanoid` that owns the
+  part: the search checks the part and each ancestor's direct children for a
+  `Humanoid` and writes `NetworkHumanoidState` with a load-mode write. This
+  is the same value the `player` character system already reads for remote
+  animation.
+
+### 18.6 Network ownership and sleeping
+
+Application section 12.2 puts `NetworkOwnerV3` (`SystemAddress`, tag 34) and
+`NetworkIsSleeping` (`Bool`, tag 9) on the property channel, not on `0x85`.
+`NetworkStateUpdate` encodes each present field as one `0x83/0x03` body.
+`NetworkStateTracker` applies the sleeping flag to the replica and records
+the owner peer, because `rbx_variant` cannot store a `SystemAddress`. A
+client does not upload either property.
+
+### 18.7 Limits and tests
+
+`crates/rbx-net/src/roblox/physics/tests.rs` covers T12 as a client body, a
+server body with two history samples, motors and a child, both timestamp
+forms, empty packets, snapshot splitting, the motor cap and a 2,000-case
+mutation sweep in both directions. `crates/rbx-net/tests/roblox_physics_visual.rs`
+drives a server with one two-part assembly through the in-memory session,
+decodes the packet, applies it, compares the CFrame and velocities with the
+selected quantisation tolerance, asserts the Humanoid state, checks that the
+apply produces no upload, and then checks that a local move produces exactly
+one.
+
+### 18.8 Fields still `[INFERENCE]`
+
+- Flags bits 6-7: the spec calls them unknown. They are carried unchanged in
+  `ClientBody::unknown_flags`/`ServerBody::unknown_flags` and never
+  interpreted as sleeping or ownership; those two states use the property
+  channel above.
+- The child-list/entry termination reading of 18.4.
+- The non-overlapping 22-bit position packing and 16/15/15 rotation layout of
+  18.2.
+- The motor rotation component bit order.
+- The one-versus-two-timestamp detection of 18.3.
+- The encoder's exponent selection and the omitted-quaternion-component
+  choice (largest component).
+- `NetworkOwnerV3 == 0` meaning the server.
+- The `PhysicsLimits` values other than the 65,536 motor count.
+
+Everything else — the entry flags' low five bits, the "no child list" bit,
+the client and server field order, the motor presence bits, the velocity
+layout, the history interval width, the humanoid ordinals and the T12 bytes —
+follows the tables in sections 12.3 and 14.
+
+## 19. Implementation notes: visual and specialised properties in `rbx-net` (2026-12-11)
+
+### 19.1 The channel choice
+
+`BasePart.Size`, `BasePart.Color` and `Part.Shape` are `NotReplicated` in the
+compiled-in reflection database, so section 7.2 keeps them out of a creation
+record and the ordinary join path never carries them. Section 3.6.1 of
+`net-replication.md` still requires a server write to become visible through a
+specialised visual channel. The application tables publish no dedicated
+visual packet, so this implementation uses the only documented post-join
+property carrier, `ID_REPLIC_PROP` (`0x83/0x03`). This is `[INFERENCE]`: the
+property tags and the script contract are documented, the carrier is
+documented, but the choice of carrier for *these* properties is inferred.
+
+Both peers must build the schema with
+`JoinSchema::from_reflection_with_specialized` (wrapped as
+`visual::schema_with_specialized`) and the names in
+`SPECIALIZED_PROPERTY_NAMES`. That constructor keeps the named properties in
+the class and global property tables even when they are `NotReplicated`, so a
+`0x03` global index can address them. `JoinData::from_tree` still skips every
+`NotReplicated` property, so a creation record never carries one. A peer that
+does not enable the channel uses the plain `from_reflection` schema and must
+not receive a visual update.
+
+### 19.2 Property ownership on the wire
+
+| Property | Carrier | Direction | Value |
+|:---------|:--------|:----------|:------|
+| `BasePart.Size` | `0x03` | server to client | `Vector3` (three `f32BE`) |
+| `BasePart.Color` | `0x03` | server to client | `Color3` (three `f32BE`) |
+| `Part.Shape` | `0x03` | server to client | enum ordinal (`varuint`) |
+| `BasePart.NetworkOwnerV3` | `0x03` | server to client | `SystemAddress` (`varuint` peer) |
+| `BasePart.NetworkIsSleeping` | `0x03` | server to client | `Bool` (`u8`) |
+| `BasePart.CFrame`, assembly velocities | `0x85` | both | section 12.3 |
+| every other replicated property | `0x03` ordinary | server to client | section 9 |
+
+Visual values are server-authoritative. There is no client-to-server visual
+form and a client-local `Size`/`Color`/`Shape` write is never uploaded.
+`VisualUpdate` has no direction field because the only valid direction is
+server to client.
+
+### 19.3 Coalescing and ordering
+
+`VisualQueue` keys pending entries by `(referent, VisualProperty)`. A later
+push replaces the value but keeps the queue position, so a burst of writes to
+one property produces one body carrying the last server value, while
+different properties and instances keep their first-write order. This is the
+"coalesce any number, never reorder" rule of `net-replication.md` section
+3.7.2. `VisualQueue::encode_bodies` is deterministic; re-encoding an
+unchanged queue produces the same bytes.
+
+The server sends all queued bodies as one reliable-ordered `0x83` chain. The
+session's chain walk cannot delimit a schema-dependent `0x03` body, so the
+receiver gets a `ChainRemainder` with the bodies and their `0x03` item ids
+back to back. `VisualUpdate::decode_bodies`,
+`VisualReplica::apply_chain`, `NetworkStateUpdate::decode_bodies` and
+`NetworkStateTracker::apply_chain` walk that run. A chain that mixes a
+`0x03` body with a different subpacket id is rejected; a sender must keep
+specialised updates in their own chain.
+
+### 19.4 Client apply path and network state
+
+`VisualReplica` binds wire referents to local `Ref` values, resolves the
+concrete class, checks that the class can carry the property
+(`BasePart.Size`/`Color`, `Part.Shape`), writes with `Instance::load_property`
+and remembers the applied value. A missing replica is ignored, matching the
+per-property rule of `net-replication.md` section 3.6.1.
+
+`NetworkStateTracker` writes `NetworkIsSleeping` with a load-mode write and
+records `NetworkOwnerV3`'s peer id in a map keyed by `Ref`; the instance tree
+has no `SystemAddress` value. A `0x03` body whose global index names neither
+a visual nor a network-state property is rejected as
+`VisualError::NotSpecialized`.
+
+### 19.5 Tests and remaining `[INFERENCE]`
+
+`crates/rbx-net/tests/roblox_physics_visual.rs` builds a Part with `Size` and
+`Color`, exports it, asserts the creation records omit both, queues three
+visual writes (two to `Size`), asserts the queue coalesces to two, sends them
+over the in-memory session, applies the chain remainder and checks the final
+values and the recorded applied values. It also sends `NetworkOwnerV3` and
+`NetworkIsSleeping` and checks the tracker and the replica's
+`NetworkIsSleeping`. A 1,000-case malformed-body sweep must return typed
+errors only.
+
+The remaining inference is the carrier choice itself: using `0x03` and a
+specialised schema for visual and network-state properties rather than an
+undocumented dedicated packet. The `0x03` body layout, the global index, the
+property tags, the enum/value encodings, coalescing and the server-to-client
+direction are documented. `NetworkOwnerV3 == 0` for the server is the
+application spec's own low-confidence reading and is marked `[INFERENCE]` in
+`visual/network.rs`.

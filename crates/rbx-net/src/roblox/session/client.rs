@@ -14,6 +14,7 @@ use crate::roblox::messages::{
     JoinRequest, PlaceNonce, SchemaInfo, SubmitTicket, TICKET_HASH_OFFSET, decode_kick_message,
     decode_marker, decode_schema_frame, encode_marker_ack, ticket_hash,
 };
+use crate::roblox::physics::{PhysicsLimits, PhysicsMessage, PhysicsPacket};
 use crate::roblox::session::SessionState;
 use crate::roblox::session::wire::Wire;
 use crate::roblox::transport::Transport;
@@ -58,6 +59,8 @@ pub struct ClientConfig {
     pub keepalive_interval_ms: u64,
     /// Join-message policy caps.
     pub limits: JoinLimits,
+    /// `0x85` codec caps.
+    pub physics_limits: PhysicsLimits,
 }
 
 impl Default for ClientConfig {
@@ -79,6 +82,7 @@ impl Default for ClientConfig {
             join_timeout_ms: 30_000,
             keepalive_interval_ms: 10_000,
             limits: JoinLimits::DEFAULT,
+            physics_limits: PhysicsLimits::DEFAULT,
         }
     }
 }
@@ -375,6 +379,52 @@ impl ClientSession {
             }));
         }
         self.wire.send(now_ms, message)?;
+        self.last_app_sent_ms = now_ms;
+        Ok(())
+    }
+
+    /// Sends a client-to-server `0x85` physics upload on the unreliable
+    /// channel.
+    ///
+    /// A client uploads only assemblies it owns; ownership is the caller's
+    /// policy. The server relays the packet to the other clients.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::State`] for a server-direction packet and the typed
+    /// `0x85` encoding error otherwise.
+    pub fn send_physics(&mut self, now_ms: u64, packet: &PhysicsPacket) -> Result<(), Error> {
+        self.require_joined()?;
+        if !matches!(packet, PhysicsPacket::Client(_)) {
+            return Err(Error::State(
+                "a client physics upload must carry client-to-server bodies",
+            ));
+        }
+        let bytes = PhysicsMessage::new(packet.clone()).encode(&self.config.physics_limits)?;
+        self.wire.send_unreliable(now_ms, &bytes)?;
+        self.last_app_sent_ms = now_ms;
+        Ok(())
+    }
+
+    /// Sends one `0x85` message, preserving its optional timestamp wrapper.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::State`] for a server-direction payload and
+    /// [`Error::Physics`] for a malformed or over-limit body.
+    pub fn send_physics_message(
+        &mut self,
+        now_ms: u64,
+        message: &PhysicsMessage,
+    ) -> Result<(), Error> {
+        self.require_joined()?;
+        if !matches!(message.packet, PhysicsPacket::Client(_)) {
+            return Err(Error::State(
+                "a client physics message must carry client-to-server bodies",
+            ));
+        }
+        let bytes = message.encode(&self.config.physics_limits)?;
+        self.wire.send_unreliable(now_ms, &bytes)?;
         self.last_app_sent_ms = now_ms;
         Ok(())
     }

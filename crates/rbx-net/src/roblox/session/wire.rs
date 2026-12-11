@@ -121,6 +121,21 @@ impl Wire {
         self.pump_output(now_ms, output, destination)
     }
 
+    /// Queues one unreliable application message and pumps it.
+    ///
+    /// Physics (`0x85`) is exempt from reliable acknowledgement
+    /// (application spec section 12.3), so its sender uses this path.
+    pub(crate) fn send_unreliable(&mut self, now_ms: u64, payload: &[u8]) -> Result<(), Error> {
+        if !self.session.is_connected() {
+            return Err(Error::State(
+                "application messages require a connected session",
+            ));
+        }
+        self.session
+            .send(Reliability::Unreliable, 0, payload.to_vec())?;
+        self.poll(now_ms)
+    }
+
     /// Queues one reliable-ordered application message and pumps it.
     pub(crate) fn send(&mut self, now_ms: u64, payload: &[u8]) -> Result<(), Error> {
         if !self.session.is_connected() {

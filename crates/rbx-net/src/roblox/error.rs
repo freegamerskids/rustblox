@@ -299,6 +299,10 @@ pub enum Error {
     Rejected(JoinRejection),
     /// A join-data schema, record or value was invalid.
     Join(crate::roblox::join::JoinError),
+    /// A `0x85` physics message was invalid or could not be encoded.
+    Physics(crate::roblox::physics::PhysicsError),
+    /// A specialised visual or network-state property update was invalid.
+    Visual(crate::roblox::visual::VisualError),
 }
 
 impl From<DecodeError> for Error {
@@ -325,6 +329,18 @@ impl From<crate::roblox::join::JoinError> for Error {
     }
 }
 
+impl From<crate::roblox::physics::PhysicsError> for Error {
+    fn from(error: crate::roblox::physics::PhysicsError) -> Self {
+        Self::Physics(error)
+    }
+}
+
+impl From<crate::roblox::visual::VisualError> for Error {
+    fn from(error: crate::roblox::visual::VisualError) -> Self {
+        Self::Visual(error)
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -339,6 +355,8 @@ impl fmt::Display for Error {
             Self::Closed => formatter.write_str("session is closed"),
             Self::Rejected(rejection) => write!(formatter, "join rejected: {rejection}"),
             Self::Join(error) => write!(formatter, "join data error: {error}"),
+            Self::Physics(error) => write!(formatter, "physics error: {error}"),
+            Self::Visual(error) => write!(formatter, "specialised property error: {error}"),
         }
     }
 }

@@ -13,11 +13,15 @@ use crate::roblox::messages::{
     JoinLimits, JoinReply, PlaceNonce, SpawnName, SubmitTicket, decode_marker_ack,
     encode_kick_message,
 };
+use crate::roblox::physics::{PhysicsLimits, PhysicsMessage, PhysicsPacket, PhysicsSnapshot};
 use crate::roblox::session::wire::Wire;
 use crate::roblox::session::{
     REJECT_LINGER_MS, SessionState, TicketRequest, TicketVerdict, TicketVerifier, VerifiedIdentity,
 };
 use crate::roblox::transport::Transport;
+use crate::roblox::visual::{
+    NetworkStateUpdate, VisualQueue, VisualUpdate, channel::ID_REPLIC_PROP,
+};
 
 /// A configured `0x9B` challenge and the answer the server expects.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +55,8 @@ pub struct ServerConfig {
     pub keepalive_interval_ms: u64,
     /// Join-message policy caps.
     pub limits: JoinLimits,
+    /// `0x85` and specialised-property codec caps.
+    pub physics_limits: PhysicsLimits,
 }
 
 impl Default for ServerConfig {
@@ -66,6 +72,7 @@ impl Default for ServerConfig {
             join_timeout_ms: 30_000,
             keepalive_interval_ms: 10_000,
             limits: JoinLimits::DEFAULT,
+            physics_limits: PhysicsLimits::DEFAULT,
         }
     }
 }
@@ -326,6 +333,174 @@ impl ServerSession {
         self.wire.send(now_ms, &message)?;
         self.last_app_sent_ms = now_ms;
         Ok(())
+    }
+
+    /// Sends a server-to-client `0x85` physics message on the unreliable
+    /// channel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::State`] for a client-direction packet and the typed
+    /// `0x85` encoding error otherwise.
+    pub fn send_physics(&mut self, now_ms: u64, packet: &PhysicsPacket) -> Result<(), Error> {
+        self.send_physics_message(now_ms, &PhysicsMessage::new(packet.clone()))
+    }
+
+    /// Sends one `0x85` message, preserving its optional timestamp wrapper.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::State`] for a client-direction payload and
+    /// [`Error::Physics`] for a malformed or over-limit body.
+    pub fn send_physics_message(
+        &mut self,
+        now_ms: u64,
+        message: &PhysicsMessage,
+    ) -> Result<(), Error> {
+        self.require_joined()?;
+        if !matches!(message.packet, PhysicsPacket::Server(_)) {
+            return Err(Error::State(
+                "a server physics message must carry server-to-client bodies",
+            ));
+        }
+        let bytes = message.encode(&self.config.physics_limits)?;
+        self.wire.send_unreliable(now_ms, &bytes)?;
+        self.last_app_sent_ms = now_ms;
+        Ok(())
+    }
+
+    /// Encodes and sends every message of a physics snapshot.
+    ///
+    /// The snapshot is split at body boundaries. A host that serves several
+    /// clients should encode once with [`PhysicsSnapshot::encode_packets`]
+    /// and send each message through [`ServerSession::send_unreliable_raw`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed snapshot encoding error.
+    pub fn send_physics_snapshot(
+        &mut self,
+        now_ms: u64,
+        snapshot: &PhysicsSnapshot,
+    ) -> Result<usize, Error> {
+        let packets = snapshot.encode_packets(&self.config.physics_limits)?;
+        self.send_physics_packets(now_ms, &packets)
+    }
+
+    /// Sends pre-encoded `0x85` messages on the unreliable channel.
+    ///
+    /// # Errors
+    ///
+    /// Returns the session state error when the join is not complete.
+    pub fn send_physics_packets(
+        &mut self,
+        now_ms: u64,
+        packets: &[Vec<u8>],
+    ) -> Result<usize, Error> {
+        self.require_joined()?;
+        let sent = packets.len();
+        for packet in packets {
+            self.wire.send_unreliable(now_ms, packet)?;
+        }
+        if sent > 0 {
+            self.last_app_sent_ms = now_ms;
+        }
+        Ok(sent)
+    }
+
+    /// Sends one already-encoded unreliable application message.
+    ///
+    /// The session does not interpret the bytes. Use this for a shared
+    /// physics broadcast that should be encoded only once for every client.
+    ///
+    /// # Errors
+    ///
+    /// Returns the session state error when the join is not complete or the
+    /// transport rejects the message.
+    pub fn send_unreliable_raw(&mut self, now_ms: u64, message: &[u8]) -> Result<(), Error> {
+        self.require_joined()?;
+        if message.is_empty() {
+            return Err(Error::Decode(DecodeError::Truncated {
+                needed: 1,
+                remaining: 0,
+            }));
+        }
+        self.wire.send_unreliable(now_ms, message)?;
+        self.last_app_sent_ms = now_ms;
+        Ok(())
+    }
+
+    /// Sends a coalesced visual update queue as `0x03` items on the
+    /// reliable-ordered chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed visual encoding error or a session state error.
+    pub fn send_visual_queue(
+        &mut self,
+        now_ms: u64,
+        schema: &JoinSchema,
+        queue: &VisualQueue,
+        limits: &NetValueLimits,
+    ) -> Result<(), Error> {
+        let bodies = queue.encode_bodies(schema, limits)?;
+        self.send_specialized_bodies(now_ms, &bodies)
+    }
+
+    /// Sends one visual update.
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed visual encoding error or a session state error.
+    pub fn send_visual_update(
+        &mut self,
+        now_ms: u64,
+        schema: &JoinSchema,
+        class: &str,
+        update: &VisualUpdate,
+        limits: &NetValueLimits,
+    ) -> Result<(), Error> {
+        let body = update.encode_body(schema, class, limits)?;
+        self.send_specialized_bodies(now_ms, &[body])
+    }
+
+    /// Sends one network-state update (`NetworkOwnerV3`,
+    /// `NetworkIsSleeping`) as `0x03` items.
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed visual encoding error or a session state error.
+    pub fn send_network_state(
+        &mut self,
+        now_ms: u64,
+        schema: &JoinSchema,
+        class: &str,
+        update: &NetworkStateUpdate,
+        limits: &NetValueLimits,
+    ) -> Result<(), Error> {
+        let bodies = update.encode_bodies(schema, class, limits)?;
+        self.send_specialized_bodies(now_ms, &bodies)
+    }
+
+    /// Sends already-encoded `0x03` bodies in one reliable-ordered chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns a session state or chain encoding error.
+    pub fn send_specialized_bodies(
+        &mut self,
+        now_ms: u64,
+        bodies: &[Vec<u8>],
+    ) -> Result<(), Error> {
+        self.require_joined()?;
+        if bodies.is_empty() {
+            return Ok(());
+        }
+        let items: Vec<(u8, &[u8])> = bodies
+            .iter()
+            .map(|body| (ID_REPLIC_PROP, body.as_slice()))
+            .collect();
+        self.send_chain(now_ms, &items)
     }
 
     /// Sends an orderly RakNet disconnect and returns the resulting events.

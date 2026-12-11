@@ -191,7 +191,7 @@ fn decode_bool(byte: u8, field: &'static str) -> Result<bool, DecodeError> {
 }
 
 /// A 0x83-chain referent: a peer namespace plus an instance id.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Referent {
     /// Peer namespace. Zero is the null referent.
     pub peer: u32,

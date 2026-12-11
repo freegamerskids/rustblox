@@ -418,6 +418,19 @@ impl JoinData {
                     // Not part of the replicated class surface.
                     continue;
                 };
+                // Section 7.2: a creation set carries only the ordinary
+                // replicated surface. A specialised channel (visual, physics,
+                // network state) carries a `NotReplicated` property after the
+                // join, so it must not be duplicated here even when the
+                // schema provides a global index for it.
+                if rbx_reflection::database()
+                    .property(&item.class, name)
+                    .is_some_and(|descriptor| {
+                        descriptor.has_tag(rbx_reflection::PropertyTag::NotReplicated)
+                    })
+                {
+                    continue;
+                }
                 let network = NetworkValue::from_variant(value, property.enum_id())
                     .map_err(|error| error.at_property(&item.class, name))?;
                 if !network.is_compatible(property.wire_type()) {

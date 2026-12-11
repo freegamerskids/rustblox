@@ -19,6 +19,17 @@
 //! skips value types that have no wire encoding in this crate. The choice is
 //! local policy; a peer that has its own schema should build the same class
 //! and property lists and send them.
+//!
+//! [`JoinSchema::from_reflection_with_specialized`] is the additive variant
+//! for the specialised property channels of `net-replication.md` section
+//! 3.6.1. It keeps the named properties in the class and global tables even
+//! when they are `NotReplicated`, so a `0x03` property update can address them
+//! by global index. Creation records still omit them: section 7.2 forbids a
+//! `NotReplicated` property in a creation set and [`JoinData::from_tree`]
+//! enforces that. Use it when the peer implements the visual, physics-owner or
+//! sleeping channels that the application spec describes.
+//!
+//! [`JoinData::from_tree`]: super::JoinData::from_tree
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -344,6 +355,47 @@ impl JoinSchema {
         database: &ReflectionDatabase,
         classes: &[&str],
     ) -> Result<Self, JoinError> {
+        Self::from_reflection_filtered(database, classes, &[])
+    }
+
+    /// Builds a schema that also carries named specialised properties.
+    ///
+    /// This is [`JoinSchema::from_reflection`] plus the property names in
+    /// `specialized`. A named property is kept in its class's local list and
+    /// in the global property list even when it is tagged `NotReplicated`,
+    /// so a `0x03` property update can address it by global index. A named
+    /// property whose declared type has no `rbx_variant` representation but
+    /// has a documented wire body (currently only `SystemAddress`) is kept
+    /// too. Creation records never include these properties; section 7.2
+    /// forbids that and [`JoinData::from_tree`] keeps them out.
+    ///
+    /// Use this for the visual (`BasePart.Size`, `BasePart.Color`,
+    /// `Part.Shape`) and network-state (`BasePart.NetworkIsSleeping`,
+    /// `BasePart.NetworkOwnerV3`) channels. A peer that does not enable those
+    /// channels must build the plain [`JoinSchema::from_reflection`] schema.
+    ///
+    /// [`JoinData::from_tree`]: super::JoinData::from_tree
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JoinError::UnknownClass`] for a requested name the database
+    /// does not know, and the same structural errors as [`JoinSchema::new`].
+    pub fn from_reflection_with_specialized(
+        database: &ReflectionDatabase,
+        classes: &[&str],
+        specialized: &[&str],
+    ) -> Result<Self, JoinError> {
+        Self::from_reflection_filtered(database, classes, specialized)
+    }
+
+    fn from_reflection_filtered(
+        database: &ReflectionDatabase,
+        classes: &[&str],
+        specialized: &[&str],
+    ) -> Result<Self, JoinError> {
+        let is_specialized = |property: &rbx_reflection::PropertyDescriptor| {
+            specialized.contains(&property.name.as_str())
+        };
         let mut names = BTreeSet::new();
         for class in classes {
             if database.class(class).is_none() {
@@ -359,7 +411,9 @@ impl JoinSchema {
         for name in &names {
             for descriptor in database.inheritance_chain(name) {
                 for property in &descriptor.properties {
-                    if property.has_tag(rbx_reflection::PropertyTag::NotReplicated) {
+                    if property.has_tag(rbx_reflection::PropertyTag::NotReplicated)
+                        && !is_specialized(property)
+                    {
                         continue;
                     }
                     if let PropertyValueType::Variant(VariantType::Enum) = property.value_type
@@ -394,17 +448,33 @@ impl JoinSchema {
             for descriptor in database.inheritance_chain(name) {
                 let mut level = Vec::new();
                 for property in &descriptor.properties {
-                    if property.has_tag(rbx_reflection::PropertyTag::NotReplicated) {
+                    let specialized_property = is_specialized(property);
+                    if property.has_tag(rbx_reflection::PropertyTag::NotReplicated)
+                        && !specialized_property
+                    {
                         continue;
                     }
                     if !seen.insert(property.name.clone()) {
                         continue;
                     }
-                    let PropertyValueType::Variant(ty) = property.value_type else {
-                        continue;
-                    };
-                    let Some(wire_type) = wire_type_for_variant(ty) else {
-                        continue;
+                    let wire_type = match &property.value_type {
+                        PropertyValueType::Variant(ty) => {
+                            let Some(wire_type) = wire_type_for_variant(*ty) else {
+                                continue;
+                            };
+                            wire_type
+                        }
+                        // `NetworkOwnerV3` is declared as `SystemAddress`,
+                        // which has a wire tag (34) but no `Variant`. The
+                        // specialised channel carries the peer id directly.
+                        PropertyValueType::Unsupported(unsupported)
+                            if specialized_property
+                                && unsupported.category == "DataType"
+                                && unsupported.name == "SystemAddress" =>
+                        {
+                            WireType::SYSTEM_ADDRESS
+                        }
+                        PropertyValueType::Unsupported(_) => continue,
                     };
                     let mut declaration = SchemaProperty::new(property.name.clone(), wire_type);
                     if wire_type == WireType::ENUM {
