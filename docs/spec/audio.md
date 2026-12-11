@@ -2126,3 +2126,23 @@ record the choices the numeric sections leave open.
   `GetWaveformAsync`, device enumeration, recording, speech nodes and the
   acoustic-simulation algorithms remain property-only or absent; their
   properties and pins exist, but this revision does not render them.
+
+### 12.2 Stereo panning and the stereo mixer
+
+- Legacy panning (5.7) uses the listener's `right` axis and the direction from
+  the listener to the emitter with a constant-power law:
+  `lateral = clamp(dot(direction, right), -1, 1)`,
+  `theta = (lateral + 1) * pi / 4`, `left = cos(theta)` and
+  `right = sin(theta)`. A coincident source, a zero axis or non-finite input is
+  centred. `rbx_audio::math::pan_gains` implements the law.
+- `LegacyVoice::mix_into_stereo` runs the voice's processing stages on the
+  left/right pair and then applies the pan gains. A mono source feeds both
+  pre-pan channels; a stereo source keeps its first two channels.
+- `GraphMixer::render_stereo` switches the mixer to two channels. Each listener
+  down-mixes an emitter's stream to its first channel and pans that mono
+  contribution with the same law; non-spatial paths are duplicated to both
+  channels, and a genuinely stereo source keeps its channels. The mono
+  `render` path is unchanged.
+- The constant-power law makes the two channel gains satisfy
+  `left^2 + right^2 = 1`, so tests assert relative channel loudness rather than
+  a particular centre level, per open question 15.

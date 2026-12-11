@@ -50,7 +50,7 @@ pub use group::{SoundGroup, SoundGroups};
 pub use math::{
     DOPPLER_MAX, DOPPLER_MIN, SPEED_OF_SOUND_METRES_PER_SECOND, amplitude_to_db, angle_degrees,
     ball_surface_distance, block_surface_distance, cylinder_surface_distance, db_to_amplitude,
-    direction_cosine, distance, doppler_factor, doppler_from_motion,
+    direction_cosine, distance, doppler_factor, doppler_from_motion, pan_gains,
 };
 pub use mixer::{GraphMixer, LegacyVoice, LegacyVoiceOptions, VoiceStage, legacy_stages};
 pub use player::{AudioPlayer, PlayerEvent};

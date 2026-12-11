@@ -686,6 +686,13 @@ pub struct WiringChange {
     pub pin: String,
     /// The wire whose binding changed.
     pub wire: u64,
+    /// The endpoint that receives this notification.
+    ///
+    /// This is the instance the event is dispatched to; [`Self::instance`] is
+    /// the instance at the other end of the wire. An endpoint that has been
+    /// destroyed or removed receives no notification, so a produced event
+    /// always names an existing receiver.
+    pub receiver: u64,
     /// The instance at the other end.
     pub instance: u64,
 }
@@ -1106,6 +1113,7 @@ impl Graph {
                 connected,
                 pin: binding.source_name.clone(),
                 wire: id,
+                receiver: binding.source,
                 instance: binding.target,
             });
         }
@@ -1114,6 +1122,7 @@ impl Graph {
                 connected,
                 pin: binding.target_name.clone(),
                 wire: id,
+                receiver: binding.target,
                 instance: binding.source,
             });
         }
@@ -1307,7 +1316,9 @@ mod tests {
         let changes = graph.take_wiring_changes();
         assert_eq!(changes.len(), 2);
         assert!(!changes[0].connected);
+        assert_eq!(changes[0].receiver, 1);
         assert_eq!(changes[0].instance, 2);
+        assert_eq!(changes[1].receiver, 2);
         assert_eq!(changes[1].instance, 1);
 
         // Reattach, then unparent the target endpoint.
@@ -1318,7 +1329,10 @@ mod tests {
         assert!(!graph.wire_connected(10));
         let changes = graph.take_wiring_changes();
         assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].receiver, 1);
         assert_eq!(changes[0].instance, 2);
+        assert_eq!(changes[1].receiver, 2);
+        assert_eq!(changes[1].instance, 1);
 
         // Destroying the surviving endpoint also disconnects.
         graph.set_attached(2, true);
@@ -1329,8 +1343,31 @@ mod tests {
         assert!(!graph.wire_connected(10));
         let changes = graph.take_wiring_changes();
         assert_eq!(changes.len(), 1, "only the surviving endpoint is notified");
+        assert_eq!(changes[0].receiver, 2, "the surviving device receives it");
         assert_eq!(changes[0].instance, 1);
         assert!(!changes[0].connected);
+    }
+
+    #[test]
+    fn t11_retarget_attributes_old_and_new_receivers() {
+        let mut graph = graph_with(&[
+            (1, WirableClass::AudioPlayer),
+            (2, WirableClass::AudioDeviceOutput),
+            (3, WirableClass::AudioDeviceOutput),
+        ]);
+        wire(&mut graph, 10, 1, 2);
+        let _ = graph.take_wiring_changes();
+        graph.set_wire_endpoints(10, Some(1), "Output", Some(3), "Input");
+        let changes = graph.take_wiring_changes();
+        assert_eq!(changes.len(), 4);
+        assert!(!changes[0].connected && changes[0].receiver == 1);
+        assert!(!changes[1].connected && changes[1].receiver == 2);
+        assert!(changes[2].connected && changes[2].receiver == 1);
+        assert!(changes[3].connected && changes[3].receiver == 3);
+        assert_eq!(changes[0].instance, 2);
+        assert_eq!(changes[1].instance, 1);
+        assert_eq!(changes[2].instance, 3);
+        assert_eq!(changes[3].instance, 1);
     }
 
     #[test]

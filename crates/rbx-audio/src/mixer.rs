@@ -2,13 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rbx_math::CFrame;
+
 use crate::effects::{
     CompressorParams, EqualizerParams, EqualizerProcessor, Gate, LegacyEffect, LegacyEffectKind,
     LimiterParams,
 };
 use crate::graph::{Graph, NodeData, WirableClass};
 use crate::group::SoundGroups;
-use crate::math::amplitude_to_db;
+use crate::math::{amplitude_to_db, pan_gains};
 use crate::source::SampleSource;
 
 /// One processing stage of a legacy voice, applied in chain order.
@@ -298,6 +300,47 @@ impl<'a> LegacyVoice<'a> {
             self.cursor += self.step;
         }
     }
+
+    /// Adds this voice into an interleaved stereo output buffer.
+    ///
+    /// The processing stages run on the left/right pair first; panning is the
+    /// final listener-side stage, so `left_gain` and `right_gain` scale the
+    /// processed image. A mono source feeds both channels, a stereo source
+    /// keeps its first two channels, and output gain values are clamped to
+    /// `0..=1`. The buffer is added to, not cleared.
+    pub fn mix_into_stereo(&mut self, out: &mut [f32], left_gain: f32, right_gain: f32) {
+        let left_gain = if left_gain.is_finite() {
+            left_gain.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let right_gain = if right_gain.is_finite() {
+            right_gain.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let source_channels = self.source.channels().max(1);
+        let (chunks, _) = out.as_chunks_mut::<2>();
+        for chunk in chunks {
+            if self.finished || self.cursor >= self.source.frames() as f64 {
+                self.finished = true;
+                break;
+            }
+            let left = self.source.sample_linear(self.cursor, 0);
+            let right = if source_channels > 1 {
+                self.source.sample_linear(self.cursor, 1)
+            } else {
+                left
+            };
+            let mut frame = [left, right];
+            for stage in &mut self.stages {
+                stage.process_frame(&mut frame, self.sample_rate);
+            }
+            chunk[0] += frame[0] * left_gain;
+            chunk[1] += frame[1] * right_gain;
+            self.cursor += self.step;
+        }
+    }
 }
 
 /// The advanced graph rendered offline to interleaved f32 PCM.
@@ -436,6 +479,21 @@ impl<'a> GraphMixer<'a> {
         output
     }
 
+    /// Renders `frames` interleaved stereo frames, panning spatial emitters.
+    ///
+    /// This is the stereo variant of [`GraphMixer::render`]. It switches the
+    /// mixer to two channels when needed and leaves it there; switching the
+    /// channel count rebuilds any equalizer state. A listener pans each
+    /// emitter towards its side of the listener's `right` axis with the
+    /// constant-power law in [`pan_gains`]; non-spatial streams are centred
+    /// and a mono source is duplicated to both channels.
+    pub fn render_stereo(&mut self, frames: usize) -> Vec<f32> {
+        if self.channels != 2 {
+            self.set_channels(2);
+        }
+        self.render(frames)
+    }
+
     fn device_is_silenced(&self, device: u64) -> bool {
         let selected = match self.graph.node(device).map(|node| &node.data) {
             Some(NodeData::DeviceOutput(output)) => output.player,
@@ -548,9 +606,11 @@ impl<'a> GraphMixer<'a> {
             return vec![0.0; self.channels];
         };
         let position = time_position * f64::from(source.sample_rate());
+        let source_channels = source.channels().max(1);
         let mut signal = vec![0.0_f32; self.channels];
         for (channel, sample) in signal.iter_mut().enumerate() {
-            *sample = source.sample_linear(position, channel) * volume;
+            let source_channel = if source_channels == 1 { 0 } else { channel };
+            *sample = source.sample_linear(position, source_channel) * volume;
         }
         signal
     }
@@ -564,8 +624,10 @@ impl<'a> GraphMixer<'a> {
             return vec![0.0; self.channels];
         };
         let mut signal = vec![0.0_f32; self.channels];
+        let source_channels = source.channels().max(1);
         for (channel, sample) in signal.iter_mut().enumerate() {
-            *sample = source.sample(0, channel) * gain;
+            let source_channel = if source_channels == 1 { 0 } else { channel };
+            *sample = source.sample(0, source_channel) * gain;
         }
         signal
     }
@@ -577,6 +639,12 @@ impl<'a> GraphMixer<'a> {
             .filter(|candidate| candidate.class == WirableClass::AudioEmitter)
             .map(|candidate| candidate.id)
             .collect();
+        let stereo = self.channels == 2;
+        let listener_frame = self
+            .graph
+            .node(node)
+            .and_then(|node| node.listener())
+            .and_then(|listener| listener.world_cframe);
         let mut signal = vec![0.0_f32; self.channels];
         for emitter in emitters {
             let audibility = self.graph.audibility(emitter, node);
@@ -584,8 +652,31 @@ impl<'a> GraphMixer<'a> {
                 continue;
             }
             let emitted = self.eval_input_sum(emitter, "Input", dt);
-            for (target, sample) in signal.iter_mut().zip(emitted.iter()) {
-                *target += *sample * audibility;
+            if stereo {
+                let emitter_position = self
+                    .graph
+                    .node(emitter)
+                    .and_then(|node| node.emitter())
+                    .and_then(|emitter| emitter.world_cframe)
+                    .map(CFrame::position);
+                let (left, right) = match (listener_frame, emitter_position) {
+                    (Some(listener), Some(position)) => {
+                        pan_gains(listener.right_vector(), position - listener.position())
+                    }
+                    _ => (0.0, 0.0),
+                };
+                // Spatial panning needs a mono contribution; the public
+                // reference fixes no down-mix coefficients, so the first
+                // channel drives the pan.
+                let mono = emitted.first().copied().unwrap_or(0.0);
+                signal[0] += mono * audibility * left;
+                if let Some(right_channel) = signal.get_mut(1) {
+                    *right_channel += mono * audibility * right;
+                }
+            } else {
+                for (target, sample) in signal.iter_mut().zip(emitted.iter()) {
+                    *target += *sample * audibility;
+                }
             }
         }
         signal
@@ -929,6 +1020,88 @@ mod tests {
         let mut mixer = GraphMixer::new(&mut fixture.graph, RATE as f32);
         mixer.add_source(player, &source);
         approx(mixer.render(1)[0], 0.0);
+    }
+
+    #[test]
+    fn legacy_voice_stereo_panning() {
+        let source = SampleBuffer::mono(RATE, vec![1.0; 4]).unwrap();
+        let mut voice = LegacyVoice::new(&source, RATE as f32, 1, 1.0, 1.0);
+        let mut out = [0.0_f32; 4];
+        voice.mix_into_stereo(&mut out, 0.0, 1.0);
+        approx(out[0], 0.0);
+        approx(out[1], 1.0);
+        approx(out[2], 0.0);
+        approx(out[3], 1.0);
+
+        let mut voice = LegacyVoice::new(&source, RATE as f32, 1, 1.0, 1.0);
+        let mut out = [0.0_f32; 4];
+        voice.mix_into_stereo(&mut out, 1.0, 0.0);
+        approx(out[0], 1.0);
+        approx(out[1], 0.0);
+        approx(out[2], 1.0);
+        approx(out[3], 0.0);
+    }
+
+    #[test]
+    fn graph_stereo_panning_follows_the_listener_right_axis() {
+        // An emitter on the listener's right favours the right channel.
+        let mut fixture = Fixture::new();
+        let source = constant(1.0);
+        let player = fixture.player(1.0);
+        let emitter = fixture.emitter(Vector3::new(8.0, 0.0, 0.0));
+        let listener = fixture.listener(Vector3::ZERO);
+        let device = fixture.device();
+        fixture.wire(player, "Output", emitter, "Input");
+        fixture.wire(listener, "Output", device, "Input");
+        let mut mixer = GraphMixer::new(&mut fixture.graph, RATE as f32);
+        mixer.add_source(player, &source);
+        let rendered = mixer.render_stereo(1);
+        assert_eq!(rendered.len(), 2);
+        approx(rendered[0], 0.0);
+        approx(rendered[1], 0.5);
+
+        // The converse: an emitter on the left favours the left channel.
+        let mut fixture = Fixture::new();
+        let source = constant(1.0);
+        let player = fixture.player(1.0);
+        let emitter = fixture.emitter(Vector3::new(-8.0, 0.0, 0.0));
+        let listener = fixture.listener(Vector3::ZERO);
+        let device = fixture.device();
+        fixture.wire(player, "Output", emitter, "Input");
+        fixture.wire(listener, "Output", device, "Input");
+        let mut mixer = GraphMixer::new(&mut fixture.graph, RATE as f32);
+        mixer.add_source(player, &source);
+        let rendered = mixer.render_stereo(1);
+        approx(rendered[0], 0.5);
+        approx(rendered[1], 0.0);
+    }
+
+    #[test]
+    fn graph_stereo_direct_streams_are_centred() {
+        // A non-spatial mono stream reaches both channels unchanged.
+        let mut fixture = Fixture::new();
+        let source = constant(1.0);
+        let player = fixture.player(1.0);
+        let device = fixture.device();
+        fixture.wire(player, "Output", device, "Input");
+        let mut mixer = GraphMixer::new(&mut fixture.graph, RATE as f32);
+        mixer.add_source(player, &source);
+        let rendered = mixer.render_stereo(1);
+        assert_eq!(rendered.len(), 2);
+        approx(rendered[0], 1.0);
+        approx(rendered[1], 1.0);
+
+        // A genuinely stereo source keeps its two channels.
+        let mut fixture = Fixture::new();
+        let stereo = SampleBuffer::new(RATE, 2, vec![0.25, 0.75, 0.25, 0.75]).unwrap();
+        let player = fixture.player(1.0);
+        let device = fixture.device();
+        fixture.wire(player, "Output", device, "Input");
+        let mut mixer = GraphMixer::new(&mut fixture.graph, RATE as f32);
+        mixer.add_source(player, &stereo);
+        let rendered = mixer.render_stereo(1);
+        approx(rendered[0], 0.25);
+        approx(rendered[1], 0.75);
     }
 
     #[test]

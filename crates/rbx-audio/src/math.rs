@@ -124,6 +124,32 @@ pub fn distance(a: Vector3, b: Vector3) -> f32 {
     (b - a).magnitude()
 }
 
+/// Constant-power stereo pan gains for a source at `offset`.
+///
+/// `listener_right` is the listener's right axis and `offset` is the vector
+/// from the listener to the source. The lateral component of the source's
+/// direction on that axis selects a position on a quarter-circle, so the two
+/// gains satisfy `left^2 + right^2 == 1`; a source on the listener's right
+/// favours the right channel, one on the left favours the left channel, and a
+/// source straight ahead, straight behind, or coincident with the listener is
+/// centred. Non-finite or zero inputs return the centre gains.
+#[must_use]
+pub fn pan_gains(listener_right: Vector3, offset: Vector3) -> (f32, f32) {
+    let right_length = listener_right.magnitude();
+    let offset_length = offset.magnitude();
+    let centre = std::f32::consts::FRAC_PI_4.cos();
+    if right_length == 0.0
+        || offset_length == 0.0
+        || !right_length.is_finite()
+        || !offset_length.is_finite()
+    {
+        return (centre, centre);
+    }
+    let lateral = (offset.dot(listener_right) / (offset_length * right_length)).clamp(-1.0, 1.0);
+    let angle = (lateral + 1.0) * std::f32::consts::FRAC_PI_4;
+    (angle.cos(), angle.sin())
+}
+
 /// Distance from a point to a solid block's surface.
 ///
 /// `local_point` is the point in the block's local frame and `half_size` the
@@ -175,6 +201,21 @@ mod tests {
         approx(db_to_amplitude(-6.0), 0.501_187);
         approx(amplitude_to_db(1.0), 0.0);
         approx(amplitude_to_db(0.5), -6.020_6);
+    }
+
+    #[test]
+    fn pan_gains_favour_the_matching_side() {
+        let right_axis = Vector3::X_AXIS;
+        let (left, right) = pan_gains(right_axis, Vector3::new(5.0, 0.0, 0.0));
+        assert!(left < 1e-6 && (right - 1.0).abs() < 1e-6);
+        let (left, right) = pan_gains(right_axis, Vector3::new(-5.0, 0.0, 0.0));
+        assert!((left - 1.0).abs() < 1e-6 && right < 1e-6);
+        let (left, right) = pan_gains(right_axis, Vector3::new(0.0, 0.0, -5.0));
+        approx(left, right);
+        approx(left * left + right * right, 1.0);
+        let (left, right) = pan_gains(right_axis, Vector3::ZERO);
+        approx(left, std::f32::consts::FRAC_PI_4.cos());
+        approx(right, std::f32::consts::FRAC_PI_4.cos());
     }
 
     #[test]
