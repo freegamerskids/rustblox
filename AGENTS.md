@@ -48,7 +48,8 @@ This project is an independent reimplementation. Roblox's code is proprietary.
 | `rbx-script` | Luau host + engine API; world services reached through traits it defines | dom, variant, math |
 | `rbx-physics` | mass, assemblies, queries, simulation (plain ids, dom-independent) | math |
 | `rbx-render` | rendering | dom, math |
-| `rbx-net` | replication over Roblox's wire protocol (interim `RBXN` until it lands) | dom, variant, reflection, math |
+| `rbx-raknet` | RakNet transport: offline handshake, datagrams, reliability, ordering, splits, MTU (no sockets) | nothing internal |
+| `rbx-net` | replication over Roblox's wire protocol (interim `RBXN` until it lands) | raknet, dom, variant, reflection, math |
 | `rbx-audio` | sound engine (plain ids, dom-independent) | math |
 | `rbx-input` | input pipeline (plain structs, dom-independent) | math |
 | `rbx-gui` | 2D GUI layout, paint order, hit testing (plain nodes, dom-independent) | math |

@@ -21,6 +21,7 @@ rbx-script = { path = "crates/rbx-script" }
 rbx-physics = { path = "crates/rbx-physics" }
 rbx-render = { path = "crates/rbx-render" }
 rbx-net = { path = "crates/rbx-net" }
+rbx-raknet = { path = "crates/rbx-raknet" }
 rbx-audio = { path = "crates/rbx-audio" }
 rbx-input = { path = "crates/rbx-input" }
 rbx-gui = { path = "crates/rbx-gui" }

@@ -2299,6 +2299,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rbx-raknet"
+version = "0.1.0"
+
+[[package]]
 name = "rbx-reflection"
 version = "0.1.0"
 dependencies = [
