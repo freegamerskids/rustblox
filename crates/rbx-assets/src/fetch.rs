@@ -2,9 +2,12 @@
 //! and payload sniffing.
 
 use std::fmt;
+use std::io::Read;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::disk_cache::{CachedAsset, DiskCache};
+use flate2::read::GzDecoder;
+
+use crate::disk_cache::{CacheWrite, CachedAsset, DiskCache};
 use crate::error::{LoadError, LoadErrorKind};
 use crate::hash::sha256;
 use crate::remote::{
@@ -115,12 +118,14 @@ impl Sleeper for ThreadSleeper {
 /// A remotely fetched body and its origin metadata.
 #[derive(Debug, Clone)]
 pub struct FetchedAsset {
-    /// The exact fetched bytes.
+    /// The decompressed payload bytes.
     pub bytes: Vec<u8>,
     /// SHA-256 of `bytes`.
     pub digest: [u8; 32],
     /// The response content type, when the server sent one.
     pub content_type: Option<String>,
+    /// The wire content encoding, when the server sent one.
+    pub content_encoding: Option<String>,
     /// The response ETag, when the server sent one.
     pub etag: Option<String>,
     /// Unix seconds of the fetch or revalidation.
@@ -262,33 +267,46 @@ impl FetchManager {
                             return Err(LoadError::new(
                                 LoadErrorKind::TooLarge,
                                 format!(
-                                    "rbxassetid://{asset_id}: body is {} bytes, limit is {}",
+                                    "rbxassetid://{asset_id}: wire body is {} bytes, limit is {}",
                                     response.bytes.len(),
                                     self.policy.max_asset_bytes
                                 ),
                             ));
                         }
-                        validate_payload(
-                            asset_id,
-                            kind,
-                            &response.bytes,
-                            response.content_type.as_deref(),
-                        )?;
-                        let digest = sha256(&response.bytes);
+                        let RemoteResponse {
+                            bytes: wire,
+                            content_type,
+                            content_encoding,
+                            etag,
+                            ..
+                        } = response;
+                        let payload =
+                            match WireEncoding::parse(asset_id, content_encoding.as_deref())? {
+                                WireEncoding::Identity => wire,
+                                WireEncoding::Gzip => {
+                                    gunzip(asset_id, &wire, self.policy.max_asset_bytes)?
+                                }
+                            };
+                        validate_payload(asset_id, kind, &payload, content_type.as_deref())?;
+                        let digest = sha256(&payload);
                         let fetched_at = self.clock.now_unix();
                         let _ = self.cache.store(
                             asset_id,
-                            &response.bytes,
-                            response.content_type.as_deref(),
-                            response.etag.as_deref(),
-                            fetched_at,
+                            CacheWrite {
+                                bytes: &payload,
+                                content_type: content_type.as_deref(),
+                                content_encoding: content_encoding.as_deref(),
+                                etag: etag.as_deref(),
+                                fetched_at,
+                            },
                             self.policy.max_cache_bytes,
                         );
                         return Ok(FetchedAsset {
-                            bytes: response.bytes,
+                            bytes: payload,
                             digest,
-                            content_type: response.content_type,
-                            etag: response.etag,
+                            content_type,
+                            content_encoding,
+                            etag,
                             fetched_at,
                             from_cache: false,
                         });
@@ -356,22 +374,22 @@ impl FetchManager {
         kind: AssetKind,
         entry: CachedAsset,
     ) -> Result<FetchedAsset, LoadError> {
-        let response = RemoteResponse {
-            status: RemoteStatus::Ok,
-            bytes: entry.bytes.clone(),
-            content_type: entry.content_type.clone(),
-            etag: entry.etag.clone(),
-        };
-        validate_payload(
-            asset_id,
-            kind,
-            &response.bytes,
-            response.content_type.as_deref(),
-        )?;
+        if entry.bytes.len() as u64 > self.policy.max_asset_bytes {
+            return Err(LoadError::new(
+                LoadErrorKind::TooLarge,
+                format!(
+                    "rbxassetid://{asset_id}: cached body is {} bytes, limit is {}",
+                    entry.bytes.len(),
+                    self.policy.max_asset_bytes
+                ),
+            ));
+        }
+        validate_payload(asset_id, kind, &entry.bytes, entry.content_type.as_deref())?;
         Ok(FetchedAsset {
             bytes: entry.bytes,
             digest: entry.digest,
             content_type: entry.content_type,
+            content_encoding: entry.content_encoding,
             etag: entry.etag,
             fetched_at: entry.fetched_at,
             from_cache: true,
@@ -415,6 +433,51 @@ fn remote_error(asset_id: u64, error: &RemoteError) -> LoadError {
         | RemoteErrorKind::TooManyRedirects => LoadErrorKind::Network,
     };
     LoadError::new(kind, format!("rbxassetid://{asset_id}: {error}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireEncoding {
+    Identity,
+    Gzip,
+}
+
+impl WireEncoding {
+    fn parse(asset_id: u64, encoding: Option<&str>) -> Result<Self, LoadError> {
+        let Some(encoding) = encoding else {
+            return Ok(Self::Identity);
+        };
+        let encoding = encoding.trim();
+        if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
+            return Ok(Self::Identity);
+        }
+        if encoding.eq_ignore_ascii_case("gzip") || encoding.eq_ignore_ascii_case("x-gzip") {
+            return Ok(Self::Gzip);
+        }
+        Err(LoadError::new(
+            LoadErrorKind::UnsupportedEncoding,
+            format!("rbxassetid://{asset_id}: unsupported content encoding `{encoding}`"),
+        ))
+    }
+}
+
+fn gunzip(asset_id: u64, wire: &[u8], limit: u64) -> Result<Vec<u8>, LoadError> {
+    let mut payload = Vec::new();
+    GzDecoder::new(wire)
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut payload)
+        .map_err(|error| {
+            LoadError::new(
+                LoadErrorKind::Decode,
+                format!("rbxassetid://{asset_id}: gzip stream: {error}"),
+            )
+        })?;
+    if payload.len() as u64 > limit {
+        return Err(LoadError::new(
+            LoadErrorKind::TooLarge,
+            format!("rbxassetid://{asset_id}: decompressed body is larger than {limit} bytes"),
+        ));
+    }
+    Ok(payload)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

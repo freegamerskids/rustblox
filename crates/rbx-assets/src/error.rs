@@ -37,6 +37,8 @@ pub enum LoadErrorKind {
     FetchDisabled,
     /// The remote source returned an unexpected HTTP status.
     HttpStatus,
+    /// The remote response used a content encoding rustblox cannot decode.
+    UnsupportedEncoding,
     /// The bytes are not an accepted format for the kind.
     UnsupportedFormat,
     /// The bytes are an accepted format but are malformed.
@@ -63,6 +65,7 @@ impl LoadErrorKind {
             Self::BudgetExhausted => "budget_exhausted",
             Self::FetchDisabled => "fetch_disabled",
             Self::HttpStatus => "http_status",
+            Self::UnsupportedEncoding => "unsupported_encoding",
             Self::UnsupportedFormat => "unsupported_format",
             Self::Decode => "decode",
         }

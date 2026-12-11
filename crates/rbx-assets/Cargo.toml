@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 rbx-math.workspace = true
+flate2.workspace = true
 gltf.workspace = true
 jpeg-decoder.workspace = true
 png.workspace = true

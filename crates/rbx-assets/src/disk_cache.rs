@@ -56,15 +56,35 @@ impl std::error::Error for CacheError {}
 /// A verified cache entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedAsset {
-    /// The exact cached body bytes.
+    /// The decompressed payload bytes.
     pub bytes: Vec<u8>,
     /// SHA-256 of `bytes`.
     pub digest: [u8; 32],
     /// The response content type recorded at fetch time.
     pub content_type: Option<String>,
+    /// The wire content encoding recorded at fetch time.
+    ///
+    /// The body itself is always stored decompressed; this records how the
+    /// server sent it.
+    pub content_encoding: Option<String>,
     /// The response ETag recorded at fetch time.
     pub etag: Option<String>,
     /// Unix seconds of the last successful fetch or revalidation.
+    pub fetched_at: u64,
+}
+
+/// The values written for one cache entry.
+#[derive(Debug, Clone, Copy)]
+pub struct CacheWrite<'a> {
+    /// The decompressed payload bytes.
+    pub bytes: &'a [u8],
+    /// The response content type.
+    pub content_type: Option<&'a str>,
+    /// The wire content encoding.
+    pub content_encoding: Option<&'a str>,
+    /// The response ETag.
+    pub etag: Option<&'a str>,
+    /// Unix seconds of the fetch or revalidation.
     pub fetched_at: u64,
 }
 
@@ -93,6 +113,8 @@ struct Metadata {
     size: u64,
     #[serde(default)]
     content_type: Option<String>,
+    #[serde(default)]
+    content_encoding: Option<String>,
     #[serde(default)]
     etag: Option<String>,
     fetched_at: u64,
@@ -176,6 +198,7 @@ impl DiskCache {
             bytes,
             digest,
             content_type: metadata.content_type,
+            content_encoding: metadata.content_encoding,
             etag: metadata.etag,
             fetched_at: metadata.fetched_at,
         })
@@ -188,12 +211,10 @@ impl DiskCache {
     pub fn store(
         &self,
         asset_id: u64,
-        bytes: &[u8],
-        content_type: Option<&str>,
-        etag: Option<&str>,
-        fetched_at: u64,
+        entry: CacheWrite<'_>,
         max_total_bytes: u64,
     ) -> Result<(), CacheError> {
+        let bytes = entry.bytes;
         if bytes.len() as u64 > MAX_ASSET_BYTES {
             return Err(CacheError::new(
                 self.entry_dir(asset_id),
@@ -207,9 +228,10 @@ impl DiskCache {
             version: 1,
             sha256: hex(&sha256(bytes)),
             size: bytes.len() as u64,
-            content_type: content_type.map(str::to_owned),
-            etag: etag.map(str::to_owned),
-            fetched_at,
+            content_type: entry.content_type.map(str::to_owned),
+            content_encoding: entry.content_encoding.map(str::to_owned),
+            etag: entry.etag.map(str::to_owned),
+            fetched_at: entry.fetched_at,
         };
         let metadata_bytes = serde_json::to_vec(&metadata)
             .map_err(|error| CacheError::new(&directory, format!("metadata: {error}")))?;
@@ -337,12 +359,23 @@ mod tests {
         let directory = TempDir::new("disk-cache-roundtrip");
         let cache = DiskCache::open(directory.path().join("cache"), true).unwrap();
         cache
-            .store(100, b"hello", Some("image/png"), Some("\"abc\""), 1_000, 0)
+            .store(
+                100,
+                CacheWrite {
+                    bytes: b"hello",
+                    content_type: Some("image/png"),
+                    content_encoding: Some("gzip"),
+                    etag: Some("\"abc\""),
+                    fetched_at: 1_000,
+                },
+                0,
+            )
             .unwrap();
         let entry = cache.lookup_any(100).expect("entry");
         assert_eq!(entry.bytes, b"hello");
         assert_eq!(entry.digest, sha256(b"hello"));
         assert_eq!(entry.content_type.as_deref(), Some("image/png"));
+        assert_eq!(entry.content_encoding.as_deref(), Some("gzip"));
         assert_eq!(entry.etag.as_deref(), Some("\"abc\""));
         assert_eq!(entry.fetched_at, 1_000);
         assert_eq!(cache.total_bytes(), 5);
@@ -361,14 +394,34 @@ mod tests {
         let root = directory.path().join("cache");
         let cache = DiskCache::open(&root, true).unwrap();
         cache
-            .store(7, b"payload", Some("image/png"), None, 5, 0)
+            .store(
+                7,
+                CacheWrite {
+                    bytes: b"payload",
+                    content_type: Some("image/png"),
+                    content_encoding: None,
+                    etag: None,
+                    fetched_at: 5,
+                },
+                0,
+            )
             .unwrap();
 
         fs::write(cache.body_path(7), b"payloaX").unwrap();
         assert!(cache.lookup_any(7).is_none());
 
         cache
-            .store(7, b"payload", Some("image/png"), None, 5, 0)
+            .store(
+                7,
+                CacheWrite {
+                    bytes: b"payload",
+                    content_type: Some("image/png"),
+                    content_encoding: None,
+                    etag: None,
+                    fetched_at: 5,
+                },
+                0,
+            )
             .unwrap();
         fs::write(cache.metadata_path(7), b"{not json").unwrap();
         assert!(cache.lookup_any(7).is_none());
@@ -378,7 +431,19 @@ mod tests {
     fn freshness_honours_ttl() {
         let directory = TempDir::new("disk-cache-ttl");
         let cache = DiskCache::open(directory.path().join("cache"), true).unwrap();
-        cache.store(1, b"x", None, None, 100, 0).unwrap();
+        cache
+            .store(
+                1,
+                CacheWrite {
+                    bytes: b"x",
+                    content_type: None,
+                    content_encoding: None,
+                    etag: None,
+                    fetched_at: 100,
+                },
+                0,
+            )
+            .unwrap();
         assert!(
             cache
                 .lookup_fresh(1, 100, Duration::from_secs(10))
@@ -401,9 +466,23 @@ mod tests {
     fn capacity_evicts_oldest_first() {
         let directory = TempDir::new("disk-cache-capacity");
         let cache = DiskCache::open(directory.path().join("cache"), true).unwrap();
-        cache.store(1, b"aaaa", None, None, 100, 8).unwrap();
-        cache.store(2, b"bbbb", None, None, 200, 8).unwrap();
-        cache.store(3, b"cccc", None, None, 300, 8).unwrap();
+        for (asset_id, bytes, fetched_at) in
+            [(1, b"aaaa", 100), (2, b"bbbb", 200), (3, b"cccc", 300)]
+        {
+            cache
+                .store(
+                    asset_id,
+                    CacheWrite {
+                        bytes,
+                        content_type: None,
+                        content_encoding: None,
+                        etag: None,
+                        fetched_at,
+                    },
+                    8,
+                )
+                .unwrap();
+        }
         assert!(cache.lookup_any(1).is_none());
         assert!(cache.lookup_any(2).is_some());
         assert!(cache.lookup_any(3).is_some());

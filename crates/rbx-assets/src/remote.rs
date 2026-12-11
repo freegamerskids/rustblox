@@ -10,6 +10,12 @@ use std::fmt;
 /// The largest body accepted from a remote source, 512 MiB.
 pub const MAX_REMOTE_ASSET_BYTES: u64 = 512 * 1024 * 1024;
 
+/// The transport's `Accept-Encoding` value.
+///
+/// The fetch manager decompresses a `gzip` response before sniffing, so the
+/// transport must not decode it itself.
+pub const ACCEPT_ENCODING: &str = "gzip";
+
 /// One asset-delivery request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRequest {
@@ -128,10 +134,15 @@ impl fmt::Display for RemoteStatus {
 pub struct RemoteResponse {
     /// The HTTP status category.
     pub status: RemoteStatus,
-    /// The exact body bytes; empty for failures and `304`.
+    /// The body bytes exactly as received on the wire.
+    ///
+    /// When `content_encoding` is `gzip`, these are compressed; the fetch
+    /// manager decompresses them before sniffing and caching.
     pub bytes: Vec<u8>,
     /// The `Content-Type` header, when the server sent one.
     pub content_type: Option<String>,
+    /// The `Content-Encoding` header, when the server sent one.
+    pub content_encoding: Option<String>,
     /// The `ETag` header, when the server sent one.
     pub etag: Option<String>,
 }
@@ -149,6 +160,7 @@ impl RemoteResponse {
             status,
             bytes,
             content_type: None,
+            content_encoding: None,
             etag: None,
         }
     }
@@ -166,6 +178,12 @@ impl RemoteResponse {
     /// Sets the content type.
     pub fn with_content_type(mut self, content_type: impl Into<String>) -> Self {
         self.content_type = Some(content_type.into());
+        self
+    }
+
+    /// Sets the wire content encoding.
+    pub fn with_content_encoding(mut self, content_encoding: impl Into<String>) -> Self {
+        self.content_encoding = Some(content_encoding.into());
         self
     }
 

@@ -44,7 +44,7 @@ mod uri;
 pub use audio::AudioClip;
 pub use cache::{Artifact, CacheBudgets, DecodedCache};
 pub use container::{AssetContainer, ContainerFormat};
-pub use disk_cache::{CacheError, CachedAsset, DiskCache};
+pub use disk_cache::{CacheError, CacheWrite, CachedAsset, DiskCache};
 pub use error::{LoadError, LoadErrorKind, ManifestError, ManifestWarning};
 pub use fetch::{
     Clock, DEFAULT_USER_AGENT, FetchManager, FetchPolicy, FetchedAsset, Sleeper, SystemClock,
@@ -56,8 +56,8 @@ pub use manifest::{Manifest, ManifestEntry};
 pub use mesh::{Mesh, MeshBounds, MeshLod, decode_mesh_bytes};
 pub use provider::{AssetFetchStatus, ContentProvider, ProviderEvent, RequestHandle};
 pub use remote::{
-    MAX_REMOTE_ASSET_BYTES, RemoteError, RemoteErrorKind, RemoteRequest, RemoteResponse,
-    RemoteSource, RemoteStatus,
+    ACCEPT_ENCODING, MAX_REMOTE_ASSET_BYTES, RemoteError, RemoteErrorKind, RemoteRequest,
+    RemoteResponse, RemoteSource, RemoteStatus,
 };
 pub use store::{AssetBytes, ContentStore, ResolvedAsset, ResolvedLocation};
 pub use uri::{ContentRef, ContentSource, InvalidReason, ThumbnailRef, ThumbnailType};

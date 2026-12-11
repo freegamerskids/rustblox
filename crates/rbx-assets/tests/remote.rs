@@ -5,16 +5,18 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use rbx_assets::{
-    AssetFetchStatus, AssetKind, Clock, ContentProvider, ContentStore, DiskCache, FetchManager,
-    FetchPolicy, LoadErrorKind, RemoteError, RemoteErrorKind, RemoteRequest, RemoteResponse,
-    RemoteSource, RemoteStatus, Sleeper,
+    AssetFetchStatus, AssetKind, CacheWrite, Clock, ContentProvider, ContentStore, DiskCache,
+    FetchManager, FetchPolicy, LoadErrorKind, RemoteError, RemoteErrorKind, RemoteRequest,
+    RemoteResponse, RemoteSource, RemoteStatus, Sleeper,
 };
 use sha2::{Digest, Sha256};
 
@@ -87,6 +89,12 @@ fn filemesh_triangle() -> Vec<u8> {
 
 fn sha256(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(bytes).expect("gzip data");
+    encoder.finish().expect("gzip trailer")
 }
 
 #[derive(Debug, Default, Clone)]
@@ -317,7 +325,17 @@ fn stale_cache_revalidates_with_an_etag_and_304_refreshes_it() {
     let image = png([4, 5, 6, 255], 1, 1);
     let cache = DiskCache::open(directory.path().join("cache"), true).unwrap();
     cache
-        .store(11, &image, Some("image/png"), Some("\"abc\""), 0, 0)
+        .store(
+            11,
+            CacheWrite {
+                bytes: &image,
+                content_type: Some("image/png"),
+                content_encoding: None,
+                etag: Some("\"abc\""),
+                fetched_at: 0,
+            },
+            0,
+        )
         .unwrap();
 
     let source = FakeSource::new(vec![Ok(RemoteResponse::status(RemoteStatus::NotModified))]);
@@ -348,7 +366,17 @@ fn stale_cache_403_removes_the_entry() {
     let image = png([0, 0, 0, 255], 1, 1);
     let cache = DiskCache::open(directory.path().join("cache"), true).unwrap();
     cache
-        .store(12, &image, Some("image/png"), None, 0, 0)
+        .store(
+            12,
+            CacheWrite {
+                bytes: &image,
+                content_type: Some("image/png"),
+                content_encoding: None,
+                etag: None,
+                fetched_at: 0,
+            },
+            0,
+        )
         .unwrap();
     let source = FakeSource::new(vec![Ok(RemoteResponse::status(RemoteStatus::Forbidden))]);
     let clock = Rc::new(Cell::new(24 * 60 * 60 + 1));
@@ -370,7 +398,17 @@ fn offline_mode_uses_stale_cache_and_reports_fetch_disabled_on_a_miss() {
     let image = png([9, 8, 7, 255], 1, 1);
     let cache = DiskCache::open(directory.path().join("cache"), true).unwrap();
     cache
-        .store(13, &image, Some("image/png"), None, 0, 0)
+        .store(
+            13,
+            CacheWrite {
+                bytes: &image,
+                content_type: Some("image/png"),
+                content_encoding: None,
+                etag: None,
+                fetched_at: 0,
+            },
+            0,
+        )
         .unwrap();
     let source = FakeSource::new(Vec::new());
     let mut manager = FetchManager::with_io(
@@ -499,7 +537,17 @@ fn content_directory_wins_over_cache_and_network() {
     let cache = DiskCache::open(&cache_dir, true).unwrap();
     let remote = png([1, 2, 3, 255], 1, 1);
     cache
-        .store(100, &remote, Some("image/png"), None, 1_000, 0)
+        .store(
+            100,
+            CacheWrite {
+                bytes: &remote,
+                content_type: Some("image/png"),
+                content_encoding: None,
+                etag: None,
+                fetched_at: 1_000,
+            },
+            0,
+        )
         .unwrap();
 
     let source = FakeSource::new(vec![Ok(RemoteResponse::ok(remote, "image/png"))]);
@@ -601,4 +649,162 @@ fn remote_failure_events_carry_the_reason_category() {
         }
     )));
     assert_eq!(provider.request_queue_size(), 0);
+}
+
+#[test]
+fn gzip_encoded_filemesh_is_inflated_decoded_and_cached() {
+    let directory = TempDir::new("gzip-filemesh");
+    let filemesh = filemesh_triangle();
+    let wire = gzip(&filemesh);
+    let source = FakeSource::new(vec![Ok(RemoteResponse::ok(
+        wire.clone(),
+        "binary/octet-stream",
+    )
+    .with_content_encoding("gzip"))]);
+    let cache_dir = directory.path().join("cache");
+    let mut manager = FetchManager::new(
+        Box::new(source.clone()),
+        DiskCache::open(&cache_dir, true).unwrap(),
+        FetchPolicy::default(),
+    );
+    let fetched = manager.fetch(1086413449, AssetKind::Mesh).unwrap();
+    assert!(!fetched.from_cache);
+    assert_eq!(fetched.bytes, filemesh);
+    assert_eq!(fetched.content_encoding.as_deref(), Some("gzip"));
+    assert_eq!(
+        manager.cache().body_path(1086413449),
+        cache_dir.join("v1/1086413449/body.bin")
+    );
+    let entry = manager.cache().lookup_any(1086413449).expect("cache entry");
+    assert_eq!(entry.bytes, filemesh);
+    assert_eq!(entry.content_encoding.as_deref(), Some("gzip"));
+    assert_eq!(entry.content_type.as_deref(), Some("binary/octet-stream"));
+    assert_eq!(
+        std::fs::read(manager.cache().body_path(1086413449)).unwrap(),
+        filemesh
+    );
+
+    let panicking = FakeSource::new(Vec::new());
+    let manager = FetchManager::new(
+        Box::new(panicking),
+        DiskCache::open(&cache_dir, true).unwrap(),
+        FetchPolicy::default(),
+    );
+    let mut provider =
+        ContentProvider::with_remote(ContentStore::without_content(directory.path()), manager);
+    let artifact = provider
+        .load_sync("rbxassetid://1086413449", AssetKind::Mesh)
+        .expect("cached FileMesh");
+    let mesh = artifact.as_mesh().unwrap();
+    let extent = mesh.extent();
+    assert!(extent.x > 0.0 && extent.y > 0.0, "extent {extent:?}");
+    assert!(mesh.vertex_count() >= 3);
+    assert!(mesh.triangle_count() >= 1);
+}
+
+#[test]
+fn gzip_magic_without_content_encoding_is_not_inflated() {
+    let (harness, _directory) = Harness::new(
+        "gzip-no-header",
+        vec![Ok(RemoteResponse::ok(
+            gzip(&png([1, 2, 3, 255], 1, 1)),
+            "image/png",
+        ))],
+    );
+    let mut manager = harness.manager();
+    let error = manager.fetch(20, AssetKind::Image).unwrap_err();
+    assert_eq!(error.kind(), LoadErrorKind::UnsupportedFormat);
+    assert!(manager.cache().is_empty());
+}
+
+#[test]
+fn gzip_encoding_with_a_wrong_magic_is_a_decode_failure() {
+    let (harness, _directory) = Harness::new(
+        "gzip-wrong-magic",
+        vec![Ok(RemoteResponse::ok(
+            b"not a gzip stream".to_vec(),
+            "image/png",
+        )
+        .with_content_encoding("gzip"))],
+    );
+    let mut manager = harness.manager();
+    let error = manager.fetch(21, AssetKind::Image).unwrap_err();
+    assert_eq!(error.kind(), LoadErrorKind::Decode);
+    assert!(manager.cache().is_empty());
+}
+
+#[test]
+fn unknown_content_encoding_is_a_typed_failure() {
+    let (harness, _directory) = Harness::new(
+        "encoding-unknown",
+        vec![Ok(RemoteResponse::ok(
+            png([1, 2, 3, 255], 1, 1),
+            "image/png",
+        )
+        .with_content_encoding("br"))],
+    );
+    let mut manager = harness.manager();
+    let error = manager.fetch(22, AssetKind::Image).unwrap_err();
+    assert_eq!(error.kind(), LoadErrorKind::UnsupportedEncoding);
+    assert!(manager.cache().is_empty());
+
+    let (harness, _directory) = Harness::new(
+        "encoding-list",
+        vec![Ok(RemoteResponse::ok(
+            png([1, 2, 3, 255], 1, 1),
+            "image/png",
+        )
+        .with_content_encoding("gzip, br"))],
+    );
+    let mut manager = harness.manager();
+    let error = manager.fetch(23, AssetKind::Image).unwrap_err();
+    assert_eq!(error.kind(), LoadErrorKind::UnsupportedEncoding);
+}
+
+#[test]
+fn gzip_decompression_bomb_stops_at_the_policy_cap() {
+    let directory = TempDir::new("gzip-bomb");
+    let policy = FetchPolicy {
+        max_asset_bytes: 4_096,
+        ..FetchPolicy::default()
+    };
+    let bomb = vec![0u8; 8_192];
+    let wire = gzip(&bomb);
+    assert!(wire.len() < 4_096, "the wire body must fit the cap");
+    let source = FakeSource::new(vec![Ok(
+        RemoteResponse::ok(wire, "image/png").with_content_encoding("gzip")
+    )]);
+    let mut manager = FetchManager::new(
+        Box::new(source),
+        DiskCache::open(directory.path().join("cache"), true).unwrap(),
+        policy,
+    );
+    let error = manager.fetch(24, AssetKind::Image).unwrap_err();
+    assert_eq!(error.kind(), LoadErrorKind::TooLarge);
+    assert!(error.detail().contains("decompressed"));
+    assert!(manager.cache().is_empty());
+}
+
+#[test]
+fn compressed_wire_body_over_the_cap_fails_before_inflation() {
+    let directory = TempDir::new("gzip-wire-cap");
+    let policy = FetchPolicy {
+        max_asset_bytes: 32,
+        ..FetchPolicy::default()
+    };
+    let payload: Vec<u8> = (0..60u8).map(|index| index.wrapping_mul(37)).collect();
+    let wire = gzip(&payload);
+    assert!(wire.len() > 32, "the wire body must exceed the cap");
+    let source = FakeSource::new(vec![Ok(
+        RemoteResponse::ok(wire, "image/png").with_content_encoding("gzip")
+    )]);
+    let mut manager = FetchManager::new(
+        Box::new(source),
+        DiskCache::open(directory.path().join("cache"), true).unwrap(),
+        policy,
+    );
+    let error = manager.fetch(25, AssetKind::Image).unwrap_err();
+    assert_eq!(error.kind(), LoadErrorKind::TooLarge);
+    assert!(error.detail().contains("wire"));
+    assert!(manager.cache().is_empty());
 }

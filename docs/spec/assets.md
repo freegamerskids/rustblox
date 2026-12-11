@@ -539,6 +539,7 @@ Only a canonical `rbxassetid://<id>` reference is fetchable. The request is:
 GET https://assetdelivery.roblox.com/v1/asset?id=<decimal id>
 User-Agent: rustblox/0.1.0 (+https://github.com/freegamerskids/rustblox)
 Accept: */*
+Accept-Encoding: gzip
 ```
 
 There is no `Cookie`, no `Authorization`, no query parameter beyond `id`, and
@@ -551,7 +552,7 @@ The service answers with either the asset bytes or a redirect to the CDN:
 
 | Status | Meaning | Handling |
 |:-------|:--------|:---------|
-| `200` | asset body | accept; `Content-Type` and `ETag` are read |
+| `200` | asset body | accept; `Content-Type`, `Content-Encoding` and `ETag` are read |
 | `301`, `302`, `303`, `307`, `308` | redirect | follow `Location` under the rule below |
 | `304` | not modified | only valid after a conditional request; refresh the cache entry |
 | `401` | authentication required | terminal `unauthorized`; not retried |
@@ -578,8 +579,9 @@ redirect gives the same bytes without parsing a second representation, and
 the legacy domain is explicitly allowed to change (S20, S23). See open
 question 21.
 
-The only response headers consulted are `Content-Type` and `ETag`. The
-captured `roblox-assetid` and `roblox-assetversionnumber` headers are ignored.
+The only response headers consulted are `Content-Type`, `Content-Encoding`
+and `ETag`. The captured `roblox-assetid` and `roblox-assetversionnumber`
+headers are ignored.
 
 #### 5.5.2 Content type and byte sniffing
 
@@ -613,6 +615,22 @@ An empty body, a body over 512 MiB, or a body whose declared content type
 contradicts its bytes is a failure. The existing section 6 decoders then
 produce the decoded artifact.
 
+**Wire content encoding.** A `200` response may carry
+`Content-Encoding: gzip` (the live CDN redirect for a mesh asset uses
+`encoding=gzip`). The transport returns the wire bytes unchanged and the
+fetch manager decompresses them before any sniffing, size accounting or cache
+write. `identity` and an absent header mean no transform; `gzip` and `x-gzip`
+(case-insensitive) are decoded; any other encoding, including a
+comma-separated list, is the typed `unsupported_encoding` failure and the
+body is not sniffed or cached.
+
+A gzip stream that cannot be decoded is `decode`. The 512 MiB cap applies to
+both the wire bytes and the decompressed payload: a wire body over the limit
+fails before inflation, and a decompression bomb stops once the inflater has
+produced more than the limit. Both failures are `too_large`. The cache stores
+the decompressed payload and records the wire encoding in metadata
+(5.5.3).
+
 #### 5.5.3 Cache layout
 
 Fetched bytes live outside the content directory, under the asset cache
@@ -625,7 +643,8 @@ directory is gitignored. The layout is:
 ```
 
 `<decimal asset id>` is the canonical id from section 4.3 with no leading
-zeros. `body.bin` holds the exact response bytes. `meta.json` is UTF-8 JSON:
+zeros. `body.bin` holds the decompressed payload, never a wire-encoded
+stream. `meta.json` is UTF-8 JSON:
 
 ```json
 {
@@ -633,6 +652,7 @@ zeros. `body.bin` holds the exact response bytes. `meta.json` is UTF-8 JSON:
   "sha256": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
   "size": 68,
   "content_type": "image/png",
+  "content_encoding": "gzip",
   "etag": "\"a1b2c3\"",
   "fetched_at": 1765432100
 }
@@ -641,7 +661,9 @@ zeros. `body.bin` holds the exact response bytes. `meta.json` is UTF-8 JSON:
 - `version` MUST be `1`.
 - `sha256` is the digest of `body.bin`; a mismatch or a `size` mismatch makes
   the entry invalid and it is treated as a miss.
-- `content_type` and `etag` may be `null` or absent.
+- `content_type`, `content_encoding` and `etag` may be `null` or absent.
+  `content_encoding` records how the server sent the bytes; the body itself is
+  always the decoded form.
 - `fetched_at` is Unix seconds.
 - The cache key is the asset id alone. The expected kind is not part of the
   key; a body that only fails the expected kind is not served as another kind.
@@ -654,9 +676,9 @@ and may be removed. Cache writes are best-effort: a write failure never turns
 a successful load into a failure, and the bytes are still decoded from memory.
 Failures are never cached.
 
-The cache never stores a body over 512 MiB and never follows a redirect by
-reading cached metadata: only the raw body and its origin metadata are kept.
-The signed CDN URL and its expiry are not stored.
+The cache never stores a body over 512 MiB, stores only the decompressed
+payload, and never follows a redirect by reading cached metadata. The signed
+CDN URL and its expiry are not stored.
 
 #### 5.5.4 Freshness, TTL and size caps
 
@@ -680,8 +702,9 @@ cache entry is served (5.5.7).
 The default total cache cap is 2 GiB. After a successful write, entries are
 evicted oldest `fetched_at` first until the total is within the cap. The entry
 just written is the newest and is normally preserved. The per-asset cap is
-512 MiB, matching section 6.1. Both caps are configuration, not observable
-script state; see section 15.13.
+512 MiB, matching section 6.1, and applies to the wire body and to the
+decompressed payload independently. Both caps are configuration, not
+observable script state; see section 15.13.
 
 #### 5.5.5 Request policy
 
@@ -725,7 +748,9 @@ The categories are:
 | budget exhausted | `budget_exhausted` | no |
 | timeout, DNS, TLS, refused redirect, too many redirects | `network` | yes for timeout/transport, no for redirect refusal |
 | content type or bytes not accepted | `unsupported_format` | no |
-| body over 512 MiB | `too_large` | no |
+| content encoding other than `identity`/`gzip` | `unsupported_encoding` | no |
+| body over 512 MiB, wire or decompressed | `too_large` | no |
+| malformed gzip stream | `decode` | no |
 | parse or decoder failure after sniffing | `decode` | no |
 | unexpected status | `http_status` | no |
 
@@ -2019,6 +2044,14 @@ different budget or attempt count uses a configured policy.
 | R28 | cache `meta.json` is truncated | the entry is treated as absent; one network request |
 | R29 | fetched body is 1 byte over the configured per-asset cap | failure `too_large`; nothing written to the cache |
 | R30 | `200` with `Content-Type: text/html` for an image | failure `unsupported_format`; the body is not decoded |
+| R31 | `200`, `Content-Encoding: gzip`, `binary/octet-stream`, gzipped version 1.01 FileMesh | success; the decompressed payload is sniffed as FileMesh, decoded with non-empty bounds, and `body.bin` is the decompressed payload; `meta.json` records `"content_encoding": "gzip"` |
+| R32 | wire bytes begin `1f 8b 08` but there is no `Content-Encoding` | failure `unsupported_format`; no implicit inflation |
+| R33 | `Content-Encoding: gzip` but the wire bytes are not a gzip stream | failure `decode`; nothing cached |
+| R34 | `Content-Encoding: br` (or a comma-separated list) | failure `unsupported_encoding`; nothing sniffed or cached |
+| R35 | compressed wire body over the configured per-asset cap | failure `too_large` before inflation |
+| R36 | small gzip stream that inflates past the configured per-asset cap | failure `too_large`; inflation stops at the cap + 1 and nothing is cached |
+| R37 | fresh cache entry whose `meta.json` records `content_encoding: gzip` | success from the decompressed `body.bin`; zero requests; no second inflation |
+| R38 | manually invoked live check of `rbxassetid://1086413449` through the production transport | ignored by default because it needs network; a run decodes a FileMesh with non-empty bounds |
 
 ## 14. Open questions
 
@@ -2128,7 +2161,7 @@ This section records the choices made by the dom-independent implementation in
 | `AssetContainer` | `.rbxm`/`.rbxmx` bytes passed through for `rbx-formats` to parse |
 | `RemoteSource`, `RemoteRequest`, `RemoteResponse`, `RemoteStatus` | the injectable transport of section 5.5.1 |
 | `FetchManager`, `FetchPolicy`, `FetchedAsset` | the retry/backoff/budget policy, cache precedence and offline mode of sections 5.5.4–5.5.7 |
-| `DiskCache`, `CachedAsset`, `CacheError` | the on-disk body/metadata layout, TTL and capacity eviction of section 5.5.3 |
+| `DiskCache`, `CacheWrite`, `CachedAsset`, `CacheError` | the on-disk body/metadata layout, TTL, wire-encoding record and capacity eviction of section 5.5.3 |
 | `Clock`, `Sleeper`, `ThreadSleeper`, `SystemClock` | deterministic test injection for TTL and backoff |
 
 ### 15.2 Canonicalisation details
@@ -2343,19 +2376,25 @@ from `rbx-assets`.
 - `remote.rs` defines the transport-free request/response types and the
   `RemoteSource` trait. A request carries the asset id, the user agent and an
   optional `If-None-Match` value; a response carries a status, content type,
-  ETag and bytes. `RemoteStatus` keeps HTTP status classes distinct without
-  exposing an HTTP crate.
+  content encoding, ETag and wire bytes. `RemoteStatus` keeps HTTP status
+  classes distinct without exposing an HTTP crate. `ACCEPT_ENCODING` is the
+  shared `gzip` token the player sends.
 - `fetch.rs` owns `FetchManager`. It consults `DiskCache` first, then calls
   the transport, and maps every outcome to a `LoadErrorKind` from 5.5.6.
   Retries use the fixed delay schedule; `Sleeper` is injectable so tests
   record delays without sleeping. `Clock` is injectable for TTL tests. The
   budget is consumed per request attempt; the synchronous content phase
-  issues one request at a time, below the configured concurrency cap.
+  issues one request at a time, below the configured concurrency cap. A
+  `20x` body's `Content-Encoding` is parsed before sniffing: `gzip`/`x-gzip`
+  is inflated with `flate2` under the same byte cap, unknown encodings fail
+  as `unsupported_encoding`, and the decoded payload is what gets sniffed,
+  digested, cached and returned.
 - `disk_cache.rs` owns the `<root>/v1/<id>/body.bin` and `meta.json` layout.
   Writes use a temporary file in the same directory, `sync_all`, then rename;
   body before metadata. Reads verify size and SHA-256 and treat any error as a
   miss. After a write the cache scans metadata for total size and evicts the
-  oldest `fetched_at` entries.
+  oldest `fetched_at` entries. `body.bin` always holds the decompressed
+  payload; `content_encoding` records the wire form.
 - Payload sniffing lives with the manager: the expected `AssetKind` selects
   the decoder family, the content type is checked for contradiction, and the
   bytes must match a known signature. A mesh body is accepted when it matches
@@ -2372,9 +2411,12 @@ from `rbx-assets`.
   behaviour, including a `missing` failure for an id with no manifest entry.
   A player run always installs a manager; with `--fetch-assets off` that
   manager reports `fetch_disabled` for an id cache miss.
-- No test touches the network. `FetchManager` unit tests use a scripted
-  `RemoteSource` and a recording `Sleeper`; cache tests use temporary
-  directories and fixed clocks.
+- Tests that run in the gate touch no network. `FetchManager` unit tests use
+  a scripted `RemoteSource` and a recording `Sleeper`; cache tests use
+  temporary directories and fixed clocks. One player test is `#[ignore]`d
+  with the reason "needs network": it fetches `rbxassetid://1086413449` and
+  asserts a decoded FileMesh with non-empty bounds. It is run by hand to
+  check the live endpoint and CDN encoding shape, never by `scripts/check.sh`.
 
 ## 16. Engine integration notes (`player`)
 
@@ -2532,8 +2574,10 @@ and `Loaded` and the player's `IsReady`/`TimeLength` without a tree position.
   `ureq` agent with a 30 s request timeout, no automatic redirects and no
   cookie jar. It issues the section 5.5.1 request, follows at most five
   redirects itself, and only follows a redirect whose host is `rbxcdn.com` or
-  a subdomain. It reads the body with a 512 MiB + 1 limit and maps transport
-  failures, refused redirects and status codes to `RemoteError`/`RemoteStatus`.
+  a subdomain. It sends `Accept-Encoding: gzip` and returns the wire bytes
+  with the `Content-Encoding` header for the manager to decode. It reads the
+  body with a 512 MiB + 1 limit and maps transport failures, refused redirects
+  and status codes to `RemoteError`/`RemoteStatus`.
 - `ContentConfig` carries an optional `RemoteConfig`. `ContentHost::new`
   installs a `FetchManager` over `UreqRemoteSource` and a `DiskCache` at the
   configured cache directory. `ContentHost::with_remote_source` is the
@@ -2549,4 +2593,5 @@ and `Loaded` and the player's `IsReady`/`TimeLength` without a tree position.
 - The player tests use a scripted `RemoteSource` and temporary cache
   directories. They cover a cache hit, a cache miss, a recorded backoff
   schedule, budget exhaustion, a `403`, and content-directory precedence.
-  No test constructs `UreqRemoteSource` for a request or opens a socket.
+  The only test that constructs `UreqRemoteSource` is the `#[ignore]`d live
+  FileMesh check described in 15.13, so no gate test opens a socket.
