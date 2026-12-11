@@ -145,3 +145,234 @@ fn rejects_truncated_chunks() {
         Err(Error::Truncated(_) | Error::LengthOutOfRange { .. })
     ));
 }
+
+/// Sources chosen to exercise every auxiliary-word family and nested
+/// prototypes: imports and globals, table keys, namecalls, table
+/// constructors, loops, upvalue captures and fast calls.
+const AUXILIARY_SOURCES: &[&str] = &[
+    // FASTCALL (one word) followed by GETIMPORT and CALL.
+    "local t = {...} return math.max(unpack(t))",
+    // NEWTABLE/SETTABLEKS and a child proto.
+    "local a = { x = 1, [2] = 3 }\nreturn function() return a.x end",
+    // Numeric and generic loops.
+    "local s = 0\nfor i = 1, 10 do s += i end\nfor k, v in pairs({}) do s += v end\nreturn s",
+    // Ref capture: the compiler poisons CAPTURE's unused C byte.
+    "local n = 0\nreturn function() n += 1 return n end",
+    // Varargs, select and a string constant.
+    "local function f(...) return select('#', ...) end\nlocal t = {...}\nreturn f(unpack(t))",
+    // Method namecall and a table constant.
+    "local lib = {}\nfunction lib:method(x) return x * 2 end\nreturn lib:method(21)",
+];
+
+#[test]
+fn round_trips_auxiliary_words_and_nested_prototypes() {
+    for source in AUXILIARY_SOURCES {
+        for optimization in 0..=2 {
+            let stock = compile(source, optimization);
+            let translated = to_loadable(&compiled_source(&stock)).expect("translates");
+            assert_eq!(
+                translated, stock,
+                "auxiliary words must round-trip exactly for {source:?} at O{optimization}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fastcall_is_a_single_word() {
+    // FASTCALL carries its skip in C; treating it as two words shifted the
+    // next instruction's opcode and left it encoded.
+    assert!(!v14::takes_aux(68));
+    assert!(!v14::takes_aux(73));
+    assert!(!v14::takes_aux(89));
+    assert!(v14::takes_aux(60));
+    assert!(v14::takes_aux(74));
+    assert!(v14::takes_aux(75));
+    assert!(v14::takes_aux(66));
+}
+
+fn code_word(chunk: &[u8], offset: usize, instruction: usize) -> u32 {
+    let start = offset + instruction * 4;
+    u32::from_le_bytes(chunk[start..start + 4].try_into().expect("word"))
+}
+
+fn set_code_word(chunk: &mut [u8], offset: usize, instruction: usize, word: u32) {
+    let start = offset + instruction * 4;
+    chunk[start..start + 4].copy_from_slice(&word.to_le_bytes());
+}
+
+/// Finds the first instruction with `opcode` and returns its code offset and
+/// index.
+fn find_instruction(chunk: &[u8], opcode: u8) -> (usize, usize) {
+    let container = v14::Container::parse(chunk).expect("parses stock chunk");
+    for function in 0..container.functions().len() {
+        let (offset, count) = container.function_code(function).expect("locates code");
+        for instruction in 0..count {
+            if code_word(chunk, offset, instruction) & 0xff == u32::from(opcode) {
+                return (offset, instruction);
+            }
+        }
+    }
+    panic!("no instruction with opcode {opcode}");
+}
+
+#[test]
+fn verifier_accepts_compiled_sources() {
+    for source in AUXILIARY_SOURCES {
+        let stock = compile(source, 1);
+        v14::verify(&stock).expect("stock chunk verifies");
+    }
+}
+
+#[test]
+fn verifier_rejects_unknown_opcodes() {
+    let mut stock = compile("return 1", 1);
+    let container = v14::Container::parse(&stock).expect("parses");
+    let (offset, _) = container.function_code(0).expect("locates code");
+    stock[offset] = 200;
+    assert_eq!(
+        v14::verify(&stock),
+        Err(Error::UnknownOpcode {
+            byte: 200,
+            instruction: 0,
+            function: 0,
+        })
+    );
+}
+
+#[test]
+fn verifier_rejects_register_out_of_range() {
+    let mut stock = compile("return 1", 1);
+    let container = v14::Container::parse(&stock).expect("parses");
+    let (offset, _) = container.function_code(0).expect("locates code");
+    set_code_word(&mut stock, offset, 0, 4 | (250 << 8));
+    assert!(matches!(
+        v14::verify(&stock),
+        Err(Error::OperandOutOfRange {
+            function: 0,
+            instruction: 0,
+            field: "A",
+            value: 250,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn verifier_rejects_constant_out_of_range() {
+    let mut stock = compile("return 1", 1);
+    let container = v14::Container::parse(&stock).expect("parses");
+    let (offset, _) = container.function_code(0).expect("locates code");
+    set_code_word(&mut stock, offset, 0, 5 | (999 << 16));
+    assert!(matches!(
+        v14::verify(&stock),
+        Err(Error::OperandOutOfRange {
+            field: "D",
+            value: 999,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn verifier_rejects_jump_out_of_range() {
+    let mut stock = compile("return 1", 1);
+    let container = v14::Container::parse(&stock).expect("parses");
+    let (offset, _) = container.function_code(0).expect("locates code");
+    set_code_word(&mut stock, offset, 0, 23 | (1000 << 16));
+    assert!(matches!(
+        v14::verify(&stock),
+        Err(Error::JumpOutOfRange {
+            instruction: 0,
+            target: 1001,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn verifier_rejects_missing_auxiliary_word() {
+    let mut stock = compile("return 40 + 2", 1);
+    let container = v14::Container::parse(&stock).expect("parses");
+    let (offset, count) = container.function_code(0).expect("locates code");
+    set_code_word(&mut stock, offset, count - 1, 15);
+    assert!(matches!(
+        v14::verify(&stock),
+        Err(Error::MissingAuxiliary {
+            opcode: 15,
+            instruction,
+            function: 0,
+        }) if instruction + 1 == count
+    ));
+}
+
+#[test]
+fn verifier_rejects_proto_out_of_range() {
+    let mut stock = compile(
+        "local function outer()\n  local x = 1\n  local function inner() x += 1 return x end\n  return inner\nend\nreturn outer",
+        1,
+    );
+    let (offset, instruction) = find_instruction(&stock, 19);
+    set_code_word(&mut stock, offset, instruction, 19 | (999 << 16));
+    assert!(matches!(
+        v14::verify(&stock),
+        Err(Error::OperandOutOfRange {
+            field: "child proto",
+            value: 999,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn verifier_rejects_malformed_capture_sequence() {
+    let mut stock = compile(
+        "local function outer()\n  local x = 1\n  local function inner() x += 1 return x end\n  return inner\nend\nreturn outer",
+        1,
+    );
+    let (offset, instruction) = find_instruction(&stock, 19);
+    let capture = code_word(&stock, offset, instruction + 1);
+    assert_eq!(capture & 0xff, 70, "NEWCLOSURE is followed by CAPTURE");
+    set_code_word(&mut stock, offset, instruction + 1, 0);
+    assert!(matches!(
+        v14::verify(&stock),
+        Err(Error::MalformedFunction {
+            reason: "closure is not followed by CAPTURE",
+            ..
+        })
+    ));
+
+    // A stray CAPTURE outside a closure is rejected too.
+    let mut stock = compile("return 1", 1);
+    let (offset, _) = v14::Container::parse(&stock)
+        .expect("parses")
+        .function_code(0)
+        .expect("locates code");
+    set_code_word(&mut stock, offset, 0, 70);
+    assert!(matches!(
+        v14::verify(&stock),
+        Err(Error::MalformedFunction {
+            reason: "CAPTURE outside a closure",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn translation_rejects_invalid_operands_in_compiled_sources() {
+    let stock = compile("return 40 + 2", 1);
+    let mut encoded = v14::encode(&stock).expect("encodes");
+    let container = v14::Container::parse(&encoded).expect("parses encoded chunk");
+    let (offset, _) = container.function_code(0).expect("locates code");
+    // LOADN with a register far beyond maxstack, still with a valid encoded
+    // opcode byte.
+    let word = u32::from(v14::encode_opcode(4)) | (250 << 8);
+    set_code_word(&mut encoded, offset, 0, word);
+    let mut wrapped = SIGNATURE.to_vec();
+    wrapped.extend_from_slice(&encoded);
+    wrapped.extend_from_slice(&TRAILER);
+    assert!(matches!(
+        translate_source(&wrapped),
+        Err(Error::OperandOutOfRange { field: "A", .. })
+    ));
+}

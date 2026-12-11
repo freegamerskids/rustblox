@@ -275,3 +275,110 @@ fn translates_and_loads_a_real_tree() {
 fn signature_matches_the_documented_bytes() {
     assert_eq!(SIGNATURE, [0x52, 0x7a, 0x10, 0x4a, 0x5b, 0x32, 0x09, 0xe0]);
 }
+
+#[test]
+#[ignore = "needs Roblox CoreScripts"]
+fn verifies_every_compiled_module_in_the_packs() {
+    let root = cache_root();
+    let mut modules = 0usize;
+    let mut failures = Vec::new();
+    for pack in [
+        "tree/InExperience",
+        "tree/UniversalApp",
+        "tree/CrossExpVoice",
+    ] {
+        let mut files = Vec::new();
+        walk(&root.join(pack), &mut files);
+        files.sort();
+        for path in files {
+            if path.extension().and_then(|extension| extension.to_str()) != Some("bc") {
+                continue;
+            }
+            let bytes = fs::read(&path).expect("readable module");
+            if !is_compiled_source(&bytes) {
+                continue;
+            }
+            modules += 1;
+            match translate_source(&bytes) {
+                Ok(chunk) => {
+                    if let Err(error) = rbx_bytecode::v14::verify(&chunk) {
+                        failures.push(format!("{}: {error}", path.display()));
+                    }
+                }
+                Err(error) => failures.push(format!("{}: {error}", path.display())),
+            }
+        }
+    }
+    assert_eq!(
+        modules, 48_273,
+        "the pinned cache has 48,273 compiled sources"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} of {modules} modules failed verification: {:?}",
+        failures.len(),
+        failures.iter().take(20).collect::<Vec<_>>()
+    );
+    eprintln!("verified {modules} compiled modules");
+}
+
+/// The compiler stores `0xFF` in the unused C operand of a `CAPTURE` that
+/// captures a register by reference; stock Luau ignores it. The earlier
+/// extractor in the cache zeroed that byte but decoded every other word the
+/// same way, so this module is a byte-for-byte oracle for the transform once
+/// the auxiliary-word walk is right.
+#[test]
+#[ignore = "needs Roblox CoreScripts"]
+fn decoding_matches_the_pre_extracted_supplement_except_unused_capture_bytes() {
+    let root = cache_root();
+    let pack = root.join(
+        "tree/InExperience/PatchRoot/DataModelInstances/CoreGui/RobloxGui/Modules/AbuseReportMenu/Components/Containers/ReportPersonMenuItemsContainer.luau.bc",
+    );
+    let reference = root.join(
+        "source/CoreGui/RobloxGui/Modules/AbuseReportMenu/Components/Containers/ReportPersonMenuItemsContainer.luau.bc",
+    );
+    if !pack.is_file() || !reference.is_file() {
+        eprintln!("skipping: pinned cache does not contain both files");
+        return;
+    }
+    let translated = translate_source(&fs::read(&pack).expect("pack module")).expect("translates");
+    let reference = fs::read(&reference).expect("reference module");
+    assert_eq!(translated.len(), reference.len());
+    let container = rbx_bytecode::v14::Container::parse(&translated).expect("parses translated");
+    let mut differences = Vec::new();
+    for (offset, (ours, theirs)) in translated.iter().zip(&reference).enumerate() {
+        if ours == theirs {
+            continue;
+        }
+        let mut capture = false;
+        for function in 0..container.functions().len() {
+            let (start, count) = container.function_code(function).expect("locates code");
+            if offset >= start && offset < start + count * 4 {
+                let instruction = (offset - start) / 4;
+                let field = (offset - start) % 4;
+                let word = u32::from_le_bytes(
+                    translated[start + instruction * 4..start + instruction * 4 + 4]
+                        .try_into()
+                        .expect("word"),
+                );
+                let op = word & 0xff;
+                let a = (word >> 8) & 0xff;
+                capture = field == 3 && op == 70 && a == 1;
+                break;
+            }
+        }
+        assert!(
+            capture && *ours == 0xff && *theirs == 0x00,
+            "unexpected difference at byte {offset}: ours 0x{ours:02x}, reference 0x{theirs:02x}"
+        );
+        differences.push(offset);
+    }
+    assert!(
+        !differences.is_empty(),
+        "the module is expected to contain reference captures"
+    );
+    eprintln!(
+        "{} differences, all the unused C byte of a REF capture",
+        differences.len()
+    );
+}

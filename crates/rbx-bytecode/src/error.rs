@@ -62,6 +62,51 @@ pub enum Error {
         /// The zero-based function index within the chunk.
         function: usize,
     },
+    /// A function's serialized structure is malformed beyond a simple
+    /// truncation.
+    MalformedFunction {
+        /// The zero-based function index within the chunk.
+        function: usize,
+        /// What is wrong with the function.
+        reason: &'static str,
+    },
+    /// A field outside the instruction stream refers past its table.
+    FunctionDataOutOfRange {
+        /// The zero-based function index within the chunk.
+        function: usize,
+        /// The field that holds the reference.
+        field: &'static str,
+        /// The referenced index.
+        value: u32,
+        /// The number of entries in the referenced table.
+        limit: u32,
+    },
+    /// An instruction operand refers past the function's registers, constants,
+    /// upvalues or child prototypes.
+    OperandOutOfRange {
+        /// The zero-based function index within the chunk.
+        function: usize,
+        /// The zero-based instruction index within the function.
+        instruction: usize,
+        /// The operand field (`A`, `B`, `C`, `D`, `AUX`, or a name).
+        field: &'static str,
+        /// The referenced index.
+        value: u32,
+        /// The number of entries in the referenced table.
+        limit: u32,
+    },
+    /// A jump target is outside the instruction stream or splits an
+    /// instruction or auxiliary word.
+    JumpOutOfRange {
+        /// The zero-based function index within the chunk.
+        function: usize,
+        /// The zero-based instruction index within the function.
+        instruction: usize,
+        /// The computed target index, in instruction words.
+        target: i64,
+        /// The number of instruction words in the function.
+        instructions: usize,
+    },
 }
 
 impl fmt::Display for Error {
@@ -107,6 +152,37 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "opcode {opcode} at instruction {instruction} of function {function} is missing its auxiliary word"
+            ),
+            Self::MalformedFunction { function, reason } => {
+                write!(f, "function {function} is malformed: {reason}")
+            }
+            Self::FunctionDataOutOfRange {
+                function,
+                field,
+                value,
+                limit,
+            } => write!(
+                f,
+                "{field} {value} of function {function} is out of range for {limit} entries"
+            ),
+            Self::OperandOutOfRange {
+                function,
+                instruction,
+                field,
+                value,
+                limit,
+            } => write!(
+                f,
+                "operand {field} {value} at instruction {instruction} of function {function} is out of range for {limit}"
+            ),
+            Self::JumpOutOfRange {
+                function,
+                instruction,
+                target,
+                instructions,
+            } => write!(
+                f,
+                "jump at instruction {instruction} of function {function} targets {target}, outside the {instructions} instruction words or between them"
             ),
         }
     }
