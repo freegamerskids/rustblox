@@ -13,6 +13,7 @@ mod geometry;
 pub(crate) mod input_object;
 pub(crate) mod query;
 mod sequences;
+pub(crate) mod terrain_region;
 pub(crate) mod tween;
 mod ui;
 mod vectors;

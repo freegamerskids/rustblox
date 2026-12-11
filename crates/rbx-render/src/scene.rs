@@ -371,11 +371,60 @@ pub enum HighlightDepthMode {
     Occluded,
 }
 
+/// One vertex of a terrain chunk mesh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerrainVertex {
+    /// World-space position.
+    pub position: Vector3,
+    /// Outward unit normal.
+    pub normal: Vector3,
+    /// The material colour from the terrain palette, in the engine's linear
+    /// colour space.
+    pub color: Color3,
+}
+
+/// The vertices and triangles of one terrain chunk.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TerrainMeshData {
+    /// The vertices.
+    pub vertices: Vec<TerrainVertex>,
+    /// Triangle indices into `vertices`.
+    pub indices: Vec<u32>,
+}
+
+impl TerrainMeshData {
+    /// Whether the mesh has no triangles.
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+}
+
+/// One terrain chunk draw item.
+///
+/// The integration shares the mesh allocation with its chunk cache; a mesh is
+/// only rebuilt after an edit, and the GPU cache keys it by allocation.
+#[derive(Debug, Clone)]
+pub struct TerrainDraw {
+    /// Stable chunk key.
+    pub key: u64,
+    /// The mesh vertices and triangles.
+    pub mesh: Arc<TerrainMeshData>,
+    /// Whether this is the water surface rather than the solid surface.
+    pub water: bool,
+    /// The water surface opacity (`1 - WaterTransparency`), ignored for the
+    /// solid surface.
+    pub opacity: f32,
+    /// World-space bounds.
+    pub bounds: Bounds,
+}
+
 /// The drawable scene supplied by the integration.
 #[derive(Debug, Clone, Default)]
 pub struct Scene {
     /// Parts in the order the integration walked them; sorting is internal.
     pub parts: Vec<ScenePart>,
+    /// Terrain chunk meshes.
+    pub terrain: Vec<TerrainDraw>,
     /// Valid local lights.
     pub lights: Vec<LocalLight>,
     /// Highlights in depth-first order; the first [`MAX_HIGHLIGHTS`] consume
@@ -587,6 +636,29 @@ impl FrameInput {
                 .then_with(|| left.path.cmp(&right.path))
                 .then_with(|| left.creation_order.cmp(&right.creation_order))
         });
+        let mut terrain: Vec<(f32, f32, TerrainDraw)> = Vec::new();
+        for draw in &self.scene.terrain {
+            if draw.mesh.is_empty() || !camera.bounds_visible(draw.bounds) {
+                continue;
+            }
+            let center = draw.bounds.center();
+            let sort_depth = camera.world_to_view_space(center).z;
+            let offset = center - camera_position;
+            terrain.push((sort_depth, offset.dot(offset), draw.clone()));
+        }
+        terrain.sort_by(|left, right| {
+            left.2
+                .water
+                .cmp(&right.2.water)
+                .then_with(|| {
+                    if left.2.water {
+                        right.1.total_cmp(&left.1)
+                    } else {
+                        left.0.total_cmp(&right.0)
+                    }
+                })
+                .then_with(|| left.2.key.cmp(&right.2.key))
+        });
         let lights = self
             .scene
             .lights
@@ -645,6 +717,7 @@ impl FrameInput {
             quality: resolved,
             opaque,
             transparent,
+            terrain: terrain.into_iter().map(|(_, _, draw)| draw).collect(),
             lights,
             highlights,
             post_effects,
@@ -682,6 +755,8 @@ pub struct RenderSnapshot {
     pub opaque: Vec<DrawItem>,
     /// Transparent draw items, sorted back-to-front.
     pub transparent: Vec<DrawItem>,
+    /// Terrain chunk meshes, solid first then back-to-front water.
+    pub terrain: Vec<TerrainDraw>,
     /// Enabled local lights.
     pub lights: Vec<LocalLight>,
     /// Enabled highlights, at most [`MAX_HIGHLIGHTS`] slots.
@@ -714,7 +789,12 @@ impl RenderSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::{Appearance, FrameInput, Geometry, Highlight, Scene, ScenePart};
+    use std::sync::Arc;
+
+    use super::{
+        Appearance, Bounds, FrameInput, Geometry, Highlight, Scene, ScenePart, TerrainDraw,
+        TerrainMeshData, TerrainVertex,
+    };
     use crate::RenderId;
     use rbx_math::Vector3;
 
@@ -761,5 +841,53 @@ mod tests {
     #[test]
     fn block_defaults_to_studio_size() {
         assert_eq!(Geometry::default().size(), Vector3::new(4.0, 1.0, 2.0));
+    }
+
+    #[test]
+    fn terrain_draws_reach_the_snapshot() {
+        use rbx_math::Color3;
+        let mesh = TerrainMeshData {
+            vertices: vec![
+                TerrainVertex {
+                    position: rbx_math::Vector3::new(-2.0, 0.0, -2.0),
+                    normal: rbx_math::Vector3::Y_AXIS,
+                    color: Color3::new(0.4, 0.5, 0.2),
+                },
+                TerrainVertex {
+                    position: rbx_math::Vector3::new(2.0, 0.0, -2.0),
+                    normal: rbx_math::Vector3::Y_AXIS,
+                    color: Color3::new(0.4, 0.5, 0.2),
+                },
+                TerrainVertex {
+                    position: rbx_math::Vector3::new(0.0, 0.0, 2.0),
+                    normal: rbx_math::Vector3::Y_AXIS,
+                    color: Color3::new(0.4, 0.5, 0.2),
+                },
+            ],
+            indices: vec![0, 1, 2],
+        };
+        let draw = TerrainDraw {
+            key: 7,
+            mesh: Arc::new(mesh),
+            water: false,
+            opacity: 1.0,
+            bounds: Bounds::new(
+                rbx_math::Vector3::new(-2.0, 0.0, -2.0),
+                rbx_math::Vector3::new(2.0, 0.0, 2.0),
+            ),
+        };
+        let input = FrameInput {
+            camera: Some(crate::Camera::default()),
+            scene: Scene {
+                terrain: vec![draw],
+                ..Scene::default()
+            },
+            ..FrameInput::default()
+        };
+        let snapshot = input.build().expect("camera present");
+        assert_eq!(snapshot.terrain.len(), 1);
+        assert_eq!(snapshot.terrain[0].key, 7);
+        assert!(!snapshot.terrain[0].water);
+        assert!(snapshot.draw_item_count() == 0);
     }
 }

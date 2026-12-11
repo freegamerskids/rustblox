@@ -160,12 +160,14 @@ pub fn configure_surface(
 
 #[cfg(test)]
 mod tests {
-    use rbx_math::{CFrame, Vector2, Vector3};
+    use std::sync::Arc;
+
+    use rbx_math::{CFrame, Color3, Vector2, Vector3};
 
     use super::{GpuError, GpuOptions, GpuRenderer, open_default_device};
     use crate::{
-        Camera, FrameInput, Geometry, Lighting, PartShape, QualityLevel, RenderId, Scene,
-        ScenePart, Technology,
+        Bounds, Camera, FrameInput, Geometry, Lighting, PartShape, QualityLevel, RenderId, Scene,
+        ScenePart, Technology, TerrainDraw, TerrainMeshData, TerrainVertex,
     };
 
     #[test]
@@ -336,6 +338,78 @@ mod tests {
             .expect("sun-ray render succeeds");
         assert_eq!(sky_pixels.len(), 32 * 32 * 4);
         assert!(pixel_luminance(&sky_pixels, 32, 16, 16) > 0.1);
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn renders_filled_terrain() {
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored terrain test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 6.0, 10.0), Vector3::ZERO),
+            ..Camera::with_viewport(Vector2::new(48.0, 48.0))
+        };
+        let green = Color3::from_rgb(106.0, 127.0, 63.0);
+        let vertices = vec![
+            TerrainVertex {
+                position: Vector3::new(-8.0, -2.0, -8.0),
+                normal: Vector3::Y_AXIS,
+                color: green,
+            },
+            TerrainVertex {
+                position: Vector3::new(-8.0, -2.0, 8.0),
+                normal: Vector3::Y_AXIS,
+                color: green,
+            },
+            TerrainVertex {
+                position: Vector3::new(8.0, -2.0, 8.0),
+                normal: Vector3::Y_AXIS,
+                color: green,
+            },
+            TerrainVertex {
+                position: Vector3::new(8.0, -2.0, -8.0),
+                normal: Vector3::Y_AXIS,
+                color: green,
+            },
+        ];
+        let mesh = TerrainMeshData {
+            vertices,
+            indices: vec![0, 1, 2, 0, 2, 3],
+        };
+        let terrain = TerrainDraw {
+            key: 1,
+            mesh: Arc::new(mesh),
+            water: false,
+            opacity: 1.0,
+            bounds: Bounds::new(Vector3::new(-8.0, -2.0, -8.0), Vector3::new(8.0, -2.0, 8.0)),
+        };
+        let input = FrameInput {
+            camera: Some(camera),
+            scene: Scene {
+                terrain: vec![terrain],
+                ..Scene::default()
+            },
+            lighting: Lighting {
+                technology: Technology::ShadowMap,
+                ..Lighting::default()
+            },
+            quality: QualityLevel(14),
+            ..FrameInput::default()
+        };
+        let snapshot = input.build().expect("camera present");
+        let pixels = renderer
+            .render_to_rgba(&snapshot, 48, 48)
+            .expect("terrain render succeeds");
+        let center = pixel_luminance(&pixels, 48, 24, 30);
+        let sky = pixel_luminance(&pixels, 48, 24, 4);
+        assert!(center > 0.05, "the terrain is black: {center}");
+        assert!(
+            (center - sky).abs() > 0.01,
+            "the terrain does not differ from the sky: {center} vs {sky}"
+        );
     }
 
     fn pixel_luminance(pixels: &[u8], width: usize, x: usize, y: usize) -> f32 {

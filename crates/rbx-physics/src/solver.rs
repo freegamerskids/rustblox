@@ -85,6 +85,13 @@ const PROJECTION_ITERATIONS: usize = 3;
 /// Fraction of the remaining constraint error removed per projection pass.
 const PROJECTION_FACTOR: f32 = 0.8;
 
+/// Water drag rate at full submersion, in reciprocal seconds.
+///
+/// `docs/spec/terrain.md` 3.8.3 leaves the coefficient to `rbx-physics`; this
+/// value damps a fully submerged assembly's velocity by about 18% per 1/240 s
+/// worldstep, which settles a floating part without a visible spring.
+const WATER_DRAG_RATE: f32 = 48.0;
+
 /// The sleep state of an assembly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SleepState {
@@ -132,6 +139,12 @@ pub(crate) struct Body {
     pub previous_linear: Vector3,
     pub previous_angular: Vector3,
     pub initialized: bool,
+    /// The constant world force of the assembly's parts, summed.
+    pub external_force: Vector3,
+    /// The torque of the constant forces about the centre of mass.
+    pub external_torque: Vector3,
+    /// The largest submerged fraction of the body's parts, for water drag.
+    pub water_damping: f32,
 }
 
 impl Body {
@@ -321,6 +334,9 @@ pub(crate) fn build_bodies(
         let inverse_body = body_frame.inverse();
         let mut slots = Vec::with_capacity(assembly.parts().len());
         let mut radius: f32 = 0.0;
+        let mut external_force = Vector3::ZERO;
+        let mut external_torque = Vector3::ZERO;
+        let mut water_damping = 0.0_f32;
         for id in assembly.parts() {
             let Some(part) = parts[id.slot()].as_ref() else {
                 continue;
@@ -335,6 +351,16 @@ pub(crate) fn build_bodies(
                         radius = radius.max(corner.magnitude());
                     }
                 }
+            }
+            water_damping = water_damping.max(part.water_damping.clamp(0.0, 1.0));
+            if part.buoyancy_force.dot(part.buoyancy_force) > 0.0 {
+                external_force = external_force + part.buoyancy_force;
+                let point = if part.buoyancy_center.dot(part.buoyancy_center) > 0.0 {
+                    part.buoyancy_center
+                } else {
+                    offset.position() + com
+                };
+                external_torque = external_torque + (point - com).cross(part.buoyancy_force);
             }
             slots.push(PartSlot {
                 id: *id,
@@ -364,9 +390,59 @@ pub(crate) fn build_bodies(
             previous_linear,
             previous_angular,
             initialized,
+            external_force,
+            external_torque,
+            water_damping,
         });
     }
     bodies
+}
+
+/// A solver body that represents the static terrain collider.
+///
+/// It has no parts, so the broadphase and the write-back loop skip it; only
+/// the contact constraints use its zero velocity and inverse mass.
+pub(crate) fn static_terrain_body() -> Body {
+    Body {
+        parts: Vec::new(),
+        com: Vector3::ZERO,
+        rotation: CFrame::IDENTITY,
+        linear: Vector3::ZERO,
+        angular: Vector3::ZERO,
+        inv_mass: 0.0,
+        inv_inertia: Mat3::ZERO,
+        radius: 0.0,
+        anchored: true,
+        state: SleepState::Sleeping,
+        active: false,
+        still_time: 0.0,
+        previous_linear: Vector3::ZERO,
+        previous_angular: Vector3::ZERO,
+        initialized: true,
+        external_force: Vector3::ZERO,
+        external_torque: Vector3::ZERO,
+        water_damping: 0.0,
+    }
+}
+
+/// Builds one contact constraint between a body part and the static terrain.
+pub(crate) fn build_static_contact(
+    bodies: &[Body],
+    dynamic_body: usize,
+    static_body: usize,
+    friction: f32,
+    restitution: f32,
+    manifold: &Manifold,
+) -> ContactConstraint {
+    ContactConstraint::new(
+        dynamic_body,
+        static_body,
+        manifold.normal,
+        friction,
+        restitution,
+        manifold,
+        bodies,
+    )
 }
 
 fn linear_from_parts(parts: &[Option<Part>], assembly: &Assembly) -> Vector3 {
@@ -2064,7 +2140,17 @@ pub(crate) fn apply_forces(
 ) {
     for (index, body) in bodies.iter_mut().enumerate() {
         if body.dynamic() {
-            body.linear = body.linear + gravity * delta[index];
+            let acceleration = gravity + body.external_force * body.inv_mass;
+            body.linear = body.linear + acceleration * delta[index];
+            if body.external_torque.dot(body.external_torque) > 0.0 {
+                body.angular =
+                    body.angular + body.inv_inertia * body.external_torque * delta[index];
+            }
+            if body.water_damping > 0.0 {
+                let factor = (-WATER_DRAG_RATE * body.water_damping * delta[index]).exp();
+                body.linear = body.linear * factor;
+                body.angular = body.angular * factor;
+            }
         }
     }
     for constraint in constraints {

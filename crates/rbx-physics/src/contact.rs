@@ -52,7 +52,7 @@ pub struct Manifold {
 }
 
 impl Manifold {
-    fn new(normal: Vector3) -> Self {
+    pub(crate) fn new(normal: Vector3) -> Self {
         Self {
             normal,
             points: [ContactPoint {
@@ -63,7 +63,7 @@ impl Manifold {
         }
     }
 
-    fn push(&mut self, point: ContactPoint) {
+    pub(crate) fn push(&mut self, point: ContactPoint) {
         if self.count < MAX_CONTACT_POINTS {
             self.points[self.count] = point;
             self.count += 1;
@@ -370,7 +370,7 @@ fn ball_manifold(
 }
 
 impl CollisionShape {
-    fn shape_radius(&self) -> f32 {
+    pub(crate) fn shape_radius(&self) -> f32 {
         self.size.x.min(self.size.y).min(self.size.z) * 0.5
     }
 
@@ -428,7 +428,7 @@ fn collect_points(
 }
 
 /// The world points of the support feature of `shape` along `direction`.
-fn support_feature(shape: &CollisionShape, direction: Vector3) -> Vec<Vector3> {
+pub(crate) fn support_feature(shape: &CollisionShape, direction: Vector3) -> Vec<Vector3> {
     let local = shape.cframe.vector_to_object_space(direction);
     let points = match shape.shape {
         PartShape::Ball => vec![shape.shape.support(shape.size, local)],

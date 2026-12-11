@@ -22,6 +22,7 @@
 //! teleport. A script write that lands after the step is preserved: the host
 //! skips a physics write whose previous value no longer matches the tree.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -35,7 +36,8 @@ use rbx_physics::{
     NoCollisionId, OverlapParams as PhysicsOverlapParams, PartId, PartKind, PartShape,
     PhysicalProperties as PhysicsProperties, Prismatic, QueryError,
     QueryFilter as PhysicsQueryFilter, RaycastParams as PhysicsRaycastParams, RelativeTo, Rod,
-    Rope, Spring, Torque as PhysicsTorque, VectorForce, VelocityConstraintMode, World,
+    Rope, Spring, TerrainQueryParams as PhysicsTerrainQueryParams, Torque as PhysicsTorque,
+    VectorForce, VelocityConstraintMode, World,
 };
 use rbx_script::{
     AssemblyVelocity, OverlapQuery, PhysicsStep, PhysicsStepOutput, PhysicsWrite, QueryFilter,
@@ -43,6 +45,8 @@ use rbx_script::{
     WorldRaycastResult,
 };
 use rbx_variant::{Ref, Variant};
+
+use super::terrain::TerrainEngine;
 
 /// The physics world mirror the host's `Workspace` methods consult.
 pub struct PhysicsWorldProvider {
@@ -55,6 +59,8 @@ pub struct PhysicsWorldProvider {
     attachments: HashMap<Ref, MirroredAttachment>,
     constraints: HashMap<Ref, MirroredConstraint>,
     no_collisions: HashMap<Ref, MirroredNoCollision>,
+    terrain: Option<Rc<RefCell<TerrainEngine>>>,
+    terrain_revision: Option<u64>,
 }
 
 impl fmt::Debug for PhysicsWorldProvider {
@@ -191,6 +197,8 @@ impl PhysicsWorldProvider {
             attachments: HashMap::new(),
             constraints: HashMap::new(),
             no_collisions: HashMap::new(),
+            terrain: None,
+            terrain_revision: None,
         }
     }
 
@@ -214,6 +222,12 @@ impl PhysicsWorldProvider {
         self.sync();
     }
 
+    /// Installs the terrain value the provider mirrors into its world.
+    pub fn set_terrain(&mut self, terrain: Rc<RefCell<TerrainEngine>>) {
+        self.terrain = Some(terrain);
+        self.terrain_revision = None;
+    }
+
     /// The physics part id mirrored for a tree part.
     pub fn part_id(&self, part: Ref) -> Option<PartId> {
         self.parts.get(&part).map(|mirrored| mirrored.id)
@@ -233,6 +247,8 @@ impl PhysicsWorldProvider {
             filter: self.physics_filter(filter),
             margin: 0.0,
             size_gradient: 0.0,
+            ignore_water: false,
+            terrain: self.terrain_query(filter),
         };
         let result = self
             .world
@@ -254,6 +270,8 @@ impl PhysicsWorldProvider {
             filter: self.physics_filter(filter),
             margin: 0.0,
             size_gradient: 0.0,
+            ignore_water: false,
+            terrain: self.terrain_query(filter),
         };
         let result = self
             .world
@@ -310,6 +328,7 @@ impl PhysicsWorldProvider {
             self.collect(&workspace, &mut collected);
             self.sync_workspace(&workspace);
         }
+        self.sync_terrain();
 
         let states: Vec<(Ref, Instance, PartState)> = collected
             .parts
@@ -441,6 +460,7 @@ impl PhysicsWorldProvider {
     fn step_frame(&mut self, sim_delta: f64, output: &mut PhysicsStepOutput) {
         output.clear();
         self.sync();
+        self.apply_buoyancy();
         let delta = if sim_delta.is_finite() && sim_delta > 0.0 {
             sim_delta as f32
         } else {
@@ -450,11 +470,19 @@ impl PhysicsWorldProvider {
         self.write_back(output);
         self.remove_fallen(&report.fell, output);
         for event in &report.touch_events {
-            let (Some(part), Some(other)) = (
-                self.by_id.get(&event.part).copied(),
-                self.by_id.get(&event.other).copied(),
-            ) else {
+            let Some(part) = self.by_id.get(&event.part).copied() else {
                 continue;
+            };
+            let other = if event.other == rbx_physics::TERRAIN_PART_ID {
+                let Some(terrain) = self.terrain.as_ref() else {
+                    continue;
+                };
+                terrain.borrow().instance_ref()
+            } else {
+                let Some(other) = self.by_id.get(&event.other).copied() else {
+                    continue;
+                };
+                other
             };
             let kind = match event.kind {
                 rbx_physics::TouchKind::Touched => TouchKind::Touched,
@@ -1392,6 +1420,104 @@ impl PhysicsWorldProvider {
             filter: self.physics_filter(&params.filter),
             margin: params.margin,
             size_gradient: params.size_gradient,
+            ignore_water: params.ignore_water,
+            terrain: self.terrain_query(&params.filter),
+        }
+    }
+
+    /// The terrain values a query snapshot carries.
+    fn terrain_query(&self, filter: &QueryFilter) -> PhysicsTerrainQueryParams {
+        let Some(engine) = self.terrain.as_ref() else {
+            return PhysicsTerrainQueryParams::default();
+        };
+        let engine = engine.borrow();
+        let eligibility = engine.eligibility();
+        let instance = engine.instance().clone();
+        let included = filter.include.as_ref().is_none_or(|roots| {
+            roots.iter().any(|root| {
+                self.dom
+                    .instance(*root)
+                    .is_some_and(|root| descendant_or_self(&instance, root.referent()))
+            })
+        }) && !filter.exclude.iter().any(|root| {
+            self.dom
+                .instance(*root)
+                .is_some_and(|root| descendant_or_self(&instance, root.referent()))
+        });
+        PhysicsTerrainQueryParams {
+            included,
+            can_query: eligibility.can_query,
+            can_collide: eligibility.can_collide,
+            collision_group: eligibility.collision_group,
+        }
+    }
+
+    /// Reconciles the static terrain collider and its eligibility flags.
+    fn sync_terrain(&mut self) {
+        let Some(engine) = self.terrain.clone() else {
+            return;
+        };
+        let (revision, collider, eligibility) = {
+            let mut engine = engine.borrow_mut();
+            (engine.revision(), engine.collider(), engine.eligibility())
+        };
+        if self.terrain_revision != Some(revision) {
+            self.world.set_terrain_collider((*collider).clone());
+            self.terrain_revision = Some(revision);
+        }
+        if let Some(collider) = self.world.terrain_collider_mut() {
+            collider.can_query = eligibility.can_query;
+            collider.can_collide = eligibility.can_collide;
+            collider.can_touch = eligibility.can_touch;
+            collider.collision_group = eligibility.collision_group;
+        }
+    }
+
+    /// Recomputes the terrain buoyancy force on every mirrored part.
+    fn apply_buoyancy(&mut self) {
+        let Some(engine) = self.terrain.clone() else {
+            return;
+        };
+        let gravity = self.world.gravity();
+        let eligibility = engine.borrow().eligibility();
+        self.world.clear_buoyancy_forces();
+        let parts: Vec<(PartId, CFrame, Vector3, PartShape, String, bool, bool)> = self
+            .world
+            .parts()
+            .map(|part| {
+                (
+                    part.id(),
+                    part.cframe(),
+                    part.physical_size(),
+                    part.shape(),
+                    part.collision_group().to_owned(),
+                    part.can_collide(),
+                    part.anchored(),
+                )
+            })
+            .collect();
+        for (id, cframe, size, shape, group, can_collide, anchored) in parts {
+            if anchored {
+                continue;
+            }
+            let collides_with_terrain = self
+                .world
+                .collision_groups()
+                .are_collidable(&group, &eligibility.collision_group);
+            if !can_collide || !collides_with_terrain {
+                continue;
+            }
+            let (buoyancy, submerged) = {
+                let mut engine = engine.borrow_mut();
+                let buoyancy = engine.buoyancy(gravity, cframe, size, shape, true, true);
+                let submerged = engine.submerged_fraction(cframe, size, shape);
+                (buoyancy, submerged)
+            };
+            self.world.set_water_damping(id, submerged);
+            if let Some(buoyancy) = buoyancy {
+                self.world
+                    .set_buoyancy_force(id, buoyancy.force, buoyancy.center);
+            }
         }
     }
 
@@ -1408,7 +1534,11 @@ impl PhysicsWorldProvider {
         result: Option<rbx_physics::RaycastResult>,
     ) -> Option<WorldRaycastResult> {
         let hit = result?;
-        let instance = *self.by_id.get(&hit.instance)?;
+        let instance = if hit.terrain {
+            self.terrain.as_ref()?.borrow().instance_ref()
+        } else {
+            *self.by_id.get(&hit.instance)?
+        };
         Some(WorldRaycastResult {
             instance,
             position: hit.position,

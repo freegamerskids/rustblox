@@ -141,6 +141,12 @@ pub struct Part {
     pub(crate) collision_group: String,
     pub(crate) linear_velocity: Vector3,
     pub(crate) angular_velocity: Vector3,
+    /// The constant force the integration layer recomputes each frame.
+    pub(crate) buoyancy_force: Vector3,
+    /// The world-space point the constant force acts at.
+    pub(crate) buoyancy_center: Vector3,
+    /// The submerged fraction that scales water drag.
+    pub(crate) water_damping: f32,
 }
 
 impl Part {
@@ -172,6 +178,9 @@ impl Part {
             } else {
                 desc.assembly_angular_velocity
             },
+            buoyancy_force: Vector3::ZERO,
+            buoyancy_center: Vector3::ZERO,
+            water_damping: 0.0,
         }
     }
 

@@ -11,7 +11,7 @@ use crate::decal::face_basis;
 use crate::local_light::{LocalLight, LocalLightKind, surface_light_sample_count};
 use crate::material::MaterialCategory;
 use crate::post::{Bloom, PostEffect, TonemapperPreset};
-use crate::scene::{DrawItem, Geometry, RenderSnapshot};
+use crate::scene::{DrawItem, Geometry, RenderSnapshot, TerrainDraw};
 use crate::{finite_clamp, finite_or};
 
 use super::math::{Mat4, sun_light_matrix, view_projection};
@@ -164,6 +164,29 @@ pub(crate) struct ShadowState {
     pub size: u32,
     pub filter_radius: f32,
     pub matrix: Mat4,
+}
+
+/// Packs the draw uniform of one terrain chunk.
+pub(crate) fn terrain_draw_uniforms(draw: &TerrainDraw) -> DrawUniforms {
+    let normal_matrix = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    let (roughness, metalness) = if draw.water { (0.10, 0.0) } else { (0.85, 0.0) };
+    DrawUniforms {
+        model: Mat4::IDENTITY.columns,
+        normal_matrix,
+        albedo: [1.0, 1.0, 1.0, draw.opacity.clamp(0.0, 1.0)],
+        material: [
+            roughness,
+            metalness,
+            if draw.water { 0.8 } else { 0.15 },
+            0.5,
+        ],
+        emission: [0.0, 0.0, 0.0, 0.0],
+        flags: [if draw.water { 1 } else { 0 }, 0, 0, 0],
+    }
 }
 
 /// Packs everything the scene, sky and shadow shaders need.

@@ -205,6 +205,7 @@ pub(crate) struct HostFunctions {
     pub(crate) content_methods: HashMap<(String, String), Function>,
     /// The `content_wait` yielding helper from the prelude.
     pub(crate) content_wait: Option<Function>,
+    pub(crate) terrain_methods: HashMap<&'static str, Function>,
     pub(crate) instance_new: Option<Function>,
     pub(crate) instance_from_existing: Option<Function>,
     pub(crate) helper: Option<Function>,
@@ -266,6 +267,8 @@ pub(crate) struct HostState {
     /// The Humanoid and player character service installed by the integration
     /// layer.
     pub(crate) character: Option<Rc<RefCell<dyn crate::CharacterService>>>,
+    /// The terrain provider installed by the integration layer.
+    pub(crate) terrain: Option<Rc<RefCell<dyn crate::TerrainProvider>>>,
     /// Reused output buffer for the physics step.
     pub(crate) physics_output: crate::PhysicsStepOutput,
     /// The network service installed by the integration layer.
@@ -353,6 +356,7 @@ impl HostState {
             anim: None,
             animation_tracks: HashMap::new(),
             character: None,
+            terrain: None,
             physics_output: crate::PhysicsStepOutput::default(),
             network: None,
             audio: None,
@@ -632,6 +636,19 @@ impl ScriptContext {
     /// Removes the character service.
     pub fn clear_character_service(&mut self) {
         self.state.borrow_mut().character = None;
+    }
+
+    /// Installs or replaces the terrain provider used by `Terrain` methods.
+    ///
+    /// Without a provider the `Terrain` methods are not exposed as instance
+    /// members.
+    pub fn set_terrain_provider(&mut self, provider: Rc<RefCell<dyn crate::TerrainProvider>>) {
+        self.state.borrow_mut().terrain = Some(provider);
+    }
+
+    /// Removes the terrain provider.
+    pub fn clear_terrain_provider(&mut self) {
+        self.state.borrow_mut().terrain = None;
     }
 
     /// Installs or replaces the network service used by remote members and the

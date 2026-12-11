@@ -124,8 +124,36 @@ impl QueryFilter {
     }
 }
 
+/// The terrain eligibility values a query carries.
+///
+/// The integration layer resolves them from `Terrain.CanQuery`,
+/// `Terrain.CanCollide`, `Terrain.CollisionGroup` and the include/exclude
+/// lists. Queries without a terrain collider ignore them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerrainQueryParams {
+    /// Whether the include/exclude lists leave terrain in the candidate set.
+    pub included: bool,
+    /// `Terrain.CanQuery`.
+    pub can_query: bool,
+    /// `Terrain.CanCollide`.
+    pub can_collide: bool,
+    /// `Terrain.CollisionGroup`.
+    pub collision_group: String,
+}
+
+impl Default for TerrainQueryParams {
+    fn default() -> Self {
+        Self {
+            included: true,
+            can_query: true,
+            can_collide: true,
+            collision_group: crate::collision::DEFAULT_GROUP.to_string(),
+        }
+    }
+}
+
 /// Parameters for a raycast or shape cast.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RaycastParams {
     /// Candidate filtering.
     pub filter: QueryFilter,
@@ -133,6 +161,22 @@ pub struct RaycastParams {
     pub margin: f32,
     /// Linear growth of the cast shape over the cast; `-1` shrinks it away.
     pub size_gradient: f32,
+    /// Whether terrain water is ignored.
+    pub ignore_water: bool,
+    /// Terrain eligibility.
+    pub terrain: TerrainQueryParams,
+}
+
+impl Default for RaycastParams {
+    fn default() -> Self {
+        Self {
+            filter: QueryFilter::default(),
+            margin: 0.0,
+            size_gradient: 0.0,
+            ignore_water: false,
+            terrain: TerrainQueryParams::default(),
+        }
+    }
 }
 
 impl RaycastParams {
@@ -173,6 +217,9 @@ pub struct RaycastResult {
     pub distance: f32,
     /// The hit part's material.
     pub material: Material,
+    /// Whether the hit is the static terrain collider rather than a part.
+    /// When true, `instance` is [`crate::TERRAIN_PART_ID`].
+    pub terrain: bool,
 }
 
 impl World {
@@ -211,7 +258,14 @@ impl World {
                 travel,
                 direction: unit,
             };
-            return Ok(self.sweep(&cast, &params.filter, None));
+            let part = self.sweep(&cast, &params.filter, None);
+            let terrain = self
+                .terrain_collider_for(params)
+                .and_then(|collider| {
+                    collider.spherecast(origin, params.margin, unit, travel, params.ignore_water)
+                })
+                .map(terrain_raycast_result);
+            return Ok(pick_nearest(part, terrain));
         }
         let mut hits: Vec<RayHit> = Vec::new();
         self.for_each_in_ray(origin, unit, travel, |id| {
@@ -233,8 +287,21 @@ impl World {
                 position: hit.point,
                 normal: hit.normal,
                 material: part.material(),
+                terrain: false,
             });
         });
+        if let Some(collider) = self.terrain_collider_for(params)
+            && let Some(hit) = collider.raycast(origin, unit, travel, params.ignore_water)
+        {
+            hits.push(RayHit {
+                distance: hit.distance,
+                instance: crate::TERRAIN_PART_ID,
+                position: hit.position,
+                normal: hit.normal,
+                material: hit.material,
+                terrain: true,
+            });
+        }
         Ok(pick_hit(hits))
     }
 
@@ -276,7 +343,14 @@ impl World {
             travel,
             direction: unit,
         };
-        Ok(self.sweep(&cast, &params.filter, None))
+        let part = self.sweep(&cast, &params.filter, None);
+        let terrain = self
+            .terrain_collider_for(params)
+            .and_then(|collider| {
+                collider.blockcast(cframe, size, unit, travel, params.ignore_water)
+            })
+            .map(terrain_raycast_result);
+        Ok(pick_nearest(part, terrain))
     }
 
     /// Sweeps a sphere and returns the nearest eligible hit.
@@ -316,7 +390,20 @@ impl World {
             travel,
             direction: unit,
         };
-        Ok(self.sweep(&cast, &params.filter, None))
+        let part = self.sweep(&cast, &params.filter, None);
+        let terrain = self
+            .terrain_collider_for(params)
+            .and_then(|collider| {
+                collider.spherecast(
+                    position,
+                    radius + params.margin,
+                    unit,
+                    travel,
+                    params.ignore_water,
+                )
+            })
+            .map(terrain_raycast_result);
+        Ok(pick_nearest(part, terrain))
     }
 
     /// Sweeps the exact geometry of a part and returns the nearest hit.
@@ -363,7 +450,15 @@ impl World {
             travel,
             direction: unit,
         };
-        Ok(self.sweep(&cast, &params.filter, Some(part)))
+        let part_result = self.sweep(&cast, &params.filter, Some(part));
+        let shape = cast_part.shape();
+        let terrain = self
+            .terrain_collider_for(params)
+            .and_then(|collider| {
+                collider.shapecast(cframe, size, shape, unit, travel, params.ignore_water)
+            })
+            .map(terrain_raycast_result);
+        Ok(pick_nearest(part_result, terrain))
     }
 
     /// Returns the parts whose exact shape intersects the query part's exact
@@ -489,6 +584,32 @@ impl World {
         Ok(truncate_sorted(results, params.max_parts))
     }
 
+    /// The terrain collider when this query's flags leave terrain in.
+    fn terrain_collider_for(
+        &self,
+        params: &RaycastParams,
+    ) -> Option<&crate::terrain::TerrainCollider> {
+        let collider = self.terrain.as_ref()?;
+        if !params.terrain.included {
+            return None;
+        }
+        if !self
+            .groups
+            .are_collidable(&params.filter.collision_group, &collider.collision_group)
+        {
+            return None;
+        }
+        if params.filter.brute_force_all_slow {
+            return Some(collider);
+        }
+        let eligible = if params.filter.respect_can_collide {
+            collider.can_collide
+        } else {
+            collider.can_query
+        };
+        eligible.then_some(collider)
+    }
+
     fn sweep(
         &self,
         cast: &CastShape,
@@ -514,6 +635,7 @@ impl World {
                     position: contact.position,
                     normal: contact.normal,
                     material: part.material(),
+                    terrain: false,
                 });
             }
         });
@@ -574,6 +696,41 @@ struct RayHit {
     position: Vector3,
     normal: Vector3,
     material: Material,
+    terrain: bool,
+}
+
+/// Converts a terrain hit to the common result.
+fn terrain_raycast_result(hit: crate::terrain::TerrainHit) -> RaycastResult {
+    RaycastResult {
+        instance: crate::TERRAIN_PART_ID,
+        position: hit.position,
+        normal: hit.normal,
+        distance: hit.distance,
+        material: hit.material,
+        terrain: true,
+    }
+}
+
+/// Chooses between a part result and a terrain result.
+///
+/// A terrain hit only wins when it is more than [`HIT_TIE_TOLERANCE`] nearer;
+/// the part id ordering breaks an exact tie towards the part.
+fn pick_nearest(
+    part: Option<RaycastResult>,
+    terrain: Option<RaycastResult>,
+) -> Option<RaycastResult> {
+    match (part, terrain) {
+        (Some(part), Some(terrain)) => {
+            if terrain.distance < part.distance - HIT_TIE_TOLERANCE {
+                Some(terrain)
+            } else {
+                Some(part)
+            }
+        }
+        (Some(part), None) => Some(part),
+        (None, Some(terrain)) => Some(terrain),
+        (None, None) => None,
+    }
 }
 
 /// Chooses the nearest hit; distances within [`HIT_TIE_TOLERANCE`] are ties
@@ -599,6 +756,7 @@ fn pick_hit(mut hits: Vec<RayHit>) -> Option<RaycastResult> {
         normal: chosen.normal,
         distance: chosen.distance,
         material: chosen.material,
+        terrain: chosen.terrain,
     })
 }
 

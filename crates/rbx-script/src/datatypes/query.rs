@@ -77,6 +77,7 @@ impl RaycastParamsData {
             ),
             margin: self.margin,
             size_gradient: self.size_gradient,
+            ignore_water: self.ignore_water,
         }
     }
 }

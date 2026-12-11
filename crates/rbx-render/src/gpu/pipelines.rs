@@ -9,7 +9,7 @@ use wgpu::{
     ShaderModule, StencilState, TextureFormat, VertexBufferLayout, VertexState,
 };
 
-use super::mesh_cache::vertex_layout;
+use super::mesh_cache::{terrain_vertex_layout, vertex_layout};
 use super::shaders;
 
 /// The HDR scene and post-effect format.
@@ -131,6 +131,8 @@ pub(crate) struct ScenePipelines {
 #[derive(Debug)]
 pub(crate) struct Pipelines {
     pub scene: ScenePipelines,
+    pub terrain_solid: RenderPipeline,
+    pub terrain_water: RenderPipeline,
     pub shadow: RenderPipeline,
     pub sky: RenderPipeline,
     pub blur: RenderPipeline,
@@ -274,6 +276,7 @@ impl Pipelines {
     /// Compiles every pipeline.
     pub fn new(device: &wgpu::Device, layouts: &PassLayouts) -> Self {
         let scene_module = shaders::create_module(device, shaders::shader("scene"));
+        let terrain_module = shaders::create_module(device, shaders::shader("terrain"));
         let shadow_module = shaders::create_module(device, shaders::shader("shadow"));
         let sky_module = shaders::create_module(device, shaders::shader("sky"));
         let blur_module = shaders::create_module(device, shaders::shader("blur"));
@@ -387,6 +390,42 @@ impl Pipelines {
                 None,
             ),
         };
+        let terrain_solid = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render terrain solid",
+                layout: &scene_layout,
+                vertex: &terrain_module,
+                fragment: Some(&terrain_module),
+                buffers: &[Some(terrain_vertex_layout())],
+                depth: Some(depth_state(
+                    true,
+                    CompareFunction::Less,
+                    DepthBiasState::default(),
+                )),
+                blend: None,
+                format: HDR_FORMAT,
+                cull: Some(wgpu::Face::Back),
+            },
+        );
+        let terrain_water = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render terrain water",
+                layout: &scene_layout,
+                vertex: &terrain_module,
+                fragment: Some(&terrain_module),
+                buffers: &[Some(terrain_vertex_layout())],
+                depth: Some(depth_state(
+                    false,
+                    CompareFunction::Less,
+                    DepthBiasState::default(),
+                )),
+                blend: Some(premultiplied_blend()),
+                format: HDR_FORMAT,
+                cull: None,
+            },
+        );
         let shadow_buffers = [Some(vertex_layout())];
         let shadow = create_pipeline(
             device,
@@ -486,6 +525,8 @@ impl Pipelines {
         );
         Self {
             scene,
+            terrain_solid,
+            terrain_water,
             shadow,
             sky,
             blur,

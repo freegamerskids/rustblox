@@ -32,8 +32,9 @@
 //! - the camera assigned to `Workspace.CurrentCamera`, using the clip and
 //!   inset rules of `docs/spec/rendering.md`.
 //!
-//! Terrain, CSG, particles, beams, trails and `Sky` are not part of the frame
-//! hand-off; `rbx-render` draws its own procedural sky.
+//! Terrain chunk meshes from the live [`super::TerrainEngine`] are appended to
+//! the scene. CSG, particles, beams, trails and `Sky` are not part of the
+//! frame hand-off; `rbx-render` draws its own procedural sky.
 
 use std::cell::RefMut;
 
@@ -85,7 +86,7 @@ impl Default for SceneSettings {
 /// [`rbx_render::FrameInput::build`] turns into no snapshot. A tree with a
 /// workspace but no `CurrentCamera` also yields no snapshot.
 pub fn build_frame_input(dom: &Dom, settings: &SceneSettings) -> FrameInput {
-    build_frame_input_with_content(dom, settings, None)
+    build_frame_input_with_content_and_terrain(dom, settings, None, None)
 }
 
 /// Builds the frame input with an optional content backend for meshes and
@@ -95,17 +96,42 @@ pub fn build_frame_input_with_content(
     settings: &SceneSettings,
     content: Option<&std::rc::Rc<std::cell::RefCell<ContentHost>>>,
 ) -> FrameInput {
+    build_frame_input_with_content_and_terrain(dom, settings, content, None)
+}
+
+/// Builds the frame input with the live terrain chunk meshes.
+///
+/// The engine passes its terrain value so the scene carries the solid and
+/// water chunk meshes; a caller without terrain passes `None`.
+pub fn build_frame_input_with_terrain(
+    dom: &Dom,
+    settings: &SceneSettings,
+    terrain: Option<&mut super::TerrainEngine>,
+) -> FrameInput {
+    build_frame_input_with_content_and_terrain(dom, settings, None, terrain)
+}
+
+/// Builds the frame input with both the content backend and terrain meshes.
+pub fn build_frame_input_with_content_and_terrain(
+    dom: &Dom,
+    settings: &SceneSettings,
+    content: Option<&std::rc::Rc<std::cell::RefCell<ContentHost>>>,
+    terrain: Option<&mut super::TerrainEngine>,
+) -> FrameInput {
     let root = dom.root();
     let workspace = root.find_service("Workspace").ok().flatten();
     let lighting_instance = root.find_service("Lighting").ok().flatten();
 
-    let scene = workspace
+    let mut scene = workspace
         .as_ref()
         .map(|workspace| {
             let mut content = content.map(|content| content.borrow_mut());
             collect_scene(workspace, &mut content)
         })
         .unwrap_or_default();
+    if let Some(terrain) = terrain {
+        scene.terrain.extend(terrain.render_draws().iter().cloned());
+    }
     let camera_instance = workspace
         .as_ref()
         .and_then(|workspace| current_camera_instance(dom, workspace));
@@ -146,6 +172,15 @@ pub fn build_snapshot_with_content(
     build_frame_input_with_content(dom, settings, content).build()
 }
 
+/// Builds the immutable render snapshot with terrain meshes.
+pub fn build_snapshot_with_terrain(
+    dom: &Dom,
+    settings: &SceneSettings,
+    terrain: Option<&mut super::TerrainEngine>,
+) -> Option<RenderSnapshot> {
+    build_frame_input_with_terrain(dom, settings, terrain).build()
+}
+
 /// Collects every drawable part, light and highlight below `Workspace`.
 fn collect_scene(workspace: &Instance, content: &mut Option<RefMut<'_, ContentHost>>) -> Scene {
     let mut scene = Scene::default();
@@ -170,7 +205,7 @@ fn collect_scene(workspace: &Instance, content: &mut Option<RefMut<'_, ContentHo
 ///
 /// `MeshPart` is included because `docs/spec/rendering.md` §3.6.1 defines a
 /// deterministic block fallback when the mesh asset is unavailable. Terrain
-/// and solid-model classes are out of scope for the frame hand-off.
+/// chunk meshes are appended separately; solid-model classes are out of scope.
 fn is_primitive_part(class: &str) -> bool {
     matches!(class, "Part" | "WedgePart" | "CornerWedgePart" | "MeshPart")
 }

@@ -13,6 +13,8 @@
 //! - collision groups and no-collision pair filtering ([`CollisionGroups`]);
 //! - raycasts, shape casts and overlap queries over a [`World`] with a lazy
 //!   bounding-volume broadphase ([`World::raycast`] and friends);
+//! - the static terrain collider: triangle casts, contacts, touch and the
+//!   buoyancy force hook ([`TerrainCollider`]);
 //! - the fixed-timestep simulation: gravity, the fall plane, contact response,
 //!   the sleep state machine, touch tracking and the constraint catalogue
 //!   ([`World::step`], [`StepReport`], [`SleepState`], [`TouchEvent`],
@@ -40,6 +42,7 @@ mod shape;
 mod simulation;
 mod solid;
 mod solver;
+mod terrain;
 mod world;
 
 pub use aabb::Aabb;
@@ -77,6 +80,7 @@ pub use part::{Part, PartDesc, PartId, PartKind};
 pub use query::{
     MAX_CAST_RADIUS, MAX_CAST_SIDE, MAX_OVERLAP_TOLERANCE, OverlapParams, QueryError, QueryFilter,
     RAYCAST_MAX_DISTANCE, RaycastParams, RaycastResult, SHAPE_CAST_MAX_DISTANCE,
+    TerrainQueryParams,
 };
 pub use shape::{
     LocalRayHit, MAX_SIZE_COMPONENT, MIN_PHYSICAL_SIZE_COMPONENT, MIN_SIZE_COMPONENT, PartShape,
@@ -94,4 +98,5 @@ pub use solver::{
     SLEEP_NEIGHBOUR_ROTATIONAL_VELOCITY, SLEEP_ROTATIONAL_ACCELERATION, SLEEP_ROTATIONAL_VELOCITY,
     SleepState, WAKE_ACCELERATION, WAKE_CONTACT_SPEED,
 };
+pub use terrain::{TERRAIN_PART_ID, TerrainCollider, TerrainHit, TerrainTriangle};
 pub use world::World;

@@ -14,10 +14,36 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 use crate::mesh::{MeshData, clamp_part_size};
-use crate::scene::Geometry;
+use crate::scene::{Geometry, TerrainMeshData};
 
 /// The maximum number of cached meshes.
 pub(crate) const CACHE_LIMIT: usize = 512;
+
+/// The vertex layout consumed by `terrain.wgsl`.
+pub(crate) fn terrain_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 3] = [
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 0,
+            shader_location: 0,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 12,
+            shader_location: 1,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 24,
+            shader_location: 2,
+        },
+    ];
+    wgpu::VertexBufferLayout {
+        array_stride: 36,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &ATTRIBUTES,
+    }
+}
 
 /// The vertex layout consumed by `scene.wgsl` and `shadow.wgsl`.
 pub(crate) fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
@@ -52,12 +78,14 @@ pub(crate) struct GpuMesh {
     pub index_buffer: wgpu::Buffer,
     pub index_count: u32,
     _source: Option<Arc<MeshData>>,
+    _terrain: Option<Arc<TerrainMeshData>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum MeshKey {
     Primitive { shape: u8, size: [u32; 3] },
     Imported(usize),
+    Terrain(usize),
 }
 
 /// The mesh cache owned by a renderer.
@@ -101,6 +129,27 @@ impl MeshCache {
         };
         let uploaded = upload(device, &source, pinned)?;
         let uploaded = Arc::new(uploaded);
+        self.entries.insert(key, uploaded.clone());
+        Some(uploaded)
+    }
+
+    /// Returns an uploaded mesh for a terrain chunk, or `None` when empty.
+    pub fn get_terrain(
+        &mut self,
+        device: &wgpu::Device,
+        mesh: &Arc<TerrainMeshData>,
+    ) -> Option<Arc<GpuMesh>> {
+        if mesh.is_empty() {
+            return None;
+        }
+        let key = MeshKey::Terrain(Arc::as_ptr(mesh) as usize);
+        if let Some(entry) = self.entries.get(&key) {
+            return Some(entry.clone());
+        }
+        if self.entries.len() >= CACHE_LIMIT {
+            self.entries.clear();
+        }
+        let uploaded = Arc::new(upload_terrain(device, mesh)?);
         self.entries.insert(key, uploaded.clone());
         Some(uploaded)
     }
@@ -154,6 +203,47 @@ fn upload(
         index_buffer,
         index_count: mesh.indices.len() as u32,
         _source: source,
+        _terrain: None,
+    })
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+struct TerrainVertex {
+    position: [f32; 3],
+    normal: [f32; 3],
+    color: [f32; 3],
+}
+
+fn upload_terrain(device: &wgpu::Device, mesh: &Arc<TerrainMeshData>) -> Option<GpuMesh> {
+    if mesh.is_empty() {
+        return None;
+    }
+    let vertices: Vec<TerrainVertex> = mesh
+        .vertices
+        .iter()
+        .map(|vertex| TerrainVertex {
+            position: [vertex.position.x, vertex.position.y, vertex.position.z],
+            normal: [vertex.normal.x, vertex.normal.y, vertex.normal.z],
+            color: [vertex.color.r, vertex.color.g, vertex.color.b],
+        })
+        .collect();
+    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("rbx-render terrain vertex buffer"),
+        contents: bytemuck::cast_slice(&vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("rbx-render terrain index buffer"),
+        contents: bytemuck::cast_slice(&mesh.indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    Some(GpuMesh {
+        vertex_buffer,
+        index_buffer,
+        index_count: mesh.indices.len() as u32,
+        _source: None,
+        _terrain: Some(Arc::clone(mesh)),
     })
 }
 

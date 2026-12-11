@@ -157,6 +157,8 @@ pub(crate) struct Simulation {
     pub worldstep: u64,
     pub sleep: BTreeMap<Box<[PartId]>, SleepRecord>,
     pub touch: BTreeMap<(PartId, PartId), TouchPair>,
+    /// Whether each part touched terrain on the previous worldstep.
+    pub terrain_touch: BTreeMap<PartId, bool>,
     pub woken: BTreeSet<PartId>,
     pub silent: BTreeSet<PartId>,
     pub island_rates: BTreeMap<PartId, SolverRate>,
@@ -177,6 +179,7 @@ impl Default for Simulation {
             worldstep: 0,
             sleep: BTreeMap::new(),
             touch: BTreeMap::new(),
+            terrain_touch: BTreeMap::new(),
             woken: BTreeSet::new(),
             silent: BTreeSet::new(),
             island_rates: BTreeMap::new(),
@@ -375,6 +378,16 @@ impl World {
         self.apply_pending_wakes(&mut bodies);
         self.simulation.woken.clear();
         let part_body = self.part_body_index(&bodies);
+        let terrain_body = if self
+            .terrain
+            .as_ref()
+            .is_some_and(|terrain| terrain.can_collide || terrain.can_touch)
+        {
+            bodies.push(solver::static_terrain_body());
+            Some(bodies.len() - 1)
+        } else {
+            None
+        };
         if !self.simulation.silent.is_empty() {
             self.silent_touch_sync(&mut bodies, &part_body);
         }
@@ -396,6 +409,14 @@ impl World {
                 self.simulation.touches_use_collision_groups,
             );
             let mut contacts = solver::build_contacts(&bodies, &pairs);
+            if let (Some(collider), Some(static_body)) = (self.terrain.as_ref(), terrain_body) {
+                contacts.extend(build_terrain_contacts(
+                    &bodies,
+                    static_body,
+                    collider,
+                    &self.groups,
+                ));
+            }
             wake_from_contacts(&mut bodies, &pairs);
             let prepared = solver::prepare_constraints(
                 &self.constraints,
@@ -432,6 +453,16 @@ impl World {
                 &pairs,
                 &mut report.touch_events,
             );
+            if let (Some(collider), Some(static_body)) = (self.terrain.as_ref(), terrain_body) {
+                update_terrain_touch(
+                    &mut self.simulation,
+                    &bodies,
+                    static_body,
+                    collider,
+                    &self.groups,
+                    &mut report.touch_events,
+                );
+            }
             update_sleep(&mut bodies, &prepared, &delta);
         }
         let mut records = BTreeMap::new();
@@ -567,6 +598,96 @@ impl World {
             record.initialized = false;
         }
     }
+}
+
+/// Builds the contact constraints of every part against the terrain mesh.
+fn build_terrain_contacts(
+    bodies: &[solver::Body],
+    static_body: usize,
+    collider: &crate::terrain::TerrainCollider,
+    groups: &crate::collision::CollisionGroups,
+) -> Vec<solver::ContactConstraint> {
+    if !collider.can_collide {
+        return Vec::new();
+    }
+    let terrain_slot = groups.slot_of(&collider.collision_group);
+    let mut contacts = Vec::new();
+    for (body_index, body) in bodies.iter().enumerate() {
+        if body_index == static_body || body.anchored {
+            continue;
+        }
+        for (slot_index, slot) in body.parts.iter().enumerate() {
+            if !slot.can_collide || !groups.slots_collidable(slot.group_slot, terrain_slot) {
+                continue;
+            }
+            let shape = body.part_shape(slot_index);
+            for contact in collider.contacts(&shape) {
+                if contact.manifold.is_empty() {
+                    continue;
+                }
+                let material = contact.material.defaults();
+                let friction = crate::material::blended_friction(&slot.properties, &material);
+                let restitution = crate::material::blended_elasticity(&slot.properties, &material);
+                contacts.push(solver::build_static_contact(
+                    bodies,
+                    body_index,
+                    static_body,
+                    friction,
+                    restitution,
+                    &contact.manifold,
+                ));
+            }
+        }
+    }
+    contacts
+}
+
+/// Updates the per-part terrain touch state and emits the transitions.
+fn update_terrain_touch(
+    simulation: &mut Simulation,
+    bodies: &[solver::Body],
+    static_body: usize,
+    collider: &crate::terrain::TerrainCollider,
+    groups: &crate::collision::CollisionGroups,
+    events: &mut Vec<TouchEvent>,
+) {
+    let mut touching = BTreeSet::new();
+    if collider.can_touch {
+        let terrain_slot = groups.slot_of(&collider.collision_group);
+        for (body_index, body) in bodies.iter().enumerate() {
+            if body_index == static_body {
+                continue;
+            }
+            for (slot_index, slot) in body.parts.iter().enumerate() {
+                if !slot.can_touch || !groups.slots_collidable(slot.group_slot, terrain_slot) {
+                    continue;
+                }
+                if collider.touches(&body.part_shape(slot_index)) {
+                    touching.insert(slot.id);
+                }
+            }
+        }
+    }
+    for (part, was) in &simulation.terrain_touch {
+        if *was && !touching.contains(part) {
+            events.push(TouchEvent {
+                kind: TouchKind::TouchEnded,
+                part: *part,
+                other: crate::terrain::TERRAIN_PART_ID,
+            });
+        }
+    }
+    for part in &touching {
+        let previous = simulation.terrain_touch.get(part).copied().unwrap_or(false);
+        if !previous {
+            events.push(TouchEvent {
+                kind: TouchKind::Touched,
+                part: *part,
+                other: crate::terrain::TERRAIN_PART_ID,
+            });
+        }
+    }
+    simulation.terrain_touch = touching.into_iter().map(|part| (part, true)).collect();
 }
 
 fn wake(body: &mut solver::Body) {
@@ -1154,6 +1275,7 @@ impl World {
         self.simulation
             .touch
             .retain(|(first, second), _| *first != part && *second != part);
+        self.simulation.terrain_touch.remove(&part);
     }
 }
 

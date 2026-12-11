@@ -9,7 +9,7 @@ use wgpu::util::DeviceExt;
 use crate::decal::{face_corners, face_normal_direction};
 use crate::material::Material;
 use crate::mesh::MeshData;
-use crate::scene::{Appearance, DecalDraw, DrawItem, Geometry, RenderSnapshot};
+use crate::scene::{Appearance, DecalDraw, DrawItem, Geometry, RenderSnapshot, TerrainDraw};
 
 use super::GpuError;
 use super::math::Mat4;
@@ -52,6 +52,13 @@ struct PreparedDraw {
 struct PreparedDecal {
     draw: PreparedDraw,
     transparent: bool,
+}
+
+struct PreparedTerrain {
+    mesh: Arc<GpuMesh>,
+    bind_group: wgpu::BindGroup,
+    _uniform: wgpu::Buffer,
+    water: bool,
 }
 
 /// The wgpu-backed renderer for an immutable [`RenderSnapshot`].
@@ -300,7 +307,7 @@ impl GpuRenderer {
             self.queue
                 .write_buffer(&self.light_buffer, 0, bytemuck::cast_slice(&lights));
         }
-        let (opaque, transparent) = self.prepare_draws(snapshot);
+        let (opaque, transparent, terrain) = self.prepare_draws(snapshot);
         let final_pipeline =
             target.map(|(_, format)| self.pipelines.final_pipeline(&self.device, format));
         let shadow_uniform = ShadowUniforms {
@@ -330,7 +337,7 @@ impl GpuRenderer {
         if shadow.enabled {
             self.encode_shadow(&mut encoder, &shadow_bind_group, &opaque, &transparent);
         }
-        self.encode_scene(&mut encoder, targets, &opaque, &transparent);
+        self.encode_scene(&mut encoder, targets, &opaque, &transparent, &terrain);
         let view_proj = Mat4 {
             columns: frame.view_proj,
         };
@@ -399,7 +406,7 @@ impl GpuRenderer {
     fn prepare_draws(
         &mut self,
         snapshot: &RenderSnapshot,
-    ) -> (Vec<PreparedDraw>, Vec<PreparedDraw>) {
+    ) -> (Vec<PreparedDraw>, Vec<PreparedDraw>, Vec<PreparedTerrain>) {
         let mut opaque = Vec::with_capacity(snapshot.opaque.len());
         for item in &snapshot.opaque {
             if let Some(draw) = self.prepare_draw(item) {
@@ -412,7 +419,39 @@ impl GpuRenderer {
                 transparent.push(draw);
             }
         }
-        (opaque, transparent)
+        let mut terrain = Vec::with_capacity(snapshot.terrain.len());
+        for draw in &snapshot.terrain {
+            if let Some(prepared) = self.prepare_terrain(draw) {
+                terrain.push(prepared);
+            }
+        }
+        (opaque, transparent, terrain)
+    }
+
+    fn prepare_terrain(&mut self, draw: &TerrainDraw) -> Option<PreparedTerrain> {
+        let mesh = self.meshes.get_terrain(&self.device, &draw.mesh)?;
+        let uniforms = uniforms::terrain_draw_uniforms(draw);
+        let buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("rbx-render terrain uniforms"),
+                contents: bytes_of(&uniforms),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rbx-render terrain"),
+            layout: &self.layouts.draw,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        Some(PreparedTerrain {
+            mesh,
+            bind_group,
+            _uniform: buffer,
+            water: draw.water,
+        })
     }
 
     fn prepare_draw(&mut self, item: &DrawItem) -> Option<PreparedDraw> {
@@ -576,6 +615,7 @@ impl GpuRenderer {
         targets: &Targets,
         opaque: &[PreparedDraw],
         transparent: &[PreparedDraw],
+        terrain: &[PreparedTerrain],
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("rbx-render scene"),
@@ -615,6 +655,11 @@ impl GpuRenderer {
                 set_mesh(&mut pass, &decal.draw);
             }
         }
+        for draw in terrain.iter().filter(|draw| !draw.water) {
+            pass.set_pipeline(&self.pipelines.terrain_solid);
+            pass.set_bind_group(1, &draw.bind_group, &[]);
+            set_terrain_mesh(&mut pass, draw);
+        }
         for draw in transparent {
             pass.set_pipeline(pipeline_for(&self.pipelines.scene, draw, true));
             pass.set_bind_group(1, &draw.bind_group, &[]);
@@ -626,6 +671,11 @@ impl GpuRenderer {
                 pass.set_bind_group(2, &decal.draw.texture.bind_group, &[]);
                 set_mesh(&mut pass, &decal.draw);
             }
+        }
+        for draw in terrain.iter().filter(|draw| draw.water) {
+            pass.set_pipeline(&self.pipelines.terrain_water);
+            pass.set_bind_group(1, &draw.bind_group, &[]);
+            set_terrain_mesh(&mut pass, draw);
         }
     }
 
@@ -912,6 +962,12 @@ fn pipeline_for<'a>(
 }
 
 fn set_mesh(pass: &mut wgpu::RenderPass<'_>, draw: &PreparedDraw) {
+    pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
+    pass.set_index_buffer(draw.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+    pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
+}
+
+fn set_terrain_mesh(pass: &mut wgpu::RenderPass<'_>, draw: &PreparedTerrain) {
     pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
     pass.set_index_buffer(draw.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
     pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);

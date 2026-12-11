@@ -30,6 +30,7 @@ use rbx_variant::{EnumValue, Ref, Variant};
 use super::character::state;
 use super::character::{self, CharacterConfig, SpawnFrame};
 use super::physics::PhysicsWorldProvider;
+use super::terrain::TerrainEngine;
 
 /// Material enum value of `Air`.
 const MATERIAL_AIR: u32 = 1792;
@@ -83,6 +84,9 @@ struct HumanoidRuntime {
     last_floor_velocity: Vector3,
     force_speed_report: bool,
     dead: bool,
+    /// Whether the water sensor of `docs/spec/terrain.md` 3.8.4 sees water at
+    /// the head this step.
+    in_water: bool,
     /// The camera yaw a networked client asked the root to face, when its
     /// intent used camera-relative rotation.
     forced_yaw: Option<f32>,
@@ -116,6 +120,7 @@ impl Default for HumanoidRuntime {
             last_floor_velocity: Vector3::ZERO,
             force_speed_report: false,
             dead: false,
+            in_water: false,
             forced_yaw: None,
         }
     }
@@ -249,6 +254,7 @@ pub struct CharacterSystem {
     pending_breaks: Vec<Ref>,
     pending_signals: Vec<SignalEmission>,
     random: RandomSource,
+    terrain: Option<Rc<RefCell<TerrainEngine>>>,
     intent_sink: Option<Box<dyn FnMut(MovementIntent)>>,
     intent_sequence: u32,
     intent_movement: Vector3,
@@ -293,6 +299,7 @@ impl CharacterSystem {
             pending_breaks: Vec::new(),
             pending_signals: Vec::new(),
             random: RandomSource::new(),
+            terrain: None,
             intent_sink: None,
             intent_sequence: 0,
             intent_movement: Vector3::ZERO,
@@ -300,6 +307,11 @@ impl CharacterSystem {
             intent_camera_relative: false,
             intent_root_yaw: None,
         }
+    }
+
+    /// Installs the terrain value used by the swimming water sensor.
+    pub fn set_terrain(&mut self, terrain: Rc<RefCell<TerrainEngine>>) {
+        self.terrain = Some(terrain);
     }
 
     /// The numeric configuration in use.
@@ -759,6 +771,22 @@ impl CharacterSystem {
     }
 
     /// The root centre height for one Humanoid and its root.
+    /// The water sensor of `docs/spec/terrain.md` 3.8.4.
+    ///
+    /// The Head centre is the sensor; a character without a Head uses its
+    /// root centre. Without an installed terrain, water never exists.
+    fn in_water(&self, root: &Instance, root_position: Vector3) -> bool {
+        let Some(terrain) = &self.terrain else {
+            return false;
+        };
+        let point = root
+            .parent()
+            .and_then(|model| character::find_part(&model, "Head"))
+            .and_then(|head| self.physics.borrow().part_cframe(head.referent()))
+            .map_or(root_position, |cframe| cframe.position());
+        terrain.borrow_mut().water_at(point)
+    }
+
     fn root_height(&self, humanoid: &Instance, root: &Instance) -> f32 {
         let rig_type = Self::enum_property(humanoid, "RigType", 0);
         let root_size_y = match root.get_property("Size") {
@@ -1618,6 +1646,7 @@ impl CharacterSystem {
         }) else {
             return;
         };
+        runtime.in_water = self.in_water(&root_part, cframe.position());
         let root_height = self.root_height(humanoid, &root_part);
         let max_slope = self.max_slope(humanoid);
         let airborne = matches!(runtime.state, state::JUMPING | state::FREEFALL);
@@ -1666,6 +1695,7 @@ impl CharacterSystem {
 
         // Hold the standing height after the worldstep.
         if runtime.grounded
+            && !runtime.in_water
             && !matches!(runtime.state, state::JUMPING | state::FREEFALL)
             && let Some(root) = runtime.root
         {
@@ -1749,6 +1779,16 @@ impl CharacterSystem {
             next = Some(state::SEATED);
         } else if climb.is_some() {
             next = Some(state::CLIMBING);
+        } else if runtime.in_water {
+            if runtime.enabled[state::SWIMMING as usize] {
+                next = Some(state::SWIMMING);
+            }
+        } else if current == state::SWIMMING {
+            next = Some(if grounded {
+                state::RUNNING
+            } else {
+                state::FREEFALL
+            });
         } else if current == state::FALLING_DOWN {
             if elapsed + TIMER_EPSILON >= self.config.falling_down_time {
                 next = Some(state::GETTING_UP);

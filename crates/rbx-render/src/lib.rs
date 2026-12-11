@@ -64,7 +64,7 @@ pub use quality::{
 pub use scene::{
     Appearance, DecalDraw, DecalPlacement, DrawItem, FrameInput, Geometry, Highlight,
     HighlightDepthMode, MAX_HIGHLIGHTS, OverlayPlacement, RenderSnapshot, ResampleMode, Scene,
-    ScenePart, TextureData,
+    ScenePart, TerrainDraw, TerrainMeshData, TerrainVertex, TextureData,
 };
 pub use transparency::{
     RenderPass, decal_alpha, decal_effective_transparency, effective_transparency,

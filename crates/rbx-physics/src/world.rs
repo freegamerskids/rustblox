@@ -37,6 +37,7 @@ pub struct World {
     pub(crate) assemblies: AssemblySet,
     pub(crate) assemblies_dirty: bool,
     pub(crate) simulation: crate::simulation::Simulation,
+    pub(crate) terrain: Option<crate::terrain::TerrainCollider>,
     bvh: RefCell<Option<Bvh>>,
 }
 
@@ -53,6 +54,7 @@ impl World {
             assemblies: AssemblySet::default(),
             assemblies_dirty: false,
             simulation: crate::simulation::Simulation::default(),
+            terrain: None,
             bvh: RefCell::new(None),
         }
     }
@@ -819,6 +821,70 @@ impl World {
             return false;
         }
         true
+    }
+
+    /// Installs the static terrain collider, replacing any previous mesh.
+    pub fn set_terrain_collider(&mut self, collider: crate::terrain::TerrainCollider) {
+        self.terrain = Some(collider);
+    }
+
+    /// Removes the terrain collider.
+    pub fn clear_terrain_collider(&mut self) {
+        self.terrain = None;
+    }
+
+    /// The installed terrain collider, if any.
+    pub fn terrain_collider(&self) -> Option<&crate::terrain::TerrainCollider> {
+        self.terrain.as_ref()
+    }
+
+    /// Mutable access to the installed terrain collider.
+    pub fn terrain_collider_mut(&mut self) -> Option<&mut crate::terrain::TerrainCollider> {
+        self.terrain.as_mut()
+    }
+
+    /// Sets the constant force a part's assembly receives each worldstep.
+    ///
+    /// The integration layer calls this once per frame with the terrain
+    /// buoyancy force and the centre of buoyancy. A zero force clears it; a
+    /// part not in the world returns `false`.
+    pub fn set_buoyancy_force(&mut self, id: PartId, force: Vector3, center: Vector3) -> bool {
+        let Some(part) = self.parts.get_mut(id.slot()).and_then(Option::as_mut) else {
+            return false;
+        };
+        part.buoyancy_force = force;
+        part.buoyancy_center = center;
+        self.mark_derived();
+        true
+    }
+
+    /// Sets the water-drag fraction of a part, in `0..=1`.
+    ///
+    /// The solver damps the assembly's velocity by
+    /// `1 - exp(-WATER_DRAG_RATE * fraction * dt)` each worldstep. The exact
+    /// coefficient is a rustblox choice; the spec only requires drag
+    /// proportional to the submerged fraction.
+    pub fn set_water_damping(&mut self, id: PartId, fraction: f32) -> bool {
+        let Some(part) = self.parts.get_mut(id.slot()).and_then(Option::as_mut) else {
+            return false;
+        };
+        part.water_damping = if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.mark_derived();
+        true
+    }
+
+    /// Clears every stored buoyancy force.
+    pub fn clear_buoyancy_forces(&mut self) {
+        for part in self.parts.iter_mut().flatten() {
+            part.buoyancy_force = Vector3::ZERO;
+            part.buoyancy_center = Vector3::ZERO;
+            part.water_damping = 0.0;
+        }
+        self.mark_derived();
     }
 
     /// Rebuilds the assembly graph if a property, part or joint changed.

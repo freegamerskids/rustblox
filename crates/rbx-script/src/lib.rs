@@ -31,6 +31,8 @@ mod net;
 mod require;
 mod signal_api;
 mod task;
+mod terrain;
+mod terrain_api;
 mod world;
 mod world_api;
 
@@ -54,6 +56,10 @@ pub use metadata::ScriptMetadata;
 pub use net::{
     MAX_REMOTE_TABLE_DEPTH, NetworkError, NetworkEvent, NetworkService, RemoteArgs, RemoteCall,
     RemoteGraph, RemoteTable, RemoteTableId, RemoteValue,
+};
+pub use terrain::{
+    TerrainApiError, TerrainChannel, TerrainChannelRead, TerrainChannelWrite, TerrainProvider,
+    TerrainRegionCell, TerrainRegionSnapshot, TerrainVoxels,
 };
 pub use world::{
     AssemblyVelocity, EventArg, OverlapQuery, PhysicsStep, PhysicsStepOutput, PhysicsWrite,

@@ -83,6 +83,19 @@ const SCENE_BINDINGS: &[BindingSpec] = &[
     binding(2, 1, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
 ];
 
+const TERRAIN_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
+    binding(0, 1, BindingKind::StorageRead, ShaderStages::FRAGMENT),
+    binding(0, 2, BindingKind::DepthTexture, ShaderStages::FRAGMENT),
+    binding(
+        0,
+        3,
+        BindingKind::NonFilteringSampler,
+        ShaderStages::FRAGMENT,
+    ),
+    binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
+];
+
 const SHADOW_BINDINGS: &[BindingSpec] = &[
     binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX),
@@ -130,6 +143,11 @@ pub(crate) const SHADERS: &[ShaderDef] = &[
         name: "scene",
         body: include_str!("../../shaders/scene.wgsl"),
         bindings: SCENE_BINDINGS,
+    },
+    ShaderDef {
+        name: "terrain",
+        body: include_str!("../../shaders/terrain.wgsl"),
+        bindings: TERRAIN_BINDINGS,
     },
     ShaderDef {
         name: "shadow",

@@ -23,6 +23,7 @@ mod net;
 mod physics;
 mod procedural_anim;
 mod scene;
+mod terrain;
 
 pub use assets::{ContentConfig, ContentError, ContentHost, SharedContentHost, open_shared};
 pub use audio::{AudioHost, CHANNELS as AUDIO_CHANNELS, SAMPLE_RATE as AUDIO_SAMPLE_RATE};
@@ -38,7 +39,12 @@ pub use metadata::ReflectionMetadata;
 pub use net::{Session, SessionError, SessionErrorRecord, SessionOutput};
 pub use physics::PhysicsWorldProvider;
 pub use procedural_anim::{AnimationConfig, CharacterPose, ProceduralAnimator};
-pub use scene::{SceneSettings, build_frame_input, build_snapshot, build_snapshot_with_content};
+pub use scene::{
+    SceneSettings, build_frame_input, build_frame_input_with_content,
+    build_frame_input_with_content_and_terrain, build_frame_input_with_terrain, build_snapshot,
+    build_snapshot_with_content, build_snapshot_with_terrain,
+};
+pub use terrain::{TerrainEligibility, TerrainEngine};
 
 use std::cell::RefCell;
 use std::fmt;
@@ -198,6 +204,10 @@ pub enum EngineError {
     Binary(rbx_formats::binary::BinaryError),
     /// The XML document is malformed.
     Xml(rbx_formats::xml::XmlError),
+    /// The instance tree rejected a host operation.
+    Dom(rbx_dom::DomError),
+    /// The terrain subsystem rejected an operation.
+    Terrain(String),
     /// The script host rejected the instance tree or a host operation.
     Script(ScriptError),
     /// Building or driving an in-process network session failed.
@@ -215,6 +225,8 @@ impl fmt::Display for EngineError {
             ),
             Self::Binary(error) => write!(formatter, "binary place error: {error}"),
             Self::Xml(error) => write!(formatter, "XML place error: {error}"),
+            Self::Dom(error) => write!(formatter, "instance tree error: {error}"),
+            Self::Terrain(message) => write!(formatter, "terrain error: {message}"),
             Self::Script(error) => write!(formatter, "script host error: {error}"),
             Self::Session(error) => write!(formatter, "session error: {error}"),
             Self::Content(error) => write!(formatter, "{error}"),
@@ -228,6 +240,8 @@ impl std::error::Error for EngineError {
             Self::Io(error) => Some(error),
             Self::Binary(error) => Some(error),
             Self::Xml(error) => Some(error),
+            Self::Dom(error) => Some(error),
+            Self::Terrain(_) => None,
             Self::Script(error) => Some(error),
             Self::Session(error) => Some(error.as_ref()),
             Self::Content(error) => Some(error),
@@ -251,6 +265,18 @@ impl From<rbx_formats::binary::BinaryError> for EngineError {
 impl From<rbx_formats::xml::XmlError> for EngineError {
     fn from(error: rbx_formats::xml::XmlError) -> Self {
         Self::Xml(error)
+    }
+}
+
+impl From<rbx_script::TerrainApiError> for EngineError {
+    fn from(error: rbx_script::TerrainApiError) -> Self {
+        Self::Terrain(error.message)
+    }
+}
+
+impl From<rbx_dom::DomError> for EngineError {
+    fn from(error: rbx_dom::DomError) -> Self {
+        Self::Dom(error)
     }
 }
 
@@ -438,6 +464,7 @@ pub struct Engine {
     input: Option<Rc<input::InputRuntime>>,
     characters: Rc<RefCell<CharacterSystem>>,
     physics: Rc<RefCell<PhysicsWorldProvider>>,
+    terrain: Rc<RefCell<TerrainEngine>>,
     anim: Rc<RefCell<dyn AnimProvider>>,
     controller: Option<PlayerController>,
     local_player: Option<Ref>,
@@ -507,6 +534,9 @@ impl Engine {
             content.borrow_mut().prime(&dom);
         }
         let mut context = ScriptContext::new(kind, dom, Rc::clone(&metadata))?;
+        let terrain = TerrainEngine::install(context.dom())?;
+        let terrain_provider: Rc<RefCell<dyn rbx_script::TerrainProvider>> = terrain.clone();
+        context.set_terrain_provider(terrain_provider);
         let anim = anim::install(context.dom(), Rc::clone(&metadata), content.clone());
         context.set_anim_provider(Rc::clone(&anim));
         let audio = Rc::new(RefCell::new(AudioHost::new(
@@ -525,13 +555,12 @@ impl Engine {
             context.dom(),
             Rc::clone(&metadata),
         )));
+        physics.borrow_mut().set_terrain(Rc::clone(&terrain));
         let world: Rc<RefCell<dyn WorldQueries>> = physics.clone();
         context.set_world_provider(world);
-        let characters = Rc::new(RefCell::new(CharacterSystem::new(
-            context.dom(),
-            Rc::clone(&physics),
-            kind,
-        )));
+        let mut characters = CharacterSystem::new(context.dom(), Rc::clone(&physics), kind);
+        characters.set_terrain(Rc::clone(&terrain));
+        let characters = Rc::new(RefCell::new(characters));
         let service: Rc<RefCell<dyn rbx_script::CharacterService>> = characters.clone();
         context.set_character_service(service);
         // Only the authoritative side simulates. In a `Session` the server
@@ -560,12 +589,23 @@ impl Engine {
             input: Some(runtime),
             characters,
             physics,
+            terrain,
             anim,
             controller,
             local_player: None,
             output_seen: 0,
             error_seen: 0,
         })
+    }
+
+    /// The physics provider for integration tests.
+    pub fn physics(&self) -> Rc<RefCell<PhysicsWorldProvider>> {
+        Rc::clone(&self.physics)
+    }
+
+    /// The live terrain value for this engine.
+    pub fn terrain(&self) -> Rc<RefCell<TerrainEngine>> {
+        Rc::clone(&self.terrain)
     }
 
     /// The context kind this engine runs.
@@ -601,18 +641,27 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    /// Builds the immutable render snapshot with the engine's content.
+    /// Builds the immutable render snapshot with the engine's content and
+    /// live terrain meshes.
     pub fn build_snapshot(
         &mut self,
         settings: &SceneSettings,
     ) -> Option<rbx_render::RenderSnapshot> {
-        scene::build_frame_input_with_content(&self.context.dom(), settings, self.content.as_ref())
-            .build()
+        self.build_frame_input(settings).build()
     }
 
-    /// Builds the frame input with the engine's content.
+    /// Builds the frame input with the engine's content and live terrain
+    /// meshes.
     pub fn build_frame_input(&mut self, settings: &SceneSettings) -> rbx_render::FrameInput {
-        scene::build_frame_input_with_content(&self.context.dom(), settings, self.content.as_ref())
+        let dom = self.context.dom();
+        let terrain = Rc::clone(&self.terrain);
+        let mut terrain = terrain.borrow_mut();
+        scene::build_frame_input_with_content_and_terrain(
+            &dom,
+            settings,
+            self.content.as_ref(),
+            Some(&mut terrain),
+        )
     }
 
     /// Mutable access to the underlying script context.

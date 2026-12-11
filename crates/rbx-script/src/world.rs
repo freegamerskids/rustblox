@@ -69,6 +69,8 @@ pub struct RaycastQuery {
     pub margin: f32,
     /// Linear growth of the cast shape over the cast; at least `-1`.
     pub size_gradient: f32,
+    /// Whether the cast skips terrain water.
+    pub ignore_water: bool,
 }
 
 /// A snapshot of a `OverlapParams` object.

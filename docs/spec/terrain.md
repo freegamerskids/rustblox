@@ -2058,3 +2058,165 @@ channels, replacement, copy/paste, colours, water properties and buoyancy) and
 `crates/rbx-terrain/tests/queries_serialization.rs` (meshing, casts, overlap,
 serialisation and opaque preservation). The collision/touch vectors X1–X9 are
 physics/dom integration and are not exercised by this crate.
+
+## 8. Integration (rustblox)
+
+Section 7 records the dom-independent core in `crates/rbx-terrain`. This
+section records how the rest of the engine connects it, and the choices the
+integration makes where the earlier sections left a seam. It adds no rules to
+the value model above; it names the code that supplies them.
+
+### 8.1 Module map
+
+| Module | Owns |
+|:-------|:-----|
+| `player::engine::terrain` (`TerrainEngine`) | The live `rbx_terrain::Terrain` value for one tree, the DOM import/export of `SmoothGrid`/`PhysicsGrid`/`MaterialColors` and the water properties, the `rbx_script::TerrainProvider` implementation, the physics triangle list and the render chunk cache |
+| `rbx_script::terrain`, `rbx_script::terrain_api` | `TerrainProvider`, the Luau method table, argument validation, the 3-D array layout and the `TerrainRegion` datatype snapshot |
+| `rbx_script::datatypes::terrain_region` | The `TerrainRegion` userdata (`ExtentsMin`, `ExtentsMax`, `SizeInCells`, `IsSmooth`, `SmoothGrid`) |
+| `rbx_physics::terrain` | `TerrainCollider`: a static triangle soup with per-triangle material and water flag, a deterministic 64-stud bucket index, ray/block/sphere/shape casts and the triangle contact test |
+| `rbx_render::scene` and `rbx-render::gpu` | `TerrainVertex`/`TerrainMeshData`/`TerrainDraw`, the terrain entry in `Scene` and `RenderSnapshot`, `terrain.wgsl`, and the solid/water pipelines |
+| `player::engine::{mod, scene, physics, humanoid}` | Construction and the four hooks: the script provider, the physics collider and buoyancy, the scene hand-off and the swimming sensor |
+
+### 8.2 Loading and saving
+
+`TerrainEngine::install` materialises the singleton when a place has no
+`Terrain` item, using `Dom::create_for_load` so the `NotCreatable` class is
+accepted. The `SmoothGrid`, `PhysicsGrid` and `MaterialColors` properties are
+tagged `NotScriptable`, so the engine reads them with
+`Instance::get_property_for_load` and writes them with
+`Instance::load_property`. This is the DOM's host-mode accessor pair; a script
+write still fails with `NotScriptableProperty`.
+
+Every successful edit re-encodes the terrain with `Terrain::to_serialized`
+and writes the three blobs back to the instance, then bumps a monotonic
+revision. The revision invalidates the physics collider and the render chunk
+cache. `MaterialColors` keeps the canonical 69 bytes after an edit; an
+unrecognised `SmoothGrid` or Expanded-Terrain map loaded from a place stays
+opaque, exposes an empty terrain and refuses edits, as section 3.10.3
+requires.
+
+Water properties are ordinary scriptable properties. The engine reads them
+from the tree on demand (before a water query, a buoyancy evaluation or a
+render rebuild), so a script assignment takes effect on the next frame without
+duplicating the property state.
+
+**Decision:** `TerrainRegion.SmoothGrid` is left empty by the script datatype.
+The provider keeps the sparse snapshot in `rbx_terrain::TerrainRegion` behind
+an opaque handle, because `rbx-terrain` does not expose the blob codec and the
+script layer must not depend on it. Copy/paste semantics, extents, size and the
+other-world rejection are exact; a script that inspects the raw blob sees an
+empty string. This is a compatibility limitation, not an observable rule of
+the original.
+
+**Decision:** a `TerrainRegion` is tied to the provider that created it. The
+snapshot carries the producing world's identity and an opaque handle;
+`PasteRegion` rejects a different world before it resolves the handle. The
+handle table lives in the producing `TerrainEngine`, so clearing or editing
+the source terrain does not invalidate the snapshot.
+
+### 8.3 Physics
+
+`TerrainCollider` is rebuilt from `Terrain::solid_mesh` and
+`Terrain::water_mesh` after an edit. Solid triangles take the physics material
+of their dominant terrain material by name; water triangles carry
+`Material::Water` and the `water` flag. The world installs the whole soup as
+one static body with no parts, so the broadphase and the write-back loop never
+see it, while the contact solver treats it as an anchored body.
+
+Queries:
+
+- rays, blocks, spheres and shape casts test solid and water triangles; a hit
+  carries `RaycastResult::terrain = true` and `TERRAIN_PART_ID`, which the
+  player provider maps to the `Terrain` instance. `IgnoreWater` removes water
+  triangles only.
+- eligibility uses `RaycastParams::terrain` (include/exclude resolution,
+  `CanQuery`, `RespectCanCollide`, `BruteForceAllSlow` and the collision-group
+  matrix), built by `PhysicsWorldProvider::terrain_query`.
+- a cast that starts in contact with a triangle ignores that triangle, matching
+  the part-cast rule. Ties within `1e-4` studs prefer the part, because the
+  terrain sentinel sorts after every real id; section 3.7.2's lower-`Ref` rule
+  cannot be applied inside `rbx-physics`, which has no `Ref`s.
+
+Contacts:
+
+- the contact test keeps a triangle only when the shape reaches the triangle's
+  outward side (`support(normal)` is not behind the plane). Without that test
+  the closed bottom face of a filled block would attract a part above it;
+  it is a correctness fix for section 3.11.2's "front-facing" rule applied to
+  contact generation.
+- each touching triangle contributes one contact constraint with the triangle's
+  material physical properties blended with the part's by the ordinary weight
+  rule. Water never produces a contact.
+- `Touched`/`TouchEnded` are tracked per part against the collider and emitted
+  with `TERRAIN_PART_ID`; `CanTouch` on the part and on the terrain and the
+  collision-group pair gate them, while `CanCollide` does not.
+
+Buoyancy and drag:
+
+- the provider evaluates `Terrain::buoyancy` for every non-anchored mirrored
+  part with `CanCollide` and a collidable group pair, stores the force and the
+  centre of buoyancy on the part, and clears the values each frame.
+- **rustblox choice:** the water drag coefficient of 3.8.3 is
+  `48 s⁻¹` at full submersion. `World::set_water_damping` stores the submerged
+  fraction and the solver multiplies the assembly's linear and angular
+  velocity by `exp(-48 · fraction · dt)` each worldstep. This is what keeps a
+  floating part from oscillating without bound once the buoyant force carries
+  it through the surface; the spec leaves the coefficient open.
+
+### 8.4 Rendering
+
+`TerrainEngine::render_draws` rebuilds a chunk cache after an edit. The
+solid and water meshes from `rbx-terrain` are split into 64-stud render chunks
+(16 cells, `RENDER_CHUNK_SIZE`); each triangle is placed by its centroid and
+becomes a `TerrainDraw` with its own `Arc<TerrainMeshData>`. Repeated frames
+reuse the same allocations, and the GPU mesh cache keys uploads by the `Arc`
+identity, so an unchanged terrain uploads once and an edit uploads only the
+rebuilt chunks.
+
+- each vertex carries the material colour from `MaterialColors`; water
+  vertices carry `WaterColor`. `SetMaterialColor` therefore changes the next
+  rebuilt chunk.
+- materials outside the 21-entry palette use the documented part base colour;
+  rustblox has no part-colour table, so it uses the `Plastic` grey
+  `(0.639, 0.635, 0.647)` until one exists. This is the only visible gap in
+  the palette rule of 3.4.1.
+- `terrain.wgsl` is authored for this crate. It consumes the shared frame and
+  draw uniform layouts, shades with the sun, moon, local lights, ambient and
+  fog, and applies a Fresnel sky tint to the water pass. Water opacity is
+  `1 - WaterTransparency`.
+- **Decision:** the renderer draws the flat isosurface; `WaterWaveSize` and
+  `WaterWaveSpeed` do not displace vertices yet. Section 3.8.1 marks their
+  shading as visual-only, and the mesh/query surface must not move, so this
+  leaves the physics and query surface exact.
+- the solid pass is opaque and depth-writing, the water pass is premultiplied
+  and depth-tested. Terrain is not part of the sun shadow map yet.
+
+### 8.5 Humanoid
+
+`CharacterSystem::set_terrain` installs the value used by the water sensor.
+In `post_step_one` the controller samples the Head centre (root centre when
+no Head exists) through `TerrainEngine::water_at`, stores the result on the
+runtime, and `evaluate_state` enters `Swimming` while the sensor is wet and
+leaves it to `Running` or `Freefall` when dry. The surface jump and the
+3-D swim movement remain those of `humanoid-character.md`; this integration
+supplies the predicate of 3.8.4.
+
+### 8.6 Tests
+
+`crates/player/tests/terrain.rs` is the end-to-end acceptance set:
+
+- the Luau API: `FillBlock`, `ReadVoxels`, the four channels, `CopyRegion`,
+  `Clear`, `PasteRegion`, `WriteVoxels`, `WriteVoxelChannels`, the cell
+  conversions, `MaterialColors`, raycasts with `IgnoreWater`, `CanQuery` and
+  the `TerrainRegion` datatype;
+- a part dropped on filled terrain comes to rest on the top face;
+- a density-0.5 part in a water block floats near the surface;
+- a Humanoid whose Head centre is in water reports `HumanoidStateType.
+  Swimming`;
+- a binary `.rbxl` round trip preserves the cells, `MaterialColors` and the
+  water properties.
+
+`crates/rbx-physics/src/terrain.rs` unit tests cover the collider ray,
+contact and touch path in isolation. The ignored
+`rbx-render` GPU test `renders_filled_terrain` uploads a terrain chunk and
+checks it is lit and differs from the sky.
