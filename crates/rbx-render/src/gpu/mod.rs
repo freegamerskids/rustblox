@@ -160,6 +160,7 @@ pub fn configure_surface(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
     use std::sync::Arc;
 
     use rbx_math::{CFrame, Color3, Vector2, Vector3};
@@ -634,6 +635,626 @@ mod tests {
             red(&highlighted) > 64,
             "the highlight fill covered no pixels"
         );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn neon_keeps_its_hue_and_outshines_diffuse() {
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored neon test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 0.0, 10.0), Vector3::ZERO),
+            ..Camera::with_viewport(Vector2::new(64.0, 64.0))
+        };
+        let color = Color3::from_rgb(230.0, 40.0, 25.0);
+        let lighting = Lighting {
+            technology: Technology::Compatibility,
+            ambient: Color3::new(0.5, 0.5, 0.5),
+            global_shadows: false,
+            clock_time: 12.0,
+            geographic_latitude: 0.0,
+            ..Lighting::default()
+        };
+        let measure = |renderer: &mut GpuRenderer, lighting: Lighting, quality: QualityLevel| {
+            let pixels = render_material_block(
+                renderer,
+                camera,
+                crate::Material::Neon,
+                color,
+                lighting,
+                quality,
+            );
+            mean_linear(&pixels, 64, 26, 26, 12)
+        };
+        let neon = measure(&mut renderer, lighting, QualityLevel(10));
+        assert_hue("neon", neon, color);
+
+        let diffuse = {
+            let pixels = render_material_block(
+                &mut renderer,
+                camera,
+                crate::Material::Plastic,
+                color,
+                lighting,
+                QualityLevel(10),
+            );
+            mean_linear(&pixels, 64, 26, 26, 12)
+        };
+        let neon_luminance = linear_luminance(neon);
+        let diffuse_luminance = linear_luminance(diffuse);
+        assert!(
+            neon_luminance > diffuse_luminance * 1.2,
+            "neon luminance {neon_luminance} should exceed diffuse {diffuse_luminance} by 20%"
+        );
+
+        // Exposure scales the HDR radiance before the hue-preserving curve;
+        // the chromaticity must not move with ExposureCompensation.
+        for exposure in [-1.0_f32, 1.0] {
+            let exposed = measure(
+                &mut renderer,
+                Lighting {
+                    exposure_compensation: exposure,
+                    ..lighting
+                },
+                QualityLevel(10),
+            );
+            assert_hue("exposed neon", exposed, color);
+        }
+
+        // The quality table may cap the lighting tier, but an unlit Neon
+        // surface emits the same radiance at every tier.
+        let low_tier = measure(
+            &mut renderer,
+            Lighting {
+                technology: Technology::Future,
+                ..lighting
+            },
+            QualityLevel(1),
+        );
+        let high_tier = measure(
+            &mut renderer,
+            Lighting {
+                technology: Technology::Future,
+                ..lighting
+            },
+            QualityLevel(21),
+        );
+        for (index, (low, high)) in low_tier.iter().zip(high_tier.iter()).enumerate() {
+            assert!(
+                (low - high).abs() < 2.0 / 255.0,
+                "Neon channel {index} changed with the quality tier: {low} vs {high}"
+            );
+        }
+        println!(
+            "neon mean linear {neon:?} (luminance {neon_luminance}), diffuse mean {diffuse:?} (luminance {diffuse_luminance})"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn highlight_fill_and_outline_respect_transparency() {
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored highlight-overlay test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 0.0, 10.0), Vector3::ZERO),
+            ..Camera::with_viewport(Vector2::new(96.0, 96.0))
+        };
+        let plain = render_highlight_frame(&mut renderer, camera, None);
+        let fill_only = render_highlight_frame(&mut renderer, camera, Some((0.0, 1.0, 3.0)));
+        let fill_02 = render_highlight_frame(&mut renderer, camera, Some((0.2, 0.0, 3.0)));
+        let fill_10 = render_highlight_frame(&mut renderer, camera, Some((1.0, 1.0, 3.0)));
+        let outline_only = render_highlight_frame(&mut renderer, camera, Some((1.0, 0.0, 3.0)));
+        let thickness_one = render_highlight_frame(&mut renderer, camera, Some((0.2, 0.0, 1.0)));
+
+        let center = pixel_rgba(&plain, 96, 48, 48);
+        assert_eq!(
+            pixel_rgba(&fill_only, 96, 48, 48),
+            [255, 60, 60, 255],
+            "an opaque fill writes FillColor exactly"
+        );
+        assert_eq!(
+            pixel_rgba(&fill_10, 96, 48, 48),
+            center,
+            "FillTransparency = 1 leaves the interior uncovered"
+        );
+        let blended = pixel_rgba(&fill_02, 96, 48, 48);
+        for (index, (fill, backdrop)) in [255_u8, 60, 60].iter().zip(center.iter()).enumerate() {
+            let expected = 0.8 * f32::from(*fill) + 0.2 * f32::from(*backdrop);
+            assert!(
+                (f32::from(blended[index]) - expected).abs() <= 2.0,
+                "FillTransparency 0.2 channel {index}: got {}, expected {expected}",
+                blended[index]
+            );
+        }
+        assert!(
+            blended[0] > center[0].saturating_add(30),
+            "a 0.2-transparent fill must tint the interior: fill {blended:?} plain {center:?}"
+        );
+
+        let outline = |pixels: &[u8]| {
+            color_bounds(pixels, 96, 96, |pixel| {
+                pixel[0].abs_diff(255) <= 2
+                    && pixel[1].abs_diff(220) <= 3
+                    && pixel[2].abs_diff(80) <= 4
+            })
+        };
+        let fill = |pixels: &[u8]| {
+            color_bounds(pixels, 96, 96, |pixel| {
+                pixel[0] > 120
+                    && pixel[0] > pixel[1].saturating_add(40)
+                    && pixel[0] > pixel[2].saturating_add(40)
+            })
+        };
+        let fill_02_bounds = fill(&fill_02);
+        let outline_02_bounds = outline(&fill_02);
+        assert!(!fill_02_bounds.is_empty(), "the fill covers no pixels");
+        assert!(
+            !outline_02_bounds.is_empty(),
+            "the outline covers no pixels at LineThickness 3"
+        );
+        assert!(
+            outline_02_bounds.min_x < fill_02_bounds.min_x
+                && outline_02_bounds.min_y < fill_02_bounds.min_y
+                && outline_02_bounds.max_x > fill_02_bounds.max_x
+                && outline_02_bounds.max_y > fill_02_bounds.max_y,
+            "the outline must sit outside the silhouette: outline {outline_02_bounds:?} fill {fill_02_bounds:?}"
+        );
+        assert!(
+            outline(&fill_only).is_empty(),
+            "OutlineTransparency = 1 still drew the outline"
+        );
+        assert!(
+            !outline(&outline_only).is_empty(),
+            "OutlineTransparency = 0 must draw the outline even when the fill is invisible"
+        );
+        assert!(
+            outline(&fill_10).is_empty(),
+            "OutlineTransparency = 1 still drew the outline"
+        );
+
+        let fill_one_bounds = fill(&thickness_one);
+        let outline_one_bounds = outline(&thickness_one);
+        assert!(
+            outline_one_bounds.count > 0,
+            "the default LineThickness 1 outline covers no pixels"
+        );
+        assert!(
+            outline_one_bounds.min_x < fill_one_bounds.min_x
+                && outline_one_bounds.min_y < fill_one_bounds.min_y
+                && outline_one_bounds.max_x > fill_one_bounds.max_x
+                && outline_one_bounds.max_y > fill_one_bounds.max_y,
+            "the LineThickness 1 outline is not outside the silhouette: outline {outline_one_bounds:?} fill {fill_one_bounds:?}"
+        );
+        println!(
+            "highlight fill 0.2 pixel {blended:?}, plain {center:?}, outline pixels {} (thickness 3) and {} (thickness 1), bounds {outline_02_bounds:?}",
+            outline_02_bounds.count, outline_one_bounds.count
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn glass_and_force_field_still_render_sanely() {
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored glass/force-field test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 0.0, 10.0), Vector3::ZERO),
+            ..Camera::with_viewport(Vector2::new(64.0, 64.0))
+        };
+        let block = |id: u64, z: f32, material: crate::Material, color: Color3| ScenePart {
+            id: RenderId(id),
+            path: format!("Workspace.Part{id}"),
+            cframe: CFrame::new(0.0, 0.0, z),
+            geometry: Geometry::Primitive {
+                shape: PartShape::Block,
+                size: Vector3::new(6.0, 6.0, 6.0),
+            },
+            appearance: crate::Appearance {
+                material,
+                color,
+                ..crate::Appearance::default()
+            },
+            ..ScenePart::default()
+        };
+        let lighting = Lighting {
+            technology: Technology::ShadowMap,
+            ..Lighting::default()
+        };
+        let render = |renderer: &mut GpuRenderer, parts: Vec<ScenePart>| {
+            let input = FrameInput {
+                camera: Some(camera),
+                scene: Scene {
+                    parts,
+                    ..Scene::default()
+                },
+                lighting,
+                quality: QualityLevel(14),
+                ..FrameInput::default()
+            };
+            let snapshot = input.build().expect("camera present");
+            renderer
+                .render_to_rgba(&snapshot, 64, 64)
+                .expect("glass render succeeds")
+        };
+        let sky = render(&mut renderer, Vec::new());
+        let red = render(
+            &mut renderer,
+            vec![block(
+                1,
+                0.0,
+                crate::Material::Neon,
+                Color3::from_rgb(255.0, 0.0, 0.0),
+            )],
+        );
+        let glass = render(
+            &mut renderer,
+            vec![block(
+                1,
+                0.0,
+                crate::Material::Glass,
+                Color3::new(0.8, 0.8, 0.8),
+            )],
+        );
+        let glass_over_red = render(
+            &mut renderer,
+            vec![
+                block(
+                    1,
+                    -2.0,
+                    crate::Material::Neon,
+                    Color3::from_rgb(255.0, 0.0, 0.0),
+                ),
+                block(2, 2.0, crate::Material::Glass, Color3::new(0.8, 0.8, 0.8)),
+            ],
+        );
+        let force_field = render(
+            &mut renderer,
+            vec![block(
+                1,
+                0.0,
+                crate::Material::ForceField,
+                Color3::from_rgb(40.0, 200.0, 255.0),
+            )],
+        );
+        let sky_pixel = pixel_rgba(&sky, 64, 32, 32);
+        let red_pixel = pixel_rgba(&red, 64, 32, 32);
+        let glass_pixel = pixel_rgba(&glass, 64, 32, 32);
+        let blended_pixel = pixel_rgba(&glass_over_red, 64, 32, 32);
+        let force_field_pixel = pixel_rgba(&force_field, 64, 32, 32);
+        assert_ne!(glass_pixel, sky_pixel, "Glass disappeared over the sky");
+        assert_eq!(blended_pixel[3], 255);
+        assert!(
+            blended_pixel[0] < red_pixel[0] && blended_pixel[2] > red_pixel[2],
+            "Glass must blend with the red surface behind it: glass {blended_pixel:?} red {red_pixel:?}"
+        );
+        let force_linear = [
+            srgb_decode_byte(force_field_pixel[0]),
+            srgb_decode_byte(force_field_pixel[1]),
+            srgb_decode_byte(force_field_pixel[2]),
+        ];
+        let sky_linear = [
+            srgb_decode_byte(sky_pixel[0]),
+            srgb_decode_byte(sky_pixel[1]),
+            srgb_decode_byte(sky_pixel[2]),
+        ];
+        assert!(
+            force_field_pixel[1] > sky_pixel[1]
+                && force_field_pixel[2] > sky_pixel[2]
+                && linear_luminance(force_linear) > linear_luminance(sky_linear),
+            "ForceField must add colour over the sky: force field {force_field_pixel:?} sky {sky_pixel:?}"
+        );
+        println!(
+            "glass {glass_pixel:?}, glass-over-red {blended_pixel:?}, red {red_pixel:?}, force field {force_field_pixel:?}, sky {sky_pixel:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; writes the demo screenshot to the temp directory"]
+    fn gpu_screenshots_demo_neon_and_highlight() {
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored demo screenshot");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 1280_u32;
+        let height = 720_u32;
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 40.0, 85.0), Vector3::new(0.0, 2.0, 0.0)),
+            ..Camera::with_viewport(Vector2::new(width as f32, height as f32))
+        };
+        let mut parts = vec![ScenePart {
+            id: RenderId(1),
+            path: "Workspace.Base".to_owned(),
+            cframe: CFrame::new(0.0, -1.0, 0.0),
+            geometry: Geometry::Primitive {
+                shape: PartShape::Block,
+                size: Vector3::new(160.0, 2.0, 160.0),
+            },
+            appearance: crate::Appearance {
+                color: Color3::from_rgb(40.0, 90.0, 60.0),
+                material: crate::Material::Grass,
+                ..crate::Appearance::default()
+            },
+            ..ScenePart::default()
+        }];
+        for index in 0..8_u64 {
+            let angle = index as f32 * std::f32::consts::PI / 4.0;
+            parts.push(ScenePart {
+                id: RenderId(index + 2),
+                path: format!("Workspace.Block{index}"),
+                cframe: CFrame::new(
+                    angle.cos() * 22.0,
+                    4.0 + (index % 2) as f32,
+                    angle.sin() * 22.0,
+                ),
+                geometry: Geometry::Primitive {
+                    shape: PartShape::Block,
+                    size: Vector3::new(5.0, 5.0, 5.0),
+                },
+                appearance: crate::Appearance {
+                    color: Color3::from_rgb(
+                        40.0 + index as f32 * 25.0,
+                        120.0 + index as f32 * 8.0,
+                        255.0 - index as f32 * 20.0,
+                    ),
+                    material: crate::Material::Neon,
+                    ..crate::Appearance::default()
+                },
+                ..ScenePart::default()
+            });
+        }
+        let input = FrameInput {
+            camera: Some(camera),
+            scene: Scene {
+                parts,
+                highlights: vec![crate::Highlight {
+                    id: RenderId(9),
+                    fill_color: Color3::from_rgb(255.0, 60.0, 60.0),
+                    fill_transparency: 0.2,
+                    outline_color: Color3::from_rgb(255.0, 220.0, 80.0),
+                    outline_transparency: 0.0,
+                    ..crate::Highlight::default()
+                }],
+                highlight_targets: vec![crate::HighlightTargets {
+                    highlight: RenderId(9),
+                    targets: vec![RenderId(2)],
+                }],
+                ..Scene::default()
+            },
+            lighting: Lighting::default(),
+            quality: QualityLevel::AUTOMATIC,
+            ..FrameInput::default()
+        };
+        let snapshot = input.build().expect("camera present");
+        let pixels = renderer
+            .render_to_rgba(&snapshot, width, height)
+            .expect("demo render succeeds");
+        let outline_pixels = color_bounds(&pixels, width as usize, height as usize, |pixel| {
+            pixel[0].abs_diff(255) <= 2 && pixel[1].abs_diff(220) <= 3 && pixel[2].abs_diff(80) <= 4
+        });
+        assert!(
+            outline_pixels.count > 20,
+            "the demo highlight outline is missing: {outline_pixels:?}"
+        );
+        let saturated_neon = (0..width as usize * height as usize)
+            .filter(|index| {
+                let pixel = &pixels[index * 4..index * 4 + 4];
+                pixel[0] > 120 && pixel[2] > 200 && pixel[2] > pixel[0].saturating_add(40)
+            })
+            .count();
+        assert!(
+            saturated_neon > 500,
+            "the demo Neon ring is not saturated: {saturated_neon} blue pixels"
+        );
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(Cursor::new(&mut bytes), width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("png header");
+            writer.write_image_data(&pixels).expect("png data");
+            writer.finish().expect("png finish");
+        }
+        let path = std::env::temp_dir().join("rustblox-render-fidelity.png");
+        std::fs::write(&path, bytes).expect("screenshot written");
+        println!(
+            "wrote {} (outline pixels {}, saturated neon pixels {saturated_neon})",
+            path.display(),
+            outline_pixels.count
+        );
+    }
+
+    fn render_material_block(
+        renderer: &mut GpuRenderer,
+        camera: Camera,
+        material: crate::Material,
+        color: Color3,
+        lighting: Lighting,
+        quality: QualityLevel,
+    ) -> Vec<u8> {
+        let part = ScenePart {
+            id: RenderId(1),
+            path: "Workspace.Part".to_owned(),
+            cframe: CFrame::IDENTITY,
+            geometry: Geometry::Primitive {
+                shape: PartShape::Block,
+                size: Vector3::new(6.0, 6.0, 6.0),
+            },
+            appearance: crate::Appearance {
+                material,
+                color,
+                ..crate::Appearance::default()
+            },
+            ..ScenePart::default()
+        };
+        let input = FrameInput {
+            camera: Some(camera),
+            scene: Scene {
+                parts: vec![part],
+                ..Scene::default()
+            },
+            lighting,
+            quality,
+            ..FrameInput::default()
+        };
+        let snapshot = input.build().expect("camera present");
+        renderer
+            .render_to_rgba(&snapshot, 64, 64)
+            .expect("material render succeeds")
+    }
+
+    fn render_highlight_frame(
+        renderer: &mut GpuRenderer,
+        camera: Camera,
+        highlight: Option<(f32, f32, f32)>,
+    ) -> Vec<u8> {
+        let part = ScenePart {
+            id: RenderId(1),
+            path: "Workspace.Highlighted".to_owned(),
+            cframe: CFrame::IDENTITY,
+            geometry: Geometry::Primitive {
+                shape: PartShape::Block,
+                size: Vector3::new(6.0, 6.0, 6.0),
+            },
+            ..ScenePart::default()
+        };
+        let mut scene = Scene {
+            parts: vec![part],
+            ..Scene::default()
+        };
+        if let Some((fill_transparency, outline_transparency, line_thickness)) = highlight {
+            scene.highlights.push(crate::Highlight {
+                id: RenderId(9),
+                fill_color: Color3::from_rgb(255.0, 60.0, 60.0),
+                fill_transparency,
+                outline_color: Color3::from_rgb(255.0, 220.0, 80.0),
+                outline_transparency,
+                line_thickness,
+                ..crate::Highlight::default()
+            });
+            scene.highlight_targets.push(crate::HighlightTargets {
+                highlight: RenderId(9),
+                targets: vec![RenderId(1)],
+            });
+        }
+        let input = FrameInput {
+            camera: Some(camera),
+            scene,
+            lighting: Lighting {
+                technology: Technology::ShadowMap,
+                ..Lighting::default()
+            },
+            quality: QualityLevel(14),
+            ..FrameInput::default()
+        };
+        let snapshot = input.build().expect("camera present");
+        renderer
+            .render_to_rgba(&snapshot, 96, 96)
+            .expect("highlight render succeeds")
+    }
+
+    fn assert_hue(label: &str, mean: [f32; 3], color: Color3) {
+        let set = [color.r, color.g, color.b];
+        for (first, second) in [(0_usize, 1_usize), (0, 2), (1, 2)] {
+            let expected = set[first] / set[second];
+            let measured = mean[first] / mean[second];
+            assert!(
+                (measured / expected - 1.0).abs() < 0.06,
+                "{label} channel {first}/{second} ratio {measured} differs from set colour ratio {expected} (mean {mean:?})"
+            );
+        }
+    }
+
+    fn srgb_decode_byte(value: u8) -> f32 {
+        let encoded = f32::from(value) / 255.0;
+        if encoded <= 0.04045 {
+            encoded / 12.92
+        } else {
+            ((encoded + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn mean_linear(pixels: &[u8], width: usize, x: usize, y: usize, size: usize) -> [f32; 3] {
+        let mut sum = [0.0_f32; 3];
+        let mut count = 0.0_f32;
+        for row in y..y + size {
+            for column in x..x + size {
+                let index = (row * width + column) * 4;
+                for channel in 0..3 {
+                    sum[channel] += srgb_decode_byte(pixels[index + channel]);
+                }
+                count += 1.0;
+            }
+        }
+        [sum[0] / count, sum[1] / count, sum[2] / count]
+    }
+
+    fn linear_luminance(color: [f32; 3]) -> f32 {
+        0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2]
+    }
+
+    fn pixel_rgba(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+        let index = (y * width + x) * 4;
+        [
+            pixels[index],
+            pixels[index + 1],
+            pixels[index + 2],
+            pixels[index + 3],
+        ]
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct ColorBounds {
+        min_x: usize,
+        min_y: usize,
+        max_x: usize,
+        max_y: usize,
+        count: usize,
+    }
+
+    impl ColorBounds {
+        fn empty() -> Self {
+            Self {
+                min_x: usize::MAX,
+                min_y: usize::MAX,
+                max_x: 0,
+                max_y: 0,
+                count: 0,
+            }
+        }
+
+        fn is_empty(self) -> bool {
+            self.count == 0
+        }
+    }
+
+    fn color_bounds(
+        pixels: &[u8],
+        width: usize,
+        height: usize,
+        matches: impl Fn([u8; 4]) -> bool,
+    ) -> ColorBounds {
+        let mut bounds = ColorBounds::empty();
+        for y in 0..height {
+            for x in 0..width {
+                if matches(pixel_rgba(pixels, width, x, y)) {
+                    bounds.min_x = bounds.min_x.min(x);
+                    bounds.min_y = bounds.min_y.min(y);
+                    bounds.max_x = bounds.max_x.max(x);
+                    bounds.max_y = bounds.max_y.max(y);
+                    bounds.count += 1;
+                }
+            }
+        }
+        bounds
     }
 
     fn pixel_luminance(pixels: &[u8], width: usize, x: usize, y: usize) -> f32 {

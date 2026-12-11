@@ -2363,6 +2363,7 @@ dependencies = [
  "ab_glyph",
  "bytemuck",
  "fontdb",
+ "png",
  "pollster",
  "rbx-math",
  "wgpu",

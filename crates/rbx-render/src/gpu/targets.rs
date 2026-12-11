@@ -137,6 +137,10 @@ impl Targets {
 pub(crate) struct Samplers {
     pub color: wgpu::Sampler,
     pub depth: wgpu::Sampler,
+    /// Nearest-clamped sampler for single-channel highlight masks: a mask
+    /// texel is either inside or outside, and the outline ring must keep its
+    /// authored opacity instead of fading out through bilinear taps.
+    pub mask: wgpu::Sampler,
     /// Linear repeat sampler for beam, trail and particle textures.
     pub effects: wgpu::Sampler,
 }
@@ -165,6 +169,16 @@ impl Samplers {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
+        let mask = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("rbx-render mask sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
         let effects = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("rbx-render effects sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -178,6 +192,7 @@ impl Samplers {
         Self {
             color,
             depth,
+            mask,
             effects,
         }
     }

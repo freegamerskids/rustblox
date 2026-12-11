@@ -516,10 +516,13 @@ pub fn srgb_encode_color(color: Color3) -> Color3 {
     )
 }
 
-/// One channel of the spec's exposure, tonemap and sRGB display transform.
+/// One channel of the spec's exposure and tonemap curve, then sRGB encoding.
 ///
-/// The result is display-referred `[0, 1]`. The `Retro` preset uses
-/// `x / (1 + x)` and leaves the `0.15` desaturation to [`tonemap`].
+/// The result is display-referred `[0, 1]`. [`tonemap`] evaluates this curve
+/// on the brightest channel and scales the others by the same factor, which is
+/// what makes the transform hue preserving; this per-channel helper remains
+/// for scalar callers and tests. The `Retro` preset uses `x / (1 + x)` and
+/// leaves the `0.15` desaturation to [`tonemap`].
 pub fn tonemap_channel(radiance: f32, exposure_compensation: f32, preset: TonemapperPreset) -> f32 {
     let exposed = finite_or(radiance, 0.0).max(0.0) * exposure_scale(exposure_compensation);
     let toned = match preset {
@@ -529,35 +532,73 @@ pub fn tonemap_channel(radiance: f32, exposure_compensation: f32, preset: Tonema
     srgb_encode(toned.clamp(0.0, 1.0))
 }
 
-/// Applies exposure, the tonemap preset and sRGB encoding to a colour.
+/// Applies exposure, the hue-preserving tonemap preset and sRGB encoding.
+///
+/// The curve is evaluated on the brightest exposed channel and all channels
+/// are scaled by the same factor, so the colour's channel ratios survive the
+/// non-linear roll-off. `Retro` uses the same mapping and then mixes 15%
+/// luminance for its documented slight desaturation.
 pub fn tonemap(color: Color3, exposure_compensation: f32, preset: TonemapperPreset) -> Color3 {
-    if preset == TonemapperPreset::Retro {
-        let exposed = [
-            finite_or(color.r, 0.0).max(0.0) * exposure_scale(exposure_compensation),
-            finite_or(color.g, 0.0).max(0.0) * exposure_scale(exposure_compensation),
-            finite_or(color.b, 0.0).max(0.0) * exposure_scale(exposure_compensation),
-        ];
-        let curved = exposed.map(|channel| (channel / (1.0 + channel)).clamp(0.0, 1.0));
-        let grey = 0.2126 * curved[0] + 0.7152 * curved[1] + 0.0722 * curved[2];
-        let desaturated = curved.map(|channel| grey + (channel - grey) * (1.0 - 0.15));
-        Color3::new(
-            srgb_encode(desaturated[0]),
-            srgb_encode(desaturated[1]),
-            srgb_encode(desaturated[2]),
-        )
+    let scale = exposure_scale(exposure_compensation);
+    let exposed = [
+        finite_or(color.r, 0.0).max(0.0) * scale,
+        finite_or(color.g, 0.0).max(0.0) * scale,
+        finite_or(color.b, 0.0).max(0.0) * scale,
+    ];
+    let peak = exposed[0].max(exposed[1]).max(exposed[2]);
+    let mapped = if peak <= 1.0e-6 {
+        0.0
+    } else if preset == TonemapperPreset::Retro {
+        (peak / (1.0 + peak)).clamp(0.0, 1.0)
     } else {
-        Color3::new(
-            tonemap_channel(color.r, exposure_compensation, preset),
-            tonemap_channel(color.g, exposure_compensation, preset),
-            tonemap_channel(color.b, exposure_compensation, preset),
-        )
+        aces_curve(peak).clamp(0.0, 1.0)
+    };
+    let ratio = if peak <= 1.0e-6 { 0.0 } else { mapped / peak };
+    let mut toned = exposed.map(|channel| channel * ratio);
+    if preset == TonemapperPreset::Retro {
+        let grey = 0.2126 * toned[0] + 0.7152 * toned[1] + 0.0722 * toned[2];
+        toned = toned.map(|channel| grey + (channel - grey) * (1.0 - 0.15));
     }
+    Color3::new(
+        srgb_encode(toned[0].clamp(0.0, 1.0)),
+        srgb_encode(toned[1].clamp(0.0, 1.0)),
+        srgb_encode(toned[2].clamp(0.0, 1.0)),
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Bloom, ColorCorrection, DepthOfField, TonemapperPreset, tonemap_channel};
+    use super::{Bloom, ColorCorrection, DepthOfField, TonemapperPreset, tonemap, tonemap_channel};
     use rbx_math::Color3;
+
+    fn srgb_decode(value: f32) -> f32 {
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    #[test]
+    fn tonemap_preserves_chromaticity_at_every_exposure() {
+        let color = Color3::new(1.0, 0.2, 0.1);
+        for exposure in [-3.0_f32, -1.0, 0.0, 1.0, 3.0] {
+            let toned = tonemap(color, exposure, TonemapperPreset::Default);
+            let linear = [
+                srgb_decode(toned.r),
+                srgb_decode(toned.g),
+                srgb_decode(toned.b),
+            ];
+            assert!(
+                (linear[0] / linear[1] - color.r / color.g).abs() < 1.0e-4,
+                "exposure {exposure} changed the red/green ratio: {linear:?}"
+            );
+            assert!(
+                (linear[0] / linear[2] - color.r / color.b).abs() < 1.0e-4,
+                "exposure {exposure} changed the red/blue ratio: {linear:?}"
+            );
+        }
+    }
 
     #[test]
     fn default_effects_match_the_spec() {

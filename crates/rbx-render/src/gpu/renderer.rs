@@ -367,21 +367,16 @@ impl GpuRenderer {
         if let Some(effect_uniforms) = &effect_uniforms {
             self.encode_effects(&mut encoder, targets, effect_uniforms, &effects);
         }
-        self.encode_highlights(
-            &mut encoder,
-            snapshot,
-            targets,
-            &opaque,
-            &transparent,
-            width,
-            height,
-        );
         let view_proj = Mat4 {
             columns: frame.view_proj,
         };
         let color_source =
             self.encode_post(&mut encoder, snapshot, targets, width, height, &view_proj);
         self.encode_tonemap(&mut encoder, snapshot, targets, color_source);
+        // Highlight fills and outlines are display-referred overlays, so they
+        // composite into the encoded display target after the tonemap; post
+        // effects and the tone curve do not shift their authored colours.
+        self.encode_highlights(&mut encoder, snapshot, targets, &opaque, &transparent);
         if let Some(submission) = overlay
             && !submission.frame.is_empty()
         {
@@ -899,8 +894,8 @@ impl GpuRenderer {
     /// One mask is rasterised per highlight, dilated separably to the clamped
     /// `LineThickness` radius, and composited with the fill and outline
     /// opacities. `Occluded` masks depth-test against the scene depth;
-    /// `AlwaysOnTop` ignores it. The composite runs before the post chain.
-    #[allow(clippy::too_many_arguments)]
+    /// `AlwaysOnTop` ignores it. The composite runs after the tonemap and
+    /// writes display-referred colours straight into the display target.
     fn encode_highlights(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -908,8 +903,6 @@ impl GpuRenderer {
         targets: &Targets,
         opaque: &[PreparedDraw],
         transparent: &[PreparedDraw],
-        width: u32,
-        height: u32,
     ) {
         if snapshot.highlights.is_empty() {
             return;
@@ -964,7 +957,10 @@ impl GpuRenderer {
                     pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
                 }
             }
-            let texel = [1.0 / width.max(1) as f32, 1.0 / height.max(1) as f32];
+            let texel = [
+                1.0 / targets.width.max(1) as f32,
+                1.0 / targets.height.max(1) as f32,
+            ];
             let radius = highlight.line_thickness;
             let horizontal = HighlightDilateUniforms {
                 texel: [texel[0], texel[1], 0.0, 0.0],
@@ -978,7 +974,7 @@ impl GpuRenderer {
                 &self.layouts.highlight_dilate,
                 bytes_of(&horizontal),
                 &[(1, &targets.highlight_mask.view)],
-                &[(2, &self.samplers.color)],
+                &[(2, &self.samplers.mask)],
                 &targets.highlight_temp.view,
                 wgpu::LoadOp::Clear(BLACK),
             );
@@ -994,7 +990,7 @@ impl GpuRenderer {
                 &self.layouts.highlight_dilate,
                 bytes_of(&vertical),
                 &[(1, &targets.highlight_temp.view)],
-                &[(2, &self.samplers.color)],
+                &[(2, &self.samplers.mask)],
                 &targets.highlight_dilated.view,
                 wgpu::LoadOp::Clear(BLACK),
             );
@@ -1029,8 +1025,8 @@ impl GpuRenderer {
                     (1, &targets.highlight_mask.view),
                     (2, &targets.highlight_dilated.view),
                 ],
-                &[(3, &self.samplers.color)],
-                &targets.scene.view,
+                &[(3, &self.samplers.mask)],
+                &targets.final_color.view,
                 wgpu::LoadOp::Load,
             );
         }

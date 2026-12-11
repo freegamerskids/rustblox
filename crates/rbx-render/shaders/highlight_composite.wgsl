@@ -1,10 +1,14 @@
 // Highlight fill and outline composite.
 //
-// The scene-colour target receives the interior fill where the silhouette mask
-// is set and the outline ring where the dilated mask extends past it. Colours
-// are premultiplied and the pipeline blends with One / OneMinusSrcAlpha, which
-// matches the scene pass. Highlights are not fogged; the composite runs after
-// the transparent scene and effects and before the post chain.
+// The display target already holds sRGB-encoded pixels from the tonemap. The
+// scene-colour target therefore receives the interior fill where the
+// silhouette mask is set and the outline ring where the dilated mask extends
+// past it. Colours are authored display-referred, so they are written without
+// a transfer function; the pipeline blends premultiplied with
+// One / OneMinusSrcAlpha, which matches the scene pass. The mask sampler is
+// nearest, so a one-pixel outline ring keeps its full authored opacity and is
+// not faded by bilinear taps. Highlights are not fogged, exposed or tone
+// mapped; they compose after the post chain and before the 2D overlay.
 
 struct HighlightUniforms {
     fill: vec4<f32>,     // rgb

@@ -635,13 +635,16 @@ impl Pipelines {
             HIGHLIGHT_FORMAT,
             None,
         );
+        // Highlights are display-referred overlays: the composite writes the
+        // fill and outline colours into the encoded display target after the
+        // tonemap, so FillColor and OutlineColor appear as authored.
         let highlight_composite = fullscreen_pipeline(
             device,
             "rbx-render highlight composite",
             &highlight_composite_layout,
             &highlight_composite_module,
             &highlight_composite_module,
-            HDR_FORMAT,
+            FINAL_FORMAT,
             Some(premultiplied_blend()),
         );
         let sky = create_pipeline(

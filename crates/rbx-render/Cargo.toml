@@ -21,3 +21,6 @@ wgpu = { workspace = true, optional = true }
 [features]
 default = ["gpu"]
 gpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster"]
+
+[dev-dependencies]
+png.workspace = true

@@ -579,6 +579,10 @@ Material-specific rules:
 - `Neon` is unlit. Its emitted radiance is `Color * 2.0` after the material
   table's albedo multiplier; it does not receive shadows and does not cast
   shadows. Its emission is added before the tonemap, so it can trigger bloom.
+  The tonemap is hue preserving (§3.10.4), so the emitted channel ratios
+  survive the roll-off and a saturated Neon keeps its hue instead of washing
+  out to white. The emission model is independent of the quality tier and the
+  lighting technology.
 - `ForceField` is an additive, semi-transparent overlay with a scrolling
   pattern whose phase advances at 0.5 studs per second and whose spatial
   period is 0.5 studs. It is drawn in the transparent pass with effective
@@ -1330,18 +1334,36 @@ a place must opt in.
 
 #### 3.10.4 Tonemapping and colour output
 
-The HDR radiance is exposed and tonemapped per channel:
+The HDR radiance is exposed and tonemapped with a **hue-preserving** ACES-like
+curve. The curve is evaluated on the brightest channel, and every channel is
+scaled by the same factor, so the exposed colour's channel ratios (its
+chromaticity) pass through the non-linear roll-off unchanged:
 
 ```text
 x = max(0, radiance) * 2^ExposureCompensation
-x = (x * (2.51*x + 0.03)) / (x * (2.43*x + 0.59) + 0.14)   -- ACES-like
-x = clamp(x, 0, 1)
-srgb = 12.92*x if x <= 0.0031308 else 1.055*x^(1/2.4) - 0.055
+peak = max(x.r, x.g, x.b)
+mapped = clamp((peak * (2.51*peak + 0.03)) /
+               (peak * (2.43*peak + 0.59) + 0.14), 0, 1)
+out = x * (mapped / peak)                     -- 0 when peak is 0
+out = clamp(out, 0, 1)
+srgb = 12.92*out if out <= 0.0031308 else 1.055*out^(1/2.4) - 0.055
 ```
 
+Scaling by `mapped / peak` is a **rustblox choice** made to reproduce the
+observable behaviour of the reference renderer's self-lit materials. A
+per-channel curve saturates each channel independently, which rolls a bright
+saturated colour towards white: `Neon`'s `Color * 2.0` emission lost its hue
+and the ring of neon blocks read as pale boxes. With the shared scale the
+chromaticity is exact in linear radiance, and the luminance still follows the
+same curve. The curve result is clamped to `[0, 1]` before it is used as the
+scale, so a channel can never clip independently of its neighbours. Exposure
+only changes the scale and therefore cannot shift the hue; a neutral colour
+(`r = g = b`) is unchanged by the operator.
+
 `ColorGradingEffect.TonemapperPreset = Retro` replaces the curve with
-`x = x / (1 + x)` followed by an optional desaturation of `0.15`, imitating
-the flatter pre-2019 look [S24]. The preset is chosen by the first
+`mapped = peak / (1 + peak)`, scales the channels the same way, and then mixes
+15% of the luminance into the result, imitating the flatter pre-2019 look and
+its slight desaturation [S24]. The preset is chosen by the first
 `ColorGradingEffect` under `Lighting` or the camera, in depth-first order.
 
 ### 3.11 Transparency, LocalTransparencyModifier and sorting
@@ -1420,8 +1442,8 @@ Decals are drawn as part of their parent's pass:
   `ZIndex` (lower first, higher on top) [S15].
 
 `Highlight` overlays are not sorted with parts; they are applied after the
-transparent pass and before post effects (§3.14). The sky is never sorted with
-geometry.
+transparent pass, the post chain and the tonemap, and before the 2D overlay
+(§3.14). The sky is never sorted with geometry.
 
 #### 3.11.3 LocalTransparencyModifier
 
@@ -1456,6 +1478,10 @@ order:
 4. `SunRaysEffect`
 5. exposure and tonemap (§3.10.4), including `ColorGradingEffect`
 6. `ColorCorrectionEffect`
+
+`Highlight` fills and outlines are a display-referred overlay rather than a
+post effect; they composite after this chain and before the 2D GUI overlay
+(§3.14).
 
 Multiple effects of the same class compose in depth-first order: `Lighting`
 descendants first, then camera descendants. `ColorCorrectionEffect` composes
@@ -1602,7 +1628,7 @@ sharp.
 `ColorGradingEffect.TonemapperPreset` selects the tonemap used in
 §3.10.4 [S24]:
 
-- `Default` (0): the ACES-like curve above;
+- `Default` (0): the hue-preserving ACES-like curve above;
 - `Retro` (1): the Reinhard-like curve and slight desaturation above.
 
 The effect has no other parameters in this version. It is applied at the
@@ -1690,8 +1716,14 @@ alpha `1 - OutlineTransparency`.
 
 `DepthMode = AlwaysOnTop` draws the highlight after all scene geometry with
 depth testing disabled; `Occluded` uses the scene depth test so a nearer part
-hides the highlight. Highlight overlays are not fogged and are applied before
-post effects, so colour correction, bloom and tonemapping affect them.
+hides the highlight. The fill and outline are display-referred overlays: they
+composite into the sRGB-encoded display image after the exposure, tonemap,
+`ColorGradingEffect` and `ColorCorrectionEffect` chain, so the authored
+`FillColor` and `OutlineColor` arrive as written, and a one-pixel
+`LineThickness` keeps its full opacity. They are not fogged, bloomed or
+otherwise post-processed; the 2D GUI overlay still draws on top. This ordering
+is a **rustblox choice** justified by the observable overlay behaviour; the
+parameters and defaults are from the class reference [S30].
 
 A client draws at most 255 `Highlight` instances at once. Disabled highlights
 still consume a slot, and any highlight beyond the limit is silently ignored
@@ -2431,8 +2463,19 @@ leaves implicit. They do not change the contract above.
   A separable maximum filter dilates the mask to the clamped
   `LineThickness` radius, and a fullscreen composite writes the premultiplied
   fill inside the silhouette and the outline in the dilated ring, with
-  opacities `1 - Transparency`. The composite runs after the transparent and
-  effects passes and before the post chain, so it is not fogged.
+  opacities `1 - Transparency`. Masks use a nearest-clamped sampler so a
+  one-pixel ring keeps its authored opacity. The composite runs after the
+  tonemap and `ColorCorrectionEffect` chain, directly into the encoded
+  `Rgba8Unorm` display target: `FillColor` and `OutlineColor` are
+  display-referred and are written without exposure, fog, bloom or colour
+  grading. The 2D GUI overlay is encoded afterwards.
+- **Tonemapping.** The display shader evaluates the ACES-like (or Reinhard
+  for `Retro`) curve on the brightest exposed channel and scales all three
+  channels by the same factor, preserving chromaticity. It then sRGB-encodes,
+  clamps and applies up to 32 `ColorCorrectionEffect` instances. `Retro`
+  additionally mixes 15% luminance after the shared scale. The CPU
+  `post::tonemap` mirror implements the same operator, and a default test
+  checks the channel ratios across exposure values.
 - **Post effects.** The fixed order is depth of field plus blur (sigmas
   combined in quadrature into a separable Gaussian capped at 32 taps per
   side), bloom (bright pass, separable Gaussian, additive accumulation), sun
@@ -2503,6 +2546,20 @@ leaves implicit. They do not change the contract above.
   fixed-size RGBA8 coverage texture packed by a deterministic shelf allocator
   in insertion order; a full atlas is a typed error and never evicts. Tests
   use a synthetic glyph provider, so default tests need no installed font.
+- **Fidelity tests.** `gpu::tests::neon_keeps_its_hue_and_outshines_diffuse`
+  renders the same saturated colour as `Neon` and as `Plastic`, decodes the
+  display pixels back to linear radiance, checks the Neon channel ratios
+  against the authored colour at three exposures and two quality/tier caps,
+  and requires its luminance to exceed the diffuse surface by 20%.
+  `highlight_fill_and_outline_respect_transparency` checks the exact opaque
+  fill, the `0.8*fill + 0.2*backdrop` blend at `FillTransparency = 0.2`, the
+  unchanged interior at `1.0`, and that the outline ring's pixel bounds
+  contain the fill bounds at `LineThickness` 1 and 3.
+  `glass_and_force_field_still_render_sanely` checks Glass blending and the
+  additive ForceField contribution. `gpu_screenshots_demo_neon_and_highlight`
+  renders the demo place equivalent at 1280×720 and writes
+  `rustblox-render-fidelity.png` to the temp directory. All four are
+  `#[ignore]`d with a GPU requirement.
 - **Overlay tests.** `gpu::overlay::pass::tests::renders_gradient_rect_and_text_offscreen`
   renders a rounded gradient rectangle and a two-glyph text run offscreen,
   then checks the gradient direction, the clipped rounded corner, the rounded
