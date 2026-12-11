@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rbx_assets::{
-    AssetKind, Clock, ContentProvider, ContentStore, DiskCache, FetchManager, FetchPolicy,
-    LoadErrorKind, RemoteError, RemoteErrorKind, RemoteRequest, RemoteResponse, RemoteSource,
-    RemoteStatus, Sleeper,
+    AssetFetchStatus, AssetKind, Clock, ContentProvider, ContentStore, DiskCache, FetchManager,
+    FetchPolicy, LoadErrorKind, RemoteError, RemoteErrorKind, RemoteRequest, RemoteResponse,
+    RemoteSource, RemoteStatus, Sleeper,
 };
 use sha2::{Digest, Sha256};
 
@@ -75,6 +75,14 @@ fn png(pixel: [u8; 4], width: u32, height: u32) -> Vec<u8> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A synthetic version 1.01 one-triangle FileMesh, built from the spec text
+/// form. Positions are (0,0,0), (1,0,0), (0,1,0).
+fn filemesh_triangle() -> Vec<u8> {
+    let mut bytes = b"version 1.01\n1\n".to_vec();
+    bytes.extend_from_slice(b"[0,0,0][0,0,1][0,0,0][1,0,0][0,0,1][1,0,0][0,1,0][0,0,1][0,1,0]");
+    bytes
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -383,7 +391,7 @@ fn offline_mode_uses_stale_cache_and_reports_fetch_disabled_on_a_miss() {
 }
 
 #[test]
-fn derived_mesh_failures_name_the_asset_and_the_proprietary_container() {
+fn derived_mesh_failures_name_the_asset_and_expected_containers() {
     let (harness, _directory) = Harness::new(
         "mesh",
         vec![Ok(RemoteResponse::ok(
@@ -396,6 +404,40 @@ fn derived_mesh_failures_name_the_asset_and_the_proprietary_container() {
     assert_eq!(error.kind(), LoadErrorKind::UnsupportedFormat);
     assert!(error.detail().contains("rbxassetid://4242"));
     assert!(error.detail().contains(".mesh"));
+}
+
+#[test]
+fn fetched_filemesh_body_decodes_with_expected_bounds() {
+    let mesh = filemesh_triangle();
+    let (harness, directory) = Harness::new(
+        "filemesh",
+        vec![Ok(RemoteResponse::ok(
+            mesh.clone(),
+            "application/octet-stream",
+        ))],
+    );
+    let store = ContentStore::new(
+        directory.path().join("content"),
+        directory.path().join("project"),
+    )
+    .expect("store");
+    let mut provider = ContentProvider::with_remote(store, harness.manager());
+    let artifact = provider
+        .load_sync("rbxassetid://4242", AssetKind::Mesh)
+        .expect("FileMesh load");
+    let decoded = artifact.as_mesh().expect("mesh artifact");
+    assert_eq!(decoded.vertex_count(), 3);
+    assert_eq!(decoded.triangle_count(), 1);
+    let bounds = decoded.bounds();
+    assert_eq!([bounds.min.x, bounds.min.y, bounds.min.z], [0.0, 0.0, 0.0]);
+    assert_eq!([bounds.max.x, bounds.max.y, bounds.max.z], [1.0, 1.0, 0.0]);
+    assert_eq!(artifact.kind(), AssetKind::Mesh);
+    assert_eq!(
+        provider.status("rbxassetid://4242"),
+        AssetFetchStatus::Success
+    );
+    assert!(provider.failure("rbxassetid://4242").is_none());
+    assert_eq!(harness.source.request_count(), 1);
 }
 
 #[test]

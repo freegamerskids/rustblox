@@ -592,7 +592,7 @@ matches no accepted container is a failure. The accepted media types are:
 |:--------------|:-------------------------------|:-----------|
 | `image` | `image/png`, `image/jpeg`, `image/jpg`, `application/octet-stream`, absent | PNG signature or JPEG `FF D8 FF` |
 | `audio` | `audio/ogg`, `application/ogg`, `audio/wav`, `audio/x-wav`, `audio/wave`, `audio/flac`, `audio/x-flac`, `audio/mpeg`, `audio/mp3`, `application/octet-stream`, absent | Ogg `OggS`; RIFF/WAVE; FLAC `fLaC`; MP3 `ID3` or an MPEG frame sync |
-| `mesh` | `model/gltf+json`, `model/gltf-binary`, `text/plain`, `application/octet-stream`, absent | `glTF` magic, JSON object with a glTF `asset`, or OBJ text with `v`/`f` records |
+| `mesh` | `model/gltf+json`, `model/gltf-binary`, `text/plain`, `application/octet-stream`, absent | `glTF` magic, JSON object with a glTF `asset`, a `version ` FileMesh line, or OBJ text with `v`/`f` records |
 | `animation`, `model` | `model/x-rbxm`, `application/x-rbxm`, `application/xml`, `text/xml`, `application/octet-stream`, absent | binary `<roblox!` or XML `<roblox version="4">` |
 
 `image/tga`, `image/webp`, `image/bmp`, `text/html`, `application/json` (for a
@@ -601,14 +601,13 @@ non-glTF kind) and every other known type that is not listed above are
 and remote content has no file extension; PNG and JPEG are the only remote
 image formats.
 
-A fetched `mesh` whose body matches neither glTF/GLB nor OBJ is a typed
-`unsupported_format` failure whose detail names the asset id and states that
-Roblox's proprietary `.mesh` container is not supported. This is the expected
-result for an ordinary mesh asset: the current public asset-delivery route
-does not serve the open glTF/OBJ form. The failure is terminal for that key
-until an explicit retry (9.4); it is not retried automatically and is not
-cached. Supporting `.mesh` would need a clean-room format specification and is
-open question 22.
+A fetched `mesh` whose body is a `version ` FileMesh container is accepted by
+the sniffer and decoded by section 6.3.3 (see `docs/spec/mesh-format.md`), so
+an ordinary mesh asset from asset delivery loads through the same `mesh` kind
+as glTF and OBJ content. A body matching none of the three containers is a
+typed `unsupported_format` failure whose detail names the asset id and the
+expected glTF/OBJ/FileMesh forms. The failure is terminal for that key until an
+explicit retry (9.4); it is not retried automatically and is not cached.
 
 An empty body, a body over 512 MiB, or a body whose declared content type
 contradicts its bytes is a failure. The existing section 6 decoders then
@@ -877,7 +876,33 @@ unchanged. When normals are absent, flat face normals are generated. Smoothing
 groups do not change the generated normals in this version; see open
 question 9. Non-convex polygons are triangulated as a fan; see open question 9.
 
-#### 6.3.3 Common mesh rules
+#### 6.3.3 Roblox FileMesh container
+
+A mesh body that begins with `version ` is the Roblox FileMesh container
+described by `docs/spec/mesh-format.md`; that document is binding for its byte
+layout and failure categories. `rbx-assets` decodes versions 1.00, 1.01, 2.00,
+3.00, 3.01, 4.00, 4.01 and 5.00. The chunked versions 6.00 and 7.00 are
+recognised for framing and rejected as `unsupported_format`, because their
+payloads require a Draco decoder.
+
+A FileMesh differs from the open formats in three ways:
+
+- It is already authored in Roblox local space (Y up, -Z forward, right-
+  handed), so the 180-degree Y rotation of section 6.3.4 is not applied.
+- Version 1.00's text positions are halved and its UV `v` is converted to
+  `1 - v`; versions 1.01 through 5.00 are used as stored.
+- Version 3.00 and later carry an LOD boundary table. The decoded `Mesh`
+  retains the face ranges in `Mesh::lods`; level 0 is the highest-detail face
+  range and the only one physics may use. A file with no boundary table has
+  one range covering every face.
+
+After decoding, a FileMesh obeys the same unit-box normalisation, vertex and
+triangle limits, `MeshPart.Size` scaling and `SpecialMesh.Scale` scaling as the
+open formats. Bounds cover every decoded vertex, including vertices no face
+references. Invalid signatures, counts, indices, LOD boundaries, version
+fields and truncated bodies are typed load errors, never panics.
+
+#### 6.3.4 Common mesh rules
 
 Both formats are interpreted as +Y up, +Z forward and -X right, following
 glTF's documented coordinate system. Roblox local space is +Y up, -Z forward
@@ -1972,7 +1997,7 @@ different budget or attempt count uses a configured policy.
 | R6 | `200`, `image/png`, PNG bytes | success; decoded image |
 | R7 | `200`, `image/png`, BMP bytes | failure `unsupported_format`; no BMP decoder |
 | R8 | `200`, `image/tga`, valid TGA | failure `unsupported_format`; remote TGA is never attempted |
-| R9 | expected mesh; `200`, `application/octet-stream`, binary bytes that are not glTF/OBJ | failure `unsupported_format`; detail names `rbxassetid://<id>` and says the proprietary `.mesh` container is unsupported |
+| R9 | expected mesh; `200`, `application/octet-stream`, a synthetic version 1.01 FileMesh body | success; decoded bounds match the FileMesh vectors; no `unsupported_format` |
 | R10 | `401` | failure `unauthorized`; exactly one request; no retry; nothing cached |
 | R11 | `403` | failure `forbidden`; exactly one request; no retry; nothing cached |
 | R12 | `404` | failure `missing`; exactly one request; no retry |
@@ -2068,11 +2093,12 @@ different budget or attempt count uses a configured policy.
     alternatives. Should the transport prefer one, fall back between them, or
     make the endpoint configurable? The current choice is one route, one
     redirect hop type, no fallback.
-22. **Proprietary `.mesh`.** A fetched mesh asset is usually the proprietary
-    `.mesh` container, which rustblox does not decode. Supporting it would
-    need a clean-room format specification; until then the load fails with
-    `unsupported_format` naming the asset. Should a later revision add a
-    converter or a public glTF request parameter?
+22. **Proprietary `.mesh`.** Resolved by `docs/spec/mesh-format.md`: the
+    FileMesh container is decoded for versions 1.00 through 5.00 and versions
+    6.00/7.00 are rejected as `unsupported_format`. The remote sniffer accepts
+    the `version ` signature, and a successful decode no longer fails the
+    asset. Any residual layout uncertainty stays in the mesh spec's open
+    questions.
 23. **Cache placement.** The cache directory may be set inside the content
     directory. The precedence rules still hold, but tools that scan the
     content directory might treat cached files as authored content. Should the
@@ -2226,6 +2252,20 @@ This section records the choices made by the dom-independent implementation in
   whole mesh.
 - Limits are 4,000,000 vertices, 4,000,000 triangles and the 512 MiB file
   limit, which is checked before decoding.
+- The FileMesh decoder lives in `mesh_roblox.rs`. `mesh.rs` routes any body
+  that begins with `version ` there before the glTF and OBJ sniffers; a body
+  with that prefix is never retried as OBJ. The decoder handles 1.00, 1.01,
+  2.00, 3.00, 3.01, 4.00, 4.01 and 5.00, applies the 1.00 half scale and UV
+  flip, performs no axis rotation, and computes bounds over every decoded
+  vertex. It validates the v4/v5 skins, bones, name table, subsets and v5
+  FACS framing but does not retain them, because the shared `Mesh` value has
+  no skin or FACS fields; tangents and vertex colours are likewise skipped.
+  Version 3.00 and later boundary tables become `Mesh::lods` ranges; a FileMesh
+  without a table gets one range covering every triangle. Versions 6.00 and
+  7.00 are parsed only as far as the chunk framing (EOF, duplicate chunks,
+  `COREMESH` presence and chunk version), then rejected as
+  `unsupported_format`. Every FileMesh failure's detail names the version and
+  byte offset.
 
 ### 15.8 Audio decoder details
 
@@ -2264,8 +2304,13 @@ were downloaded.
 | `mono_44100.mp3` | ffmpeg `libmp3lame` 64 kbit/s mono, 3,000 input samples (0.068 s nominal); with gapless metadata ignored the decoder yields 4 frames (4,608 samples, 0.1045 s), which is inside A7's 0.09-0.12 s range |
 | `stereo_48000.opus` | ffmpeg `libopus`, used only to check that Ogg Opus is rejected |
 
-PNG, TGA, WAV, OBJ and GLB fixtures are built in test code. Tests use unique
-temporary directories for the store and manifest cases.
+PNG, TGA, WAV, OBJ and GLB fixtures are built in test code. The FileMesh
+vectors are built byte by byte from `docs/spec/mesh-format.md` section 9 in
+`crates/rbx-assets/tests/mesh_roblox.rs`: the complete 78-byte 1.00 and
+157-byte 3.00 files, the 1.01/2.00/4.00/5.00 prefixes and bodies, LOD
+partitioning, the negative vectors, and a truncation sweep at every byte
+offset of the complete files. Tests use unique temporary directories for the
+store and manifest cases.
 
 ### 15.11 Dependencies and build cost
 
@@ -2313,9 +2358,10 @@ from `rbx-assets`.
   oldest `fetched_at` entries.
 - Payload sniffing lives with the manager: the expected `AssetKind` selects
   the decoder family, the content type is checked for contradiction, and the
-  bytes must match a known signature. A remote mesh body that matches no
-  open mesh container produces an `unsupported_format` error whose detail
-  names the asset id and the proprietary `.mesh` container.
+  bytes must match a known signature. A mesh body is accepted when it matches
+  glTF/GLB, the `version ` FileMesh signature or OBJ; a body matching none of
+  them produces an `unsupported_format` error whose detail names the asset id
+  and the expected containers.
 - `ContentProvider` gains an optional `FetchManager`. A local
   `ContentStore::resolve` miss for a `ContentSource::AssetId` falls through to
   the manager; every other resolution error is final. A decode failure of

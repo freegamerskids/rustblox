@@ -1,4 +1,5 @@
-//! glTF 2.0/GLB and Wavefront OBJ mesh decoding and unit-box normalisation.
+//! glTF 2.0/GLB, Wavefront OBJ and Roblox FileMesh decoding and unit-box
+//! normalisation.
 
 use std::collections::HashSet;
 use std::fs;
@@ -26,17 +27,28 @@ pub struct MeshBounds {
     pub max: Vector3,
 }
 
+/// A level-of-detail range over the shared triangle index buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshLod {
+    /// Index of the first triangle in this level.
+    pub first_triangle: u32,
+    /// Number of triangles in this level.
+    pub triangle_count: u32,
+}
+
 /// A triangle mesh normalised to the `[-0.5, 0.5]^3` unit box.
 ///
 /// `positions` are unit coordinates; `bounds`, `center` and `extent` describe
-/// the rotated source geometry before normalisation, which `SpecialMesh`
-/// scaling needs.
+/// the source geometry before normalisation, which `SpecialMesh` scaling
+/// needs. glTF/OBJ source space is rotated into engine space; a FileMesh is
+/// already in engine space and is not rotated.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mesh {
     positions: Vec<Vector3>,
     normals: Vec<Vector3>,
     uvs: Vec<Vector2>,
     indices: Vec<u32>,
+    lods: Vec<MeshLod>,
     bounds: MeshBounds,
     center: Vector3,
     extent: Vector3,
@@ -48,8 +60,8 @@ impl Mesh {
         &self.positions
     }
 
-    /// Rotated, unit-length vertex normals. Degenerate triangles keep a zero
-    /// normal.
+    /// Unit-length vertex normals in engine space. Degenerate triangles keep
+    /// a zero normal.
     pub fn normals(&self) -> &[Vector3] {
         &self.normals
     }
@@ -64,12 +76,12 @@ impl Mesh {
         &self.indices
     }
 
-    /// Source bounds after the 180-degree Y rotation, before normalisation.
+    /// Source bounds before normalisation.
     pub fn bounds(&self) -> MeshBounds {
         self.bounds
     }
 
-    /// Source centre after the rotation.
+    /// Source centre.
     pub fn center(&self) -> Vector3 {
         self.center
     }
@@ -87,6 +99,15 @@ impl Mesh {
     /// The number of triangles.
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
+    }
+
+    /// The level-of-detail face ranges over [`Mesh::indices`].
+    ///
+    /// The list is never empty. glTF, OBJ and single-LOD FileMesh meshes have
+    /// one range covering every triangle; a FileMesh version 3.00 or later may
+    /// carry several.
+    pub fn lods(&self) -> &[MeshLod] {
+        &self.lods
     }
 
     /// The unit position of vertex `index`.
@@ -239,11 +260,27 @@ fn clamp_scale(value: Vector3) -> Vector3 {
     Vector3::new(value.x.max(0.001), value.y.max(0.001), value.z.max(0.001))
 }
 
+/// Decodes a self-contained mesh payload.
+///
+/// The bytes are sniffed as a glTF/GLB container, a Roblox FileMesh container,
+/// or Wavefront OBJ text, and the result is normalised to the unit box. A body
+/// that begins with `version ` is always treated as a FileMesh, even when its
+/// version line is malformed.
+pub fn decode_mesh_bytes(bytes: &[u8]) -> Result<Mesh, LoadError> {
+    if bytes.len() as u64 > crate::hash::MAX_ASSET_BYTES {
+        return Err(too_large("asset is larger than 512 MiB"));
+    }
+    decode_mesh(bytes, None, None)
+}
+
 pub(crate) fn decode_mesh(
     bytes: &[u8],
     file_path: Option<&Path>,
     content_dir: Option<&Path>,
 ) -> Result<Mesh, LoadError> {
+    if crate::mesh_roblox::starts_with_version_line(bytes) {
+        return crate::mesh_roblox::decode_file_mesh(bytes);
+    }
     if bytes.starts_with(b"glTF") || starts_with_json_object(bytes) {
         return decode_gltf(bytes, file_path, content_dir);
     }
@@ -259,7 +296,7 @@ fn starts_with_json_object(bytes: &[u8]) -> bool {
 }
 
 #[derive(Default)]
-struct RawMesh {
+pub(crate) struct RawMesh {
     positions: Vec<Vector3>,
     normals: Vec<Vector3>,
     uvs: Vec<Vector2>,
@@ -267,7 +304,16 @@ struct RawMesh {
 }
 
 impl RawMesh {
-    fn push_vertex(
+    pub(crate) fn with_capacity(vertices: usize, triangles: usize) -> Self {
+        Self {
+            positions: Vec::with_capacity(vertices),
+            normals: Vec::with_capacity(vertices),
+            uvs: Vec::with_capacity(vertices),
+            indices: Vec::with_capacity(triangles.saturating_mul(3)),
+        }
+    }
+
+    pub(crate) fn push_vertex(
         &mut self,
         position: Vector3,
         normal: Vector3,
@@ -283,7 +329,7 @@ impl RawMesh {
         Ok(index)
     }
 
-    fn push_triangle(&mut self, a: u32, b: u32, c: u32) -> Result<(), LoadError> {
+    pub(crate) fn push_triangle(&mut self, a: u32, b: u32, c: u32) -> Result<(), LoadError> {
         if (self.indices.len() + 3) / 3 > MAX_MESH_TRIANGLES {
             return Err(too_large("mesh has more than 4,000,000 triangles"));
         }
@@ -293,6 +339,26 @@ impl RawMesh {
 }
 
 fn finish(raw: RawMesh) -> Result<Mesh, LoadError> {
+    // glTF/OBJ source space is converted to engine space with a 180 degree Y
+    // rotation, and their bounds cover the referenced vertices only.
+    finish_mesh(raw, true, false, None)
+}
+
+/// Finishes a FileMesh decode.
+///
+/// A FileMesh is already in engine space, so no axis conversion is applied.
+/// Its source bounds cover every decoded vertex, including unreferenced ones,
+/// and the container's LOD ranges are retained over the shared index buffer.
+pub(crate) fn finish_file_mesh(raw: RawMesh, lods: Vec<MeshLod>) -> Result<Mesh, LoadError> {
+    finish_mesh(raw, false, true, Some(lods))
+}
+
+fn finish_mesh(
+    raw: RawMesh,
+    rotate_axes: bool,
+    bounds_over_all_vertices: bool,
+    lods: Option<Vec<MeshLod>>,
+) -> Result<Mesh, LoadError> {
     if !raw.indices.len().is_multiple_of(3) {
         return Err(decode("index count is not a multiple of three"));
     }
@@ -306,11 +372,18 @@ fn finish(raw: RawMesh) -> Result<Mesh, LoadError> {
     let mut normals = raw.normals;
     let uvs = raw.uvs;
     let indices = raw.indices;
-    for position in &mut positions {
-        *position = Vector3::new(-position.x, position.y, -position.z);
+    for &index in &indices {
+        if positions.get(index as usize).is_none() {
+            return Err(decode("index is outside the vertex array"));
+        }
     }
-    for normal in &mut normals {
-        *normal = Vector3::new(-normal.x, normal.y, -normal.z);
+    if rotate_axes {
+        for position in &mut positions {
+            *position = Vector3::new(-position.x, position.y, -position.z);
+        }
+        for normal in &mut normals {
+            *normal = Vector3::new(-normal.x, normal.y, -normal.z);
+        }
     }
     for position in &positions {
         if !finite(*position) {
@@ -319,13 +392,7 @@ fn finish(raw: RawMesh) -> Result<Mesh, LoadError> {
     }
     let mut bounds_min = Vector3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
     let mut bounds_max = Vector3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for &index in &indices {
-        let Some(position) = positions.get(index as usize) else {
-            return Err(decode("index is outside the vertex array"));
-        };
-        if !finite(*position) {
-            return Err(decode("vertex position is not finite"));
-        }
+    let mut accumulate = |position: Vector3| {
         bounds_min = Vector3::new(
             bounds_min.x.min(position.x),
             bounds_min.y.min(position.y),
@@ -336,6 +403,15 @@ fn finish(raw: RawMesh) -> Result<Mesh, LoadError> {
             bounds_max.y.max(position.y),
             bounds_max.z.max(position.z),
         );
+    };
+    if bounds_over_all_vertices {
+        for &position in &positions {
+            accumulate(position);
+        }
+    } else {
+        for &index in &indices {
+            accumulate(positions[index as usize]);
+        }
     }
     for normal in &mut normals {
         if !finite(*normal) {
@@ -362,6 +438,31 @@ fn finish(raw: RawMesh) -> Result<Mesh, LoadError> {
     for normal in &mut normals {
         *normal = normalise_or_zero(*normal);
     }
+    let triangle_count = indices.len() / 3;
+    let lods = match lods {
+        Some(lods) => {
+            let mut next = 0usize;
+            for lod in &lods {
+                if lod.first_triangle as usize != next {
+                    return Err(decode("LOD ranges are not contiguous"));
+                }
+                next = next
+                    .checked_add(lod.triangle_count as usize)
+                    .ok_or_else(|| decode("LOD range overflows"))?;
+                if next > triangle_count {
+                    return Err(decode("LOD range exceeds the triangle count"));
+                }
+            }
+            if next != triangle_count {
+                return Err(decode("LOD ranges do not cover every triangle"));
+            }
+            lods
+        }
+        None => vec![MeshLod {
+            first_triangle: 0,
+            triangle_count: triangle_count as u32,
+        }],
+    };
     let center = Vector3::new(
         (bounds_min.x + bounds_max.x) * 0.5,
         (bounds_min.y + bounds_max.y) * 0.5,
@@ -381,6 +482,7 @@ fn finish(raw: RawMesh) -> Result<Mesh, LoadError> {
         normals,
         uvs,
         indices,
+        lods,
         bounds: MeshBounds {
             min: bounds_min,
             max: bounds_max,

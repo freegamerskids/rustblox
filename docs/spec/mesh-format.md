@@ -1358,3 +1358,59 @@ for `facs_data_size`.
 23. **v6 `COREMESH` vertex size.** Candidate A (adopted): fixed 40 bytes, like
     v4/v5. Candidate B: 36-byte vertices occur, with no header field to signal
     them. A version-6 capture with a 36-byte vertex would distinguish them.
+
+## 11. Implementation notes (`rbx-assets`)
+
+This section records how the crate implements the contract above. It does not
+change the normative rules.
+
+- **Entry point and routing.** `rbx_assets::decode_mesh_bytes` sniffs a
+  self-contained mesh. A body beginning `version ` is always routed to the
+  FileMesh decoder, even when the version line is malformed, so it is never
+  retried as OBJ. The asset pipeline reaches the same function through
+  `mesh::decode_mesh`; the remote sniffer classifies the `version ` signature
+  as a mesh instead of rejecting it.
+- **Versions decoded.** `mesh_roblox.rs` decodes 1.00, 1.01, 2.00, 3.00,
+  3.01, 4.00, 4.01 and 5.00. Versions 6.00 and 7.00 are recognised as chunked
+  containers: the framing is checked (truncated headers, chunk sizes past EOF,
+  duplicate known chunks, `COREMESH` presence and chunk version), then the
+  asset fails as `unsupported_format` naming the version and offset. There is
+  no Draco dependency and no v6/v7 payload output.
+- **Output value.** Every FileMesh version produces the shared
+  `rbx_assets::Mesh`: unit-box positions, engine-space normals, top-left UVs,
+  triangle indices, source `bounds`/`center`/`extent`, and `Mesh::lods` face
+  ranges. No 180-degree Y rotation is applied. Version 1.00 positions are
+  halved and version 1 UV `v` is `1 - v`; 1.01 and later use the stored
+  values. Bounds include every decoded vertex, including unreferenced ones.
+- **LODs.** Version 3.00 and later boundary lists are validated (first offset
+  zero, strictly increasing, last equal to `num_faces`) and become `MeshLod`
+  ranges over the shared triangle buffer. A zero- or one-entry list, and every
+  version 1/2 file, yields one range covering all faces. glTF and OBJ files
+  also yield one range, so consumers see one shape of metadata.
+- **Vertices and attributes.** The shared `Mesh` has no tangent, colour,
+  skinning or FACS fields. The 4 packed tangent bytes and optional RGBA bytes
+  are consumed and ignored; the colour default is not observable. Skinning
+  records, bones, the bone-name table and subsets are parsed and validated
+  for v4/v5 (including parent/LOD-parent cycles, name termination, subset
+  ranges and bone indices), then discarded. The v5 FACS blob is skipped after
+  checking its 24-byte header and that its inner sizes end exactly at the blob
+  boundary. A weighted vertex outside every subset is rejected.
+- **Residual confidence.** The v4/v5 vertex record is fixed at the full
+  40-byte form, as §5.5 and open question 1 choose; a real 36-byte v4/v5 file
+  cannot be decoded from the header alone and is treated as malformed. The
+  packed tangent bias (`(byte - 127) / 127`) is not evaluated because no
+  tangent survives into `Mesh`. Bone matrices and weights are range-checked
+  but not interpreted, because no skin output exists. The v3.01, 4.01 and
+  5.00 `.01` deltas remain unobservable in the container.
+- **Errors and limits.** Every FileMesh decode error is a `LoadError` with
+  kind `decode`, `too_large` or `unsupported_format`, and its detail names
+  the four-character version and the byte offset. Counts are multiplied in
+  `u64` and compared with the remaining body and the 4,000,000
+  vertex/triangle, 512 MiB body and 128 MiB decoded-data limits before any
+  vector is allocated.
+- **Tests.** `crates/rbx-assets/tests/mesh_roblox.rs` builds the complete
+  78-byte 1.00 and 157-byte 3.00 files, the 1.01/2.00/4.00/5.00 header
+  prefixes and bodies, LOD partitions for v3-v5, the negative vectors, and a
+  truncation sweep at every byte offset of the complete files. The remote
+  integration test fetches a synthetic FileMesh through a fake transport and
+  asserts the decoded bounds. No Roblox asset bytes are committed.

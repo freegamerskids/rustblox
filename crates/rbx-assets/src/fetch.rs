@@ -427,6 +427,7 @@ enum RemoteFormat {
     MpegAudio,
     Gltf,
     Obj,
+    FileMesh,
     Rbxm,
     Rbxmx,
 }
@@ -540,8 +541,9 @@ fn validate_payload(
 fn unsupported_payload(asset_id: u64, kind: AssetKind, detail: &str) -> LoadError {
     let message = if kind == AssetKind::Mesh {
         format!(
-            "rbxassetid://{asset_id}: Roblox's proprietary .mesh container is not supported \
-             by rustblox; {detail}"
+            "rbxassetid://{asset_id}: the response is not a supported mesh \
+             (glTF/GLB, Wavefront OBJ or the Roblox .mesh FileMesh container is expected); \
+             {detail}"
         )
     } else {
         format!(
@@ -581,6 +583,8 @@ fn classify(kind: AssetKind, bytes: &[u8]) -> Option<RemoteFormat> {
         AssetKind::Mesh => {
             if bytes.starts_with(b"glTF") || starts_with_json_object(bytes) {
                 Some(RemoteFormat::Gltf)
+            } else if bytes.starts_with(b"version ") {
+                Some(RemoteFormat::FileMesh)
             } else if looks_like_obj(bytes) {
                 Some(RemoteFormat::Obj)
             } else {
@@ -650,6 +654,10 @@ mod tests {
         );
         assert!(classify(AssetKind::Mesh, b"glTFrest").is_some());
         assert!(classify(AssetKind::Mesh, b"v 0 0 0\nf 1 1 1\n").is_some());
+        assert_eq!(
+            classify(AssetKind::Mesh, b"version 1.00\nrest"),
+            Some(RemoteFormat::FileMesh)
+        );
         assert!(classify(AssetKind::Mesh, b"\x04\x00\x00\x00binary").is_none());
         assert!(classify(AssetKind::Model, b"<roblox!rest").is_some());
     }

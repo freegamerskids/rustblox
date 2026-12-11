@@ -7,10 +7,10 @@
 //!   accepted scheme ([`ContentRef`], [`ContentStore`]);
 //! - the read-only content directory and its `manifest.json`, with SHA-256
 //!   verification ([`Manifest`], [`ManifestEntry`]);
-//! - decoding of PNG, JPEG and TGA images ([`Image`]), glTF 2.0/GLB and
-//!   Wavefront OBJ meshes normalised to the unit box ([`Mesh`]), WAV, Ogg
-//!   Vorbis, FLAC and MP3 audio ([`AudioClip`]), and validated pass-through of
-//!   `.rbxm`/`.rbxmx` containers ([`AssetContainer`]);
+//! - decoding of PNG, JPEG and TGA images ([`Image`]), glTF 2.0/GLB, Wavefront
+//!   OBJ and Roblox FileMesh meshes normalised to the unit box ([`Mesh`]),
+//!   WAV, Ogg Vorbis, FLAC and MP3 audio ([`AudioClip`]), and validated
+//!   pass-through of `.rbxm`/`.rbxmx` containers ([`AssetContainer`]);
 //! - per-kind cached artifacts and the explicit load-state machine
 //!   ([`ContentProvider`], [`AssetFetchStatus`]);
 //! - the injectable remote transport, fetch policy, request budget and
@@ -32,6 +32,7 @@ mod image;
 mod kind;
 mod manifest;
 mod mesh;
+mod mesh_roblox;
 mod percent;
 mod provider;
 mod remote;
@@ -52,7 +53,7 @@ pub use fetch::{
 pub use image::Image;
 pub use kind::AssetKind;
 pub use manifest::{Manifest, ManifestEntry};
-pub use mesh::{Mesh, MeshBounds};
+pub use mesh::{Mesh, MeshBounds, MeshLod, decode_mesh_bytes};
 pub use provider::{AssetFetchStatus, ContentProvider, ProviderEvent, RequestHandle};
 pub use remote::{
     MAX_REMOTE_ASSET_BYTES, RemoteError, RemoteErrorKind, RemoteRequest, RemoteResponse,
