@@ -384,7 +384,8 @@ module.
   `SUBRK`/`DIVRK` operands are checked against the compiler. Crafted chunks
   with an unknown opcode, an out-of-range register, constant, prototype or
   jump, a missing auxiliary word, and a broken capture sequence are rejected
-  with the matching typed error.
+  with the matching typed error. A chunk that leaves the instruction after
+  `FASTCALL` encoded, the historical crash, is rejected as an unknown opcode.
 - `crates/rbx-bytecode/tests/real_modules.rs` (ignored, needs Roblox content):
   compares instruction streams against same-version Studio sources, executes
   two real modules against the Studio-compiled versions, bulk-translates and

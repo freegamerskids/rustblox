@@ -376,3 +376,51 @@ fn translation_rejects_invalid_operands_in_compiled_sources() {
         Err(Error::OperandOutOfRange { field: "A", .. })
     ));
 }
+
+/// The historical bug: `FASTCALL` was walked as two words, so the following
+/// `GETIMPORT` was treated as its auxiliary word and its opcode byte stayed
+/// encoded. The verifier must reject that chunk instead of handing it to the
+/// VM.
+#[test]
+fn verifier_rejects_an_undecoded_instruction_after_fastcall() {
+    let stock = compile("local t = {...} return math.max(unpack(t))", 1);
+    let broken = v14::encode(&stock).expect("encodes");
+    let container = v14::Container::parse(&broken).expect("parses encoded chunk");
+    let mut skipped = None;
+    for function in 0..container.functions().len() {
+        let (offset, count) = container.function_code(function).expect("locates code");
+        for instruction in 0..count {
+            if code_word(&broken, offset, instruction) & 0xff == u32::from(v14::encode_opcode(68)) {
+                skipped = Some(offset + (instruction + 1) * 4);
+                break;
+            }
+        }
+        if skipped.is_some() {
+            break;
+        }
+    }
+    let skipped = skipped.expect("the source compiles to FASTCALL");
+    assert_eq!(
+        u32::from_le_bytes(broken[skipped..skipped + 4].try_into().expect("word")) & 0xff,
+        u32::from(v14::encode_opcode(12)),
+        "FASTCALL is followed by the encoded GETIMPORT"
+    );
+    let mut decoded = broken.clone();
+    for function in 0..container.functions().len() {
+        let (offset, count) = container.function_code(function).expect("locates code");
+        let mut instruction = 0;
+        while instruction < count {
+            let word = code_word(&broken, offset, instruction);
+            let op = v14::decode_opcode((word & 0xff) as u8);
+            if offset + instruction * 4 != skipped {
+                let word = u32::from(op) | (word & 0xffff_ff00);
+                set_code_word(&mut decoded, offset, instruction, word);
+            }
+            instruction += if v14::takes_aux(op) { 2 } else { 1 };
+        }
+    }
+    assert!(matches!(
+        v14::verify(&decoded),
+        Err(Error::UnknownOpcode { byte, .. }) if byte == v14::encode_opcode(12)
+    ));
+}
