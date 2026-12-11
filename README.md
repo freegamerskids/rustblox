@@ -113,16 +113,17 @@ assets, and nothing here is translated from decompiled or disassembled Roblox co
 
 ## Limitations
 
-- **Networking is not wire-compatible yet.** `rbx-net` currently speaks an original protocol
-  (`docs/spec/net-protocol.md`, marked interim). Roblox-protocol compatibility is the stated target;
-  the interim protocol is removed when the compatible transport lands.
-- Connecting to Roblox's live services needs account authentication and a place auth ticket. The
-  handshake carries the ticket, but ticket acquisition and login are not implemented yet; today's
-  session modes are in-process.
-- Engine parity is partial: some properties are absent or fall back to zero, surface maps beyond base
-  colour shade approximately, terrain casts no sun shadows, water waves are visual-only, and a few
-  subsystems (for example gamepad GUI navigation at the time of writing) are still being finished.
-  Each spec's open-questions section lists what is unresolved.
+- **Networking is mid-migration.** The Roblox-protocol stack lands in pieces under `rbx-net::roblox`:
+  RakNet transport, the join handshake with ticket carriage, `0x0B` join data and the `0x83`
+  application chain. `player session` still runs the interim `RBXN` protocol
+  (`docs/spec/net-protocol.md`) until the physics/visual channels and remotes land; then it is removed.
+- **Live-service joins are not wired end to end.** The ticket provider and the `player auth-ticket`
+  diagnostic obtain a place ticket from a caller-supplied session cookie; a client mode that joins
+  Roblox's servers and builds the world from join data is the next step. Credentials are never
+  logged or stored.
+- **Engine parity is partial.** Mesh LODs are decoded but the renderer submits the full index buffer;
+  mesh collision decomposition is approximate; some property defaults remain zero-fallbacks; audio
+  device loss is not recovered until restart. Each spec's open-questions section lists the rest.
 - Formats: binary `String`/`ProtectedString`/`ContentId` are distinguished only when the declared
   property type is known; XML cannot carry an `AssetContentMap` bundle id.
 - Audio device loss is not recovered until restart; audio is mixed at 48 kHz and linearly resampled
