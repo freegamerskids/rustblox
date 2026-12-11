@@ -337,6 +337,8 @@ pub(crate) struct HostState {
     pub(crate) input_dispatching: bool,
     /// The GUI interaction provider installed by the integration layer.
     pub(crate) gui: Option<Rc<dyn crate::gui_api::GuiInteraction>>,
+    /// The camera projection provider installed by the integration layer.
+    pub(crate) camera: Option<Rc<dyn crate::CameraProjection>>,
     /// The `GuiService.SelectedObject` referent, when a script selected one.
     pub(crate) selected_object: Option<Ref>,
     /// The client core UI registry, when the host installed one.
@@ -435,6 +437,7 @@ impl HostState {
             input_pending: Vec::new(),
             input_dispatching: false,
             gui: None,
+            camera: None,
             selected_object: None,
             core_gui: None,
             core_scripts: HashSet::new(),
@@ -885,6 +888,18 @@ impl ScriptContext {
     /// and `GuiService.SelectedObject`.
     pub fn set_gui_interaction(&mut self, provider: Rc<dyn crate::gui_api::GuiInteraction>) {
         self.state.borrow_mut().gui = Some(provider);
+    }
+
+    /// Installs the camera projection provider behind the `Camera`
+    /// screen-space methods.
+    pub fn set_camera_projection(&mut self, provider: Rc<dyn crate::CameraProjection>) {
+        self.state.borrow_mut().camera = Some(provider);
+    }
+
+    /// Removes the camera projection provider, so the `Camera` screen-space
+    /// methods raise the missing-provider error again.
+    pub fn clear_camera_projection(&mut self) {
+        self.state.borrow_mut().camera = None;
     }
 
     /// Installs the client core UI registry behind `GuiService` and

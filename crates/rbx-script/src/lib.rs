@@ -15,6 +15,7 @@ mod anim;
 mod anim_api;
 mod api;
 mod audio;
+mod camera_api;
 mod character;
 mod character_api;
 mod content;
@@ -51,6 +52,9 @@ pub use anim::{
 pub use audio::{
     AudioArgument, AudioEnumValue, AudioEvent, AudioResultValue, AudioService, AudioServiceError,
     AudioValue, PlayerEvent, SoundAsset, SoundAssetResolver, SoundEvent, WiringEvent,
+};
+pub use camera_api::{
+    CameraProjection, CameraViewport, MAX_FIELD_OF_VIEW, MIN_FIELD_OF_VIEW, ProjectedCameraPoint,
 };
 pub use character::{CharacterError, CharacterService, PropertyOutcome, PropertyWrite};
 pub use content::{ContentEvent, ContentKind, ContentService, ContentStatus};

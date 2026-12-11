@@ -275,6 +275,25 @@ assigns it, so the first line of a `LocalScript` can read
 `workspace.CurrentCamera` and receive a `Camera` instance. The native camera
 controller then drives that same instance.
 
+A script write is authoritative in `Scriptable` mode. The default controller
+claims a camera's `CameraType` only while it is still the untouched `Fixed`
+default; if a `LocalScript` sets `Scriptable` (or another mode) before the
+local character spawns, the character install retargets `CameraSubject` but
+leaves `CameraType` alone. Setting `Custom` again resumes the follow camera on
+the next frame. The render snapshot reads `Camera.CFrame` from the instance
+every frame, so it always presents the latest write.
+
+`Camera:WorldToViewportPoint`, `WorldToScreenPoint`, `ViewportPointToRay` and
+`ScreenPointToRay` follow `rendering.md` §3.3.6. The integration layer rebuilds
+`rbx-render`'s camera description from the stored properties on every call, so
+a write to `CFrame`, `FieldOfView` or the projection properties is visible to
+the next call. `Camera.ViewportSize` is written by the client host from the
+logical client viewport (`Engine::set_client_size`) and is the fullscreen
+projection size for a host with no device cutout; the top-left GUI inset comes
+from `GuiService:GetGuiInset()`. `Camera:GetRenderCFrame` returns `CFrame`
+because no VR head transform is installed. A read-only `Camera.ViewportSize`
+write is rejected, and `FieldOfView` writes are clamped to `[1, 120]`.
+
 ## 9. Not implemented
 
 The generic member path deliberately does not claim engine behaviour. A method

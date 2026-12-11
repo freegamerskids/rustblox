@@ -123,6 +123,10 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     {
         return Ok(Value::Function(function));
     }
+    if let Some(function) = crate::camera_api::member_function(lua, &this.host, &this.instance, key)
+    {
+        return Ok(Value::Function(function));
+    }
     if let Some(function) =
         crate::world_api::member_function(&this.host, &this.instance.class_name(), key)
     {
@@ -267,6 +271,11 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
         return Ok(Some(value));
     }
     if let Some(value) = crate::coregui_script::special_property(lua, host, instance, key)
+        .map_err(mlua::Error::from)?
+    {
+        return Ok(Some(value));
+    }
+    if let Some(value) = crate::camera_api::special_property(lua, host, instance, &class, key)
         .map_err(mlua::Error::from)?
     {
         return Ok(Some(value));

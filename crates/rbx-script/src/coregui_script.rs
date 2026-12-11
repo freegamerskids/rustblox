@@ -38,12 +38,8 @@ pub(crate) fn member_function(
                 move |lua, args: Variadic<Value>| -> mlua::Result<MultiValue> {
                     let (this, _) = self_args(args, "GetGuiInset")?;
                     let host = instance_host(&this, "GuiService")?;
-                    let top = host
-                        .borrow()
-                        .core_gui
-                        .as_ref()
-                        .map_or(0.0, |provider| provider.topbar_inset().height().max(0.0));
-                    let top_left = crate::datatypes::create_userdata(lua, Vector2::new(0.0, top))?;
+                    let inset = gui_inset(&host);
+                    let top_left = crate::datatypes::create_userdata(lua, inset)?;
                     let bottom_right = crate::datatypes::create_userdata(lua, Vector2::ZERO)?;
                     Ok(MultiValue::from_vec(vec![
                         Value::UserData(top_left),
@@ -198,6 +194,20 @@ pub(crate) fn write_member(instance: &rbx_dom::Instance, name: &str) -> Result<b
         return Err(ScriptError::ReadOnlyProperty(name.to_owned()));
     }
     Ok(false)
+}
+
+/// The top-left `GuiService:GetGuiInset()` vector.
+///
+/// A context without an installed core UI reports zero, matching the
+/// `GuiService` method. The camera projection methods use the same value so a
+/// screen-space camera call agrees with GUI coordinates.
+pub(crate) fn gui_inset(host: &Rc<RefCell<HostState>>) -> Vector2 {
+    let top = host
+        .borrow()
+        .core_gui
+        .as_ref()
+        .map_or(0.0, |provider| provider.topbar_inset().height().max(0.0));
+    Vector2::new(0.0, top)
 }
 
 fn self_args(

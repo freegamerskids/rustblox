@@ -280,6 +280,7 @@ pub(crate) fn write_property(
         )));
     };
     let variant = lua_to_variant(lua, host, value, Some(expected))?;
+    let variant = crate::camera_api::clamp_property_write(host, class, name, variant)?;
     let variant = crate::terrain_api::clamp_property_write(class, name, variant)?;
     validate_enum_value(host, class, name, &variant)?;
     validate_reference(host, class, name, &variant)?;
