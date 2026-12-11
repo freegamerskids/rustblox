@@ -11,4 +11,9 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-rbx-math.workspace = true
+
+flate2.workspace = true
+fs2.workspace = true
+ruzstd.workspace = true
+serde.workspace = true
+serde_json.workspace = true

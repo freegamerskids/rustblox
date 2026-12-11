@@ -3391,3 +3391,76 @@ These requirements are representations of the reflected security flags in
 
 
 
+
+### 14.6 Implementation notes (`rbx-services`)
+
+These notes record implementation decisions and the places where a vector in
+section 12 disagrees with the normative algorithm above. The crate is
+`crates/rbx-services`; the script-facing mapping of Luau values onto its model
+belongs to `rbx-script` and `player`.
+
+**Value model.** `value::Value` is a JSON-shaped table model: `Null`, `Bool`,
+`Number`, `String` (raw bytes, validated only by the encoder), `Buffer`,
+`Table`, a `Cyclic` marker and an `Unsupported` type marker. Tables keep
+numeric and string keys separate so the array/object/mixed classification of
+8.2 is implemented in one place. The Luau-to-model walk inserts `Cyclic` where
+it detects a repeated table and `Unsupported` for a value kind that cannot be
+serialised; the canonical encoder then produces the exact `JSONEncode:` and
+DataStore 103/104 texts. Decoded object keys are always strings, `null`
+members are omitted and array holes are preserved as missing numeric keys.
+
+**JSON.** Number formatting derives the shortest round-trip digits from Rust's
+`LowerExp` output and applies the ECMAScript plain/scientific thresholds.
+Buffer markers use a strict padded standard base64 and a deterministic zstd
+frame built from raw and run-length blocks with a pledged content size; the
+decoder accepts any `ruzstd`-decodable frame that pledges its size and stays
+within 50 MiB. Locks are `fs2` advisory locks on `<file>.lock`; writes use
+`<file>.tmp`, `fsync` and rename.
+
+**DataStore read cache.** A missing key (`nil, nil`) is not cached. A stored
+nil is cached because it returns a non-nil `DataStoreKeyInfo`. This keeps the
+budget vector of 12.7 observable: 60 reads of missing keys charge 60 units.
+Writes through a different object or process do not touch this object's cache
+until its 4,000 ms entry expires.
+
+**Budgets.** `datastore::budget::BudgetSet` exposes `CallResult::Queued` with a
+ticket. The host suspends the script thread, services the ticket when service
+time advances and repeats the operation with `Charge::Paid`. `UpdateAsync`
+acquires one read and one write unit as a pair; if only the write is missing
+the read is charged immediately and the write is queued. Cancellation refunds
+the write unit. Per-key byte windows are charged once per call.
+
+**MemoryStore scope.** Value size, expiration, name/key ranges, queue counts,
+sort keys, bounds, visibility, expiry, retries and the always-on 1,000,000
+item / 100 MB structure limits are implemented. The data-root request-unit and
+memory quotas and the per-partition request-unit quota of 6.7 are host policy
+(`--memorystore-quota`, default off) and are not modelled by this crate; the
+default local behaviour is therefore unchanged. Queue reads return
+`QueueRead::next_poll_ms`; `read_continue` resumes with the original deadline.
+
+**Vector discrepancies followed by the prose.**
+
+- 12.9 step 7: three items are invisible at `T0+2700`, so
+  `GetSizeAsync(true)` is 0 by the prose rule, not 1.
+- 12.4 U7: the input's second `é` is encoded as `%C3%A9` by the prose and RFC
+  3986. The table's `cinema.` drops it; the encoder follows the prose.
+- 12.7 "Independent budgets": at `p=1` the documented formula gives standard
+  write `60 + 40 = 100/min`; the bucket at `T0+2000` reports 61, not 60. The
+  read budget at step 5 has also refilled to its capacity by `T0+1000`; the
+  charge/reservation state is the observable part. The implementation follows
+  the bucket algorithm, not those two cells.
+
+**Marketplace.** `GetProductInfoAsync`/`GetProductInfo` support only
+`InfoType.Product` and `InfoType.GamePass`, per 10.3; `Asset`, `Bundle` and
+`Subscription` raise the offline info-type error. Asset and bundle ownership
+checks still use the optional catalogue maps. Receipts keep the per-universe
+`purchase-<8 digits>` sequence in `marketplace/receipts.json`; a granted
+receipt stays in the file with `"status":"granted"`.
+
+**HTTP, teleport and messaging.** `http::HttpTransport` is the only network
+boundary and nothing installs one automatically; JSON, GUID and URL encoding
+never consult the gates. Teleport writes the source job id supplied by the
+host through `TeleportService::set_source_job_id`. Messaging cursor files hold
+the minimum acknowledged position across a process's subscriptions of a
+topic. `BindToClose` and the shutdown sequence of section 11 belong to the
+script host and are not part of this crate.
