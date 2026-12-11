@@ -214,6 +214,37 @@ impl GlyphProvider for EmptyGlyphs {
     }
 }
 
+/// Wall-clock cost of building one GUI frame.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GuiBuildPhases {
+    /// Style resolution.
+    pub style: std::time::Duration,
+    /// Style-sheet discovery walk.
+    pub style_walk: std::time::Duration,
+    /// Catalog construction.
+    pub style_catalog: std::time::Duration,
+    /// Explicit-property computation.
+    pub style_explicit: std::time::Duration,
+    /// Cascade resolution.
+    pub style_resolve: std::time::Duration,
+    /// Pseudo-instance mapping.
+    pub style_overlays: std::time::Duration,
+    /// Mapping the DOM tree into plain GUI nodes.
+    pub map: std::time::Duration,
+    /// Laying the tree out.
+    pub layout: std::time::Duration,
+    /// Writing computed properties back to the DOM.
+    pub sync: std::time::Duration,
+    /// Flattening the layout into a draw list.
+    pub draw_list: std::time::Duration,
+    /// Building the hit tester.
+    pub hit_test: std::time::Duration,
+    /// Installing the hit tester on the client input runtime.
+    pub install: std::time::Duration,
+    /// The whole build, including root discovery and hit-tester installation.
+    pub total: std::time::Duration,
+}
+
 /// One frame of GUI mapped from client 1's `PlayerGui`.
 ///
 /// The layout is built once at the logical viewport with the supplied GUI
@@ -263,17 +294,98 @@ impl GuiFrame {
         inset: Vector2,
         selected: Option<NodeId>,
     ) -> Result<Self, rbx_dom::DomError> {
-        let scene = GuiScene::from_dom(dom);
+        Self::build_with_selection_profiled(dom, font, viewport, inset, selected, None)
+    }
+
+    /// Builds the GUI frame, filling the optional phase timings.
+    ///
+    /// The clock is only read when `phases` is `Some`, so an unprofiled frame
+    /// pays one option check per phase.
+    pub fn build_with_selection_profiled(
+        dom: &Dom,
+        font: &dyn FontMetrics,
+        viewport: &Viewport,
+        inset: Vector2,
+        selected: Option<NodeId>,
+        mut phases: Option<&mut GuiBuildPhases>,
+    ) -> Result<Self, rbx_dom::DomError> {
+        let mut scene_phases = crate::engine::GuiScenePhases::default();
+        let scene = GuiScene::from_dom_profiled(dom, Some(&mut scene_phases));
+        Self::add_scene_phases(&mut phases, scene_phases);
+        Self::compose(scene, font, viewport, inset, selected, phases)
+    }
+
+    /// Builds the GUI frame with a per-tree style cache.
+    ///
+    /// The cache skips the whole-tree style discovery while the DOM's change
+    /// tag is unchanged; the mapping and layout still run every frame.
+    pub fn build_with_cache(
+        cache: &mut crate::engine::GuiSceneCache,
+        dom: &Dom,
+        font: &dyn FontMetrics,
+        viewport: &Viewport,
+        inset: Vector2,
+        selected: Option<NodeId>,
+        mut phases: Option<&mut GuiBuildPhases>,
+    ) -> Result<Self, rbx_dom::DomError> {
+        let mut scene_phases = crate::engine::GuiScenePhases::default();
+        let scene = cache.scene(dom, Some(&mut scene_phases));
+        Self::add_scene_phases(&mut phases, scene_phases);
+        Self::compose(scene, font, viewport, inset, selected, phases)
+    }
+
+    /// Records the scene-building phases into the build timings.
+    fn add_scene_phases(
+        phases: &mut Option<&mut GuiBuildPhases>,
+        scene: crate::engine::GuiScenePhases,
+    ) {
+        if let Some(phases) = phases.as_deref_mut() {
+            phases.style += scene.style;
+            phases.style_walk += scene.style_walk;
+            phases.style_catalog += scene.style_catalog;
+            phases.style_explicit += scene.style_explicit;
+            phases.style_resolve += scene.style_resolve;
+            phases.style_overlays += scene.style_overlays;
+            phases.map += scene.map;
+        }
+    }
+
+    /// Lays out a mapped scene, writes computed properties and builds the
+    /// draw list and hit tester.
+    fn compose(
+        scene: GuiScene,
+        font: &dyn FontMetrics,
+        viewport: &Viewport,
+        inset: Vector2,
+        selected: Option<NodeId>,
+        mut phases: Option<&mut GuiBuildPhases>,
+    ) -> Result<Self, rbx_dom::DomError> {
+        let layout_start = std::time::Instant::now();
         let mut layout = scene.layout(viewport, font);
+        if let Some(phases) = phases.as_deref_mut() {
+            phases.layout += layout_start.elapsed();
+        }
+        let sync_start = std::time::Instant::now();
         let mut written = scene.sync_absolute_properties(&layout)?;
         scene.sync_layer_properties(viewport, &mut written)?;
+        if let Some(phases) = phases.as_deref_mut() {
+            phases.sync += sync_start.elapsed();
+        }
         let image_owners = image_owners(&scene, &layout);
         if let Some(selected) = selected {
             scene.append_selection_outline(&mut layout, selected);
         }
+        let draw_start = std::time::Instant::now();
         let draw_list = layout.draw_list();
+        if let Some(phases) = phases.as_deref_mut() {
+            phases.draw_list += draw_start.elapsed();
+        }
+        let hit_start = std::time::Instant::now();
         let hit_test =
             scene.hit_tester_with_defaults_at(layout, &ReflectionMetadata::default(), inset);
+        if let Some(phases) = phases {
+            phases.hit_test += hit_start.elapsed();
+        }
         Ok(Self {
             draw_list,
             hit_test,

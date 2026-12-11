@@ -183,6 +183,8 @@ Play options:
   --join <ID>        Join this live place and open its client replica
   --headless         Render offscreen; no window or display is opened
   --size <WxH>       Offscreen render size in pixels (default 1280x720)
+  --profile-frames   Print a per-frame phase timing table after the run
+                     (also RUSTBLOX_PROFILE_FRAMES=1)
   --frames <N>       Headless frames to render (default 60)
   --until-input-done Run through the last frame named by the input script
   --dt <SECONDS>     Fixed headless timestep (default 1/60)
@@ -1049,6 +1051,12 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut capture_every: Option<u64> = None;
     let mut capture_dir: Option<PathBuf> = None;
     let mut capture_on_input_mark = false;
+    let mut profile_frames = std::env::var_os("RUSTBLOX_PROFILE_FRAMES").is_some_and(|value| {
+        !matches!(
+            value.to_string_lossy().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "off" | "no"
+        )
+    });
     let mut content_dir: Option<PathBuf> = None;
     let mut fetch_assets: Option<bool> = None;
     let mut asset_cache_dir: Option<PathBuf> = None;
@@ -1233,6 +1241,13 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         }
                         no_value(inline, "--touch")?;
                         touch = true;
+                    }
+                    "profile-frames" => {
+                        if command != Command::Play {
+                            return Err("--profile-frames is only valid for `play`".to_owned());
+                        }
+                        no_value(inline, "--profile-frames")?;
+                        profile_frames = true;
                     }
                     "size" => {
                         if command != Command::Play {
@@ -1675,6 +1690,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             capture_every,
             capture_dir,
             capture_on_input_mark,
+            profile_frames,
         };
         headless.validate().map_err(|error| error.to_string())?;
         let place = place.ok_or_else(|| "missing place file".to_owned())?;

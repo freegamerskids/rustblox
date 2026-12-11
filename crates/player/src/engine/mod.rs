@@ -52,6 +52,7 @@ pub use gui::{
     DeliveredGuiAction, GuiActionKind, GuiScene, MonospaceFontMetrics, PlayerGuiHitTest,
     collect_screen_guis, player_gui_roots,
 };
+pub(crate) use gui::{GuiSceneCache, GuiScenePhases};
 pub use humanoid::CharacterSystem;
 pub use live::{LiveClient, LiveError, PendingJoin};
 pub use metadata::ReflectionMetadata;
@@ -500,6 +501,119 @@ pub fn write_error(record: &ErrorRecord, stderr: &mut impl Write) -> io::Result<
     Ok(())
 }
 
+/// Wall-clock cost of the engine phases of one client frame.
+///
+/// Filled only when a host asks for profiling through
+/// [`Engine::advance_profiled`]; the frame loop skips every clock read
+/// otherwise.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EngineFramePhases {
+    /// The script host's scheduler frame, including its signals and
+    /// resumption points.
+    pub script: rbx_script::ScriptFramePhases,
+    /// The whole script scheduler frame.
+    pub scheduler: std::time::Duration,
+    /// Content-phase work (package loads and image-consumer sync).
+    pub content: std::time::Duration,
+    /// The visual effects phase.
+    pub effects: std::time::Duration,
+    /// Delivering pending GUI interaction signals.
+    pub gui_events: std::time::Duration,
+    /// Character finish actions.
+    pub characters: std::time::Duration,
+    /// The native camera, control and animation controller.
+    pub controller: std::time::Duration,
+    /// The engine-side GUI layout and computed-property write-back.
+    pub gui_sync: std::time::Duration,
+    /// Style resolution inside [`EngineFramePhases::gui_sync`].
+    pub gui_style: std::time::Duration,
+    /// Mapping the GUI tree into plain nodes inside
+    /// [`EngineFramePhases::gui_sync`].
+    pub gui_map: std::time::Duration,
+    /// Laying the GUI out inside [`EngineFramePhases::gui_sync`].
+    pub gui_layout: std::time::Duration,
+    /// Writing computed properties back to the tree inside
+    /// [`EngineFramePhases::gui_sync`].
+    pub gui_write: std::time::Duration,
+    /// Work the host did outside the displayed engine, such as advancing an
+    /// in-process server and the other clients of a session.
+    pub host_extra: std::time::Duration,
+    /// The whole engine advance.
+    pub total: std::time::Duration,
+}
+
+/// Wall-clock cost of one engine boot.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EngineBootPhases {
+    /// Installing or finding the player module pair.
+    pub player_module: std::time::Duration,
+    /// Installing core localization tables.
+    pub localizations: std::time::Duration,
+    /// Installing the core script instances (source read, compile, create).
+    pub core_scripts: std::time::Duration,
+    /// Reading and normalising the source tree inside the core-script install.
+    pub core_source_load: std::time::Duration,
+    /// Creating the GUI and package instances inside the core-script install.
+    pub core_tree_install: std::time::Duration,
+    /// Running the initial script resumption point.
+    pub scripts: std::time::Duration,
+}
+
+/// Wall-clock cost of one in-process session construction.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SessionBootPhases {
+    /// Booting the server context.
+    pub server_boot: EngineBootPhases,
+    /// Decoding initial snapshots.
+    pub snapshots: std::time::Duration,
+    /// Building client replicas.
+    pub replicas: std::time::Duration,
+    /// Creating the client engines and their network services.
+    pub clients: std::time::Duration,
+    /// Booting each client context.
+    pub client_boot: EngineBootPhases,
+}
+
+/// Wall-clock cost of building one play session.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BootPhases {
+    /// Reading and importing the place file.
+    pub place_load: std::time::Duration,
+    /// Installing the player module template.
+    pub player_module: std::time::Duration,
+    /// Creating the content host.
+    pub content: std::time::Duration,
+    /// Loading core localization tables.
+    pub localizations: std::time::Duration,
+    /// Loading client flags.
+    pub client_flags: std::time::Duration,
+    /// The session constructor, including both boots.
+    pub session: std::time::Duration,
+    /// Session internals.
+    pub session_detail: SessionBootPhases,
+    /// Installing package-backed fonts.
+    pub fonts: std::time::Duration,
+}
+
+/// Mutable borrows of the GUI-sync sub-phase slots of [`EngineFramePhases`].
+struct GuiSyncPhases<'a> {
+    total: &'a mut std::time::Duration,
+    style: &'a mut std::time::Duration,
+    map: &'a mut std::time::Duration,
+    layout: &'a mut std::time::Duration,
+    write: &'a mut std::time::Duration,
+}
+
+/// Times `run` into `slot` when profiling is enabled.
+fn time_into<T>(slot: Option<&mut std::time::Duration>, run: impl FnOnce() -> T) -> T {
+    let start = slot.as_ref().map(|_| std::time::Instant::now());
+    let output = run();
+    if let (Some(slot), Some(start)) = (slot, start) {
+        *slot += start.elapsed();
+    }
+    output
+}
+
 /// A booted script host over a loaded place.
 ///
 /// The engine never reads a wall clock. [`Engine::boot`] runs the initial
@@ -820,7 +934,17 @@ impl Engine {
     /// Runs the initial resumption point: one start job per eligible script in
     /// preorder, then the deferred and runnable work that follows.
     pub fn boot(&mut self) {
+        self.boot_profiled(None);
+    }
+
+    /// Runs the initial resumption point, filling optional phase timings.
+    pub fn boot_profiled(&mut self, mut phases: Option<&mut EngineBootPhases>) {
+        let start = phases.as_ref().map(|_| std::time::Instant::now());
         self.install_player_module();
+        if let (Some(phases), Some(start)) = (phases.as_deref_mut(), start) {
+            phases.player_module += start.elapsed();
+        }
+        let start = phases.as_ref().map(|_| std::time::Instant::now());
         self.context.set_locale(&self.locale);
         if !self.core_localizations.is_empty() {
             let tables = std::mem::take(&mut self.core_localizations);
@@ -828,6 +952,10 @@ impl Engine {
                 eprintln!("warning: core localization tables: {error}");
             }
         }
+        if let (Some(phases), Some(start)) = (phases.as_deref_mut(), start) {
+            phases.localizations += start.elapsed();
+        }
+        let start = phases.as_ref().map(|_| std::time::Instant::now());
         if self.context.kind() == ScriptContextKind::Client
             && self.core_gui.is_none()
             && self.core_gui_error.is_none()
@@ -841,12 +969,29 @@ impl Engine {
                 }
                 (None, None) => rbx_coregui::CoreScriptConfig::embedded(),
             };
-            match rbx_coregui::install(&mut self.context, &config) {
+            let mut install_timings = rbx_coregui::CoreInstallTimings::default();
+            let profiled = if phases.is_some() {
+                Some(&mut install_timings)
+            } else {
+                None
+            };
+            match rbx_coregui::install_profiled(&mut self.context, &config, profiled) {
                 Ok(core) => self.core_gui = Some(core),
                 Err(error) => self.core_gui_error = Some(error),
             }
+            if let Some(phases) = phases.as_deref_mut() {
+                phases.core_source_load += install_timings.source_load;
+                phases.core_tree_install += install_timings.tree_install;
+            }
         }
+        if let (Some(phases), Some(start)) = (phases.as_deref_mut(), start) {
+            phases.core_scripts += start.elapsed();
+        }
+        let start = phases.as_ref().map(|_| std::time::Instant::now());
         self.context.boot();
+        if let (Some(phases), Some(start)) = (phases, start) {
+            phases.scripts += start.elapsed();
+        }
     }
 
     /// Replaces the core script set for the next boot.
@@ -1027,34 +1172,75 @@ impl Engine {
     ///
     /// Negative and non-finite deltas are treated as zero by the host.
     pub fn advance(&mut self, seconds: f64) {
-        if let Some(content) = &self.content {
-            self.context.run_content_phase();
-            let ready = self
-                .context_content
-                .as_ref()
-                .map(|service| service.borrow_mut().take_ready_keys())
-                .unwrap_or_default();
-            if !ready.is_empty() {
-                self.audio.borrow_mut().on_assets_ready(&ready);
-                let dom = self.context.dom();
-                content.borrow_mut().sync_image_consumers(&dom);
+        self.advance_profiled(seconds, None);
+    }
+
+    /// Advances simulated time by `seconds` and runs one scheduler frame,
+    /// filling the optional phase timings.
+    ///
+    /// Profiling only reads clocks when `phases` is `Some`; an unprofiled
+    /// frame pays one option check per phase.
+    pub fn advance_profiled(&mut self, seconds: f64, mut phases: Option<&mut EngineFramePhases>) {
+        let total_start = phases.as_ref().map(|_| std::time::Instant::now());
+        time_into(phases.as_deref_mut().map(|p| &mut p.content), || {
+            if let Some(content) = &self.content {
+                self.context.run_content_phase();
+                let ready = self
+                    .context_content
+                    .as_ref()
+                    .map(|service| service.borrow_mut().take_ready_keys())
+                    .unwrap_or_default();
+                if !ready.is_empty() {
+                    self.audio.borrow_mut().on_assets_ready(&ready);
+                    let dom = self.context.dom();
+                    content.borrow_mut().sync_image_consumers(&dom);
+                    // Resolved assets change collision meshes, effect textures
+                    // and sound data without a tree write, so the mirrors must
+                    // walk again even though the tree's tags did not move.
+                    self.audio.borrow_mut().invalidate_sync();
+                    self.effects.borrow_mut().invalidate_sync();
+                    self.physics.borrow_mut().invalidate_sync();
+                }
             }
-        }
+        });
         self.physics.borrow_mut().set_frame_delta(seconds);
-        self.context.advance(seconds);
+        let scheduler_start = phases.as_ref().map(|_| std::time::Instant::now());
+        self.context
+            .advance_profiled(seconds, phases.as_deref_mut().map(|p| &mut p.script));
+        if let (Some(phases), Some(start)) = (phases.as_deref_mut(), scheduler_start) {
+            phases.scheduler += start.elapsed();
+        }
         // Row 13: after the PreRender drain and before the render snapshot.
         if self.context.kind() == ScriptContextKind::Client {
-            self.effects.borrow_mut().step_frame(seconds);
+            time_into(phases.as_deref_mut().map(|p| &mut p.effects), || {
+                self.effects.borrow_mut().step_frame(seconds);
+            });
         }
-        self.dispatch_gui_events();
-        let actions = self.characters.borrow_mut().take_finish_actions();
-        self.apply_character_finish(actions);
-        self.update_player_controller(seconds);
+        time_into(phases.as_deref_mut().map(|p| &mut p.gui_events), || {
+            self.dispatch_gui_events();
+        });
+        time_into(phases.as_deref_mut().map(|p| &mut p.characters), || {
+            let actions = self.characters.borrow_mut().take_finish_actions();
+            self.apply_character_finish(actions);
+        });
+        time_into(phases.as_deref_mut().map(|p| &mut p.controller), || {
+            self.update_player_controller(seconds);
+        });
         if self.context.kind() == ScriptContextKind::Client {
-            self.gui_sync_error = self
-                .sync_gui_computed_properties()
-                .err()
-                .map(|error| error.to_string());
+            let result =
+                self.sync_gui_computed_properties_profiled(phases.as_deref_mut().map(|p| {
+                    GuiSyncPhases {
+                        total: &mut p.gui_sync,
+                        style: &mut p.gui_style,
+                        map: &mut p.gui_map,
+                        layout: &mut p.gui_layout,
+                        write: &mut p.gui_write,
+                    }
+                }));
+            self.gui_sync_error = result.err().map(|error| error.to_string());
+        }
+        if let (Some(phases), Some(start)) = (phases, total_start) {
+            phases.total += start.elapsed();
         }
     }
 
@@ -1088,6 +1274,53 @@ impl Engine {
     /// `TextBounds` and `AbsoluteCanvasSize`, which is what scripts read on
     /// the next frame. Returns the number of property writes performed.
     pub fn sync_gui_computed_properties(&mut self) -> Result<usize, EngineError> {
+        self.sync_gui_computed_properties_profiled(None)
+    }
+
+    /// [`Self::sync_gui_computed_properties`] with optional sub-phase timings.
+    fn sync_gui_computed_properties_profiled(
+        &mut self,
+        phases: Option<GuiSyncPhases<'_>>,
+    ) -> Result<usize, EngineError> {
+        let Some(input) = &self.input else {
+            return Ok(0);
+        };
+        if input.has_gui_override() {
+            return Ok(0);
+        }
+        let Some(phases) = phases else {
+            return self.sync_gui_computed_properties_unprofiled();
+        };
+        let start = std::time::Instant::now();
+        let viewport = rbx_gui::Viewport::desktop(input.client_size(), input.gui_inset());
+        let dom = self.context.dom();
+        let mut scene_phases = crate::engine::gui::GuiScenePhases::default();
+        let scene = GuiScene::from_dom_profiled(&dom, Some(&mut scene_phases));
+        *phases.style += scene_phases.style;
+        *phases.map += scene_phases.map;
+        let layout_start = std::time::Instant::now();
+        let layout = match &self.gui_font {
+            Some(font) => scene.layout(&viewport, font.as_ref()),
+            None => {
+                let fallback = MonospaceFontMetrics::default();
+                scene.layout(&viewport, &fallback)
+            }
+        };
+        *phases.layout += layout_start.elapsed();
+        let write_start = std::time::Instant::now();
+        let mut written = scene
+            .sync_absolute_properties(&layout)
+            .map_err(EngineError::Dom)?;
+        scene
+            .sync_layer_properties(&viewport, &mut written)
+            .map_err(EngineError::Dom)?;
+        *phases.write += write_start.elapsed();
+        *phases.total += start.elapsed();
+        Ok(written)
+    }
+
+    /// The unprofiled computed-property sync.
+    fn sync_gui_computed_properties_unprofiled(&mut self) -> Result<usize, EngineError> {
         let Some(input) = &self.input else {
             return Ok(0);
         };

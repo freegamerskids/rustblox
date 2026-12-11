@@ -569,7 +569,7 @@ fn gui_state(instance: &rbx_dom::Instance, value: u32) {
 /// Whether the object is a `GuiButton`.
 fn is_button(instance: &rbx_dom::Instance) -> bool {
     matches!(
-        instance.class_name().as_str(),
+        instance.class_name(),
         "TextButton" | "ImageButton" | "GuiButton"
     )
 }

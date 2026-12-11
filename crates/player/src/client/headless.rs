@@ -35,13 +35,13 @@ use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, ElementState, Ime, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::keyboard::PhysicalKey;
 
-use super::frame::FrameDriver;
+use super::frame::{FrameDriver, FrameProfile};
 use super::host::{PlayHost, SessionClientView};
 use super::input::{InputTranslator, key_event};
 use super::input_script::{InputScript, KeyAction, MouseLockAction, ScheduledEvent, ScriptEvent};
 use super::overlay::{GuiOverlay, ImageAssetResolver, NullImageResolver};
-use super::runner::{PlayError, PlayOptions, build_play_session};
-use crate::engine::ServicesConfig;
+use super::runner::{PlayError, PlayOptions, build_play_session_profiled};
+use crate::engine::{BootPhases, ServicesConfig};
 
 /// How a headless run decides when to stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +81,8 @@ pub struct HeadlessOptions {
     pub capture_dir: Option<PathBuf>,
     /// Capture each `mark` line from the input script.
     pub capture_on_input_mark: bool,
+    /// Print a per-frame phase timing table.
+    pub profile_frames: bool,
 }
 
 impl HeadlessOptions {
@@ -169,7 +171,53 @@ pub fn run_play_headless(
 ) -> Result<(), PlayError> {
     options.validate()?;
     headless.validate()?;
-    let (session, resolver) = build_play_session(&options, services)?;
+    let boot_start = std::time::Instant::now();
+    let mut boot_phases = headless.profile_frames.then(BootPhases::default);
+    let (session, resolver) =
+        build_play_session_profiled(&options, services, boot_phases.as_mut())?;
+    let boot = boot_start.elapsed();
+    if let Some(phases) = boot_phases {
+        let s = |duration: std::time::Duration| duration.as_secs_f64();
+        writeln!(
+            stdout,
+            "profile: boot {:.3} s (place {:.3}, player module {:.3}, content {:.3}, \
+             localizations {:.3}, flags {:.3}, fonts {:.3})",
+            s(boot),
+            s(phases.place_load),
+            s(phases.player_module),
+            s(phases.content),
+            s(phases.localizations),
+            s(phases.client_flags),
+            s(phases.fonts)
+        )
+        .map_err(PlayError::Output)?;
+        let detail = phases.session_detail;
+        writeln!(
+            stdout,
+            "profile:   session {:.3} (server boot {:.3} [core {:.3}, scripts {:.3}], \
+             snapshots {:.3}, replicas {:.3}, clients {:.3}, client boot {:.3} [core {:.3}: \
+             load {:.3}, tree {:.3}; scripts {:.3}])",
+            s(phases.session),
+            s(detail.server_boot.player_module
+                + detail.server_boot.localizations
+                + detail.server_boot.core_scripts
+                + detail.server_boot.scripts),
+            s(detail.server_boot.core_scripts),
+            s(detail.server_boot.scripts),
+            s(detail.snapshots),
+            s(detail.replicas),
+            s(detail.clients),
+            s(detail.client_boot.player_module
+                + detail.client_boot.localizations
+                + detail.client_boot.core_scripts
+                + detail.client_boot.scripts),
+            s(detail.client_boot.core_scripts),
+            s(detail.client_boot.core_source_load),
+            s(detail.client_boot.core_tree_install),
+            s(detail.client_boot.scripts)
+        )
+        .map_err(PlayError::Output)?;
+    }
     let host: Box<dyn PlayHost> = Box::new(SessionClientView::new(session));
     let mut renderer = open_headless_renderer()?;
     run_headless_host(
@@ -239,7 +287,19 @@ pub(crate) fn run_headless_host(
     let mut mouse_lock_release: Option<u64> = None;
     let mut size = options.size;
     let mut report = HeadlessReport::default();
-    drain_output(host.as_mut(), stdout, stderr)?;
+    let mut profiles: Vec<FrameProfile> = Vec::new();
+    if options.profile_frames {
+        let dom = host.engine().context().dom();
+        let instances = dom.root().descendants().len();
+        let layers = crate::engine::collect_screen_guis(&crate::engine::player_gui_roots(&dom));
+        let gui_instances: usize = layers.iter().map(|layer| layer.descendants().len()).sum();
+        writeln!(
+            stdout,
+            "profile: DataModel instances {instances}, ScreenGui layers {}, GUI instances {gui_instances}",
+            layers.len()
+        )
+        .map_err(PlayError::Output)?;
+    }
 
     for frame in 0..end_frame {
         let mut pending = Vec::new();
@@ -295,11 +355,14 @@ pub(crate) fn run_headless_host(
             }
         }
 
+        let mut profile = options.profile_frames.then(FrameProfile::default);
+        let frame_start = profile.as_ref().map(|_| std::time::Instant::now());
         let driven = {
             let font = gui.font();
-            driver.advance(host.as_mut(), options.dt, pending, font)?
+            driver.advance_profiled(host.as_mut(), options.dt, pending, font, profile.as_mut())?
         };
         host.health()?;
+        let overlay_start = profile.as_ref().map(|_| std::time::Instant::now());
         gui.prepare(
             &driven.gui.draw_list,
             &driven.gui.image_owners,
@@ -309,25 +372,34 @@ pub(crate) fn run_headless_host(
         if let Some(renderer) = renderer.as_deref_mut() {
             gui.upload_images(renderer)?;
         }
+        if let (Some(profile), Some(start)) = (profile.as_mut(), overlay_start) {
+            profile.overlay += start.elapsed();
+        }
 
         let paths = capture_paths(&options, frame, &marks);
+        let snapshot_start = profile.as_ref().map(|_| std::time::Instant::now());
         let snapshot = driven.input.build();
+        if let (Some(profile), Some(start)) = (profile.as_mut(), snapshot_start) {
+            profile.snapshot += start.elapsed();
+        }
         if let Some(renderer) = renderer.as_deref_mut() {
             if let Some(snapshot) = snapshot.as_ref() {
-                if paths.is_empty() {
-                    renderer.render_to_offscreen_with_overlay(
-                        snapshot,
-                        size.0,
-                        size.1,
-                        Some(gui.submission()),
-                    )?;
-                } else {
-                    let pixels = renderer.render_to_rgba_with_overlay(
-                        snapshot,
-                        size.0,
-                        size.1,
-                        Some(gui.submission()),
-                    )?;
+                let render_start = profile.as_ref().map(|_| std::time::Instant::now());
+                renderer.render_to_offscreen_with_overlay(
+                    snapshot,
+                    size.0,
+                    size.1,
+                    Some(gui.submission()),
+                )?;
+                if let (Some(profile), Some(start)) = (profile.as_mut(), render_start) {
+                    profile.render += start.elapsed();
+                }
+                if !paths.is_empty() {
+                    let readback_start = profile.as_ref().map(|_| std::time::Instant::now());
+                    let pixels = renderer.read_back_rgba(size.0, size.1)?;
+                    if let (Some(profile), Some(start)) = (profile.as_mut(), readback_start) {
+                        profile.readback += start.elapsed();
+                    }
                     for path in &paths {
                         write_png(path, size.0, size.1, &pixels)?;
                         report.captures.push(HeadlessCaptureRecord {
@@ -356,12 +428,102 @@ pub(crate) fn run_headless_host(
 
         drain_output(host.as_mut(), stdout, stderr)?;
         report.frames += 1;
+        if let (Some(mut profile), Some(start)) = (profile, frame_start) {
+            profile.total = start.elapsed();
+            profile.frame = frame;
+            profiles.push(profile);
+        }
         if driven.core_left {
             break;
         }
     }
 
+    if options.profile_frames {
+        print_profile_table(&profiles, stdout)?;
+    }
     Ok(report)
+}
+
+/// Writes the per-frame timing table, in milliseconds, plus the mean row.
+fn print_profile_table(profiles: &[FrameProfile], stdout: &mut dyn Write) -> Result<(), PlayError> {
+    if profiles.is_empty() {
+        return Ok(());
+    }
+    type Column = (&'static str, fn(&FrameProfile) -> std::time::Duration);
+    const COLUMNS: &[Column] = &[
+        ("total", |p| p.total),
+        ("input", |p| p.input),
+        ("engine", |p| p.engine.total),
+        ("sched", |p| p.engine.scheduler),
+        ("sig", |p| p.engine.script.signals),
+        ("resume", |p| p.engine.script.resume),
+        ("phys", |p| p.engine.script.physics),
+        ("audio", |p| p.engine.script.audio),
+        ("net", |p| p.engine.script.network),
+        ("anim", |p| p.engine.script.animations),
+        ("inrow", |p| p.engine.script.input),
+        ("svc", |p| p.engine.script.services),
+        ("fx", |p| p.engine.effects),
+        ("ctrl", |p| p.engine.controller),
+        ("hostx", |p| p.engine.host_extra),
+        ("eng_gui", |p| p.engine.gui_sync),
+        ("eg_style", |p| p.engine.gui_style),
+        ("eg_map", |p| p.engine.gui_map),
+        ("eg_layout", |p| p.engine.gui_layout),
+        ("eg_write", |p| p.engine.gui_write),
+        ("style", |p| p.gui.style),
+        ("st_walk", |p| p.gui.style_walk),
+        ("st_cat", |p| p.gui.style_catalog),
+        ("st_expl", |p| p.gui.style_explicit),
+        ("st_res", |p| p.gui.style_resolve),
+        ("st_ovl", |p| p.gui.style_overlays),
+        ("map", |p| p.gui.map),
+        ("layout", |p| p.gui.layout),
+        ("sync", |p| p.gui.sync),
+        ("draw", |p| p.gui.draw_list),
+        ("hit", |p| p.gui.hit_test),
+        ("install", |p| p.gui.install),
+        ("core", |p| p.core),
+        ("scene", |p| p.scene),
+        ("snap", |p| p.snapshot),
+        ("overlay", |p| p.overlay),
+        ("render", |p| p.render),
+        ("read", |p| p.readback),
+    ];
+    writeln!(
+        stdout,
+        "profile: per-frame timings (ms), {} frames",
+        profiles.len()
+    )
+    .map_err(PlayError::Output)?;
+    write!(stdout, "{:>5}", "frame").map_err(PlayError::Output)?;
+    for (name, _) in COLUMNS {
+        write!(stdout, " {name:>8}").map_err(PlayError::Output)?;
+    }
+    writeln!(stdout).map_err(PlayError::Output)?;
+    let ms = |duration: std::time::Duration| duration.as_secs_f64() * 1000.0;
+    let mut sums = vec![0.0_f64; COLUMNS.len()];
+    for profile in profiles {
+        write!(stdout, "{:>5}", profile.frame).map_err(PlayError::Output)?;
+        for (index, (_, value)) in COLUMNS.iter().enumerate() {
+            let milliseconds = ms(value(profile));
+            sums[index] += milliseconds;
+            write!(stdout, " {milliseconds:>8.2}").map_err(PlayError::Output)?;
+        }
+        writeln!(stdout).map_err(PlayError::Output)?;
+    }
+    let count = profiles.len() as f64;
+    write!(stdout, "{:>5}", "mean").map_err(PlayError::Output)?;
+    for sum in sums {
+        write!(stdout, " {:>8.2}", sum / count).map_err(PlayError::Output)?;
+    }
+    writeln!(stdout).map_err(PlayError::Output)?;
+    writeln!(
+        stdout,
+        "profile: rows are wall-clock milliseconds per frame"
+    )
+    .map_err(PlayError::Output)?;
+    Ok(())
 }
 
 /// Computes the exclusive end frame.
@@ -594,6 +756,7 @@ mod tests {
             capture_every: Some(2),
             capture_dir: Some(directory.clone()),
             capture_on_input_mark: true,
+            profile_frames: false,
         };
         let session = Session::new(camera_place(), 1, 1.0 / 60.0).expect("session");
         let host: Box<dyn PlayHost> = Box::new(SessionClientView::new(session));
@@ -652,6 +815,7 @@ mod tests {
                 capture_every: None,
                 capture_dir: None,
                 capture_on_input_mark: false,
+                profile_frames: false,
             };
             let session = Session::new(camera_place(), 1, 1.0 / 60.0).expect("session");
             let host: Box<dyn PlayHost> = Box::new(SessionClientView::new(session));
@@ -699,6 +863,7 @@ mod tests {
             capture_every: None,
             capture_dir: None,
             capture_on_input_mark: false,
+            profile_frames: false,
         };
         assert_eq!(super::plan_end_frame(&options, &[]).expect("end"), 8);
     }
@@ -714,6 +879,7 @@ mod tests {
             capture_every: None,
             capture_dir: None,
             capture_on_input_mark: false,
+            profile_frames: false,
         };
         assert!(base.validate().is_ok());
         assert!(
@@ -743,6 +909,7 @@ mod tests {
         assert!(
             HeadlessOptions {
                 capture_on_input_mark: true,
+                profile_frames: false,
                 ..base.clone()
             }
             .validate()

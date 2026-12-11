@@ -58,6 +58,20 @@ pub trait PlayHost {
     /// Advances one scheduler frame by `delta` seconds.
     fn advance(&mut self, delta: f64);
 
+    /// Advances one scheduler frame, recording the displayed client's engine
+    /// phase timings when `phases` is set.
+    ///
+    /// The default forwards to [`Self::advance`] without timings; hosts that
+    /// can measure their engine override it.
+    fn advance_profiled(
+        &mut self,
+        delta: f64,
+        phases: Option<&mut crate::engine::EngineFramePhases>,
+    ) {
+        let _ = phases;
+        self.advance(delta);
+    }
+
     /// Checks that the view can keep running.
     ///
     /// A local session is always healthy. A live client reports a closed
@@ -163,6 +177,26 @@ impl PlayHost for SessionClientView {
         }
     }
 
+    fn advance_profiled(
+        &mut self,
+        delta: f64,
+        mut phases: Option<&mut crate::engine::EngineFramePhases>,
+    ) {
+        let start = phases.as_ref().map(|_| std::time::Instant::now());
+        self.session.server_mut().advance(delta);
+        if let (Some(phases), Some(start)) = (phases.as_deref_mut(), start) {
+            phases.host_extra += start.elapsed();
+        }
+        if let Some(client) = self.session.client_mut(0) {
+            client.advance_profiled(delta, phases);
+        }
+        for index in 1..self.session.client_count() {
+            if let Some(client) = self.session.client_mut(index) {
+                client.advance(delta);
+            }
+        }
+    }
+
     fn health(&mut self) -> Result<(), PlayError> {
         Ok(())
     }
@@ -227,6 +261,14 @@ impl PlayHost for LiveClient {
 
     fn advance(&mut self, delta: f64) {
         LiveClient::advance(self, delta);
+    }
+
+    fn advance_profiled(
+        &mut self,
+        delta: f64,
+        phases: Option<&mut crate::engine::EngineFramePhases>,
+    ) {
+        self.engine_mut().advance_profiled(delta, phases);
     }
 
     fn health(&mut self) -> Result<(), PlayError> {

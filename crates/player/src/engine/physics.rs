@@ -72,6 +72,10 @@ pub struct PhysicsWorldProvider {
     effects: Option<Rc<RefCell<super::effects::EffectsHost>>>,
     frame_delta: f64,
     content: Option<SharedContentHost>,
+    /// Tree revision the mirror was last reconciled with.
+    synced_revision: Option<u64>,
+    /// The distinct instance classes currently mirrored.
+    mirror_classes: Vec<&'static str>,
 }
 
 impl fmt::Debug for PhysicsWorldProvider {
@@ -248,6 +252,8 @@ impl PhysicsWorldProvider {
             effects: None,
             frame_delta: 0.0,
             content: None,
+            synced_revision: None,
+            mirror_classes: Vec::new(),
         }
     }
 
@@ -417,13 +423,75 @@ impl PhysicsWorldProvider {
 
     /// Reconciles the mirror with the instance tree.
     fn sync(&mut self) {
+        let revision = self.tree_revision();
+        if self.synced_revision != Some(revision) {
+            self.sync_tree_walk();
+            self.mirror_classes = self.collect_mirror_classes();
+            self.synced_revision = Some(self.tree_revision());
+        }
+        self.sync_terrain();
+    }
+
+    /// A tag combining every tree change the physics mirror consumes.
+    ///
+    /// Parenting changes move whole parts and joint subtrees, so they always
+    /// count; property changes count only for the classes currently mirrored
+    /// (a new class appears through a parenting change first).
+    fn tree_revision(&self) -> u64 {
+        let mut revision = self
+            .dom
+            .structure_epoch()
+            .max(self.dom.class_change_epoch("Workspace"))
+            .max(self.dom.interface_change_epoch("BasePart"))
+            .max(self.dom.interface_change_epoch("Attachment"))
+            .max(self.dom.interface_change_epoch("JointInstance"))
+            .max(self.dom.interface_change_epoch("Constraint"));
+        for class in &self.mirror_classes {
+            revision = revision.max(self.dom.class_change_epoch(class));
+        }
+        revision
+    }
+
+    /// The distinct classes of the mirrored parts, joints, attachments,
+    /// constraints and no-collision pairs.
+    fn collect_mirror_classes(&self) -> Vec<&'static str> {
+        let mut classes: Vec<&'static str> = self
+            .parts
+            .values()
+            .map(|mirrored| mirrored.instance.class_name())
+            .collect();
+        for referent in self
+            .joints
+            .keys()
+            .chain(self.attachments.keys())
+            .chain(self.constraints.keys())
+            .chain(self.no_collisions.keys())
+        {
+            if let Some(instance) = self.dom.instance(*referent) {
+                classes.push(instance.class_name());
+            }
+        }
+        classes.sort_unstable();
+        classes.dedup();
+        classes
+    }
+
+    /// Forces the next `sync` to walk the tree.
+    pub fn invalidate_sync(&mut self) {
+        self.synced_revision = None;
+    }
+
+    /// Walks `Workspace` and reconciles the mirror with the tree.
+    ///
+    /// Reconciliation is skipped while the tree's change tag is unchanged:
+    /// the previous mirror then already matches every observable property.
+    fn sync_tree_walk(&mut self) {
         let mut collected = Collected::default();
         let workspace = self.dom.root().find_service("Workspace").ok().flatten();
         if let Some(workspace) = workspace {
             self.collect(&workspace, &mut collected);
             self.sync_workspace(&workspace);
         }
-        self.sync_terrain();
 
         let mut states: Vec<(Ref, Instance, PartState)> = Vec::with_capacity(collected.parts.len());
         for instance in collected.parts {
@@ -570,6 +638,10 @@ impl PhysicsWorldProvider {
         self.write_back(output);
         self.remove_fallen(&report.fell, output);
         self.run_blast(output);
+        // Write-back updated the mirror in step with the tree's writes, so the
+        // next frame can skip reconciliation until a script or host changes
+        // the tree again.
+        self.synced_revision = Some(self.tree_revision());
         for event in &report.touch_events {
             let Some(part) = self.by_id.get(&event.part).copied() else {
                 continue;
@@ -690,7 +762,7 @@ impl PhysicsWorldProvider {
         let mut parts = Vec::new();
         for instance in self.workspace_descendants() {
             let class = instance.class_name();
-            if class == "Terrain" || !self.is_a(&class, "BasePart") {
+            if class == "Terrain" || !self.is_a(class, "BasePart") {
                 continue;
             }
             let Some(id) = self.part_id(instance.referent()) else {
@@ -736,7 +808,7 @@ impl PhysicsWorldProvider {
                     BlastJointKind::WeldConstraint,
                     (a + b) * 0.5,
                 ));
-            } else if class == "JointInstance" || self.is_a(&class, "JointInstance") {
+            } else if class == "JointInstance" || self.is_a(class, "JointInstance") {
                 let Some(part0) = self.referent_property(&instance, "Part0") else {
                     continue;
                 };
@@ -838,7 +910,7 @@ impl PhysicsWorldProvider {
             };
             let mut current = instance.parent();
             while let Some(ancestor) = current {
-                if self.is_a(&ancestor.class_name(), "Model")
+                if self.is_a(ancestor.class_name(), "Model")
                     && !models.contains(&ancestor.referent())
                     && self.model_has_no_remaining_parts(&ancestor, &fallen_set)
                 {
@@ -853,7 +925,7 @@ impl PhysicsWorldProvider {
     /// Whether every `BasePart` below `model` is one of the fallen parts.
     fn model_has_no_remaining_parts(&self, model: &Instance, fallen: &HashSet<Ref>) -> bool {
         model.descendants().iter().all(|descendant| {
-            !self.is_a(&descendant.class_name(), "BasePart")
+            !self.is_a(descendant.class_name(), "BasePart")
                 || fallen.contains(&descendant.referent())
         })
     }
@@ -930,22 +1002,22 @@ impl PhysicsWorldProvider {
     fn collect(&self, instance: &Instance, collected: &mut Collected) {
         for child in instance.children() {
             let class = child.class_name();
-            if self.is_a(&class, "WorldModel") {
+            if self.is_a(class, "WorldModel") {
                 continue;
             }
-            if class != "Terrain" && self.is_a(&class, "BasePart") {
+            if class != "Terrain" && self.is_a(class, "BasePart") {
                 collected.parts.push(child.clone());
             }
-            if joint_kind(&self.metadata, &class).is_some() {
+            if joint_kind(&self.metadata, class).is_some() {
                 collected.joints.push(child.clone());
             }
-            if self.is_a(&class, "Attachment") {
+            if self.is_a(class, "Attachment") {
                 collected.attachments.push(child.clone());
             }
-            if self.is_a(&class, "Constraint") {
+            if self.is_a(class, "Constraint") {
                 collected.constraints.push(child.clone());
             }
-            if self.is_a(&class, "NoCollisionConstraint") {
+            if self.is_a(class, "NoCollisionConstraint") {
                 collected.no_collisions.push(child.clone());
             }
             self.collect(&child, collected);
@@ -1032,7 +1104,7 @@ impl PhysicsWorldProvider {
             let Some(parent) = instance.parent() else {
                 continue;
             };
-            if !self.is_a(&parent.class_name(), "BasePart") {
+            if !self.is_a(parent.class_name(), "BasePart") {
                 continue;
             }
             let Some(part) = self.part_id(parent.referent()) else {
@@ -1166,7 +1238,7 @@ impl PhysicsWorldProvider {
     /// Reads one constraint instance into a physics description.
     fn constraint_desc(&self, instance: &Instance) -> Option<ConstraintDesc> {
         let class = instance.class_name();
-        let kind = self.constraint_kind(instance, &class)?;
+        let kind = self.constraint_kind(instance, class)?;
         Some(ConstraintDesc {
             kind,
             attachment0: self
@@ -1474,7 +1546,7 @@ impl PhysicsWorldProvider {
     /// Reads one rigid joint's endpoints and frames.
     fn joint_candidate(&self, instance: &Instance) -> Option<JointCandidate> {
         let class = instance.class_name();
-        let kind = joint_kind(&self.metadata, &class)?;
+        let kind = joint_kind(&self.metadata, class)?;
         let (part0, part1) = if kind == JointKind::RigidConstraint {
             (
                 self.attachment_part(instance, "Attachment0")?,
@@ -1517,7 +1589,7 @@ impl PhysicsWorldProvider {
         let attachment = self.referent_property(instance, property)?;
         let attachment = self.dom.instance(attachment)?;
         let parent = attachment.parent()?;
-        self.is_a(&parent.class_name(), "BasePart")
+        self.is_a(parent.class_name(), "BasePart")
             .then(|| parent.referent())
     }
 
@@ -1532,13 +1604,13 @@ impl PhysicsWorldProvider {
     fn part_state(&mut self, instance: &Instance) -> PartState {
         let class = instance.class_name();
         let size = self.vector_property(instance, "Size");
-        let (collision_key, collision) = self.part_collision(instance, &class, size);
+        let (collision_key, collision) = self.part_collision(instance, class, size);
         PartState {
-            shape: self.part_shape(instance, &class),
+            shape: self.part_shape(instance, class),
             cframe: self.cframe_property(instance, "CFrame"),
             size,
             material: self.material_property(instance),
-            kind: self.part_kind(&class),
+            kind: self.part_kind(class),
             name: instance.name(),
             anchored: self.bool_property(instance, "Anchored"),
             can_collide: self.bool_property(instance, "CanCollide"),
@@ -1690,7 +1762,7 @@ impl PhysicsWorldProvider {
     fn variant(&self, instance: &Instance, property: &str) -> Option<Variant> {
         instance.get_property(property).or_else(|| {
             self.metadata
-                .default_property(&instance.class_name(), property)
+                .default_property(instance.class_name(), property)
         })
     }
 

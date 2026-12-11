@@ -777,7 +777,7 @@ impl ContentHost {
         let mut stack = vec![root];
         while let Some(instance) = stack.pop() {
             let class = instance.class_name();
-            self.prime_instance(&instance, &class);
+            self.prime_instance(&instance, class);
             for child in instance.children() {
                 stack.push(child);
             }

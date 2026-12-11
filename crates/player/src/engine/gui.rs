@@ -129,6 +129,39 @@ pub(crate) fn copy_starter_gui(dom: &Dom, player: &Instance) -> Result<usize, Do
     Ok(copied)
 }
 
+/// Caches one tree's resolved style between frames.
+///
+/// Style discovery walks the whole `DataModel`, so it is only redone after
+/// the tree's change tag moves. The mapping and layout still run every frame.
+#[derive(Debug, Default)]
+pub struct GuiSceneCache {
+    style: super::style::StyleResolverCache,
+    roots: Option<(u64, Vec<Instance>)>,
+}
+
+impl GuiSceneCache {
+    /// Maps the GUI scene, reusing the cached style when the tree is unchanged.
+    pub(crate) fn scene(&mut self, dom: &Dom, mut phases: Option<&mut GuiScenePhases>) -> GuiScene {
+        let structure_epoch = dom.structure_epoch();
+        if self.roots.as_ref().map(|(epoch, _)| *epoch) != Some(structure_epoch) {
+            self.roots = Some((structure_epoch, player_gui_roots(dom)));
+        }
+        let roots = &self.roots.as_ref().expect("roots were just cached").1;
+        let style_start = phases.as_ref().map(|_| std::time::Instant::now());
+        let mut style_phases = super::style::StylePhases::default();
+        let style = self.style.resolver(dom, roots, Some(&mut style_phases));
+        if let (Some(phases), Some(start)) = (phases.as_deref_mut(), style_start) {
+            phases.style += start.elapsed();
+            phases.style_walk += style_phases.walk;
+            phases.style_catalog += style_phases.catalog;
+            phases.style_explicit += style_phases.explicit;
+            phases.style_resolve += style_phases.resolve;
+            phases.style_overlays += style_phases.overlays;
+        }
+        GuiScene::from_roots_with_style(roots, &style, phases)
+    }
+}
+
 /// The GUI tree mapped from the DOM, plus its instance and input-target maps.
 pub struct GuiScene {
     gui: Gui,
@@ -148,10 +181,58 @@ impl fmt::Debug for GuiScene {
     }
 }
 
+/// Wall-clock cost of mapping one GUI scene.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GuiScenePhases {
+    /// Discovering and resolving the style sheets that apply.
+    pub style: std::time::Duration,
+    /// Style-sheet discovery walk.
+    pub style_walk: std::time::Duration,
+    /// Catalog construction.
+    pub style_catalog: std::time::Duration,
+    /// Explicit-property computation.
+    pub style_explicit: std::time::Duration,
+    /// Cascade resolution.
+    pub style_resolve: std::time::Duration,
+    /// Pseudo-instance mapping.
+    pub style_overlays: std::time::Duration,
+    /// Walking the layers and copying their properties into plain nodes.
+    pub map: std::time::Duration,
+}
+
 impl GuiScene {
     /// Maps the `ScreenGui` layers found under `roots`.
     pub fn from_roots(roots: &[Instance]) -> Self {
-        let style = StyleResolver::from_roots(roots);
+        Self::from_roots_profiled(roots, None)
+    }
+
+    /// Maps the `ScreenGui` layers found under `roots`, timing the style and
+    /// mapping phases when `phases` is set.
+    pub(crate) fn from_roots_profiled(
+        roots: &[Instance],
+        mut phases: Option<&mut GuiScenePhases>,
+    ) -> Self {
+        let style_start = phases.as_ref().map(|_| std::time::Instant::now());
+        let mut style_phases = super::style::StylePhases::default();
+        let style = StyleResolver::from_roots_profiled(roots, Some(&mut style_phases));
+        if let (Some(phases), Some(start)) = (phases.as_deref_mut(), style_start) {
+            phases.style += start.elapsed();
+            phases.style_walk += style_phases.walk;
+            phases.style_catalog += style_phases.catalog;
+            phases.style_explicit += style_phases.explicit;
+            phases.style_resolve += style_phases.resolve;
+            phases.style_overlays += style_phases.overlays;
+        }
+        Self::from_roots_with_style(roots, &style, phases)
+    }
+
+    /// Maps the layers found under `roots` with an already-resolved style.
+    pub(crate) fn from_roots_with_style(
+        roots: &[Instance],
+        style: &StyleResolver,
+        phases: Option<&mut GuiScenePhases>,
+    ) -> Self {
+        let map_start = phases.as_ref().map(|_| std::time::Instant::now());
         let mut scene = Self {
             gui: Gui::new(),
             instances: HashMap::new(),
@@ -160,13 +241,13 @@ impl GuiScene {
         };
         for layer in collect_screen_guis(roots) {
             let id = node_id(&layer);
-            let props = EffectiveProperties::new(&layer, &style);
+            let props = EffectiveProperties::new(&layer, style);
             scene.layers.push(layer.clone());
             let children = map_children(
                 &layer,
                 id.0,
                 &SelectionContext::default(),
-                &style,
+                style,
                 &mut scene.instances,
                 &mut scene.targets,
             );
@@ -193,12 +274,21 @@ impl GuiScene {
             };
             scene.gui.layers.push(Layer::Screen(screen));
         }
+        if let (Some(phases), Some(start)) = (phases, map_start) {
+            phases.map += start.elapsed();
+        }
         scene
     }
 
     /// Maps the layers found through [`player_gui_roots`].
     pub fn from_dom(dom: &Dom) -> Self {
         Self::from_roots(&player_gui_roots(dom))
+    }
+
+    /// Maps the layers found through [`player_gui_roots`], timing the style
+    /// and mapping phases when `phases` is set.
+    pub(crate) fn from_dom_profiled(dom: &Dom, phases: Option<&mut GuiScenePhases>) -> Self {
+        Self::from_roots_profiled(&player_gui_roots(dom), phases)
     }
 
     /// The plain GUI description.
@@ -378,7 +468,7 @@ impl GuiScene {
                 continue;
             }
             if let Some(Variant::Enum(EnumValue(value))) =
-                metadata.default_property(&instance.class_name(), "InputSink")
+                metadata.default_property(instance.class_name(), "InputSink")
             {
                 target.input_sink = input_sink_from_value(value);
             }
@@ -856,14 +946,14 @@ fn map_children(
     let mut children = Vec::new();
     for child in instance.children() {
         let class = child.class_name();
-        if let Some(kind) = gui_kind(&class) {
+        if let Some(kind) = gui_kind(class) {
             children.push(Node::Object(map_object(
                 &child, kind, screen_gui, selection, style, instances, targets,
             )));
         } else if let Some(node) = map_modifier(
             Some(&child),
             node_id(&child),
-            &class,
+            class,
             &EffectiveProperties::new(&child, style),
             style,
         ) {

@@ -299,6 +299,27 @@ impl Session {
         setup_server: impl FnOnce(&mut Engine),
         setup_client: impl Fn(&mut Engine),
     ) -> Result<Self, SessionError> {
+        Self::with_content_and_setups_profiled(
+            dom,
+            clients,
+            dt,
+            content,
+            setup_server,
+            setup_client,
+            None,
+        )
+    }
+
+    /// [`Self::with_content_and_setups`] with optional boot phase timings.
+    pub fn with_content_and_setups_profiled(
+        dom: Dom,
+        clients: usize,
+        dt: f64,
+        content: Option<super::SharedContentHost>,
+        setup_server: impl FnOnce(&mut Engine),
+        setup_client: impl Fn(&mut Engine),
+        mut phases: Option<&mut super::SessionBootPhases>,
+    ) -> Result<Self, SessionError> {
         if !dt.is_finite() || dt < 0.0 {
             return Err(SessionError::InvalidConfig(
                 "the frame delta must be finite and non-negative",
@@ -444,14 +465,23 @@ impl Session {
         server_dom.drain_events();
         let service: Rc<RefCell<dyn NetworkService>> = server_network.clone();
         server.context_mut().set_network_service(service);
-        server.boot();
+        server.boot_profiled(phases.as_deref_mut().map(|phases| &mut phases.server_boot));
 
         // Phase three: build each client replica and script host over the
         // snapshot, apply the initial specialised visuals, then boot.
         let mut handles = Vec::with_capacity(client_joins.len());
         for (index, join) in client_joins.into_iter().enumerate() {
+            let snapshot_start = phases.as_ref().map(|_| std::time::Instant::now());
             let snapshot = decode_snapshot(&join.payloads, &schema)?;
+            if let (Some(phases), Some(start)) = (phases.as_deref_mut(), snapshot_start) {
+                phases.snapshots += start.elapsed();
+            }
+            let replica_start = phases.as_ref().map(|_| std::time::Instant::now());
             let replica = build_replica(&snapshot)?;
+            if let (Some(phases), Some(start)) = (phases.as_deref_mut(), replica_start) {
+                phases.replicas += start.elapsed();
+            }
+            let client_start = phases.as_ref().map(|_| std::time::Instant::now());
             let bindings = snapshot_bindings(&replica.tree, &replica.imported)?;
             let identity = Rc::new(RefCell::new(ClientIdentity::new(bindings)));
             let local_player = find_local_player(&replica.dom, join.player_id);
@@ -486,7 +516,10 @@ impl Session {
                 client_network.borrow_mut().receive()?;
             }
             setup_client(&mut engine);
-            engine.boot();
+            if let (Some(phases), Some(start)) = (phases.as_deref_mut(), client_start) {
+                phases.clients += start.elapsed();
+            }
+            engine.boot_profiled(phases.as_deref_mut().map(|phases| &mut phases.client_boot));
             handles.push(ClientHandle { engine });
         }
         Ok(Self {
@@ -693,13 +726,13 @@ fn build_globals(
     let mut services = Vec::new();
     for child in dom.root().children() {
         let class = child.class_name();
-        if skip_class(&class) {
+        if skip_class(class) {
             continue;
         }
         let Some(referent) = identity.borrow_mut().referent_for(child.referent()) else {
             continue;
         };
-        let Some(class_id) = schema.class_id(&class) else {
+        let Some(class_id) = schema.class_id(class) else {
             continue;
         };
         services.push(ServiceEntry {
@@ -1083,10 +1116,10 @@ fn scope_for(dom: &Dom, owner_player: Ref) -> Vec<Ref> {
             continue;
         };
         let class = instance.class_name();
-        if skip_class(&class) {
+        if skip_class(class) {
             continue;
         }
-        if matches!(class.as_str(), "PlayerGui" | "Backpack") {
+        if matches!(class, "PlayerGui" | "Backpack") {
             let Some(parent) = instance.parent() else {
                 continue;
             };
@@ -1146,7 +1179,7 @@ fn build_record(
     match names {
         None => {
             for (name, value) in &source {
-                if let Some(value) = sendable_value(&class, name, value, scope) {
+                if let Some(value) = sendable_value(class, name, value, scope) {
                     properties.insert(name.clone(), value);
                 }
             }
@@ -1156,7 +1189,7 @@ fn build_record(
                 let Some(value) = source.get(name) else {
                     continue;
                 };
-                if let Some(value) = sendable_value(&class, name, value, scope) {
+                if let Some(value) = sendable_value(class, name, value, scope) {
                     properties.insert(name.clone(), value);
                 }
             }
@@ -1164,7 +1197,7 @@ fn build_record(
     }
     Some(JoinInstance {
         referent,
-        class,
+        class: class.to_owned(),
         delete_on_disconnect: false,
         properties,
         parent: parent_referent,
@@ -1760,7 +1793,7 @@ impl ServerNetwork {
         })?;
         Ok(RemoteInstance::new(
             remote,
-            remote_kind(&instance.class_name())?,
+            remote_kind(instance.class_name())?,
         ))
     }
 
@@ -2073,13 +2106,16 @@ fn push_initial_visuals(
         return;
     };
     for property in VisualProperty::ALL {
-        if !property.applies_to(&class) {
+        if !property.applies_to(class) {
             continue;
         }
         let Some(value) = instance.get_property(property.name()) else {
             continue;
         };
-        updates.push((class.clone(), VisualUpdate::new(referent, property, value)));
+        updates.push((
+            class.to_owned(),
+            VisualUpdate::new(referent, property, value),
+        ));
     }
 }
 
@@ -2102,13 +2138,16 @@ fn push_changed_visuals(
         let Some(property) = VisualProperty::from_name(name) else {
             continue;
         };
-        if !property.applies_to(&class) {
+        if !property.applies_to(class) {
             continue;
         }
         let Some(value) = instance.get_property(property.name()) else {
             continue;
         };
-        updates.push((class.clone(), VisualUpdate::new(referent, property, value)));
+        updates.push((
+            class.to_owned(),
+            VisualUpdate::new(referent, property, value),
+        ));
     }
 }
 
@@ -2485,7 +2524,7 @@ impl ClientNetwork {
             .ok_or_else(|| NetworkError::Rejected("the remote is not in the replica".to_owned()))?;
         Ok(RemoteInstance::new(
             remote,
-            remote_kind(&instance.class_name())?,
+            remote_kind(instance.class_name())?,
         ))
     }
 

@@ -307,8 +307,26 @@ pub(crate) fn build_play_session(
     options: &PlayOptions,
     services: Option<ServicesConfig>,
 ) -> Result<(Session, Box<dyn ImageAssetResolver>), PlayError> {
+    build_play_session_profiled(options, services, None)
+}
+
+/// Builds a play session, filling optional boot phase timings.
+pub(crate) fn build_play_session_profiled(
+    options: &PlayOptions,
+    services: Option<ServicesConfig>,
+    mut boot: Option<&mut engine::BootPhases>,
+) -> Result<(Session, Box<dyn ImageAssetResolver>), PlayError> {
+    let start = boot.as_ref().map(|_| std::time::Instant::now());
     let loaded = engine::load_place_file(&options.place)?;
+    if let (Some(boot), Some(start)) = (boot.as_deref_mut(), start) {
+        boot.place_load += start.elapsed();
+    }
+    let start = boot.as_ref().map(|_| std::time::Instant::now());
     engine::install_player_module_template(&loaded.dom)?;
+    if let (Some(boot), Some(start)) = (boot.as_deref_mut(), start) {
+        boot.player_module += start.elapsed();
+    }
+    let start = boot.as_ref().map(|_| std::time::Instant::now());
     let packages = ClientPackageConfig::new(
         options.content_packages,
         options.content_cache_dir.clone(),
@@ -324,11 +342,15 @@ pub(crate) fn build_play_session(
         ))
         .with_client_packages(packages);
     let content = std::rc::Rc::new(std::cell::RefCell::new(ContentHost::new(&config)?));
+    if let (Some(boot), Some(start)) = (boot.as_deref_mut(), start) {
+        boot.content += start.elapsed();
+    }
     let services = services.map(ServicesHost::new).transpose()?;
     let corescripts_dir = options.corescripts_dir.clone();
     let corescripts_source = options.corescripts_source.clone();
     let corescripts_origin = options.corescripts_origin;
     let locale = options.locale.clone();
+    let start = boot.as_ref().map(|_| std::time::Instant::now());
     let core_localizations = match content.borrow().load_core_localizations() {
         Ok(tables) => tables.unwrap_or_default(),
         Err(error) => {
@@ -336,10 +358,17 @@ pub(crate) fn build_play_session(
             Vec::new()
         }
     };
+    if let (Some(boot), Some(start)) = (boot.as_deref_mut(), start) {
+        boot.localizations += start.elapsed();
+    }
+    let start = boot.as_ref().map(|_| std::time::Instant::now());
     let client_settings = options
         .corescripts_source
         .as_ref()
         .map(|_| engine::load_client_flags(&client_flag_options(options)));
+    if let (Some(boot), Some(start)) = (boot.as_deref_mut(), start) {
+        boot.client_flags += start.elapsed();
+    }
     let bytecode_cache = options.corescripts_source.as_ref().map(|_| {
         engine::bytecode_cache_dir(
             &options.content_cache_dir,
@@ -349,7 +378,8 @@ pub(crate) fn build_play_session(
                 .unwrap_or_else(rbx_assets::ClientVersion::pinned),
         )
     });
-    let mut session = Session::with_content_and_setups(
+    let start = boot.as_ref().map(|_| std::time::Instant::now());
+    let mut session = Session::with_content_and_setups_profiled(
         loaded.dom,
         options.session_clients,
         SESSION_DELTA,
@@ -376,9 +406,17 @@ pub(crate) fn build_play_session(
             }
             client.set_touchscreen_capability(options.touch);
         },
+        boot.as_deref_mut().map(|boot| &mut boot.session_detail),
     )?;
+    if let (Some(boot), Some(start)) = (boot.as_deref_mut(), start) {
+        boot.session += start.elapsed();
+    }
+    let start = boot.as_ref().map(|_| std::time::Instant::now());
     if let Some(client) = session.client_mut(0) {
         client.install_package_fonts();
+    }
+    if let (Some(boot), Some(start)) = (boot, start) {
+        boot.fonts += start.elapsed();
     }
     let resolver: Box<dyn ImageAssetResolver> = Box::new(StoreImageResolver::new(content));
     Ok((session, resolver))

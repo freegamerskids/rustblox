@@ -1311,7 +1311,7 @@ fn is_breakable_joint(instance: &Instance) -> bool {
     let class = instance.class_name();
     instance.is_a("JointInstance")
         || matches!(
-            class.as_str(),
+            class,
             "WeldConstraint"
                 | "Snap"
                 | "Glue"

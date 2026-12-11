@@ -14,11 +14,41 @@ use rbx_gui::{DrawList, FontMetrics, Viewport as GuiViewport};
 use rbx_math::Vector2;
 use rbx_render::{FrameInput, QualityLevel, Viewport};
 
-use crate::engine::SceneSettings;
+use crate::engine::{EngineFramePhases, GuiSceneCache, SceneSettings};
 
 use super::host::PlayHost;
-use super::overlay::GuiFrame;
+use super::overlay::{GuiBuildPhases, GuiFrame};
 use super::runner::PlayError;
+
+/// Wall-clock cost of one driven frame.
+///
+/// The driver fills the input, engine, GUI and scene slots. The headless and
+/// windowed front ends add the overlay, render, readback and total costs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FrameProfile {
+    /// Zero-based frame index.
+    pub frame: u64,
+    /// Queuing the frame's translated input.
+    pub input: std::time::Duration,
+    /// The engine advance; its own sub-phases are filled by the host.
+    pub engine: EngineFramePhases,
+    /// Building the overlay GUI frame.
+    pub gui: GuiBuildPhases,
+    /// Reading the core UI's leave and mute flags.
+    pub core: std::time::Duration,
+    /// Building the render input.
+    pub scene: std::time::Duration,
+    /// Building the immutable render snapshot from the input.
+    pub snapshot: std::time::Duration,
+    /// Converting the draw list and preparing overlay geometry.
+    pub overlay: std::time::Duration,
+    /// Submitting the render passes.
+    pub render: std::time::Duration,
+    /// Reading the final image back (captured frames only).
+    pub readback: std::time::Duration,
+    /// The whole frame from input queuing through presentation.
+    pub total: std::time::Duration,
+}
 
 /// The GUI output of one driven frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +88,7 @@ pub struct FrameDriver {
     frame_index: u64,
     viewport: Vector2,
     gui_inset: Vector2,
+    gui_cache: GuiSceneCache,
 }
 
 impl FrameDriver {
@@ -70,6 +101,7 @@ impl FrameDriver {
             frame_index: 0,
             viewport: sanitize_viewport(viewport),
             gui_inset: Vector2::ZERO,
+            gui_cache: GuiSceneCache::default(),
         }
     }
 
@@ -122,6 +154,17 @@ impl FrameDriver {
         host: &mut dyn PlayHost,
         font: &dyn FontMetrics,
     ) -> Result<GuiFrameDraws, PlayError> {
+        self.build_gui_profiled(host, font, None)
+    }
+
+    /// Builds and installs the client GUI, filling the optional phase timings.
+    fn build_gui_profiled(
+        &mut self,
+        host: &mut dyn PlayHost,
+        font: &dyn FontMetrics,
+        mut phases: Option<&mut GuiBuildPhases>,
+    ) -> Result<GuiFrameDraws, PlayError> {
+        let total_start = phases.as_ref().map(|_| std::time::Instant::now());
         let inset = host.engine().gui_inset();
         self.gui_inset = inset;
         let viewport = GuiViewport::desktop(self.viewport, inset);
@@ -130,14 +173,29 @@ impl FrameDriver {
             .engine()
             .selected_gui_object()
             .map(|referent| rbx_gui::NodeId(referent.get()));
-        let frame = GuiFrame::build_with_selection(&dom, font, &viewport, inset, selected)?;
+        let frame = GuiFrame::build_with_cache(
+            &mut self.gui_cache,
+            &dom,
+            font,
+            &viewport,
+            inset,
+            selected,
+            phases.as_deref_mut(),
+        )?;
         let GuiFrame {
             draw_list,
             hit_test,
             image_owners,
         } = frame;
+        let install_start = phases.as_ref().map(|_| std::time::Instant::now());
         host.engine_mut().set_gui_inset(inset);
         host.engine_mut().set_gui_hit_test(hit_test);
+        if let (Some(phases), Some(start)) = (phases.as_deref_mut(), total_start) {
+            phases.total += start.elapsed();
+        }
+        if let (Some(phases), Some(start)) = (phases, install_start) {
+            phases.install += start.elapsed();
+        }
         Ok(GuiFrameDraws {
             draw_list,
             image_owners,
@@ -158,16 +216,46 @@ impl FrameDriver {
         input: Vec<rbx_input::HostEvent>,
         font: &dyn FontMetrics,
     ) -> Result<DrivenFrame, PlayError> {
+        self.advance_profiled(host, delta, input, font, None)
+    }
+
+    /// Advances the host one scheduler frame, filling the optional per-frame
+    /// timing breakdown.
+    ///
+    /// The clocks are only read when `profile` is `Some`.
+    pub fn advance_profiled(
+        &mut self,
+        host: &mut dyn PlayHost,
+        delta: f64,
+        input: Vec<rbx_input::HostEvent>,
+        font: &dyn FontMetrics,
+        mut profile: Option<&mut FrameProfile>,
+    ) -> Result<DrivenFrame, PlayError> {
         let frame_delta = if delta.is_finite() && delta > 0.0 {
             delta as f32
         } else {
             0.0
         };
+        let input_start = profile.as_ref().map(|_| std::time::Instant::now());
         host.push_input(input);
-        host.advance(delta);
-        let gui = self.build_gui(host, font)?;
+        if let (Some(profile), Some(start)) = (profile.as_deref_mut(), input_start) {
+            profile.input += start.elapsed();
+        }
+        host.advance_profiled(
+            delta,
+            profile.as_deref_mut().map(|profile| &mut profile.engine),
+        );
+        let gui = self.build_gui_profiled(
+            host,
+            font,
+            profile.as_deref_mut().map(|profile| &mut profile.gui),
+        )?;
+        let core_start = profile.as_ref().map(|_| std::time::Instant::now());
         let core_left = host.engine().core_gui_leave_requested();
         let core_muted = host.engine().core_gui_muted();
+        if let (Some(profile), Some(start)) = (profile.as_deref_mut(), core_start) {
+            profile.core += start.elapsed();
+        }
         let frame_index = self.frame_index;
         let settings = SceneSettings {
             frame_index,
@@ -175,7 +263,12 @@ impl FrameDriver {
             viewport: Viewport::new(self.viewport),
             quality: QualityLevel::AUTOMATIC,
         };
+        let scene_start = profile.as_ref().map(|_| std::time::Instant::now());
         let input = host.engine_mut().build_frame_input(&settings);
+        if let (Some(profile), Some(start)) = (profile, scene_start) {
+            profile.scene += start.elapsed();
+            profile.frame = frame_index;
+        }
         self.frame_index += 1;
         Ok(DrivenFrame {
             frame_index,

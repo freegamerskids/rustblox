@@ -133,6 +133,8 @@ pub struct AudioHost {
     local_serial: u64,
     mixer_time: f64,
     events: Vec<AudioEvent>,
+    /// Tree revision the mirror was last reconciled with.
+    synced_revision: Option<u64>,
 }
 
 impl fmt::Debug for AudioHost {
@@ -170,6 +172,7 @@ impl AudioHost {
             local_serial: 1,
             mixer_time: 0.0,
             events: Vec::new(),
+            synced_revision: None,
         }
     }
 
@@ -244,7 +247,7 @@ impl AudioHost {
                 self.detached_audio.remove(&referent);
                 continue;
             };
-            match instance.class_name().as_str() {
+            match instance.class_name() {
                 "Sound" => self.sync_detached_sound(&instance, probe.as_ref()),
                 "AudioPlayer" | "AudioTextToSpeech" => {
                     self.sync_detached_player(&instance, probe.as_ref());
@@ -472,7 +475,7 @@ impl AudioHost {
     fn read(&self, instance: &Instance, name: &str) -> Option<Variant> {
         instance
             .get_property(name)
-            .or_else(|| self.metadata.default_property(&instance.class_name(), name))
+            .or_else(|| self.metadata.default_property(instance.class_name(), name))
     }
 
     fn read_f32(&self, instance: &Instance, name: &str, fallback: f32) -> f32 {
@@ -566,12 +569,12 @@ impl AudioHost {
     /// position and makes an endpoint silent.
     fn world_frame(&self, instance: &Instance) -> Option<CFrame> {
         let class = instance.class_name();
-        if self.metadata.inherits(&class, "Attachment") {
+        if self.metadata.inherits(class, "Attachment") {
             let local = self
                 .read_cframe(instance, "CFrame")
                 .unwrap_or(CFrame::IDENTITY);
             if let Some(parent) = instance.parent()
-                && self.metadata.inherits(&parent.class_name(), "BasePart")
+                && self.metadata.inherits(parent.class_name(), "BasePart")
             {
                 return self
                     .read_cframe(&parent, "CFrame")
@@ -649,7 +652,41 @@ impl AudioHost {
     }
 
     /// Rebuilds mirror state from the tree.
+    ///
+    /// The tree's audio revision short-circuits the walk when nothing the
+    /// audio mirror reads changed: the previous mirror is still exact, so the
+    /// result is identical to walking.
     fn sync(&mut self) {
+        let revision = self.audio_revision();
+        if self.synced_revision == Some(revision) {
+            return;
+        }
+        self.sync_tree_walk();
+        self.synced_revision = Some(self.audio_revision());
+    }
+
+    /// A tag combining every tree change the audio mirror consumes.
+    ///
+    /// Parenting changes move whole subtrees, so they always count; property
+    /// changes count only for the classes whose fields the mirror reads.
+    fn audio_revision(&self) -> u64 {
+        let mut revision = self.dom.structure_epoch();
+        for class in AUDIO_CLASSES {
+            revision = revision.max(self.dom.class_change_epoch(class));
+        }
+        revision.max(self.dom.class_change_epoch("Workspace"))
+    }
+
+    /// Forces the next `sync` to walk the tree.
+    ///
+    /// The engine calls this when asynchronous content may have changed the
+    /// data the mirror reads (resolved sound assets).
+    pub fn invalidate_sync(&mut self) {
+        self.synced_revision = None;
+    }
+
+    /// Walks the tree and reconciles every audio mirror.
+    fn sync_tree_walk(&mut self) {
         let root = self.dom.root();
         let instances = root.descendants();
         let present: HashSet<Ref> = instances.iter().map(Instance::referent).collect();
@@ -689,12 +726,12 @@ impl AudioHost {
         // The advanced graph is built in two passes: every node exists before
         // any parent edge or wire is resolved.
         for instance in &instances {
-            if wirable_class(&instance.class_name()).is_some() {
+            if wirable_class(instance.class_name()).is_some() {
                 let _ = self.ensure_node(instance);
             }
         }
         for instance in &instances {
-            if wirable_class(&instance.class_name()).is_some() {
+            if wirable_class(instance.class_name()).is_some() {
                 self.sync_node(instance);
             }
         }
@@ -709,7 +746,7 @@ impl AudioHost {
         // disconnections were already queued by the refresh calls above.
         let mut node_ids: HashSet<u64> = instances
             .iter()
-            .filter(|instance| wirable_class(&instance.class_name()).is_some())
+            .filter(|instance| wirable_class(instance.class_name()).is_some())
             .map(|instance| instance.referent().get())
             .collect();
         node_ids.extend(self.detached_audio.iter().map(|referent| referent.get()));
@@ -821,7 +858,7 @@ impl AudioHost {
     }
 
     fn legacy_effect(&self, instance: &Instance) -> Option<LegacyEffect> {
-        let class = legacy_effect_class(&instance.class_name())?;
+        let class = legacy_effect_class(instance.class_name())?;
         let mut kind = LegacyEffectKind::default_for_class(class);
         match &mut kind {
             LegacyEffectKind::Chorus { depth, mix, rate } => {
@@ -1024,10 +1061,10 @@ impl AudioHost {
     fn sound_emitter(&self, instance: &Instance) -> Option<Vector3> {
         let parent = instance.parent()?;
         let class = parent.class_name();
-        if self.metadata.inherits(&class, "Attachment") {
+        if self.metadata.inherits(class, "Attachment") {
             return self.world_frame(&parent).map(|frame| frame.position());
         }
-        if self.metadata.inherits(&class, "BasePart") {
+        if self.metadata.inherits(class, "BasePart") {
             return self
                 .read_cframe(&parent, "CFrame")
                 .map(|frame| frame.position());
@@ -1062,7 +1099,7 @@ impl AudioHost {
     // -- Advanced graph -----------------------------------------------------
 
     fn ensure_node(&mut self, instance: &Instance) -> Option<u64> {
-        let class = wirable_class(&instance.class_name())?;
+        let class = wirable_class(instance.class_name())?;
         let id = instance.referent().get();
         if self.graph.node(id).is_none() {
             self.graph.insert_node(GraphNode::new(id, class));
@@ -1081,7 +1118,7 @@ impl AudioHost {
         let parent = instance.parent();
         let parent_id = parent
             .as_ref()
-            .filter(|parent| wirable_class(&parent.class_name()).is_some())
+            .filter(|parent| wirable_class(parent.class_name()).is_some())
             .map(Instance::referent);
         if let Some(parent_id) = parent_id {
             self.ensure_node_ref(parent_id);
@@ -1101,14 +1138,14 @@ impl AudioHost {
         let in_model = instance.is_descendant_of(&self.dom.root());
         let parent_id = instance
             .parent()
-            .filter(|parent| wirable_class(&parent.class_name()).is_some())
+            .filter(|parent| wirable_class(parent.class_name()).is_some())
             .map(|parent| parent.referent().get());
         if self.graph.set_parent(id, parent_id).is_err() {
             let _ = self.graph.set_parent(id, None);
         }
         self.graph.set_attached(id, in_model);
 
-        let class = wirable_class(&instance.class_name()).expect("checked by the caller");
+        let class = wirable_class(instance.class_name()).expect("checked by the caller");
         match class {
             WirableClass::AudioPlayer | WirableClass::AudioTextToSpeech => {
                 self.sync_player(instance, id);
@@ -2004,7 +2041,7 @@ impl AudioService for AudioHost {
             return false;
         };
         let class = instance.class_name();
-        match class.as_str() {
+        match class {
             "Sound" => matches!(method, "Play" | "Stop" | "Pause" | "Resume"),
             "SoundService" => matches!(
                 method,
@@ -2052,7 +2089,7 @@ impl AudioService for AudioHost {
             ),
             "Wire" => method == "RenameToDefault",
             _ => {
-                wirable_class(&class).is_some()
+                wirable_class(class).is_some()
                     && matches!(
                         method,
                         "GetConnectedWires" | "GetInputPins" | "GetOutputPins"
@@ -2063,7 +2100,7 @@ impl AudioService for AudioHost {
 
     fn property(&mut self, instance: Ref, property: &str) -> Option<Variant> {
         let instance = self.dom.instance(instance)?;
-        match instance.class_name().as_str() {
+        match instance.class_name() {
             "Sound" => self.sound_property(&instance, property),
             "AudioPlayer" | "AudioTextToSpeech" => self.player_property(&instance, property),
             "Wire" => {
@@ -2090,7 +2127,7 @@ impl AudioService for AudioHost {
         };
         let class = instance.class_name();
         if matches!(
-            (class.as_str(), property),
+            (class, property),
             ("Sound", "SoundId" | "AudioContent")
                 | (
                     "AudioPlayer" | "AudioTextToSpeech",
@@ -2102,7 +2139,7 @@ impl AudioService for AudioHost {
             // request; `PreloadAsync` may load it later, so keep its ref.
             self.detached_audio.insert(instance.referent());
         }
-        match (class.as_str(), property) {
+        match (class, property) {
             ("Sound", "Playing") => {
                 let playing = bool_value(value)?;
                 self.ensure_sound(&instance);
@@ -2203,7 +2240,7 @@ impl AudioService for AudioHost {
         let Some(instance) = self.dom.instance(instance) else {
             return Err(AudioServiceError::MissingInstance);
         };
-        match instance.class_name().as_str() {
+        match instance.class_name() {
             "Sound" => Ok(self.sound_method(&instance, method)),
             "SoundService" => self.sound_service_method(&instance, method, args),
             "AudioPlayer" | "AudioTextToSpeech" => self.player_method(&instance, method, args),
@@ -2346,6 +2383,52 @@ fn sound_buffer(asset: SoundAsset) -> Option<SampleBuffer> {
     let (sample_rate, channels, samples) = asset.into_parts();
     SampleBuffer::new(sample_rate, channels, samples).ok()
 }
+
+/// The classes whose instance properties the audio mirror reads.
+///
+/// A change to one of these classes, or to any parenting, requires the mirror
+/// walk; changes to any other class cannot affect it.
+const AUDIO_CLASSES: &[&str] = &[
+    "Sound",
+    "SoundGroup",
+    "Wire",
+    "SoundService",
+    "AudioPlayer",
+    "AudioEmitter",
+    "AudioListener",
+    "AudioDeviceOutput",
+    "AudioDeviceInput",
+    "AudioTextToSpeech",
+    "AudioSpeechToText",
+    "AudioRecorder",
+    "AudioAnalyzer",
+    "AudioFader",
+    "AudioEqualizer",
+    "AudioCompressor",
+    "AudioDistortion",
+    "AudioEcho",
+    "AudioFlanger",
+    "AudioPitchShifter",
+    "AudioReverb",
+    "AudioTremolo",
+    "AudioChorus",
+    "AudioLimiter",
+    "AudioFilter",
+    "AudioGate",
+    "AudioChannelMixer",
+    "AudioChannelSplitter",
+    "VideoPlayer",
+    "VideoDisplay",
+    "ChorusSoundEffect",
+    "CompressorSoundEffect",
+    "DistortionSoundEffect",
+    "EchoSoundEffect",
+    "EqualizerSoundEffect",
+    "FlangeSoundEffect",
+    "PitchShiftSoundEffect",
+    "ReverbSoundEffect",
+    "TremoloSoundEffect",
+];
 
 fn wirable_class(class: &str) -> Option<WirableClass> {
     Some(match class {

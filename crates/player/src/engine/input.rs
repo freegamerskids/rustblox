@@ -378,7 +378,7 @@ impl InputRuntime {
             if let Some(Variant::Enum(EnumValue(value))) = self
                 .shared
                 .metadata
-                .default_property(&instance.class_name(), "InputSink")
+                .default_property(instance.class_name(), "InputSink")
             {
                 target.input_sink = input_sink_from_value(value);
             }

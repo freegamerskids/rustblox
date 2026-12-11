@@ -234,8 +234,8 @@ fn collect_scene(
     let mut stack: Vec<Instance> = workspace.children().into_iter().rev().collect();
     while let Some(instance) = stack.pop() {
         let class = instance.class_name();
-        if is_primitive_part(&class) {
-            let mut part = part_from(&instance, &class, content);
+        if is_primitive_part(class) {
+            let mut part = part_from(&instance, class, content);
             collect_part_children(&instance, &mut part, &mut scene.lights);
             scene.parts.push(part);
         } else if class == "Highlight" {
@@ -269,7 +269,7 @@ fn highlight_target_ids(dom: &Dom, highlight: &Instance) -> Vec<RenderId> {
     let mut ids = Vec::new();
     let mut stack = vec![target];
     while let Some(instance) = stack.pop() {
-        if is_primitive_part(&instance.class_name()) {
+        if is_primitive_part(instance.class_name()) {
             ids.push(RenderId(instance.referent().get()));
         }
         for child in instance.children().into_iter().rev() {
@@ -486,7 +486,7 @@ fn collect_part_children(
 /// Builds a local light when `instance` has a light class.
 fn local_light_from(instance: &Instance, parent: &Instance, cframe: CFrame) -> Option<LocalLight> {
     let class = instance.class_name();
-    let kind = LocalLightKind::from_class_name(&class)?;
+    let kind = LocalLightKind::from_class_name(class)?;
     let kind = if kind == LocalLightKind::SurfacePart && parent.class_name() == "Attachment" {
         LocalLightKind::SurfaceAttachment
     } else {
@@ -523,7 +523,7 @@ fn decals_for(
     let mut decals = Vec::new();
     for child in part.children() {
         let class = child.class_name();
-        let placement = match class.as_str() {
+        let placement = match class {
             "Decal" => OverlayPlacement::Decal(DecalUv {
                 rotation: f32_property(&child, "Rotation").unwrap_or(0.0),
                 uv_scale: vector2_property(&child, "UVScale").unwrap_or(Vector2::ONE),
@@ -688,7 +688,7 @@ fn collect_post_effects(root: &Instance, effects: &mut Vec<PostEffect>) {
 
 /// Builds one post effect from its class and properties.
 fn post_effect_from(instance: &Instance) -> Option<PostEffect> {
-    Some(match instance.class_name().as_str() {
+    Some(match instance.class_name() {
         "ColorCorrectionEffect" => {
             let default = ColorCorrection::default();
             PostEffect::ColorCorrection(ColorCorrection {

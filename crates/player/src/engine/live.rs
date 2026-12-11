@@ -907,7 +907,7 @@ fn request_content_property(
     if class == "SpecialMesh" && !special_mesh_reads_assets(instance) {
         return;
     }
-    for group in content_groups(&class) {
+    for group in content_groups(class) {
         if group.properties.contains(&property)
             && let Some(asset) = effective_content_ref(instance, group.properties)
         {
@@ -922,7 +922,7 @@ fn request_content_subtree(provider: &mut rbx_assets::ContentProvider, instance:
     while let Some(current) = stack.pop() {
         let class = current.class_name();
         if class != "SpecialMesh" || special_mesh_reads_assets(&current) {
-            for group in content_groups(&class) {
+            for group in content_groups(class) {
                 if let Some(asset) = effective_content_ref(&current, group.properties) {
                     provider.request(&asset, group.kind);
                 }

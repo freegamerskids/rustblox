@@ -57,6 +57,12 @@ struct MirroredEffect {
     class: String,
 }
 
+/// One effect instance and the instances its anchor reads each frame.
+struct AnchorWatch {
+    effect: Instance,
+    deps: Vec<(Instance, u64)>,
+}
+
 /// The integration-owned effects state for one engine.
 pub struct EffectsHost {
     dom: Rc<Dom>,
@@ -70,6 +76,12 @@ pub struct EffectsHost {
     order: Vec<Ref>,
     frame: FrameEffects,
     frame_delta: f64,
+    /// Tree revision the mirror was last reconciled with.
+    synced_revision: Option<u64>,
+    /// Tree revision the explosion membership was last reconciled with.
+    synced_explosion_revision: Option<u64>,
+    /// Per-effect anchor dependencies and their change epochs.
+    anchor_watch: Vec<AnchorWatch>,
 }
 
 impl std::fmt::Debug for EffectsHost {
@@ -126,6 +138,9 @@ impl EffectsHost {
             order: Vec::new(),
             frame: FrameEffects::default(),
             frame_delta: 0.0,
+            synced_revision: None,
+            synced_explosion_revision: None,
+            anchor_watch: Vec::new(),
         };
         for builtin in [
             BuiltinTexture::Sparkle,
@@ -199,8 +214,8 @@ impl EffectsHost {
         let Some(id) = self.ensure_instance(instance) else {
             return 0;
         };
-        self.sync_properties(instance, &instance.class_name());
-        self.update_anchor(instance, &instance.class_name());
+        self.sync_properties(instance, instance.class_name());
+        self.update_anchor(instance, instance.class_name());
         self.store.emit(id, count)
     }
 
@@ -267,12 +282,12 @@ impl EffectsHost {
             return Some(mirrored.id);
         }
         let class = instance.class_name();
-        if !EFFECT_CLASSES.contains(&class.as_str()) {
+        if !EFFECT_CLASSES.contains(&class) {
             return None;
         }
         let id = EffectId::new(referent.get());
         let full_name = instance.get_full_name();
-        let inserted = match class.as_str() {
+        let inserted = match class {
             "ParticleEmitter" => self.store.insert_emitter(id, &full_name).is_ok(),
             "Beam" => self
                 .store
@@ -298,7 +313,7 @@ impl EffectsHost {
             referent,
             MirroredEffect {
                 id,
-                class: class.clone(),
+                class: class.to_owned(),
             },
         );
         self.order.push(referent);
@@ -306,13 +321,116 @@ impl EffectsHost {
     }
 
     fn sync_instances(&mut self, only_explosions: bool) {
+        if !only_explosions {
+            let revision = self.effects_revision();
+            if self.synced_revision == Some(revision) {
+                self.refresh_anchors();
+                return;
+            }
+            self.sync_instances_walk(false);
+            self.synced_revision = Some(self.effects_revision());
+            return;
+        }
+        self.sync_instances_walk(true);
+    }
+
+    /// A tag combining every tree change that changes the mirror's shape.
+    ///
+    /// A parent part moving changes only the effect's anchor, not its
+    /// membership, so moving parts are handled by [`Self::refresh_anchors`]
+    /// instead of forcing a whole-tree walk.
+    fn effects_revision(&self) -> u64 {
+        let mut revision = self
+            .dom
+            .structure_epoch()
+            .max(self.dom.class_change_epoch("Terrain"))
+            .max(self.dom.class_change_epoch("Workspace"));
+        for class in EFFECT_CLASSES {
+            revision = revision.max(self.dom.class_change_epoch(class));
+        }
+        revision
+    }
+
+    /// Updates anchors whose parent part or attachment changed.
+    fn refresh_anchors(&mut self) {
+        if self.anchor_watch.is_empty() {
+            return;
+        }
+        let mut watches = std::mem::take(&mut self.anchor_watch);
+        for watch in &mut watches {
+            if watch
+                .deps
+                .iter()
+                .all(|(instance, epoch)| instance.last_change_epoch() == *epoch)
+            {
+                continue;
+            }
+            let referent = watch.effect.referent();
+            let Some(mirrored) = self.effects.get(&referent) else {
+                continue;
+            };
+            let class = mirrored.class.clone();
+            self.update_anchor(&watch.effect, &class);
+            for (instance, epoch) in &mut watch.deps {
+                *epoch = instance.last_change_epoch();
+            }
+        }
+        self.anchor_watch = watches;
+    }
+
+    /// Rebuilds the anchor watch from the mirrored effects.
+    fn rebuild_anchor_watch(&mut self) {
+        let mut watches = Vec::with_capacity(self.effects.len());
+        for referent in self.order.iter().copied() {
+            let Some(effect) = self.dom.instance(referent) else {
+                continue;
+            };
+            let mut deps = Vec::new();
+            let mut push_dep = |instance: &Instance| {
+                deps.push((instance.clone(), instance.last_change_epoch()));
+            };
+            if let Some(parent) = effect.parent() {
+                push_dep(&parent);
+                if parent.class_name() == "Attachment"
+                    && let Some(part) = parent.parent()
+                {
+                    push_dep(&part);
+                }
+            }
+            for property in ["Attachment0", "Attachment1"] {
+                let Some(Variant::Ref(Some(referent))) = effect.get_property_for_load(property)
+                else {
+                    continue;
+                };
+                let Some(attachment) = self.dom.instance(referent) else {
+                    continue;
+                };
+                push_dep(&attachment);
+                if let Some(part) = attachment.parent() {
+                    push_dep(&part);
+                }
+            }
+            watches.push(AnchorWatch { effect, deps });
+        }
+        self.anchor_watch = watches;
+    }
+
+    /// Forces the next `sync_instances` to walk the tree.
+    ///
+    /// The engine calls this when asynchronous content may have changed the
+    /// data the mirror reads (resolved effect textures).
+    pub fn invalidate_sync(&mut self) {
+        self.synced_revision = None;
+    }
+
+    fn sync_instances_walk(&mut self, only_explosions: bool) {
         let root = self.dom.root();
         let workspace = root.find_service("Workspace").ok().flatten();
         let workspace_ref = workspace.as_ref().map(Instance::referent);
         let mut seen = HashSet::new();
         for instance in root.descendants() {
             let class = instance.class_name();
-            if !EFFECT_CLASSES.contains(&class.as_str()) {
+            if !EFFECT_CLASSES.contains(&class) {
                 continue;
             }
             if only_explosions && class != "Explosion" {
@@ -322,13 +440,13 @@ impl EffectsHost {
             let Some(id) = self.ensure_instance(&instance) else {
                 continue;
             };
-            self.sync_properties(&instance, &class);
+            self.sync_properties(&instance, class);
             let in_workspace =
                 workspace_ref.is_some_and(|workspace| is_descendant(&instance, &workspace));
             if class == "Explosion" {
                 self.store.set_explosion_parenting(id, true, in_workspace);
             } else {
-                self.update_anchor(&instance, &class);
+                self.update_anchor(&instance, class);
             }
         }
         let stale: Vec<Ref> = self
@@ -354,10 +472,19 @@ impl EffectsHost {
             }
             self.order.retain(|candidate| *candidate != referent);
         }
+        self.rebuild_anchor_watch();
     }
 
     fn sync_explosions(&mut self) {
-        self.sync_instances(true);
+        let revision = self
+            .dom
+            .structure_epoch()
+            .max(self.dom.class_change_epoch("Explosion"));
+        if self.synced_explosion_revision == Some(revision) {
+            return;
+        }
+        self.sync_instances_walk(true);
+        self.synced_explosion_revision = Some(revision);
     }
 
     fn update_anchor(&mut self, instance: &Instance, class: &str) {
@@ -982,7 +1109,7 @@ impl EffectsHost {
 
     fn is_base_part(&self, instance: &Instance) -> bool {
         let class = instance.class_name();
-        class == "BasePart" || self.metadata.inherits(&class, "BasePart")
+        class == "BasePart" || self.metadata.inherits(class, "BasePart")
     }
 
     fn cache_texture(&mut self, id: TextureId) {

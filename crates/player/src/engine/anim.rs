@@ -123,9 +123,9 @@ impl AnimProvider for AnimEngine {
             for (name, goal) in goals {
                 let descriptor =
                     registry
-                        .property(&class, name)
+                        .property(class, name)
                         .ok_or_else(|| AnimError::UnknownProperty {
-                            class: class.clone(),
+                            class: class.to_owned(),
                             property: name.clone(),
                         })?;
                 if descriptor.has_tag(PropertyTag::ReadOnly)
@@ -536,11 +536,11 @@ impl PropertySource for DomProperties<'_> {
         let referent = Ref::new(target.0)?;
         let instance = self.dom.instance(referent)?;
         let class = instance.class_name();
-        let value_type = self.metadata.property_type(&class, property);
-        let enumeration = self.metadata.property_enum(&class, property);
+        let value_type = self.metadata.property_type(class, property);
+        let enumeration = self.metadata.property_enum(class, property);
         let variant = rbx_script::transform_property(self.metadata.as_ref(), &instance, property)
             .or_else(|| instance.get_property(property))
-            .or_else(|| self.metadata.default_property(&class, property))
+            .or_else(|| self.metadata.default_property(class, property))
             .or_else(|| value_type.and_then(default_variant))?;
         property_value(&variant, enumeration.as_deref())
     }

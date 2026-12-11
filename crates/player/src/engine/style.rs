@@ -14,6 +14,8 @@
 //! itself" means the stored value differs from the reflected default.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::rc::Rc;
 
 use rbx_dom::Instance;
 use rbx_gui::style::{
@@ -59,14 +61,32 @@ pub(crate) struct StyleResolver {
     active: bool,
 }
 
+/// Wall-clock cost of building a style resolver.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct StylePhases {
+    /// Walking the whole tree and classifying every instance.
+    pub walk: std::time::Duration,
+    /// Building the catalog from the discovered sheets, links and nodes.
+    pub catalog: std::time::Duration,
+    /// Computing every GUI node's explicitly-set property set.
+    pub explicit: std::time::Duration,
+    /// Resolving the cascade.
+    pub resolve: std::time::Duration,
+    /// Mapping resolved pseudo-instances onto real or synthetic nodes.
+    pub overlays: std::time::Duration,
+}
+
 impl StyleResolver {
     /// An empty resolver that applies no style.
     pub(crate) fn empty() -> Self {
         Self::default()
     }
 
-    /// Builds a resolver by discovering the style instances above `roots`.
-    pub(crate) fn from_roots(roots: &[Instance]) -> Self {
+    /// [`Self::from_roots`] with optional phase timings.
+    pub(crate) fn from_roots_profiled(
+        roots: &[Instance],
+        phases: Option<&mut StylePhases>,
+    ) -> Self {
         let Some(root) = roots.first() else {
             return Self::empty();
         };
@@ -74,17 +94,28 @@ impl StyleResolver {
         while let Some(parent) = top.parent() {
             top = parent;
         }
-        Self::from_tree(&top)
+        Self::from_tree_profiled(&top, phases)
     }
 
-    /// Builds a resolver from one tree root.
-    pub(crate) fn from_tree(root: &Instance) -> Self {
+    /// [`Self::from_tree`] with optional phase timings.
+    pub(crate) fn from_tree_profiled(root: &Instance, phases: Option<&mut StylePhases>) -> Self {
+        Self::build_tree(root, phases).0
+    }
+
+    /// Builds one resolver and the instances its result depends on.
+    fn build_tree(root: &Instance, mut phases: Option<&mut StylePhases>) -> (Self, Vec<Instance>) {
         let database = rbx_reflection::database();
         let mut build = Build::default();
+        let start = phases.as_ref().map(|_| std::time::Instant::now());
         walk(root, &mut build);
-        if build.links.is_empty() || build.sheets.is_empty() {
-            return Self::empty();
+        if let (Some(phases), Some(start)) = (phases.as_deref_mut(), start) {
+            phases.walk += start.elapsed();
         }
+        let watch = take_watch(&build);
+        if build.links.is_empty() || build.sheets.is_empty() {
+            return (Self::empty(), watch);
+        }
+        let catalog_start = phases.as_ref().map(|_| std::time::Instant::now());
         let mut catalog = StyleCatalog::new();
         for sheet in build.sheets {
             catalog.insert_sheet(sheet);
@@ -92,26 +123,22 @@ impl StyleResolver {
         for link in &build.links {
             catalog.add_link(*link);
         }
+        if let (Some(phases), Some(start)) = (phases.as_deref_mut(), catalog_start) {
+            phases.catalog += start.elapsed();
+        }
+        let explicit_start = phases.as_ref().map(|_| std::time::Instant::now());
         let mut explicit: HashMap<u64, BTreeSet<String>> = HashMap::new();
         for (id, instance) in &build.instances {
-            let class = instance.class_name();
-            let mut names = BTreeSet::new();
-            for (name, value) in instance.properties() {
-                if ENGINE_OWNED.contains(&name.as_str()) {
-                    continue;
-                }
-                let is_default = database
-                    .default_value(&class, &name)
-                    .is_some_and(|default| default == value);
-                if !is_default {
-                    names.insert(name);
-                }
-            }
+            let names = explicit_names(instance);
             explicit.insert(*id, names.clone());
             if let Some(node) = build.nodes.get_mut(id) {
                 node.explicit = names;
             }
         }
+        if let (Some(phases), Some(start)) = (phases.as_deref_mut(), explicit_start) {
+            phases.explicit += start.elapsed();
+        }
+        let catalog_start = phases.as_ref().map(|_| std::time::Instant::now());
         for node in build.nodes.into_values() {
             catalog.insert_node(node);
         }
@@ -120,17 +147,25 @@ impl StyleResolver {
                 node.queries.extend(names);
             }
         }
-        if catalog.is_empty() {
-            return Self::empty();
+        if let (Some(phases), Some(start)) = (phases.as_deref_mut(), catalog_start) {
+            phases.catalog += start.elapsed();
         }
+        if catalog.is_empty() {
+            return (Self::empty(), watch);
+        }
+        let start = phases.as_ref().map(|_| std::time::Instant::now());
         let resolved = catalog.resolve();
+        if let (Some(phases), Some(start)) = (phases.as_deref_mut(), start) {
+            phases.resolve += start.elapsed();
+        }
+        let start = phases.as_ref().map(|_| std::time::Instant::now());
         let mut overlays: HashMap<u64, BTreeMap<String, Variant>> = HashMap::new();
         let mut synthetic: HashMap<u64, Vec<SyntheticPseudo>> = HashMap::new();
         for (id, instance) in &build.instances {
             for pseudo in resolved.pseudo_instances(*id) {
                 let real = instance.children().into_iter().find(|child| {
                     let class = child.class_name();
-                    if !database.is_a(&class, pseudo.class) {
+                    if !database.is_a(class, pseudo.class) {
                         return false;
                     }
                     match pseudo.name {
@@ -158,14 +193,20 @@ impl StyleResolver {
                 }
             }
         }
-        let active = !resolved.is_empty() || !overlays.is_empty() || !synthetic.is_empty();
-        Self {
-            resolved,
-            overlays,
-            synthetic,
-            explicit,
-            active,
+        if let (Some(phases), Some(start)) = (phases, start) {
+            phases.overlays += start.elapsed();
         }
+        let active = !resolved.is_empty() || !overlays.is_empty() || !synthetic.is_empty();
+        (
+            Self {
+                resolved,
+                overlays,
+                synthetic,
+                explicit,
+                active,
+            },
+            watch,
+        )
     }
 
     /// The style value of one property, unless the instance set it itself.
@@ -177,12 +218,12 @@ impl StyleResolver {
         if let Some(value) = self.overlays.get(&id).and_then(|values| values.get(name))
             && !self.is_explicit(id, name)
         {
-            return Some(coerce_property(&instance.class_name(), name, value.clone()));
+            return Some(coerce_property(instance.class_name(), name, value.clone()));
         }
         self.resolved
             .object(id)
             .and_then(|values| values.get(name))
-            .map(|value| coerce_property(&instance.class_name(), name, value.clone()))
+            .map(|value| coerce_property(instance.class_name(), name, value.clone()))
     }
 
     /// The effective value of a property: the style overlay first, then the
@@ -465,11 +506,91 @@ struct Build {
     nodes: BTreeMap<u64, StyleNode>,
     instances: BTreeMap<u64, Instance>,
     query_names: HashMap<u64, BTreeSet<String>>,
+    /// Instances whose identity, attributes or properties feed resolution.
+    watch: Vec<Instance>,
+}
+
+/// Collects the watch list: every GUI node plus the style instances.
+fn take_watch(build: &Build) -> Vec<Instance> {
+    let mut watch = build.watch.clone();
+    watch.extend(build.instances.values().cloned());
+    watch
+}
+
+/// The properties of `instance` whose values differ from their class default.
+fn explicit_names(instance: &Instance) -> BTreeSet<String> {
+    let database = rbx_reflection::database();
+    let class = instance.class_name();
+    let mut names = BTreeSet::new();
+    for (name, value) in instance.properties() {
+        if ENGINE_OWNED.contains(&name.as_str()) {
+            continue;
+        }
+        let is_default = database
+            .default_value(class, &name)
+            .is_some_and(|default| default == value);
+        if !is_default {
+            names.insert(name);
+        }
+    }
+    names
+}
+
+/// Hashes the style inputs of one node other than its explicit property set:
+/// name, tags, attributes and `GuiState`.
+fn style_fingerprint(instance: &Instance) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    instance.name().hash(&mut hasher);
+    for tag in instance.tags() {
+        tag.hash(&mut hasher);
+    }
+    for (name, value) in instance.attributes() {
+        name.hash(&mut hasher);
+        format!("{value:?}").hash(&mut hasher);
+    }
+    format!("{:?}", instance.get_property_for_load("GuiState")).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The reflected bases a GUI node may carry, cached per class.
+#[derive(Debug, Default, Clone, Copy)]
+struct ClassKinds {
+    gui: bool,
+    component: bool,
+    layer: bool,
+}
+
+/// The class-kinds cache is process-wide: class hierarchies are compile-time
+/// facts of the reflection database, and the interned class name is the key.
+fn class_kinds(class: &'static str) -> ClassKinds {
+    use std::cell::RefCell;
+    thread_local! {
+        static KINDS: RefCell<HashMap<&'static str, ClassKinds>> =
+            RefCell::new(HashMap::new());
+    }
+    if let Some(kinds) = KINDS.with(|kinds| kinds.borrow().get(class).copied()) {
+        return kinds;
+    }
+    let database = rbx_reflection::database();
+    let kinds = ClassKinds {
+        gui: database.is_a(class, "GuiObject"),
+        component: database.is_a(class, "UIComponent"),
+        layer: database.is_a(class, "LayerCollector"),
+    };
+    KINDS.with(|cache| cache.borrow_mut().insert(class, kinds));
+    kinds
 }
 
 fn walk(instance: &Instance, build: &mut Build) {
     let class = instance.class_name();
-    let database = rbx_reflection::database();
+    let _database = rbx_reflection::database();
+    if matches!(
+        class,
+        "StyleSheet" | "StyleRule" | "StyleLink" | "StyleQuery" | "StyleDerive"
+    ) {
+        build.watch.push(instance.clone());
+    }
     if class == "StyleSheet" {
         build.sheets.push(collect_sheet(instance));
     }
@@ -497,10 +618,8 @@ fn walk(instance: &Instance, build: &mut Build) {
             .or_default()
             .insert(name);
     }
-    let is_gui = database.is_a(&class, "GuiObject");
-    let is_component = database.is_a(&class, "UIComponent");
-    let is_layer = database.is_a(&class, "LayerCollector");
-    if is_gui || is_component || is_layer {
+    let kinds = class_kinds(class);
+    if kinds.gui || kinds.component || kinds.layer {
         build
             .instances
             .insert(instance.referent().get(), instance.clone());
@@ -531,7 +650,7 @@ fn make_node(instance: &Instance) -> StyleNode {
     let class = instance.class_name();
     let database = rbx_reflection::database();
     let chain: Vec<String> = database
-        .inheritance_chain(&class)
+        .inheritance_chain(class)
         .map(|class| class.name.clone())
         .collect();
     let state = match instance.get_property_for_load("GuiState") {
@@ -542,7 +661,7 @@ fn make_node(instance: &Instance) -> StyleNode {
     StyleNode {
         id: instance.referent().get(),
         parent: instance.parent().map(|parent| parent.referent().get()),
-        class,
+        class: class.to_owned(),
         class_chain: chain,
         name: instance.name(),
         tags: instance.tags().into_iter().collect(),
@@ -563,7 +682,7 @@ fn collect_sheet(instance: &Instance) -> StyleSheet {
     }
     let mut order = 0u64;
     for child in instance.children() {
-        match child.class_name().as_str() {
+        match child.class_name() {
             "StyleRule" => sheet.rules.push(collect_rule(&child, &mut order)),
             "StyleDerive" => {
                 let Some(Variant::Ref(Some(sheet_ref))) = child.get_property_for_load("StyleSheet")
@@ -652,6 +771,135 @@ fn query_active(instance: &Instance) -> bool {
     active
 }
 
+/// A resolver cached across frames, revalidated from the tree's change tags.
+///
+/// The cache is exact: it stays valid only while every watched instance's
+/// style inputs (name, tags, attributes, `GuiState`, explicit property set)
+/// and the tree's structure are unchanged. A streamed GUI tween that keeps a
+/// property explicit therefore does not force a whole-tree re-resolution.
+pub(crate) struct StyleResolverCache {
+    resolver: Rc<StyleResolver>,
+    watch: Vec<WatchedNode>,
+    structure_epoch: u64,
+    tags_epoch: u64,
+    change_epoch: u64,
+    valid: bool,
+}
+
+struct WatchedNode {
+    instance: Instance,
+    epoch: u64,
+    fingerprint: u64,
+}
+
+impl Default for StyleResolverCache {
+    fn default() -> Self {
+        Self {
+            resolver: Rc::new(StyleResolver::empty()),
+            watch: Vec::new(),
+            structure_epoch: 0,
+            tags_epoch: 0,
+            change_epoch: 0,
+            valid: false,
+        }
+    }
+}
+
+impl fmt::Debug for StyleResolverCache {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StyleResolverCache")
+            .field("watched", &self.watch.len())
+            .field("valid", &self.valid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StyleResolverCache {
+    /// The current resolver, rebuilding it only when a watched input changed.
+    pub(crate) fn resolver(
+        &mut self,
+        dom: &rbx_dom::Dom,
+        roots: &[Instance],
+        phases: Option<&mut StylePhases>,
+    ) -> Rc<StyleResolver> {
+        let structure_epoch = dom.structure_epoch();
+        let tags_epoch = dom.tags_epoch();
+        if self.valid && structure_epoch == self.structure_epoch && tags_epoch == self.tags_epoch {
+            if !self.resolver.active {
+                // Without active styles the catalog is empty, so any tree
+                // change may activate one; nothing else is worth watching.
+                if dom.change_epoch() == self.change_epoch {
+                    return Rc::clone(&self.resolver);
+                }
+                return self.rebuild(dom, roots, phases);
+            }
+            if self.watch_valid() {
+                return Rc::clone(&self.resolver);
+            }
+        }
+        self.rebuild(dom, roots, phases)
+    }
+
+    /// Checks every watched instance's change tag and style inputs.
+    fn watch_valid(&mut self) -> bool {
+        for watched in &mut self.watch {
+            let epoch = watched.instance.last_change_epoch();
+            if epoch == watched.epoch {
+                continue;
+            }
+            let fingerprint = style_fingerprint(&watched.instance);
+            if fingerprint != watched.fingerprint {
+                return false;
+            }
+            let names = explicit_names(&watched.instance);
+            let id = watched.instance.referent().get();
+            if self.resolver.explicit.get(&id) != Some(&names) {
+                return false;
+            }
+            watched.epoch = epoch;
+        }
+        true
+    }
+
+    /// Rebuilds the resolver and its watch list.
+    fn rebuild(
+        &mut self,
+        dom: &rbx_dom::Dom,
+        roots: &[Instance],
+        phases: Option<&mut StylePhases>,
+    ) -> Rc<StyleResolver> {
+        let Some(root) = roots.first() else {
+            self.resolver = Rc::new(StyleResolver::empty());
+            self.watch.clear();
+            self.valid = true;
+            self.structure_epoch = dom.structure_epoch();
+            self.tags_epoch = dom.tags_epoch();
+            self.change_epoch = dom.change_epoch();
+            return Rc::clone(&self.resolver);
+        };
+        let mut top = root.clone();
+        while let Some(parent) = top.parent() {
+            top = parent;
+        }
+        let (resolver, instances) = StyleResolver::build_tree(&top, phases);
+        self.watch = instances
+            .into_iter()
+            .map(|instance| WatchedNode {
+                epoch: instance.last_change_epoch(),
+                fingerprint: style_fingerprint(&instance),
+                instance,
+            })
+            .collect();
+        self.resolver = Rc::new(resolver);
+        self.structure_epoch = dom.structure_epoch();
+        self.tags_epoch = dom.tags_epoch();
+        self.change_epoch = dom.change_epoch();
+        self.valid = true;
+        Rc::clone(&self.resolver)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,7 +960,7 @@ mod tests {
             &[("BackgroundTransparency", Variant::Float64(0.5))],
         );
         frame.add_tag("Button").expect("tag");
-        let resolver = StyleResolver::from_tree(&screen);
+        let resolver = StyleResolver::from_tree_profiled(&screen, None);
         assert_eq!(
             resolver.property(&frame, "BackgroundTransparency"),
             Some(Variant::Float32(0.5)),
@@ -737,7 +985,7 @@ mod tests {
         frame
             .load_property("BackgroundTransparency", Variant::Float32(0.25))
             .expect("override");
-        let resolver = StyleResolver::from_tree(&screen);
+        let resolver = StyleResolver::from_tree_profiled(&screen, None);
         assert_eq!(
             resolver.property(&frame, "BackgroundTransparency"),
             Some(Variant::Float32(0.25))
@@ -764,7 +1012,7 @@ mod tests {
             &[("BackgroundColor3", Variant::String("$Color".to_owned()))],
         );
         frame.add_tag("Button").expect("tag");
-        let resolver = StyleResolver::from_tree(&screen);
+        let resolver = StyleResolver::from_tree_profiled(&screen, None);
         assert_eq!(
             resolver.property(&frame, "BackgroundColor3"),
             Some(Variant::Color3(rbx_math::Color3::new(0.2, 0.4, 0.8)))
@@ -788,7 +1036,7 @@ mod tests {
             )],
         );
         frame.add_tag("Button").expect("tag");
-        let resolver = StyleResolver::from_tree(&screen);
+        let resolver = StyleResolver::from_tree_profiled(&screen, None);
         let pseudo = resolver.synthetic(&frame);
         assert_eq!(pseudo.len(), 1);
         assert_eq!(pseudo[0].class, "UICorner");
@@ -799,7 +1047,7 @@ mod tests {
 
         let real = dom.new_instance("UICorner").expect("corner");
         real.set_parent(Some(&frame)).expect("corner parent");
-        let resolver = StyleResolver::from_tree(&screen);
+        let resolver = StyleResolver::from_tree_profiled(&screen, None);
         assert!(resolver.synthetic(&frame).is_empty());
         assert_eq!(
             resolver.property(&real, "CornerRadius"),
@@ -834,7 +1082,7 @@ mod tests {
         link.load_property("StyleSheet", Variant::Ref(Some(inner_sheet.referent())))
             .expect("ref");
         link.set_parent(Some(&frame)).expect("link parent");
-        let resolver = StyleResolver::from_tree(&screen);
+        let resolver = StyleResolver::from_tree_profiled(&screen, None);
         assert_eq!(
             resolver.property(&frame, "BackgroundTransparency"),
             Some(Variant::Float32(0.2)),
@@ -855,14 +1103,14 @@ mod tests {
             0,
             &[("BackgroundTransparency", Variant::Float64(0.4))],
         );
-        let resolver = StyleResolver::from_tree(&screen);
+        let resolver = StyleResolver::from_tree_profiled(&screen, None);
         assert_eq!(
             resolver.property(&frame, "BackgroundTransparency"),
             Some(Variant::Float32(0.0)),
             "an untagged instance keeps its stored value"
         );
         frame.add_tag("Button").expect("tag");
-        let resolver = StyleResolver::from_tree(&screen);
+        let resolver = StyleResolver::from_tree_profiled(&screen, None);
         assert_eq!(
             resolver.property(&frame, "BackgroundTransparency"),
             Some(Variant::Float32(0.4))
@@ -875,11 +1123,110 @@ mod tests {
             Variant::BinaryString(rbx_script::encode_rule_properties(&map).unwrap()),
         )
         .expect("updated rule");
-        let resolver = StyleResolver::from_tree(&screen);
+        let resolver = StyleResolver::from_tree_profiled(&screen, None);
         assert_eq!(
             resolver.property(&frame, "BackgroundTransparency"),
             Some(Variant::Float32(0.9))
         );
+    }
+
+    #[test]
+    fn the_style_cache_survives_a_streamed_explicit_value() {
+        let (dom, screen, frame) = fixture();
+        let sheet = screen
+            .find_first_child_of_class("StyleSheet")
+            .expect("sheet");
+        rule(
+            &dom,
+            &sheet,
+            ".Button",
+            0,
+            &[("BackgroundTransparency", Variant::Float64(0.5))],
+        );
+        frame.add_tag("Button").expect("tag");
+        frame
+            .load_property(
+                "Size",
+                Variant::UDim2(rbx_math::UDim2::new(0.0, 200.0, 0.0, 200.0)),
+            )
+            .expect("size");
+        let roots = [screen.clone()];
+        let mut cache = StyleResolverCache::default();
+        let first = cache.resolver(&dom, &roots, None);
+        assert_eq!(
+            first.property(&frame, "BackgroundTransparency"),
+            Some(Variant::Float32(0.5))
+        );
+
+        // A streamed write to an already-explicit property keeps the explicit
+        // set identical, so the resolved cascade is still exact.
+        frame
+            .load_property(
+                "Size",
+                Variant::UDim2(rbx_math::UDim2::new(0.0, 300.0, 0.0, 300.0)),
+            )
+            .expect("size");
+        let second = cache.resolver(&dom, &roots, None);
+        assert!(
+            Rc::ptr_eq(&first, &second),
+            "an explicit-value stream does not re-resolve the cascade"
+        );
+        assert_eq!(
+            second.property(&frame, "BackgroundTransparency"),
+            Some(Variant::Float32(0.5))
+        );
+
+        // Making a styled property explicit suppresses the overlay, which is
+        // a real change and must rebuild.
+        frame
+            .load_property("BackgroundTransparency", Variant::Float32(0.25))
+            .expect("transparency");
+        let third = cache.resolver(&dom, &roots, None);
+        assert!(!Rc::ptr_eq(&second, &third));
+        assert_eq!(
+            third.property(&frame, "BackgroundTransparency"),
+            Some(Variant::Float32(0.25))
+        );
+    }
+
+    #[test]
+    fn the_style_cache_rebuilds_when_a_rule_or_the_structure_changes() {
+        let (dom, screen, frame) = fixture();
+        let sheet = screen
+            .find_first_child_of_class("StyleSheet")
+            .expect("sheet");
+        rule(
+            &dom,
+            &sheet,
+            ".Button",
+            0,
+            &[("BackgroundTransparency", Variant::Float64(0.5))],
+        );
+        frame.add_tag("Button").expect("tag");
+        let roots = [screen.clone()];
+        let mut cache = StyleResolverCache::default();
+        let first = cache.resolver(&dom, &roots, None);
+        assert_eq!(
+            first.property(&frame, "BackgroundTransparency"),
+            Some(Variant::Float32(0.5))
+        );
+
+        let style_rule = sheet.find_first_child_of_class("StyleRule").expect("rule");
+        style_rule
+            .load_property("Selector", Variant::String(".Other".to_owned()))
+            .expect("selector");
+        let second = cache.resolver(&dom, &roots, None);
+        assert!(!Rc::ptr_eq(&first, &second));
+        assert_ne!(
+            second.property(&frame, "BackgroundTransparency"),
+            Some(Variant::Float32(0.5)),
+            "the rebuilt cascade uses the new selector"
+        );
+
+        let new_frame = dom.new_instance("Frame").expect("frame");
+        new_frame.set_parent(Some(&screen)).expect("parent");
+        let third = cache.resolver(&dom, &roots, None);
+        assert!(!Rc::ptr_eq(&second, &third), "a new node rebuilds");
     }
 
     #[test]

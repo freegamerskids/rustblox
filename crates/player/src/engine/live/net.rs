@@ -490,7 +490,7 @@ impl LiveNetwork {
             .instance(remote)
             .ok_or_else(|| NetworkError::Rejected("the remote is not in the replica".to_owned()))?;
         let class = instance.class_name();
-        let kind = match class.as_str() {
+        let kind = match class {
             "UnreliableRemoteEvent" => RemoteKind::UnreliableEvent,
             "RemoteFunction" => RemoteKind::Function,
             "RemoteEvent" => RemoteKind::Event,
