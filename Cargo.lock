@@ -2034,6 +2034,7 @@ dependencies = [
  "rbx-anim",
  "rbx-assets",
  "rbx-audio",
+ "rbx-clientpack",
  "rbx-coregui",
  "rbx-corescripts",
  "rbx-dom",
@@ -2245,6 +2246,15 @@ name = "rbx-audio"
 version = "0.1.0"
 dependencies = [
  "rbx-math",
+]
+
+[[package]]
+name = "rbx-clientpack"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "rbx-formats",
+ "rbx-variant",
 ]
 
 [[package]]

@@ -32,6 +32,7 @@ rbx-assets = { path = "crates/rbx-assets" }
 rbx-services = { path = "crates/rbx-services" }
 rbx-terrain = { path = "crates/rbx-terrain" }
 rbx-effects = { path = "crates/rbx-effects" }
+rbx-clientpack = { path = "crates/rbx-clientpack" }
 
 # External crates: declare versions here only, reference with `.workspace = true`.
 ab_glyph = "0.2"

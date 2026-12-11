@@ -1,6 +1,8 @@
 //! The `player` command line: a headless rustblox place runner and the
 //! windowed `play` client.
 
+mod corescripts;
+
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -44,6 +46,8 @@ Usage:
   player join <PLACE_ID> [--credential-file <FILE>] [--job <ID>] [--teleport]
               [--frames N]
   player join --place <ID> [options]   (equivalent)
+  player corescripts list --from <FILE|DIR> [--packages <FILE|DIR>]
+  player corescripts extract --from <FILE|DIR> [--out <DIR>]
 
 Run options:
   --frames <N>       Frames to advance after boot (default 60)
@@ -119,6 +123,12 @@ Session options:
   --join <ID>        Join this live place and run its client replica
   -h, --help         Print this help
 
+CoreScripts pack:
+  --from <PATH>      Client executable, model, extracontent-models.zip, APK or install directory
+  --packages <PATH>  ExtraContent directory or extracontent-models.zip
+  --out <DIR>        Output tree (default rbx-corescripts-cache/<version>/tree)
+  --version <V>      Version for the default path and cache lookup
+
 Play options:
   --width <PIXELS>   Window client width in logical pixels (default 1280)
   --height <PIXELS>  Window client height in logical pixels (default 720)
@@ -188,6 +198,10 @@ fn main() -> ExitCode {
             let _ = writeln!(stderr, "error: {error}");
             ExitCode::from(1)
         }
+        Err(CliError::Corescripts(error)) => {
+            let _ = writeln!(stderr, "error: {error}");
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -208,6 +222,8 @@ enum CliError {
     Live(engine::live::LiveError),
     /// Writing host output failed.
     Output(io::Error),
+    /// Reading or writing a CoreScripts pack failed.
+    Corescripts(String),
 }
 
 /// A parsed invocation.
@@ -356,6 +372,14 @@ fn dispatch(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<ExitCode, CliError> {
+    let args: Vec<OsString> = args.into_iter().collect();
+    if args
+        .first()
+        .and_then(|argument| argument.to_str())
+        .is_some_and(|command| command == "corescripts")
+    {
+        return corescripts::run(&args[1..], stdout);
+    }
     match parse(args).map_err(CliError::Usage)? {
         Invocation::Help => {
             stdout
