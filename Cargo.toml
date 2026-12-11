@@ -44,6 +44,7 @@ fs2 = "0.4"
 gltf = { version = "1.4", default-features = false, features = ["utils"] }
 jpeg-decoder = { version = "0.3", default-features = false }
 lz4_flex = { version = "0.14", features = ["safe-decode"] }
+md5 = "0.8"
 mlua = { version = "0.12.3", features = ["luau", "vendored"] }
 png = "0.18"
 pollster = "0.4"
@@ -59,6 +60,7 @@ unicode-segmentation = "1.13"
 zeroize = "1"
 wgpu = "31"
 winit = "0.30"
+zip = { version = "8", default-features = false, features = ["deflate-flate2"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -2,7 +2,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use crate::client_packages::ClientPackages;
 use crate::error::{
     LoadError, LoadErrorKind, ManifestError, ManifestWarning, invalid_reference, missing, too_large,
 };
@@ -59,6 +61,7 @@ pub struct ContentStore {
     content_dir: Option<PathBuf>,
     project_root: PathBuf,
     manifest: Manifest,
+    client_packages: Option<Arc<ClientPackages>>,
 }
 
 impl ContentStore {
@@ -85,6 +88,7 @@ impl ContentStore {
             content_dir,
             project_root,
             manifest,
+            client_packages: None,
         };
         store.validate_manifest_paths()?;
         Ok(store)
@@ -96,7 +100,20 @@ impl ContentStore {
             content_dir: None,
             project_root: project_root.into(),
             manifest: Manifest::empty(),
+            client_packages: None,
         }
+    }
+
+    /// Installs the official client package source used for `rbxasset://`
+    /// cache misses.
+    pub fn with_client_packages(mut self, packages: Arc<ClientPackages>) -> Self {
+        self.client_packages = Some(packages);
+        self
+    }
+
+    /// The installed official client package source, when any.
+    pub fn client_packages(&self) -> Option<&Arc<ClientPackages>> {
+        self.client_packages.as_ref()
     }
 
     /// The content directory, when one was supplied.
@@ -163,12 +180,7 @@ impl ContentStore {
                 self.resolve_manifest(reference.key().unwrap_or_default(), kind, None)
             }
             ContentSource::Thumbnail(thumbnail) => self.resolve_thumbnail(thumbnail, kind),
-            ContentSource::AssetPath(path) => {
-                let Some(content_dir) = &self.content_dir else {
-                    return Err(missing(format!("no content directory for {path}")));
-                };
-                self.resolve_direct(&content_dir.join("rbxasset"), path, kind)
-            }
+            ContentSource::AssetPath(path) => self.resolve_rbxasset(path, kind),
             ContentSource::LocalPath(path) => self.resolve_direct(&self.project_root, path, kind),
             ContentSource::FilePath(path) => {
                 if path.as_os_str().is_empty() {
@@ -181,6 +193,41 @@ impl ContentStore {
                 })
             }
         }
+    }
+
+    /// Resolves `rbxasset://<path>` through the documented precedence:
+    /// the user's `rbxasset/` overlay, the content directory itself, then the
+    /// unpacked official client packages (which may fetch on demand).
+    pub fn resolve_rbxasset(
+        &self,
+        path: &str,
+        kind: AssetKind,
+    ) -> Result<ResolvedAsset, LoadError> {
+        if let Some(content_dir) = &self.content_dir {
+            match self.resolve_direct(&content_dir.join("rbxasset"), path, kind) {
+                Ok(resolved) => return Ok(resolved),
+                Err(error) if error.kind() == LoadErrorKind::Missing => {}
+                Err(error) => return Err(error),
+            }
+            match self.resolve_direct(content_dir, path, kind) {
+                Ok(resolved) => return Ok(resolved),
+                Err(error) if error.kind() == LoadErrorKind::Missing => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(packages) = &self.client_packages {
+            let candidate = packages
+                .resolve(path)
+                .map_err(|error| LoadError::new(error.load_kind(), error.to_string()))?;
+            if let Some(candidate) = candidate {
+                return Ok(ResolvedAsset {
+                    kind,
+                    location: ResolvedLocation::File(candidate),
+                    thumbnail_dimensions: None,
+                });
+            }
+        }
+        Err(missing(format!("rbxasset://{path} was not found")))
     }
 
     fn resolve_manifest(
@@ -291,6 +338,16 @@ impl ContentStore {
             location: ResolvedLocation::File(target_canonical),
             thumbnail_dimensions: None,
         })
+    }
+
+    /// Reads the raw bytes of a normalized `rbxasset://` path.
+    ///
+    /// The path follows the same precedence as reference resolution: the
+    /// user's overlay, the content directory itself, then the official client
+    /// packages. No decoded kind is assumed, which is what font files need.
+    pub fn read_asset_path(&self, path: &str) -> Result<AssetBytes, LoadError> {
+        let resolved = self.resolve_rbxasset(path, AssetKind::Image)?;
+        self.read(&resolved)
     }
 
     /// Reads and verifies the bytes for a resolved asset.

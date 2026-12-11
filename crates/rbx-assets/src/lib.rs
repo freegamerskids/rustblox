@@ -22,6 +22,7 @@
 
 mod audio;
 mod cache;
+mod client_packages;
 mod container;
 mod decode;
 mod disk_cache;
@@ -43,6 +44,13 @@ mod uri;
 
 pub use audio::AudioClip;
 pub use cache::{Artifact, CacheBudgets, DecodedCache};
+pub use client_packages::{
+    CLIENT_PACKAGE_USER_AGENT, CLIENT_PACKAGES, CLIENT_VERSION_ENDPOINT, ClientPackage,
+    ClientPackageError, ClientPackages, ClientVersion, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES,
+    MAX_PACKAGE_REQUESTS, PINNED_CLIENT_VERSION, PINNED_CLIENT_VERSION_UPLOAD, PackageCache,
+    PackageEntry, PackageManifest, PackageRequest, PackageResponse, PackageRoot, PackageTransport,
+    SETUP_CDN_BASE, candidate_packages, client_package,
+};
 pub use container::{AssetContainer, ContainerFormat};
 pub use disk_cache::{CacheError, CacheWrite, CachedAsset, DiskCache};
 pub use error::{LoadError, LoadErrorKind, ManifestError, ManifestWarning};
