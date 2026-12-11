@@ -214,6 +214,16 @@ impl GpuRenderer {
         self.read_final_rgba(width, height)
     }
 
+    /// Reads the current display target back as tightly packed RGBA8 pixels.
+    ///
+    /// The row padding required by `copy_texture_to_buffer` is removed. This
+    /// is the readback half of [`Self::render_to_rgba_with_overlay`], exposed
+    /// so a host that profiles render submission and readback separately can
+    /// time each part without changing the pixels.
+    pub fn read_back_rgba(&mut self, width: u32, height: u32) -> Result<Vec<u8>, GpuError> {
+        self.read_final_rgba(width, height)
+    }
+
     /// Renders one frame and an optional 2D overlay offscreen without reading
     /// the final image back.
     ///
