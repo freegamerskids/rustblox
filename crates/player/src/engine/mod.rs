@@ -651,6 +651,7 @@ pub struct Engine {
     native_player_controls: bool,
     gui_sync_error: Option<String>,
     gui_font: Option<Rc<PackageFonts>>,
+    host_gui_layout: bool,
 }
 
 impl fmt::Debug for Engine {
@@ -821,6 +822,7 @@ impl Engine {
             native_player_controls: true,
             gui_sync_error: None,
             gui_font: None,
+            host_gui_layout: false,
         })
     }
 
@@ -1244,6 +1246,17 @@ impl Engine {
         }
     }
 
+    /// Declares that the host owns the GUI layout.
+    ///
+    /// A frame driver that lays the tree out and installs its own hit tester
+    /// calls this before advancing, including on the first frame. The
+    /// engine-side computed-property sync then skips its own map and layout:
+    /// the host's layout writes the same `Absolute*` values later in the
+    /// frame, before any script can read them.
+    pub fn set_host_gui_layout(&mut self) {
+        self.host_gui_layout = true;
+    }
+
     /// Installs package-backed font metrics and glyphs for the GUI.
     ///
     /// A windowed host calls this before the first frame so `TextBounds` and
@@ -1285,7 +1298,7 @@ impl Engine {
         let Some(input) = &self.input else {
             return Ok(0);
         };
-        if input.has_gui_override() {
+        if input.has_gui_override() || self.host_gui_layout {
             return Ok(0);
         }
         let Some(phases) = phases else {
@@ -1324,7 +1337,7 @@ impl Engine {
         let Some(input) = &self.input else {
             return Ok(0);
         };
-        if input.has_gui_override() {
+        if input.has_gui_override() || self.host_gui_layout {
             return Ok(0);
         }
         let viewport = rbx_gui::Viewport::desktop(input.client_size(), input.gui_inset());

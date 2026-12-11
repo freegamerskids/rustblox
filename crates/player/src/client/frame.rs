@@ -89,6 +89,7 @@ pub struct FrameDriver {
     viewport: Vector2,
     gui_inset: Vector2,
     gui_cache: GuiSceneCache,
+    host_gui_layout: bool,
 }
 
 impl FrameDriver {
@@ -102,6 +103,7 @@ impl FrameDriver {
             viewport: sanitize_viewport(viewport),
             gui_inset: Vector2::ZERO,
             gui_cache: GuiSceneCache::default(),
+            host_gui_layout: false,
         }
     }
 
@@ -240,6 +242,13 @@ impl FrameDriver {
         host.push_input(input);
         if let (Some(profile), Some(start)) = (profile.as_deref_mut(), input_start) {
             profile.input += start.elapsed();
+        }
+        if !self.host_gui_layout {
+            // The driver builds and installs the GUI layout after the advance,
+            // so the engine does not need its own map and layout on the first
+            // frame either.
+            host.engine_mut().set_host_gui_layout();
+            self.host_gui_layout = true;
         }
         host.advance_profiled(
             delta,
