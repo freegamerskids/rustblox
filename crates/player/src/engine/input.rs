@@ -141,7 +141,7 @@ pub(crate) struct InputRuntime {
     /// monospace rebuild must then leave it alone on every input batch.
     gui_override: Cell<bool>,
     mouse_icon_enabled: Cell<bool>,
-    touch_screen: bool,
+    touch_screen: Cell<bool>,
     /// The observer installed on the service for synchronous GUI signals.
     observer: Rc<RefCell<super::gui_events::GuiDispatchObserver>>,
 }
@@ -193,7 +193,7 @@ impl Mirror {
             mouse_delta_sensitivity: 1.0,
             mouse_enabled: true,
             keyboard_enabled: true,
-            touch_enabled: true,
+            touch_enabled: false,
             gamepad_enabled: false,
         }
     }
@@ -215,13 +215,12 @@ enum ServiceMutation {
 }
 
 impl InputRuntime {
-    /// Builds a runtime over a DOM, with a permissive device profile.
+    /// Builds a runtime over a DOM with a desktop device profile.
+    ///
+    /// The host upgrades the profile when its window delivers a touch contact
+    /// or when it boots a touch-capable session.
     pub(crate) fn new(dom: Rc<Dom>, metadata: Rc<dyn ScriptMetadata>) -> Self {
-        let service = UserInputService::new(DeviceCapabilities {
-            touch_screen: true,
-            keyboard_mouse: true,
-            gamepads: true,
-        });
+        let service = UserInputService::new(DeviceCapabilities::default());
         let shared = Rc::new(InputShared {
             dom,
             objects: Rc::new(RefCell::new(HashMap::new())),
@@ -249,7 +248,7 @@ impl InputRuntime {
             gui_inset: Cell::new(Vector2::ZERO),
             gui_override: Cell::new(false),
             mouse_icon_enabled: Cell::new(true),
-            touch_screen: true,
+            touch_screen: Cell::new(false),
             observer,
         };
         runtime.refresh();
@@ -271,6 +270,27 @@ impl InputRuntime {
     pub(crate) fn set_gui_inset(&self, inset: Vector2) {
         self.gui_inset.set(inset);
         self.service.borrow_mut().set_gui_inset(inset);
+    }
+
+    /// Whether the platform has been marked as touch-capable.
+    pub(crate) fn touchscreen_capability(&self) -> bool {
+        self.touch_screen.get()
+    }
+
+    /// Marks the platform as touch-capable.
+    ///
+    /// The windowed host calls this when a `WindowEvent::Touch` arrives (a
+    /// device may report touch support only after the first contact) and the
+    /// headless `--touch` profile calls it before the first script step.
+    /// `TouchScreenEnabled` and, unless a script disabled it, `TouchEnabled`
+    /// switch on and queue their property-changed signals.
+    pub(crate) fn set_touchscreen_capability(&self, touch: bool) {
+        if !touch || self.touch_screen.get() {
+            return;
+        }
+        self.touch_screen.set(true);
+        self.service.borrow_mut().enable_touch_screen();
+        self.refresh();
     }
 
     /// Installs a host-built GUI hit tester.
@@ -659,6 +679,12 @@ impl InputProvider for InputRuntime {
         let recorded = self.shared.gui_deliveries.borrow().len();
         self.apply_pending_mutations();
         let events = std::mem::take(&mut *self.pending.borrow_mut());
+        if events
+            .iter()
+            .any(|event| matches!(event, HostEvent::Touch { .. }))
+        {
+            self.set_touchscreen_capability(true);
+        }
         let result: Result<(), InputProviderError> = if events.is_empty() {
             Ok(())
         } else {
@@ -953,7 +979,7 @@ impl InputProvider for InputRuntime {
     }
 
     fn touch_screen_enabled(&self) -> bool {
-        self.touch_screen
+        self.touch_screen.get()
     }
 
     fn gamepad_enabled(&self) -> bool {
@@ -1154,6 +1180,9 @@ impl InputRuntime {
             InputEvent::GamepadDisconnected { gamepad } => InputEventView::GamepadDisconnected {
                 gamepad: gamepad.value(),
             },
+            InputEvent::UserInputServicePropertyChanged { property } => {
+                InputEventView::UserInputServicePropertyChanged { property }
+            }
             InputEvent::LastInputTypeChanged { last_input_type } => {
                 InputEventView::LastInputTypeChanged {
                     last_input_type: last_input_type.value(),

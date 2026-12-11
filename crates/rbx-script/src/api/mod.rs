@@ -22,9 +22,9 @@ use std::rc::Rc;
 use mlua::{Lua, MultiValue, Value};
 use rbx_variant::{
     Attributes, Axes, BrickColor, CFrame, Color3, Color3uint8, ColorSequence, Content, ContentId,
-    EnumValue, Faces, Font, NumberRange, NumberSequence, ProtectedString, Ray, Rect, Region3,
-    Region3int16, SecurityCapabilities, SharedString, Tags, UDim, UDim2, UniqueId, Variant,
-    VariantType, Vector2, Vector2int16, Vector3, Vector3int16,
+    EnumValue, Faces, Font, FontStyle, NumberRange, NumberSequence, ProtectedString, Ray, Rect,
+    Region3, Region3int16, SecurityCapabilities, SharedString, Tags, UDim, UDim2, UniqueId,
+    Variant, VariantType, Vector2, Vector2int16, Vector3, Vector3int16,
 };
 
 use crate::convert::{lua_to_variant, variant_to_lua};
@@ -457,6 +457,335 @@ pub(crate) fn write_transform_property(
     };
     instance.set_property("CFrame", Variant::CFrame(cframe))?;
     Ok(true)
+}
+
+/// The pixel sizes of the deprecated `Enum.FontSize` items, indexed by the
+/// item's numeric value.
+///
+/// `FontSize` and `TextSize` are two views of one line-height value. Setting
+/// `FontSize = Size18` writes `TextSize = 18`; reading `FontSize` after a
+/// `TextSize` write reports the largest item not greater than the current
+/// line height (the smallest item for a smaller line height).
+const FONT_SIZE_PIXELS: [f32; 15] = [
+    8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 18.0, 24.0, 36.0, 48.0, 28.0, 32.0, 42.0, 60.0, 96.0,
+];
+
+/// The `Enum.Font.Unknown` item value: a `FontFace` with no legacy enum.
+const UNKNOWN_FONT: u32 = 100;
+
+/// Whether `name` is one of the deprecated font aliases.
+pub(crate) fn is_font_alias(name: &str) -> bool {
+    matches!(name, "Font" | "FontSize")
+}
+
+/// The pixel size named by a `FontSize` item value.
+pub fn font_size_pixels(value: u32) -> Option<f32> {
+    FONT_SIZE_PIXELS.get(value as usize).copied()
+}
+
+/// The `FontSize` item value reported for a line height in pixels.
+///
+/// The enum item is the largest declared size not greater than `pixels`; a
+/// value below `Size8` reports `Size8`, and a value above `Size96` reports
+/// `Size96`.
+pub fn font_size_value(pixels: f32) -> u32 {
+    let mut chosen = 0;
+    for (index, size) in FONT_SIZE_PIXELS.iter().enumerate() {
+        if *size <= pixels + 1e-4 {
+            chosen = index as u32;
+        }
+    }
+    chosen
+}
+
+/// The family, weight and italic style the legacy `Enum.Font` item names.
+///
+/// The modern client ships most of these families as `FontFace` descriptors;
+/// a name the content set does not provide falls back through the normal
+/// family chain. `None` is `Enum.Font.Unknown`.
+fn legacy_font_parts(value: u32) -> Option<(&'static str, u16, bool)> {
+    Some(match value {
+        0 => ("Arimo (Legacy)", 400, false),
+        1 => ("Arimo", 400, false),
+        2 => ("Arimo", 700, false),
+        3 => ("Source Sans Pro", 400, false),
+        4 => ("Source Sans Pro", 700, false),
+        5 => ("Source Sans Pro", 300, false),
+        6 => ("Source Sans Pro", 400, true),
+        7 => ("Bodoni", 400, false),
+        8 => ("Garamond", 400, false),
+        9 => ("Comic Neue Angular", 400, false),
+        10 => ("Roboto Mono", 400, false),
+        11 => ("Highway Gothic", 400, false),
+        12 => ("Zekton", 400, false),
+        13 => ("Press Start 2P", 400, false),
+        14 => ("Roman Antique", 400, false),
+        15 => ("Accanthis ADF Std", 400, false),
+        16 => ("Source Sans Pro", 600, false),
+        17 => ("Gotham", 400, false),
+        18 => ("Gotham", 500, false),
+        19 => ("Gotham", 700, false),
+        20 => ("Gotham", 900, false),
+        21 => ("Amatic SC", 400, false),
+        22 => ("Bangers", 400, false),
+        23 => ("Creepster", 400, false),
+        24 => ("Denk One", 400, false),
+        25 => ("Fondamento", 400, false),
+        26 => ("Fredoka One", 400, false),
+        27 => ("Grenze Gotisch", 400, false),
+        28 => ("Indie Flower", 400, false),
+        29 => ("Josefin Sans", 400, false),
+        30 => ("Jura", 400, false),
+        31 => ("Kalam", 400, false),
+        32 => ("Luckiest Guy", 400, false),
+        33 => ("Merriweather", 400, false),
+        34 => ("Michroma", 400, false),
+        35 => ("Nunito", 400, false),
+        36 => ("Oswald", 400, false),
+        37 => ("Patrick Hand", 400, false),
+        38 => ("Permanent Marker", 400, false),
+        39 => ("Roboto", 400, false),
+        40 => ("Roboto Condensed", 400, false),
+        41 => ("Roboto Mono", 400, false),
+        42 => ("Sarpanch", 400, false),
+        43 => ("Special Elite", 400, false),
+        44 => ("Titillium Web", 400, false),
+        45 => ("Ubuntu", 400, false),
+        46 => ("Builder Sans", 400, false),
+        47 => ("Builder Sans", 500, false),
+        48 => ("Builder Sans", 700, false),
+        49 => ("Builder Sans", 800, false),
+        50 => ("Arimo", 400, false),
+        51 => ("Arimo", 700, false),
+        _ => return None,
+    })
+}
+
+/// The `FontFace` a `Font` item value names.
+fn legacy_font_face(value: u32) -> Option<Font> {
+    let (family, weight, italic) = legacy_font_parts(value)?;
+    Some(Font {
+        family: family.to_owned(),
+        weight,
+        style: if italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        },
+        cached_face_id: None,
+    })
+}
+
+/// The `Enum.Font` item a `FontFace` names.
+fn font_face_value(font: &Font) -> u32 {
+    let family = font.family.trim().to_ascii_lowercase();
+    if family.is_empty() || family.contains("://") {
+        return UNKNOWN_FONT;
+    }
+    let normal = font.style == FontStyle::Normal;
+    match family.as_str() {
+        "arimo (legacy)" | "legacyarial" | "legacy" => 0,
+        "source sans pro" | "sourcesanspro" | "source sans" => match (font.weight, normal) {
+            (300, true) => 5,
+            (400, true) => 3,
+            (400, false) => 6,
+            (600, true) => 16,
+            (700, true) => 4,
+            _ => UNKNOWN_FONT,
+        },
+        "arimo" => match font.weight {
+            700 => 2,
+            400 => 1,
+            _ => UNKNOWN_FONT,
+        },
+        "builder sans" | "buildersans" => match (font.weight, normal) {
+            (400, true) => 46,
+            (500, true) => 47,
+            (700, true) => 48,
+            (800, true) => 49,
+            _ => UNKNOWN_FONT,
+        },
+        "roboto mono" | "robotomono" => 10,
+        "highway gothic" | "highwaygothic" => 11,
+        "zekton" => 12,
+        "press start 2p" | "pressstart2p" => 13,
+        "roman antique" | "romanantique" => 14,
+        "accanthis adf std" | "accanthisadfstd" => 15,
+        "amatic sc" | "amaticsc" => 21,
+        "bangers" => 22,
+        "creepster" => 23,
+        "denk one" | "denkone" => 24,
+        "fondamento" => 25,
+        "fredoka one" | "fredokaone" => 26,
+        "grenze gotisch" | "grenzegotisch" => 27,
+        "indie flower" | "indieflower" => 28,
+        "josefin sans" | "josefinsans" => 29,
+        "jura" => 30,
+        "kalam" => 31,
+        "luckiest guy" | "luckiestguy" => 32,
+        "merriweather" => 33,
+        "michroma" => 34,
+        "nunito" => 35,
+        "oswald" => 36,
+        "patrick hand" | "patrickhand" => 37,
+        "permanent marker" | "permanentmarker" => 38,
+        "roboto" => 39,
+        "roboto condensed" | "robotocondensed" => 40,
+        "sarpanch" => 42,
+        "special elite" | "specialelite" => 43,
+        "titillium web" | "titilliumweb" => 44,
+        "ubuntu" => 45,
+        "balthazar" | "fantasy" => 14,
+        "comic neue angular" | "comicneueangular" | "cartoon" => 9,
+        "gotham" => match (font.weight, normal) {
+            (400, true) => 17,
+            (500, true) => 18,
+            (700, true) => 19,
+            (900, true) => 20,
+            _ => UNKNOWN_FONT,
+        },
+        _ => UNKNOWN_FONT,
+    }
+}
+
+/// The live value of `FontSize` or `Font` for a text object.
+///
+/// `TextSize` and `FontFace` are the source of truth; the legacy aliases are
+/// computed views, matching the engine's `Position`/`CFrame` split.
+pub fn font_alias_property(
+    metadata: &dyn ScriptMetadata,
+    instance: &rbx_dom::Instance,
+    name: &str,
+) -> Option<Variant> {
+    if !is_font_alias(name) {
+        return None;
+    }
+    let class = instance.class_name();
+    metadata.property_spec(&class, name)?;
+    match name {
+        "FontSize" => {
+            let size = instance
+                .get_property("TextSize")
+                .or_else(|| metadata.default_property(&class, "TextSize"))
+                .and_then(|value| match value {
+                    Variant::Float32(size) => Some(size),
+                    Variant::Float64(size) => Some(size as f32),
+                    _ => None,
+                })
+                .unwrap_or(8.0);
+            Some(Variant::Enum(EnumValue(font_size_value(size))))
+        }
+        _ => {
+            let face = instance
+                .get_property("FontFace")
+                .or_else(|| metadata.default_property(&class, "FontFace"));
+            let value = match face {
+                Some(Variant::Font(font)) => font_face_value(&font),
+                _ => UNKNOWN_FONT,
+            };
+            Some(Variant::Enum(EnumValue(value)))
+        }
+    }
+}
+
+/// Applies a write to `FontSize` or `Font`, updating the linked view.
+pub(crate) fn write_font_alias(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+    class: &str,
+    name: &str,
+    value: &Value,
+) -> Result<bool, ScriptError> {
+    if !is_font_alias(name) {
+        return Ok(false);
+    }
+    let metadata = host.borrow().metadata.clone();
+    if metadata.property_spec(class, name).is_none() {
+        return Ok(false);
+    }
+    let variant = lua_to_variant(lua, host, value, Some(VariantType::Enum))?;
+    let Variant::Enum(EnumValue(number)) = variant else {
+        return Err(ScriptError::InvalidPropertyType {
+            property: name.to_owned(),
+            expected: "a declared enum item",
+        });
+    };
+    match name {
+        "FontSize" => {
+            let Some(size) = font_size_pixels(number) else {
+                return Err(ScriptError::InvalidPropertyType {
+                    property: name.to_owned(),
+                    expected: "a declared enum item",
+                });
+            };
+            instance.set_property("TextSize", Variant::Float32(size))?;
+        }
+        _ => {
+            if let Some(font) = legacy_font_face(number) {
+                instance.set_property("FontFace", Variant::Font(font))?;
+            }
+        }
+    }
+    instance.set_property(name, Variant::Enum(EnumValue(number)))?;
+    flush(lua, host)?;
+    Ok(true)
+}
+
+/// Resolves serialized legacy font properties after a file import.
+///
+/// An old tree may carry only `FontSize` (or only `Font`) while `TextSize`
+/// (or `FontFace`) still holds its class default. The legacy value then wins.
+/// When both are present the modern property is authoritative, so a file with
+/// `TextSize = 20` keeps it instead of snapping to the nearest enum.
+pub fn normalize_loaded_font_aliases(metadata: &dyn ScriptMetadata, root: &rbx_dom::Instance) {
+    for instance in root.descendants() {
+        let class = instance.class_name();
+        if metadata.property_spec(&class, "TextSize").is_none() {
+            continue;
+        }
+        let default_size = match metadata.default_property(&class, "TextSize") {
+            Some(Variant::Float32(size)) => size,
+            _ => 8.0,
+        };
+        let default_font = match metadata.default_property(&class, "FontSize") {
+            Some(Variant::Enum(EnumValue(value))) => value,
+            _ => 0,
+        };
+        let default_face = match metadata.default_property(&class, "FontFace") {
+            Some(Variant::Font(font)) => Some(font),
+            _ => None,
+        };
+        let text_size = match instance.get_property("TextSize") {
+            Some(Variant::Float32(size)) => size,
+            _ => default_size,
+        };
+        let font_size = match instance.get_property("FontSize") {
+            Some(Variant::Enum(EnumValue(value))) => value,
+            _ => default_font,
+        };
+        if (text_size - default_size).abs() <= 1e-4
+            && font_size != default_font
+            && let Some(size) = font_size_pixels(font_size)
+        {
+            let _ = instance.load_property("TextSize", Variant::Float32(size));
+        }
+        let face = match instance.get_property("FontFace") {
+            Some(Variant::Font(font)) => font,
+            _ => continue,
+        };
+        let face_is_default = default_face.as_ref().is_none_or(|default| *default == face);
+        let font = match instance.get_property("Font") {
+            Some(Variant::Enum(EnumValue(value))) => value,
+            _ => continue,
+        };
+        if face_is_default
+            && font != 0
+            && let Some(face) = legacy_font_face(font)
+        {
+            let _ = instance.load_property("FontFace", Variant::Font(face));
+        }
+    }
 }
 
 /// Writes a reflected property, applying its access rules and declared type.

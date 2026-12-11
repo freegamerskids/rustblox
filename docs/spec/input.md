@@ -1407,7 +1407,34 @@ avoid mobile controls [S5]. Canonical rustblox delivers touch events only when
 `TouchEnabled` is true; `TouchScreenEnabled` is the hardware-capability query.
 This is a Decision; see section 5.
 
-#### 3.12.1 `GetLastInputType` and `PreferredInput`
+#### 3.12.1 Device profiles
+
+The host, not the input service, decides the platform's capabilities:
+
+| Host | MouseEnabled | KeyboardEnabled | TouchEnabled | TouchScreenEnabled | GamepadEnabled |
+|:--|:--|:--|:--|:--|:--|
+| Desktop (`play`, `run`, `session`) | true | true | false | false | true only while a pad is connected |
+| Touch-capable profile (`play --touch`, or a host that booted with a touchscreen) | true | true | true | true | as connected |
+| After the window's first `WindowEvent::Touch` | unchanged | unchanged | true unless a script disabled it | true | as connected |
+
+`VREnabled` is false on these desktop hosts, and
+`GuiService:IsTenFootInterface()` is false; the ten-foot and VR profiles are
+not part of the desktop target.
+
+When a touch contact arrives on a host that booted as a desktop, the engine
+upgrades the profile before dispatching the contact: it sets
+`TouchScreenEnabled` and `TouchEnabled`, fires their
+`GetPropertyChangedSignal` signals (and `Changed`), and then delivers the touch
+with `LastInputTypeChanged(Touch)`. A host may also boot with a touchscreen by
+calling the same capability hook before the first script step (`--touch` in
+the `player play` front end does this). The capability is never downgraded at
+runtime.
+
+Gamepads follow the connection list: `GamepadEnabled` is true when a pad is
+connected, and the `GamepadConnected`/`GamepadDisconnected` events fire as
+section 3.9.1 describes.
+
+#### 3.12.2 `GetLastInputType` and `PreferredInput`
 
 `GetLastInputType()` is the `UserInputType` of the most recent low-level input,
 including a processed one. The initial value is `UserInputType.None`. Mouse
@@ -2999,10 +3026,12 @@ Each item records the canonical decision made above and the source gap.
     maps only the wheel. The rest is out of scope.
 36. **Touch when `TouchEnabled` is false.** Canonical delivers touch events
     only when `TouchEnabled` is true and uses `TouchScreenEnabled` for the
-    hardware capability. The reference describes `TouchEnabled` as a UI/UX
-    flag and `TouchScreenEnabled` as hardware truth; whether the original
-    still delivers native touch on a touch-capable desktop with
-    `TouchEnabled = false` is not public.
+    hardware capability. The desktop profile boots with both false; a host
+    that observes a touchscreen upgrades them, fires the property signals and
+    then delivers the contact (section 3.12.1). The reference describes
+    `TouchEnabled` as a UI/UX flag and `TouchScreenEnabled` as hardware truth;
+    whether the original auto-enables touch after the first contact is not
+    public.
 37. **InputObject script writes.** Canonical accepts script property writes
     (the dump marks the properties `ReadWrite`) but the engine overwrites them
     on the next update and they never affect matching. The original may

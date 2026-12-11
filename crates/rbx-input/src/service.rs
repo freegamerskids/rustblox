@@ -240,10 +240,10 @@ impl UserInputService {
             client_size: Vector2::ZERO,
             gui_inset: Vector2::ZERO,
             window_focused: true,
-            mouse_enabled: true,
-            keyboard_enabled: true,
-            touch_enabled: true,
-            gamepads_enabled: true,
+            mouse_enabled: capabilities.keyboard_mouse,
+            keyboard_enabled: capabilities.keyboard_mouse,
+            touch_enabled: capabilities.touch_screen,
+            gamepads_enabled: capabilities.gamepads,
             mouse_behavior: MouseBehavior::Default,
             mouse_delta_sensitivity: 1.0,
             mouse_location: Vector2::ZERO,
@@ -600,6 +600,35 @@ impl UserInputService {
         if !enabled {
             self.cancel_all_touches(true);
         }
+        self.events
+            .push(InputEvent::UserInputServicePropertyChanged {
+                property: "TouchEnabled".to_owned(),
+            });
+    }
+
+    /// Marks the platform as having a touch screen.
+    ///
+    /// A host calls this when the window delivers its first touch contact or
+    /// when it boots a touch-capable profile. `TouchScreenEnabled` changes to
+    /// `true`, touch delivery is switched on unless a script already disabled
+    /// it, and both property-changed signals are queued.
+    pub fn enable_touch_screen(&mut self) {
+        if self.capabilities.touch_screen {
+            return;
+        }
+        self.capabilities.touch_screen = true;
+        self.events
+            .push(InputEvent::UserInputServicePropertyChanged {
+                property: "TouchScreenEnabled".to_owned(),
+            });
+        if !self.touch_enabled {
+            self.touch_enabled = true;
+            self.events
+                .push(InputEvent::UserInputServicePropertyChanged {
+                    property: "TouchEnabled".to_owned(),
+                });
+        }
+        self.recompute_preferred_input();
     }
 
     /// Sets the gamepad capability. Disabling cancels held pad inputs and

@@ -54,7 +54,10 @@ pub use anim::{
     AnimError, AnimProvider, AnimWrite, AnimationAdvance, AnimationEvent, PlaybackState,
     TrackHandle, TrackInfo, TweenAdvance, TweenEvent, TweenHandle, TweenInfoSpec,
 };
-pub use api::transform_property;
+pub use api::{
+    font_alias_property, font_size_pixels, font_size_value, normalize_loaded_font_aliases,
+    transform_property,
+};
 pub use audio::{
     AudioArgument, AudioEnumValue, AudioEvent, AudioResultValue, AudioService, AudioServiceError,
     AudioValue, PlayerEvent, SoundAsset, SoundAssetResolver, SoundEvent, WiringEvent,

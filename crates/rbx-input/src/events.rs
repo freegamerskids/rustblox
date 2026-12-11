@@ -157,6 +157,14 @@ pub enum InputEvent {
         /// The freed slot.
         gamepad: UserInputType,
     },
+    /// A `UserInputService` property changed.
+    ///
+    /// The script layer fires `GetPropertyChangedSignal(property)`; the
+    /// engine also emits `Changed` when the instance API forwards it.
+    UserInputServicePropertyChanged {
+        /// The property name.
+        property: String,
+    },
     /// `UserInputService.LastInputTypeChanged`.
     LastInputTypeChanged {
         /// The new last input type.

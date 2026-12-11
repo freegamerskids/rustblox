@@ -103,6 +103,11 @@ pub struct PlayOptions {
     pub locale: String,
     /// `--fflag Name=Value` overrides for the Roblox core scripts.
     pub flag_overrides: Vec<(String, String)>,
+    /// Mark the platform as touch-capable before the first script step.
+    ///
+    /// The desktop default is off; the windowed host also switches it on when
+    /// winit delivers the first real touch contact.
+    pub touch: bool,
     /// Stop after this many presented frames; `None` runs until the window
     /// closes.
     ///
@@ -369,6 +374,7 @@ pub(crate) fn build_play_session(
             if let Some(settings) = client_settings.as_ref() {
                 client.context_mut().apply_client_settings(settings);
             }
+            client.set_touchscreen_capability(options.touch);
         },
     )?;
     if let Some(client) = session.client_mut(0) {
@@ -451,6 +457,7 @@ pub fn run_play_with_image_resolver(
             if let Some(settings) = client_settings.as_ref() {
                 client.context_mut().apply_client_settings(settings);
             }
+            client.set_touchscreen_capability(options.touch);
         },
     )?;
     if let Some(client) = session.client_mut(0) {
@@ -1125,6 +1132,7 @@ mod tests {
             corescripts_origin: rbx_coregui::CoreScriptOrigin::default(),
             locale: "en-us".to_owned(),
             flag_overrides: Vec::new(),
+            touch: false,
             max_frames: Some(1),
         };
         let session = Session::new(camera_place(), 1, 1.0 / 60.0).expect("session");
@@ -1180,6 +1188,7 @@ mod tests {
             corescripts_origin: rbx_coregui::CoreScriptOrigin::default(),
             locale: "en-us".to_owned(),
             flag_overrides: Vec::new(),
+            touch: false,
             max_frames: None,
         };
         assert!(base.validate().is_ok());

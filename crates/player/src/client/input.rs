@@ -10,7 +10,7 @@
 //! script-visible physical position, mouse buttons beyond the middle one,
 //! horizontal wheel motion and IME pre-edit text are all ignored by design.
 
-use rbx_input::{HostButtonState, HostEvent, HostKey, HostMouseButton};
+use rbx_input::{HostButtonState, HostEvent, HostKey, HostMouseButton, HostTouchPhase};
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::{KeyCode, PhysicalKey};
@@ -77,6 +77,21 @@ impl InputTranslator {
             WindowEvent::MouseInput { state, button, .. } => mouse_button_event(*button, *state),
             WindowEvent::MouseWheel { delta, .. } => wheel_event(*delta),
             WindowEvent::Focused(focused) => Some(HostEvent::WindowFocus { focused: *focused }),
+            WindowEvent::Touch(touch) => {
+                let phase = match touch.phase {
+                    winit::event::TouchPhase::Started => HostTouchPhase::Start,
+                    winit::event::TouchPhase::Moved => HostTouchPhase::Move,
+                    winit::event::TouchPhase::Ended => HostTouchPhase::End,
+                    winit::event::TouchPhase::Cancelled => HostTouchPhase::Cancel,
+                };
+                let logical = touch.location.to_logical::<f32>(self.scale_factor);
+                Some(HostEvent::Touch {
+                    id: touch.id,
+                    phase,
+                    x: logical.x,
+                    y: logical.y,
+                })
+            }
             _ => None,
         }
     }
@@ -320,7 +335,7 @@ mod tests {
         InputTranslator, PIXELS_PER_WHEEL_NOTCH, host_key, key_event, mouse_button_event,
         wheel_event,
     };
-    use rbx_input::{HostButtonState, HostEvent, HostKey, HostMouseButton};
+    use rbx_input::{HostButtonState, HostEvent, HostKey, HostMouseButton, HostTouchPhase};
     use winit::dpi::PhysicalPosition;
     use winit::event::{
         DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
@@ -436,6 +451,49 @@ mod tests {
         );
         assert_eq!(wheel_event(MouseScrollDelta::LineDelta(3.0, 0.0)), None);
         assert_eq!(wheel_event(MouseScrollDelta::LineDelta(0.0, 0.0)), None);
+    }
+
+    #[test]
+    fn touch_contacts_translate_to_host_events() {
+        use winit::event::Touch;
+
+        let mut translator = InputTranslator::new(2.0);
+        let mut touch = |phase, x, y, id| {
+            translator.translate(&WindowEvent::Touch(Touch {
+                device_id: DeviceId::dummy(),
+                phase,
+                location: PhysicalPosition::new(x, y),
+                force: None,
+                id,
+            }))
+        };
+        assert_eq!(
+            touch(TouchPhase::Started, 100.0, 60.0, 7),
+            Some(HostEvent::Touch {
+                id: 7,
+                phase: HostTouchPhase::Start,
+                x: 50.0,
+                y: 30.0,
+            })
+        );
+        assert_eq!(
+            touch(TouchPhase::Moved, 120.0, 80.0, 7),
+            Some(HostEvent::Touch {
+                id: 7,
+                phase: HostTouchPhase::Move,
+                x: 60.0,
+                y: 40.0,
+            })
+        );
+        assert_eq!(
+            touch(TouchPhase::Cancelled, 120.0, 80.0, 7),
+            Some(HostEvent::Touch {
+                id: 7,
+                phase: HostTouchPhase::Cancel,
+                x: 60.0,
+                y: 40.0,
+            })
+        );
     }
 
     #[test]

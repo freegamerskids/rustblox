@@ -1040,6 +1040,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut session_clients = DEFAULT_SESSION_CLIENTS;
     let mut mute = false;
     let mut headless = false;
+    let mut touch = false;
     let mut size: Option<(u32, u32)> = None;
     let mut until_input_done = false;
     let mut dt_set = false;
@@ -1225,6 +1226,13 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         }
                         no_value(inline, "--headless")?;
                         headless = true;
+                    }
+                    "touch" => {
+                        if command != Command::Play {
+                            return Err("--touch is only valid for `play`".to_owned());
+                        }
+                        no_value(inline, "--touch")?;
+                        touch = true;
                     }
                     "size" => {
                         if command != Command::Play {
@@ -1599,6 +1607,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 corescripts_source: None,
                 corescripts_origin: CoreScriptOrigin::default(),
                 flag_overrides: Vec::new(),
+                touch: false,
                 max_frames: frames,
             };
             return Ok(Invocation::PlayJoin(LivePlayOptions { ticket, play }));
@@ -1694,6 +1703,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             corescripts_source,
             corescripts_origin,
             flag_overrides: flag_overrides.clone(),
+            touch,
             max_frames: None,
         };
         return Ok(Invocation::PlayHeadless(play, services, headless));
@@ -1791,6 +1801,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 corescripts_origin,
                 locale: locale.clone(),
                 flag_overrides: flag_overrides.clone(),
+                touch,
                 max_frames: None,
             },
             services,

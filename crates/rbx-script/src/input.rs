@@ -266,6 +266,11 @@ pub enum InputEventView {
         /// The numeric `UserInputType` of the freed slot.
         gamepad: u32,
     },
+    /// A `UserInputService` property changed.
+    UserInputServicePropertyChanged {
+        /// The property name.
+        property: String,
+    },
     /// `UserInputService.LastInputTypeChanged`.
     LastInputTypeChanged {
         /// The numeric `UserInputType`.
@@ -1477,6 +1482,9 @@ impl SignalSink<'_> {
             InputEventView::GamepadDisconnected { gamepad } => {
                 let value = enum_item_value(self.lua, self.host, "UserInputType", gamepad)?;
                 self.fire("GamepadDisconnected", vec![value])?;
+            }
+            InputEventView::UserInputServicePropertyChanged { property } => {
+                self.fire(&uis_property_signal_name(&property), Vec::new())?;
             }
             InputEventView::LastInputTypeChanged { last_input_type } => {
                 let value = enum_item_value(self.lua, self.host, "UserInputType", last_input_type)?;

@@ -1145,6 +1145,10 @@ impl ContentHost {
             )
             .map_err(|error| error.to_string())?;
         tree_to_dom(&tree, dom, Some(&wrapper));
+        rbx_script::normalize_loaded_font_aliases(
+            &super::metadata::ReflectionMetadata::default(),
+            &wrapper,
+        );
         let children = wrapper.children();
         if children.len() == 1 && children[0].class_name() == "Model" {
             let model = children[0].clone();

@@ -157,7 +157,7 @@ texture instead of a wgpu surface. No winit window or event loop is created, so
 the command works with `DISPLAY` and `WAYLAND_DISPLAY` unset.
 
 ```
-player play <place> --headless [--size 1280x720] \
+player play <place> --headless [--size 1280x720] [--touch] \
     [--frames N | --until-input-done] [--dt 1/60] \
     [--input-script <FILE>] [--capture <FRAME>:<PATH.png>] \
     [--capture-every N --capture-dir DIR] [--capture-on-input-mark]
@@ -182,6 +182,11 @@ player play <place> --headless [--size 1280x720] \
   `--capture-every N` writes `frame-<index>.png` for frames `0, N, 2N, …`;
   `--capture-on-input-mark` writes `<mark name>.png` for every `mark` line.
   Both use `--capture-dir` (default `target/headless`).
+- **Device profile.** The host boots as a desktop client:
+  `UserInputService.TouchEnabled` and `TouchScreenEnabled` are false until the
+  window delivers a touch contact. `--touch` boots a touch-capable profile
+  instead, so the touch layouts of the core scripts can be exercised headless
+  (see `docs/spec/input.md` section 3.12.1).
 - **Audio output** is not opened in this path; the engine still advances its
   audio state.
 - **Live joins** are not supported headless; `--join` still opens the window

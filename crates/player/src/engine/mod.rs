@@ -377,6 +377,9 @@ pub fn load_place(bytes: &[u8]) -> Result<LoadedPlace, EngineError> {
 pub fn import_tree(tree: &Tree, format: PlaceFormat) -> LoadedPlace {
     let dom = Dom::new(PlaceClasses::default());
     let report = tree_to_dom(tree, &dom, Some(&dom.root()));
+    // Old files carry only the deprecated `FontSize`/`Font` views; resolve
+    // them into the authoritative `TextSize`/`FontFace` before scripts run.
+    rbx_script::normalize_loaded_font_aliases(&ReflectionMetadata::default(), &dom.root());
     LoadedPlace {
         dom,
         report,
@@ -1255,6 +1258,25 @@ impl Engine {
     pub fn set_gui_inset(&mut self, inset: rbx_math::Vector2) {
         if let Some(input) = &self.input {
             input.set_gui_inset(inset);
+        }
+    }
+
+    /// Whether this client's platform reports a touch screen.
+    pub fn touchscreen_capability(&self) -> bool {
+        self.input
+            .as_ref()
+            .is_some_and(|input| input.touchscreen_capability())
+    }
+
+    /// Marks this client as running on a touch-capable platform.
+    ///
+    /// The desktop default is off. A windowed host calls this when winit
+    /// delivers the first touch contact, and `play --touch` calls it before
+    /// the first script step so `UserInputService.TouchEnabled` and
+    /// `TouchScreenEnabled` read true from boot.
+    pub fn set_touchscreen_capability(&mut self, touch: bool) {
+        if let Some(input) = &self.input {
+            input.set_touchscreen_capability(touch);
         }
     }
 

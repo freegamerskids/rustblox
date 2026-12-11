@@ -251,6 +251,14 @@ fn client(log: &Log, world: &World, capabilities: DeviceCapabilities) -> UserInp
     service
 }
 
+fn touch_device() -> DeviceCapabilities {
+    DeviceCapabilities {
+        touch_screen: true,
+        keyboard_mouse: true,
+        gamepads: true,
+    }
+}
+
 fn parse_client(log: &Log, capabilities: DeviceCapabilities) -> (UserInputService, World) {
     let world: World = Rc::new(RefCell::new(Vec::new()));
     let service = client(log, &world, capabilities);
@@ -364,7 +372,7 @@ fn action_handler(log: &Log, name: &'static str, result: ContextActionResult) ->
 #[test]
 fn v1_input_object_identity_and_lifecycle_for_one_touch() {
     let log = Log::new();
-    let (mut service, _world) = parse_client(&log, DeviceCapabilities::default());
+    let (mut service, _world) = parse_client(&log, touch_device());
     let mut first: Option<InputObject> = None;
     let mut lines = Vec::new();
 
@@ -1037,7 +1045,7 @@ fn v8_lines(service: &mut UserInputService) -> Vec<String> {
 fn v8_touch_tap_and_gesture_sequence() {
     let log = Log::new();
     let world: World = Rc::new(RefCell::new(Vec::new()));
-    let mut service = client(&log, &world, DeviceCapabilities::default());
+    let mut service = client(&log, &world, touch_device());
     service
         .dispatch_batch(0.0, &[touch(1, HostTouchPhase::Start, 300.0, 400.0)])
         .unwrap();
@@ -1071,7 +1079,7 @@ fn v8_touch_tap_and_gesture_sequence() {
         .sink(InputSink::Activate)
         .logs_activation(),
     );
-    let mut service = client(&log, &world, DeviceCapabilities::default());
+    let mut service = client(&log, &world, touch_device());
     service
         .dispatch_batch(0.0, &[touch(1, HostTouchPhase::Start, 300.0, 400.0)])
         .unwrap();
@@ -1101,7 +1109,7 @@ fn v8_touch_tap_and_gesture_sequence() {
 fn v9_multi_touch_pinch() {
     let log = Log::new();
     let world: World = Rc::new(RefCell::new(Vec::new()));
-    let mut service = client(&log, &world, DeviceCapabilities::default());
+    let mut service = client(&log, &world, touch_device());
     let mut ids: Vec<InputObject> = Vec::new();
     let mut lines = Vec::new();
 
@@ -1524,7 +1532,7 @@ fn long_press_uses_the_gesture_processing_rule() {
         .active()
         .gesture_handler(),
     );
-    let mut service = client(&log, &world, DeviceCapabilities::default());
+    let mut service = client(&log, &world, touch_device());
     service
         .dispatch_batch(0.0, &[touch(1, HostTouchPhase::Start, 300.0, 400.0)])
         .unwrap();
@@ -1580,7 +1588,7 @@ fn long_press_uses_the_gesture_processing_rule() {
 fn drag_swipe_and_pan_are_ordered() {
     let log = Log::new();
     let world: World = Rc::new(RefCell::new(Vec::new()));
-    let mut service = client(&log, &world, DeviceCapabilities::default());
+    let mut service = client(&log, &world, touch_device());
     service
         .dispatch_batch(0.0, &[touch(1, HostTouchPhase::Start, 100.0, 100.0)])
         .unwrap();
