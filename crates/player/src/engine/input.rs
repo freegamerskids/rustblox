@@ -20,35 +20,27 @@ use rbx_input::{
 };
 use rbx_math::{Vector2, Vector3};
 use rbx_script::{
-    ActionCallView, ActionInputView, BoundActionInfoView, GuiInteraction, InputActionHandler,
-    InputEventSink, InputEventView, InputObjectView, InputProperty, InputProvider,
-    InputProviderError, ScriptMetadata,
+    ActionCallView, ActionInputView, BoundActionInfoView, GuiInteraction, GuiSignalSink,
+    InputActionHandler, InputEventSink, InputEventView, InputObjectView, InputProperty,
+    InputProvider, InputProviderError, ScriptMetadata,
 };
 use rbx_variant::{EnumValue, Ref, Variant};
 
 use super::gui::{DeliveredGuiAction, GuiScene, MonospaceFontMetrics, PlayerGuiHitTest};
+use super::scene::bool_property;
 
 /// The default client area used before a front end supplies one.
 const DEFAULT_CLIENT_SIZE: Vector2 = Vector2::new(1920.0, 1080.0);
 
-/// The client input pipeline over the engine's DOM.
-pub(crate) struct InputRuntime {
+/// State shared between the input runtime and the synchronous GUI observer.
+///
+/// The observer runs inside `UserInputService::dispatch_batch` and cannot
+/// borrow the runtime, so everything it reads lives behind this handle.
+pub(crate) struct InputShared {
     dom: Rc<Dom>,
-    service: RefCell<UserInputService>,
     objects: Rc<RefCell<HashMap<InputObject, Weak<ScriptInputObject>>>>,
     mirror: RefCell<Mirror>,
-    /// The ordered events the last dispatch handed to scripts, kept for the
-    /// native player controller until it takes them.
-    last_events: RefCell<Vec<InputEvent>>,
-    pending: RefCell<Vec<HostEvent>>,
-    pending_mutations: RefCell<Vec<ServiceMutation>>,
     client_size: Cell<Vector2>,
-    gui_inset: Cell<Vector2>,
-    /// True once the host installed its own GUI hit tester. The built-in
-    /// monospace rebuild must then leave it alone on every input batch.
-    gui_override: Cell<bool>,
-    mouse_icon_enabled: Cell<bool>,
-    touch_screen: bool,
     metadata: Rc<dyn ScriptMetadata>,
     /// The ordered GUI-layer actions the last batches delivered.
     gui_deliveries: Rc<RefCell<Vec<DeliveredGuiAction>>>,
@@ -58,6 +50,100 @@ pub(crate) struct InputRuntime {
     suppressed_focus: RefCell<Vec<u64>>,
     /// Release deliveries already reported by a synchronous method call.
     suppressed_release: RefCell<Vec<u64>>,
+    /// The sink installed for the dispatch in progress, when any.
+    gui_sink: RefCell<Option<Rc<dyn GuiSignalSink>>>,
+    /// The gamepad-navigation selection, mirrored from `GuiService`.
+    selected: RefCell<Option<GuiTarget>>,
+}
+
+impl InputShared {
+    /// The tree the GUI scene is mapped from.
+    pub(crate) fn dom(&self) -> &Dom {
+        &self.dom
+    }
+
+    /// The live script view for one input object.
+    pub(crate) fn input_view(&self, input: &InputObject) -> Rc<dyn InputObjectView> {
+        object_rc(&self.objects, input)
+    }
+
+    /// A reflection default for a class property.
+    pub(crate) fn default_property(&self, class: &str, name: &str) -> Option<Variant> {
+        self.metadata.default_property(class, name)
+    }
+
+    /// Whether a keyboard key is held, read through the query mirror.
+    pub(crate) fn is_key_down(&self, key_code: u32) -> bool {
+        KeyCode::from_value(key_code).is_some_and(|code| {
+            self.mirror
+                .borrow()
+                .keys
+                .iter()
+                .any(|input| input.object.key_code() == code)
+        })
+    }
+
+    /// The client-area size in pixels.
+    pub(crate) fn client_size(&self) -> Vector2 {
+        self.client_size.get()
+    }
+
+    /// Whether a synchronous focus call already reported this delivery.
+    pub(crate) fn consume_focus_suppression(&self, target: rbx_input::GuiTargetId) -> bool {
+        remove_suppression(&self.suppressed_focus, target.get())
+    }
+
+    /// Whether a synchronous release call already reported this delivery.
+    pub(crate) fn consume_release_suppression(&self, target: rbx_input::GuiTargetId) -> bool {
+        remove_suppression(&self.suppressed_release, target.get())
+    }
+
+    /// Resolves the input target for an instance referent.
+    pub(crate) fn resolve_target(&self, referent: rbx_variant::Ref) -> Option<GuiTarget> {
+        if let Some(target) = self.gui_targets.borrow().get(&referent.get()) {
+            return Some(target.clone());
+        }
+        let scene = GuiScene::from_dom(&self.dom);
+        let target = scene.targets().get(&NodeId(referent.get())).cloned()?;
+        self.gui_targets
+            .borrow_mut()
+            .insert(referent.get(), target.clone());
+        Some(target)
+    }
+
+    /// The sink for the dispatch in progress.
+    pub(crate) fn gui_sink(&self) -> Option<Rc<dyn GuiSignalSink>> {
+        self.gui_sink.borrow().clone()
+    }
+
+    /// The current gamepad-navigation selection.
+    pub(crate) fn selected(&self) -> Option<GuiTarget> {
+        self.selected.borrow().clone()
+    }
+
+    /// Replaces the gamepad-navigation selection.
+    pub(crate) fn set_selected(&self, target: Option<GuiTarget>) {
+        *self.selected.borrow_mut() = target;
+    }
+}
+
+/// The client input pipeline over the engine's DOM.
+pub(crate) struct InputRuntime {
+    shared: Rc<InputShared>,
+    service: RefCell<UserInputService>,
+    /// The ordered events the last dispatch handed to scripts, kept for the
+    /// native player controller until it takes them.
+    last_events: RefCell<Vec<InputEvent>>,
+    pending: RefCell<Vec<HostEvent>>,
+    pending_mutations: RefCell<Vec<ServiceMutation>>,
+    gui_inset: Cell<Vector2>,
+    /// True once the host installed its own GUI hit tester. The built-in
+    /// monospace rebuild must then leave it alone on every input batch.
+    gui_override: Cell<bool>,
+    mouse_icon_enabled: Cell<bool>,
+    touch_screen: bool,
+    /// The observer installed on the service for synchronous GUI signals.
+    observer: Rc<RefCell<super::gui_events::GuiDispatchObserver>>,
 }
 
 /// The queryable state last read from the service.
@@ -114,7 +200,7 @@ impl Mirror {
 }
 
 /// One service mutation that arrived while a dispatch owned the service.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum ServiceMutation {
     MouseBehavior(MouseBehavior),
     MouseDeltaSensitivity(f32),
@@ -125,6 +211,7 @@ enum ServiceMutation {
     NavigationGamepad(UserInputType, bool),
     CaptureFocus(rbx_variant::Ref),
     ReleaseFocus(bool),
+    Select(Option<GuiTarget>),
 }
 
 impl InputRuntime {
@@ -135,24 +222,35 @@ impl InputRuntime {
             keyboard_mouse: true,
             gamepads: true,
         });
-        let runtime = Self {
+        let shared = Rc::new(InputShared {
             dom,
-            service: RefCell::new(service),
             objects: Rc::new(RefCell::new(HashMap::new())),
             mirror: RefCell::new(Mirror::empty()),
-            last_events: RefCell::new(Vec::new()),
-            pending: RefCell::new(Vec::new()),
-            pending_mutations: RefCell::new(Vec::new()),
             client_size: Cell::new(DEFAULT_CLIENT_SIZE),
-            gui_inset: Cell::new(Vector2::ZERO),
-            gui_override: Cell::new(false),
-            mouse_icon_enabled: Cell::new(true),
-            touch_screen: true,
             metadata,
             gui_deliveries: Rc::new(RefCell::new(Vec::new())),
             gui_targets: RefCell::new(HashMap::new()),
             suppressed_focus: RefCell::new(Vec::new()),
             suppressed_release: RefCell::new(Vec::new()),
+            gui_sink: RefCell::new(None),
+            selected: RefCell::new(None),
+        });
+        let observer = Rc::new(RefCell::new(super::gui_events::GuiDispatchObserver::new(
+            Rc::clone(&shared),
+        )));
+        let mut service = service;
+        service.set_gui_observer(Some(observer.clone()));
+        let runtime = Self {
+            shared,
+            service: RefCell::new(service),
+            last_events: RefCell::new(Vec::new()),
+            pending: RefCell::new(Vec::new()),
+            pending_mutations: RefCell::new(Vec::new()),
+            gui_inset: Cell::new(Vector2::ZERO),
+            gui_override: Cell::new(false),
+            mouse_icon_enabled: Cell::new(true),
+            touch_screen: true,
+            observer,
         };
         runtime.refresh();
         runtime
@@ -165,7 +263,7 @@ impl InputRuntime {
 
     /// Sets the client-area size used for layout and `LockCenter`.
     pub(crate) fn set_client_size(&self, size: Vector2) {
-        self.client_size.set(size);
+        self.shared.client_size.set(size);
         self.service.borrow_mut().set_client_size(size);
     }
 
@@ -187,7 +285,7 @@ impl InputRuntime {
 
     /// The client area size in pixels.
     pub(crate) fn client_size(&self) -> Vector2 {
-        self.client_size.get()
+        self.shared.client_size.get()
     }
 
     /// Runs a query against the live `UserInputService` state.
@@ -228,10 +326,10 @@ impl InputRuntime {
         if self.gui_override.get() {
             return;
         }
-        let scene = GuiScene::from_dom(&self.dom);
+        let scene = GuiScene::from_dom(&self.shared.dom);
         // `rbx-input` hands the hit tester GUI-space points, so the layout
         // viewport has no inset of its own.
-        let viewport = Viewport::new(self.client_size.get(), Insets::default());
+        let viewport = Viewport::new(self.shared.client_size.get(), Insets::default());
         let layout = scene.layout(&viewport, &MonospaceFontMetrics::default());
         // The scene mapper reads stored enum values only. A `GuiButton` that
         // never assigned `InputSink` therefore maps as `None`, while the
@@ -247,82 +345,90 @@ impl InputRuntime {
                 continue;
             }
             if let Some(Variant::Enum(EnumValue(value))) = self
+                .shared
                 .metadata
                 .default_property(&instance.class_name(), "InputSink")
             {
                 target.input_sink = input_sink_from_value(value);
             }
         }
-        self.gui_targets.borrow_mut().clear();
+        self.shared.gui_targets.borrow_mut().clear();
         for (node, target) in &targets {
-            self.gui_targets.borrow_mut().insert(node.0, target.clone());
+            self.shared
+                .gui_targets
+                .borrow_mut()
+                .insert(node.0, target.clone());
         }
         self.service
             .borrow_mut()
             .set_gui(Box::new(PlayerGuiHitTest::with_shared_deliveries(
                 layout,
                 targets,
-                Rc::clone(&self.gui_deliveries),
+                Rc::clone(&self.shared.gui_deliveries),
                 Vector2::ZERO,
             )));
     }
 
+    /// Mirrors `GuiService` navigation settings and the current selection
+    /// into the input service before a batch.
+    fn sync_gui_service(&self) {
+        let root = self.shared.dom.root();
+        let gui_service = root.get_service("GuiService").ok().flatten();
+        let navigation = gui_service
+            .as_ref()
+            .and_then(|service| bool_property(service, "GuiNavigationEnabled"))
+            .unwrap_or(false);
+        let auto_select = gui_service
+            .as_ref()
+            .and_then(|service| bool_property(service, "AutoSelectGuiEnabled"))
+            .unwrap_or(false);
+        let selected = self.shared.selected();
+        let mut service = self.service.borrow_mut();
+        service.set_gui_navigation_enabled(navigation);
+        service.set_auto_select_gui_enabled(auto_select);
+        service.set_selected_object(selected);
+    }
+
+    /// The referent of the gamepad-selected object, when one is selected.
+    pub(crate) fn selected_object(&self) -> Option<Ref> {
+        self.shared
+            .selected()
+            .and_then(|target| Ref::new(target.id.get()))
+    }
+
+    /// The state shared with the synchronous GUI observer.
+    pub(crate) fn shared(&self) -> &Rc<InputShared> {
+        &self.shared
+    }
+
     /// The shared GUI delivery buffer recorded by the hit tester.
     pub(crate) fn gui_deliveries(&self) -> Rc<RefCell<Vec<super::gui::DeliveredGuiAction>>> {
-        Rc::clone(&self.gui_deliveries)
+        Rc::clone(&self.shared.gui_deliveries)
     }
 
     /// Takes the GUI-layer actions recorded since the previous call.
     pub(crate) fn take_gui_deliveries(&self) -> Vec<super::gui::DeliveredGuiAction> {
-        std::mem::take(&mut *self.gui_deliveries.borrow_mut())
+        std::mem::take(&mut *self.shared.gui_deliveries.borrow_mut())
     }
 
     /// Replaces the target map used for script-driven focus requests.
     pub(crate) fn set_gui_targets(&self, targets: HashMap<rbx_gui::NodeId, GuiTarget>) {
-        let mut map = self.gui_targets.borrow_mut();
+        let mut map = self.shared.gui_targets.borrow_mut();
         map.clear();
         for (node, target) in targets {
             map.insert(node.0, target);
         }
     }
 
-    /// The script-visible view for a live input object.
-    pub(crate) fn input_view(&self, input: &InputObject) -> Rc<dyn InputObjectView> {
-        self.object(input)
-    }
-
-    /// A reflection default for a class property.
-    pub(crate) fn default_property(&self, class: &str, name: &str) -> Option<Variant> {
-        self.metadata.default_property(class, name)
-    }
-
-    /// Whether a synchronous focus call already reported this delivery.
-    pub(crate) fn consume_focus_suppression(&self, target: rbx_input::GuiTargetId) -> bool {
-        remove_suppression(&self.suppressed_focus, target.get())
-    }
-
-    /// Whether a synchronous release call already reported this delivery.
-    pub(crate) fn consume_release_suppression(&self, target: rbx_input::GuiTargetId) -> bool {
-        remove_suppression(&self.suppressed_release, target.get())
-    }
-
     /// Resolves the input target for an instance referent.
     fn resolve_target(&self, referent: rbx_variant::Ref) -> Option<GuiTarget> {
-        if let Some(target) = self.gui_targets.borrow().get(&referent.get()) {
-            return Some(target.clone());
-        }
-        let scene = GuiScene::from_dom(&self.dom);
-        let target = scene.targets().get(&NodeId(referent.get())).cloned()?;
-        self.gui_targets
-            .borrow_mut()
-            .insert(referent.get(), target.clone());
-        Some(target)
+        self.shared.resolve_target(referent)
     }
 
     /// Reads the current service state into the mirror.
     fn refresh(&self) {
         let service = self.service.borrow();
-        let mut mirror = self.mirror.borrow_mut();
+        let mut mirror = self.shared.mirror.borrow_mut();
         mirror.keys = service
             .get_keys_pressed()
             .iter()
@@ -387,7 +493,7 @@ impl InputRuntime {
 
     /// The shared view for one live input object.
     fn object(&self, input: &InputObject) -> Rc<ScriptInputObject> {
-        object_rc(&self.objects, input)
+        object_rc(&self.shared.objects, input)
     }
 
     /// Applies mutations that were queued while a dispatch owned the service.
@@ -408,26 +514,35 @@ impl InputRuntime {
                             continue;
                         };
                         let previous = service.get_focused_text_box();
-                        let recorded = self.gui_deliveries.borrow().len();
+                        let recorded = self.shared.gui_deliveries.borrow().len();
                         service.capture_text_box_focus(target.clone());
                         if service.get_focused_text_box() == Some(target.id)
                             && previous != Some(target.id)
-                            && self.gui_deliveries.borrow().len() > recorded
+                            && self.shared.gui_deliveries.borrow().len() > recorded
                         {
-                            self.suppressed_focus.borrow_mut().push(target.id.get());
+                            self.shared
+                                .suppressed_focus
+                                .borrow_mut()
+                                .push(target.id.get());
                             if let Some(previous) = previous {
-                                self.suppressed_release.borrow_mut().push(previous.get());
+                                self.shared
+                                    .suppressed_release
+                                    .borrow_mut()
+                                    .push(previous.get());
                             }
                         }
                     }
                     ServiceMutation::ReleaseFocus(submitted) => {
                         let previous = service.get_focused_text_box();
-                        let recorded = self.gui_deliveries.borrow().len();
+                        let recorded = self.shared.gui_deliveries.borrow().len();
                         service.release_text_box_focus(submitted);
                         if let Some(previous) = previous
-                            && self.gui_deliveries.borrow().len() > recorded
+                            && self.shared.gui_deliveries.borrow().len() > recorded
                         {
-                            self.suppressed_release.borrow_mut().push(previous.get());
+                            self.shared
+                                .suppressed_release
+                                .borrow_mut()
+                                .push(previous.get());
                         }
                     }
                     other => apply_mutation(&mut service, other),
@@ -456,22 +571,33 @@ impl InputProvider for InputRuntime {
     }
 
     fn dispatch_frame(&self, time_ms: f32) -> Result<bool, InputProviderError> {
+        let sync = self.shared.gui_sink().is_some();
+        self.observer.borrow_mut().begin_batch();
+        let recorded = self.shared.gui_deliveries.borrow().len();
         self.apply_pending_mutations();
         let events = std::mem::take(&mut *self.pending.borrow_mut());
-        if events.is_empty() {
-            return Ok(false);
-        }
-        self.install_gui();
-        let result = {
-            let mut service = self.service.borrow_mut();
-            service.dispatch_batch(time_ms, &events)
+        let result: Result<(), InputProviderError> = if events.is_empty() {
+            Ok(())
+        } else {
+            self.sync_gui_service();
+            self.install_gui();
+            let result = {
+                let mut service = self.service.borrow_mut();
+                service.dispatch_batch(time_ms, &events)
+            };
+            self.apply_pending_mutations();
+            self.refresh();
+            result.map_err(|error| InputProviderError::HostEvent {
+                detail: error.to_string(),
+            })
         };
-        self.apply_pending_mutations();
-        self.refresh();
-        result.map_err(|error| InputProviderError::HostEvent {
-            detail: error.to_string(),
-        })?;
-        Ok(true)
+        if sync {
+            // The observer already delivered these signals from inside the
+            // dispatch; keep only deliveries from outside the batch for the
+            // post-batch fallback path.
+            self.shared.gui_deliveries.borrow_mut().drain(recorded..);
+        }
+        result.map(|_| !events.is_empty())
     }
 
     fn drain_events(&self, sink: &mut dyn InputEventSink) -> Result<(), InputProviderError> {
@@ -486,7 +612,8 @@ impl InputProvider for InputRuntime {
 
     fn is_key_down(&self, key_code: u32) -> bool {
         KeyCode::from_value(key_code).is_some_and(|code| {
-            self.mirror
+            self.shared
+                .mirror
                 .borrow()
                 .keys
                 .iter()
@@ -495,7 +622,8 @@ impl InputProvider for InputRuntime {
     }
 
     fn get_keys_pressed(&self) -> Vec<Rc<dyn InputObjectView>> {
-        self.mirror
+        self.shared
+            .mirror
             .borrow()
             .keys
             .iter()
@@ -507,7 +635,8 @@ impl InputProvider for InputRuntime {
         let Some(button) = user_input_type_from_value(input_type) else {
             return false;
         };
-        self.mirror
+        self.shared
+            .mirror
             .borrow()
             .mouse_buttons
             .iter()
@@ -515,7 +644,8 @@ impl InputProvider for InputRuntime {
     }
 
     fn get_mouse_buttons_pressed(&self) -> Vec<Rc<dyn InputObjectView>> {
-        self.mirror
+        self.shared
+            .mirror
             .borrow()
             .mouse_buttons
             .iter()
@@ -524,19 +654,19 @@ impl InputProvider for InputRuntime {
     }
 
     fn get_mouse_location(&self) -> Vector2 {
-        self.mirror.borrow().mouse_location
+        self.shared.mirror.borrow().mouse_location
     }
 
     fn get_mouse_delta(&self) -> Vector2 {
-        self.mirror.borrow().mouse_delta
+        self.shared.mirror.borrow().mouse_delta
     }
 
     fn get_last_input_type(&self) -> u32 {
-        self.mirror.borrow().last_input_type.value()
+        self.shared.mirror.borrow().last_input_type.value()
     }
 
     fn get_preferred_input(&self) -> u32 {
-        self.mirror.borrow().preferred_input as u32
+        self.shared.mirror.borrow().preferred_input as u32
     }
 
     fn is_gamepad_button_down(&self, pad: u32, key_code: u32) -> bool {
@@ -546,7 +676,8 @@ impl InputProvider for InputRuntime {
         let Some(key) = KeyCode::from_value(key_code) else {
             return false;
         };
-        self.mirror
+        self.shared
+            .mirror
             .borrow()
             .gamepad_held
             .iter()
@@ -557,7 +688,8 @@ impl InputProvider for InputRuntime {
         let Some(pad) = user_input_type_from_value(pad) else {
             return Vec::new();
         };
-        self.mirror
+        self.shared
+            .mirror
             .borrow()
             .gamepad_state
             .iter()
@@ -572,7 +704,8 @@ impl InputProvider for InputRuntime {
     }
 
     fn get_connected_gamepads(&self) -> Vec<u32> {
-        self.mirror
+        self.shared
+            .mirror
             .borrow()
             .connected_gamepads
             .iter()
@@ -581,15 +714,21 @@ impl InputProvider for InputRuntime {
     }
 
     fn get_gamepad_connected(&self, pad: u32) -> bool {
-        user_input_type_from_value(pad)
-            .is_some_and(|pad| self.mirror.borrow().connected_gamepads.contains(&pad))
+        user_input_type_from_value(pad).is_some_and(|pad| {
+            self.shared
+                .mirror
+                .borrow()
+                .connected_gamepads
+                .contains(&pad)
+        })
     }
 
     fn gamepad_supports(&self, pad: u32, key_code: u32) -> bool {
         let Some(pad) = user_input_type_from_value(pad) else {
             return false;
         };
-        self.mirror
+        self.shared
+            .mirror
             .borrow()
             .gamepad_state
             .iter()
@@ -605,7 +744,8 @@ impl InputProvider for InputRuntime {
         let Some(pad) = user_input_type_from_value(pad) else {
             return Vec::new();
         };
-        self.mirror
+        self.shared
+            .mirror
             .borrow()
             .gamepad_state
             .iter()
@@ -630,7 +770,7 @@ impl InputProvider for InputRuntime {
     }
 
     fn is_modifier_key_down(&self, modifier: u32) -> bool {
-        let keys = &self.mirror.borrow().keys;
+        let keys = &self.shared.mirror.borrow().keys;
         let down = |code: KeyCode| keys.iter().any(|input| input.object.key_code() == code);
         match modifier {
             0 => down(KeyCode::LeftShift) || down(KeyCode::RightShift),
@@ -642,11 +782,12 @@ impl InputProvider for InputRuntime {
     }
 
     fn get_focused_text_box(&self) -> Option<u64> {
-        self.mirror.borrow().focused_text_box
+        self.shared.mirror.borrow().focused_text_box
     }
 
     fn get_navigation_gamepads(&self) -> Vec<u32> {
-        self.mirror
+        self.shared
+            .mirror
             .borrow()
             .navigation_gamepads
             .iter()
@@ -655,8 +796,13 @@ impl InputProvider for InputRuntime {
     }
 
     fn is_navigation_gamepad(&self, pad: u32) -> bool {
-        user_input_type_from_value(pad)
-            .is_some_and(|pad| self.mirror.borrow().navigation_gamepads.contains(&pad))
+        user_input_type_from_value(pad).is_some_and(|pad| {
+            self.shared
+                .mirror
+                .borrow()
+                .navigation_gamepads
+                .contains(&pad)
+        })
     }
 
     fn set_navigation_gamepad(&self, pad: u32, enabled: bool) {
@@ -666,7 +812,7 @@ impl InputProvider for InputRuntime {
     }
 
     fn mouse_behavior(&self) -> u32 {
-        self.mirror.borrow().mouse_behavior as u32
+        self.shared.mirror.borrow().mouse_behavior as u32
     }
 
     fn set_mouse_behavior(&self, behavior: u32) -> Result<(), InputProviderError> {
@@ -688,7 +834,7 @@ impl InputProvider for InputRuntime {
     }
 
     fn mouse_delta_sensitivity(&self) -> f32 {
-        self.mirror.borrow().mouse_delta_sensitivity
+        self.shared.mirror.borrow().mouse_delta_sensitivity
     }
 
     fn set_mouse_delta_sensitivity(&self, sensitivity: f32) {
@@ -696,7 +842,7 @@ impl InputProvider for InputRuntime {
     }
 
     fn mouse_enabled(&self) -> bool {
-        self.mirror.borrow().mouse_enabled
+        self.shared.mirror.borrow().mouse_enabled
     }
 
     fn set_mouse_enabled(&self, enabled: bool) {
@@ -704,7 +850,7 @@ impl InputProvider for InputRuntime {
     }
 
     fn keyboard_enabled(&self) -> bool {
-        self.mirror.borrow().keyboard_enabled
+        self.shared.mirror.borrow().keyboard_enabled
     }
 
     fn set_keyboard_enabled(&self, enabled: bool) {
@@ -712,7 +858,7 @@ impl InputProvider for InputRuntime {
     }
 
     fn touch_enabled(&self) -> bool {
-        self.mirror.borrow().touch_enabled
+        self.shared.mirror.borrow().touch_enabled
     }
 
     fn set_touch_enabled(&self, enabled: bool) {
@@ -724,7 +870,7 @@ impl InputProvider for InputRuntime {
     }
 
     fn gamepad_enabled(&self) -> bool {
-        self.mirror.borrow().gamepad_enabled
+        self.shared.mirror.borrow().gamepad_enabled
     }
 
     fn set_gamepads_enabled(&self, enabled: bool) {
@@ -761,7 +907,7 @@ impl InputProvider for InputRuntime {
                 }
             }
         }
-        let objects = Rc::clone(&self.objects);
+        let objects = Rc::clone(&self.shared.objects);
         let mut handler = handler;
         let action_handler: ActionHandler = Box::new(move |call: &ActionCall<'_>| {
             let object = object_rc(&objects, call.input_object);
@@ -801,7 +947,8 @@ impl InputProvider for InputRuntime {
     }
 
     fn get_bound_action_info(&self, name: &str) -> Option<BoundActionInfoView> {
-        self.mirror
+        self.shared
+            .mirror
             .borrow()
             .bound_actions
             .iter()
@@ -810,7 +957,7 @@ impl InputProvider for InputRuntime {
     }
 
     fn get_all_bound_action_info(&self) -> Vec<BoundActionInfoView> {
-        self.mirror.borrow().bound_actions.clone()
+        self.shared.mirror.borrow().bound_actions.clone()
     }
 }
 
@@ -1008,6 +1155,7 @@ fn apply_mutation(service: &mut UserInputService, mutation: ServiceMutation) {
             service.set_navigation_gamepad(pad, enabled);
         }
         ServiceMutation::CaptureFocus(_) | ServiceMutation::ReleaseFocus(_) => {}
+        ServiceMutation::Select(target) => service.set_selected_object(target),
     }
 }
 
@@ -1043,12 +1191,21 @@ impl GuiInteraction for InputRuntime {
             .ok()
             .and_then(|service| service.get_focused_text_box())
             .map(rbx_input::GuiTargetId::get)
-            .or_else(|| self.mirror.borrow().focused_text_box);
+            .or_else(|| self.shared.mirror.borrow().focused_text_box);
         focused.and_then(Ref::new)
     }
 
     fn is_text_box_focused(&self, object: Ref) -> bool {
         self.focused_text_box() == Some(object)
+    }
+
+    fn set_selected_object(&self, object: Option<Ref>) {
+        let target = object.and_then(|referent| self.shared.resolve_target(referent));
+        self.shared.set_selected(target.clone());
+        self.pending_mutations
+            .borrow_mut()
+            .push(ServiceMutation::Select(target));
+        self.apply_pending_mutations();
     }
 }
 

@@ -1875,3 +1875,16 @@ observable rules; section 11 remains the acceptance contract.
     access refusal. A scroll clamp is recomputed from a fresh layout when the
     absolute values are missing, and is clamped to the resolved canvas on the
     frame's enabled axes. Wheel scrolling uses 48 logical pixels per notch.
+
+17. **Gamepad selection outline.** The selection itself belongs to the input
+    layer; `GuiService.SelectedObject` is not a layout property. For the
+    default gamepad selection image the player appends one simple
+    `DrawCommand::Stroke` band (2 logical pixels, white) just outside the
+    selected object's rendered quad, following its rotation, after that
+    object's normal paint commands and clipped to its layer.
+    `GuiScene::draw_list_with_selection(viewport, font, selected)` builds the
+    list and `GuiScene::append_selection_outline(layout, selected)` appends to
+    an existing layout. The overlay converts the stroke like any other
+    `Stroke` command. The outline has no layout or hit-test effect.
+    `GuiObject.SelectionImageObject` and custom selection images are not
+    modelled.

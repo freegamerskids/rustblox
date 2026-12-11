@@ -25,17 +25,21 @@ use std::fmt;
 use rbx_dom::{Dom, DomError, Instance};
 use rbx_gui::{
     ApplyStrokeMode, AspectRatioConstraint, AspectType, AutomaticSize, Background, Border,
-    BorderStrokePosition, Content, Corner, DominantAxis, FillDirection, FlexItem, FontFace,
-    FontMetrics, Gradient, GradientType, GridLayout, Gui, GuiKind, HorizontalAlignment, ImageProps,
-    ItemLineAlignment, Layer, LineJoinMode, ListLayout, Node, NodeId, ObjectNode, Padding,
-    PageLayout, Scale, ScaleType, ScreenGui, ScreenInsets, ScrollBarInset, ScrollingDirection,
-    ScrollingProps, SizeConstraint, SortOrder, StartCorner, Stroke, StrokeSizingMode, TableLayout,
-    TableMajorAxis, TextBoxProps, TextDirection, TextProps, TextSizeConstraint, TextStroke,
-    TextTruncate, TextXAlignment, TextYAlignment, TileMode, UIFlexAlignment, UIFlexMode,
-    VerticalAlignment, Viewport, ZIndexBehavior,
+    BorderStrokePosition, ClipCommand, Content, Corner, CornerRadii, DominantAxis, DrawCommand,
+    FillDirection, FlexItem, FontFace, FontMetrics, Gradient, GradientType, GridLayout, Gui,
+    GuiKind, HorizontalAlignment, ImageProps, ItemLineAlignment, Layer, LineJoinMode, ListLayout,
+    Node, NodeId, ObjectNode, Padding, PageLayout, ResolvedObject, RotatedRect, Scale, ScaleType,
+    ScreenGui, ScreenInsets, ScrollBarInset, ScrollingDirection, ScrollingProps, SizeConstraint,
+    SortOrder, StartCorner, Stroke, StrokeDraw, StrokeSizingMode, TableLayout, TableMajorAxis,
+    TextBoxProps, TextDirection, TextProps, TextSizeConstraint, TextStroke, TextTruncate,
+    TextXAlignment, TextYAlignment, TileMode, UIFlexAlignment, UIFlexMode, VerticalAlignment,
+    Viewport, ZIndexBehavior,
 };
-use rbx_input::{GuiDelivery, GuiHitTest, GuiPointer, GuiTarget, GuiTargetId, InputSink};
-use rbx_math::{Color3, Vector2};
+use rbx_input::{
+    GuiDelivery, GuiHitTest, GuiNavigationTarget, GuiPointer, GuiTarget, GuiTargetId, InputSink,
+    SelectionBehavior,
+};
+use rbx_math::{Color3, Rect, Vector2};
 use rbx_script::ScriptMetadata;
 use rbx_variant::{EnumValue, FontStyle, Variant};
 
@@ -109,7 +113,13 @@ impl GuiScene {
         };
         for layer in collect_screen_guis(roots) {
             let id = node_id(&layer);
-            let children = map_children(&layer, id.0, &mut scene.instances, &mut scene.targets);
+            let children = map_children(
+                &layer,
+                id.0,
+                &SelectionContext::default(),
+                &mut scene.instances,
+                &mut scene.targets,
+            );
             let screen = ScreenGui {
                 id,
                 enabled: bool_property(&layer, "Enabled").unwrap_or(true),
@@ -156,6 +166,24 @@ impl GuiScene {
     /// Runs a layout pass and returns the flat, paint-ordered draw list.
     pub fn draw_list(&self, viewport: &Viewport, font: &dyn FontMetrics) -> rbx_gui::DrawList {
         self.layout(viewport, font).draw_list()
+    }
+
+    /// Runs a layout pass with the gamepad selection outline appended.
+    ///
+    /// `selected` names the node identity the input layer holds in
+    /// `GuiService.SelectedObject`. The overlay draws the extra
+    /// [`DrawCommand::Stroke`] after the object's normal paint commands.
+    pub fn draw_list_with_selection(
+        &self,
+        viewport: &Viewport,
+        font: &dyn FontMetrics,
+        selected: Option<NodeId>,
+    ) -> rbx_gui::DrawList {
+        let mut layout = self.layout(viewport, font);
+        if let Some(selected) = selected {
+            append_selection_outline(&mut layout, selected);
+        }
+        layout.draw_list()
     }
 
     /// Writes the computed read-only values of every resolved object back to
@@ -211,6 +239,18 @@ impl GuiScene {
             }
         }
         Ok(written)
+    }
+
+    /// Appends the gamepad selection outline for one node to a layout.
+    ///
+    /// Returns whether the node exists in the layout. The appended commands
+    /// do not affect layout, hit testing or the stored properties.
+    pub fn append_selection_outline(
+        &self,
+        layout: &mut rbx_gui::GuiLayout,
+        selected: NodeId,
+    ) -> bool {
+        append_selection_outline(layout, selected)
     }
 
     /// Builds a hit tester over a completed layout pass.
@@ -333,6 +373,12 @@ pub struct DeliveredGuiAction {
     pub hits: Vec<GuiTargetId>,
     /// The pointer kind of a recorded hit test.
     pub pointer: Option<rbx_input::GuiPointerKind>,
+    /// The object that lost a navigation selection.
+    pub previous_target: Option<GuiTarget>,
+    /// The object that gained a navigation selection.
+    pub next_target: Option<GuiTarget>,
+    /// The numeric `GuiNavigationDirection` of a selection change.
+    pub direction: Option<u32>,
 }
 
 /// The action classes [`PlayerGuiHitTest`] records.
@@ -360,6 +406,8 @@ pub enum GuiActionKind {
     TextBoxFocused,
     /// `TextBox.FocusLost`.
     TextBoxFocusReleased,
+    /// A gamepad-navigation selection change.
+    SelectionChanged,
     /// A pointer hit test, including an empty hit list.
     HitTest,
 }
@@ -452,6 +500,117 @@ impl PlayerGuiHitTest {
     }
 }
 
+/// Converts one input-side delivery into the recorded action the script
+/// translator consumes.
+pub(crate) fn delivered_action(delivery: &GuiDelivery<'_>) -> DeliveredGuiAction {
+    let mut action = DeliveredGuiAction {
+        target: GuiTargetId::default(),
+        kind: GuiActionKind::InputBegan,
+        text: None,
+        input: None,
+        button: None,
+        position: None,
+        click_count: None,
+        enter_pressed: None,
+        hits: Vec::new(),
+        pointer: None,
+        previous_target: None,
+        next_target: None,
+        direction: None,
+    };
+    match delivery {
+        GuiDelivery::InputBegan { target, input } => {
+            action.target = target.id;
+            action.kind = GuiActionKind::InputBegan;
+            action.input = Some((*input).clone());
+        }
+        GuiDelivery::InputChanged { target, input } => {
+            action.target = target.id;
+            action.kind = GuiActionKind::InputChanged;
+            action.input = Some((*input).clone());
+        }
+        GuiDelivery::InputEnded { target, input } => {
+            action.target = target.id;
+            action.kind = GuiActionKind::InputEnded;
+            action.input = Some((*input).clone());
+        }
+        GuiDelivery::ButtonDown {
+            target,
+            button,
+            position,
+        } => {
+            action.target = target.id;
+            action.kind = GuiActionKind::ButtonDown;
+            action.button = Some(*button);
+            action.position = Some(*position);
+        }
+        GuiDelivery::ButtonUp {
+            target,
+            button,
+            position,
+        } => {
+            action.target = target.id;
+            action.kind = GuiActionKind::ButtonUp;
+            action.button = Some(*button);
+            action.position = Some(*position);
+        }
+        GuiDelivery::ButtonClicked { target, button } => {
+            action.target = target.id;
+            action.kind = GuiActionKind::ButtonClicked;
+            action.button = Some(*button);
+        }
+        GuiDelivery::ButtonActivated {
+            target,
+            input,
+            click_count,
+        } => {
+            action.target = target.id;
+            action.kind = GuiActionKind::ButtonActivated;
+            action.input = Some((*input).clone());
+            action.click_count = Some(*click_count);
+        }
+        GuiDelivery::SecondaryActivated { target, input } => {
+            action.target = target.id;
+            action.kind = GuiActionKind::SecondaryActivated;
+            action.input = Some((*input).clone());
+        }
+        GuiDelivery::TextInput { target, text } => {
+            action.target = target.id;
+            action.kind = GuiActionKind::TextInput;
+            action.text = Some((*text).to_owned());
+        }
+        GuiDelivery::TextBoxFocused { target } => {
+            action.target = target.id;
+            action.kind = GuiActionKind::TextBoxFocused;
+        }
+        GuiDelivery::TextBoxFocusReleased {
+            text_box,
+            enter_pressed,
+            input,
+        } => {
+            action.target = *text_box;
+            action.kind = GuiActionKind::TextBoxFocusReleased;
+            action.enter_pressed = Some(*enter_pressed);
+            action.input = input.cloned();
+        }
+        GuiDelivery::SelectionChanged {
+            previous,
+            next,
+            direction,
+        } => {
+            action.kind = GuiActionKind::SelectionChanged;
+            action.target = next
+                .as_ref()
+                .or(previous.as_ref())
+                .map_or(GuiTargetId::default(), |target| target.id);
+            action.previous_target = previous.cloned();
+            action.next_target = next.cloned();
+            action.direction = Some(direction.value());
+        }
+    }
+    action
+}
+
 impl GuiHitTest for PlayerGuiHitTest {
     fn hit_test(&mut self, pointer: GuiPointer) -> Vec<GuiTarget> {
         let hits: Vec<GuiTarget> = self
@@ -471,105 +630,94 @@ impl GuiHitTest for PlayerGuiHitTest {
             enter_pressed: None,
             hits: hits.iter().map(|hit| hit.id).collect(),
             pointer: Some(pointer.kind),
+            previous_target: None,
+            next_target: None,
+            direction: None,
         });
         hits
     }
 
     fn deliver(&mut self, delivery: GuiDelivery<'_>) {
-        let mut action = DeliveredGuiAction {
-            target: GuiTargetId::default(),
-            kind: GuiActionKind::InputBegan,
-            text: None,
-            input: None,
-            button: None,
-            position: None,
-            click_count: None,
-            enter_pressed: None,
-            hits: Vec::new(),
-            pointer: None,
-        };
-        match delivery {
-            GuiDelivery::InputBegan { target, input } => {
-                action.target = target.id;
-                action.kind = GuiActionKind::InputBegan;
-                action.input = Some(input.clone());
-            }
-            GuiDelivery::InputChanged { target, input } => {
-                action.target = target.id;
-                action.kind = GuiActionKind::InputChanged;
-                action.input = Some(input.clone());
-            }
-            GuiDelivery::InputEnded { target, input } => {
-                action.target = target.id;
-                action.kind = GuiActionKind::InputEnded;
-                action.input = Some(input.clone());
-            }
-            GuiDelivery::ButtonDown {
-                target,
-                button,
-                position,
-            } => {
-                action.target = target.id;
-                action.kind = GuiActionKind::ButtonDown;
-                action.button = Some(button);
-                action.position = Some(position);
-            }
-            GuiDelivery::ButtonUp {
-                target,
-                button,
-                position,
-            } => {
-                action.target = target.id;
-                action.kind = GuiActionKind::ButtonUp;
-                action.button = Some(button);
-                action.position = Some(position);
-            }
-            GuiDelivery::ButtonClicked { target, button } => {
-                action.target = target.id;
-                action.kind = GuiActionKind::ButtonClicked;
-                action.button = Some(button);
-            }
-            GuiDelivery::ButtonActivated {
-                target,
-                input,
-                click_count,
-            } => {
-                action.target = target.id;
-                action.kind = GuiActionKind::ButtonActivated;
-                action.input = Some(input.clone());
-                action.click_count = Some(click_count);
-            }
-            GuiDelivery::SecondaryActivated { target, input } => {
-                action.target = target.id;
-                action.kind = GuiActionKind::SecondaryActivated;
-                action.input = Some(input.clone());
-            }
-            GuiDelivery::TextInput { target, text } => {
-                action.target = target.id;
-                action.kind = GuiActionKind::TextInput;
-                action.text = Some(text.to_owned());
-            }
-            GuiDelivery::TextBoxFocused { target } => {
-                action.target = target.id;
-                action.kind = GuiActionKind::TextBoxFocused;
-            }
-            GuiDelivery::TextBoxFocusReleased {
-                text_box,
-                enter_pressed,
-                input,
-            } => {
-                action.target = text_box;
-                action.kind = GuiActionKind::TextBoxFocusReleased;
-                action.enter_pressed = Some(enter_pressed);
-                action.input = input.cloned();
-            }
-        }
+        let action = delivered_action(&delivery);
         self.deliveries.borrow_mut().push(action);
     }
 
+    fn navigation_targets(&mut self) -> Vec<GuiNavigationTarget> {
+        let mut targets = Vec::new();
+        for node in &self.layout.nodes {
+            if !node.visible {
+                continue;
+            }
+            let Some(target) = self.targets.get(&node.id) else {
+                continue;
+            };
+            if !target.selectable {
+                continue;
+            }
+            targets.push(GuiNavigationTarget {
+                target: target.clone(),
+                rect: Rect::new(
+                    node.absolute_position,
+                    node.absolute_position + node.absolute_size,
+                ),
+            });
+        }
+        targets
+    }
     fn has_modal_button(&self) -> bool {
         self.has_modal_button()
     }
+}
+
+/// The simple gamepad selection outline for one resolved object.
+///
+/// Canonical rustblox draws a two-pixel white band just outside the object's
+/// rendered quad, following its rotation. The default engine selection image
+/// is not an asset in this implementation; the overlay receives this one
+/// stroke command instead. The command never affects layout or hit testing.
+pub fn selection_outline(node: &ResolvedObject) -> DrawCommand {
+    const THICKNESS: f32 = 2.0;
+    let center = node.render_center;
+    let half = node.absolute_size * 0.5;
+    let rotation = node.absolute_rotation;
+    DrawCommand::Stroke(StrokeDraw {
+        outer: RotatedRect {
+            center,
+            half_size: Vector2::new(half.x + THICKNESS, half.y + THICKNESS),
+            rotation,
+        },
+        inner: RotatedRect {
+            center,
+            half_size: half,
+            rotation,
+        },
+        color: Color3::new(1.0, 1.0, 1.0),
+        transparency: 0.0,
+        join: LineJoinMode::Round,
+        position: BorderStrokePosition::Outer,
+        corner: CornerRadii::default(),
+        gradient: None,
+        z_index: node.z_index,
+    })
+}
+
+/// Appends the selection outline for `selected` to a completed layout.
+///
+/// Returns whether the node exists in the layout. The appended commands clip
+/// to the object's own clip region, so the band follows the layer and any
+/// clipping ancestors.
+pub fn append_selection_outline(layout: &mut rbx_gui::GuiLayout, selected: NodeId) -> bool {
+    let Some((clip, command)) = layout
+        .nodes
+        .iter()
+        .find(|node| node.id == selected)
+        .map(|node| (node.clip, selection_outline(node)))
+    else {
+        return false;
+    };
+    layout.draws.push(DrawCommand::Clip(ClipCommand(clip)));
+    layout.draws.push(command);
+    true
 }
 
 /// The node identity of an instance.
@@ -592,10 +740,29 @@ fn write_if_changed(
     Ok(())
 }
 
+/// The `SelectionGroup` roots enclosing one object and the behavior of the
+/// innermost one.
+struct SelectionContext<'a> {
+    /// Enclosing group identities, innermost first.
+    groups: &'a [GuiTargetId],
+    /// The innermost group's up/down/left/right behavior.
+    behavior: [SelectionBehavior; 4],
+}
+
+impl Default for SelectionContext<'_> {
+    fn default() -> Self {
+        Self {
+            groups: &[],
+            behavior: [SelectionBehavior::Escape; 4],
+        }
+    }
+}
+
 /// Maps every object and modifier child of one instance.
 fn map_children(
     instance: &Instance,
     screen_gui: u64,
+    selection: &SelectionContext<'_>,
     instances: &mut HashMap<NodeId, Instance>,
     targets: &mut HashMap<NodeId, GuiTarget>,
 ) -> Vec<Node> {
@@ -604,7 +771,7 @@ fn map_children(
         let class = child.class_name();
         if let Some(kind) = gui_kind(&class) {
             children.push(Node::Object(map_object(
-                &child, kind, screen_gui, instances, targets,
+                &child, kind, screen_gui, selection, instances, targets,
             )));
         } else if let Some(node) = map_modifier(&child, &class) {
             children.push(node);
@@ -618,10 +785,39 @@ fn map_object(
     instance: &Instance,
     kind: GuiKind,
     screen_gui: u64,
+    selection: &SelectionContext<'_>,
     instances: &mut HashMap<NodeId, Instance>,
     targets: &mut HashMap<NodeId, GuiTarget>,
 ) -> ObjectNode {
     let id = node_id(instance);
+    let selection_group = bool_property(instance, "SelectionGroup").unwrap_or(false);
+    let mut groups = Vec::with_capacity(selection.groups.len() + usize::from(selection_group));
+    if selection_group {
+        groups.push(GuiTargetId::new(id.0));
+    }
+    groups.extend_from_slice(selection.groups);
+    let behavior = if selection_group {
+        [
+            enum_property(instance, "SelectionBehaviorUp")
+                .map(selection_behavior)
+                .unwrap_or_default(),
+            enum_property(instance, "SelectionBehaviorDown")
+                .map(selection_behavior)
+                .unwrap_or_default(),
+            enum_property(instance, "SelectionBehaviorLeft")
+                .map(selection_behavior)
+                .unwrap_or_default(),
+            enum_property(instance, "SelectionBehaviorRight")
+                .map(selection_behavior)
+                .unwrap_or_default(),
+        ]
+    } else {
+        selection.behavior
+    };
+    let child_selection = SelectionContext {
+        groups: &groups,
+        behavior,
+    };
     let size = udim2_property(instance, "Size")
         .unwrap_or_else(|| rbx_math::UDim2::from_offset(100.0, 100.0));
     let background_transparency = f32_property(instance, "BackgroundTransparency").unwrap_or(0.0);
@@ -650,10 +846,10 @@ fn map_object(
         GuiKind::ImageLabel | GuiKind::ImageButton => Content::Image(image_props(instance)),
         GuiKind::ScrollingFrame => Content::Scrolling(scrolling_props(instance)),
     };
-    let children = map_children(instance, screen_gui, instances, targets);
+    let children = map_children(instance, screen_gui, &child_selection, instances, targets);
 
     instances.insert(id, instance.clone());
-    targets.insert(id, gui_target(instance, kind, screen_gui));
+    targets.insert(id, gui_target(instance, kind, screen_gui, groups, behavior));
 
     ObjectNode {
         id,
@@ -678,7 +874,13 @@ fn map_object(
 }
 
 /// Builds the input-side description of one object.
-fn gui_target(instance: &Instance, kind: GuiKind, screen_gui: u64) -> GuiTarget {
+fn gui_target(
+    instance: &Instance,
+    kind: GuiKind,
+    screen_gui: u64,
+    selection_groups: Vec<GuiTargetId>,
+    behavior: [SelectionBehavior; 4],
+) -> GuiTarget {
     let scrolling = kind == GuiKind::ScrollingFrame;
     let direction = enum_property(instance, "ScrollingDirection")
         .map(scrolling_direction)
@@ -701,6 +903,30 @@ fn gui_target(instance: &Instance, kind: GuiKind, screen_gui: u64) -> GuiTarget 
         // The script host does not expose the touch gesture signals yet, so no
         // object can have a connected gesture handler.
         gesture_handler: false,
+        selectable: bool_property(instance, "Selectable").unwrap_or(false),
+        selection_order: i32_property(instance, "SelectionOrder").unwrap_or(0),
+        selection_group: bool_property(instance, "SelectionGroup").unwrap_or(false),
+        selection_groups,
+        next_selection_up: ref_property(instance, "NextSelectionUp")
+            .map(|referent| GuiTargetId::new(referent.get())),
+        next_selection_down: ref_property(instance, "NextSelectionDown")
+            .map(|referent| GuiTargetId::new(referent.get())),
+        next_selection_left: ref_property(instance, "NextSelectionLeft")
+            .map(|referent| GuiTargetId::new(referent.get())),
+        next_selection_right: ref_property(instance, "NextSelectionRight")
+            .map(|referent| GuiTargetId::new(referent.get())),
+        selection_behavior_up: behavior[0],
+        selection_behavior_down: behavior[1],
+        selection_behavior_left: behavior[2],
+        selection_behavior_right: behavior[3],
+    }
+}
+
+/// Maps a `SelectionBehavior` enum value.
+fn selection_behavior(value: u32) -> SelectionBehavior {
+    match value {
+        1 => SelectionBehavior::Stop,
+        _ => SelectionBehavior::Escape,
     }
 }
 

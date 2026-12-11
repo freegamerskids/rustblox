@@ -5,7 +5,7 @@
 //! [`GuiHitTest`] to supply an ordered, front-most-first hit list in GUI space
 //! and to receive the GUI-layer deliveries the input subsystem sequences.
 
-use rbx_math::Vector2;
+use rbx_math::{Rect, Vector2};
 
 use crate::enums::{InputSink, UserInputType};
 use crate::object::InputObject;
@@ -24,6 +24,60 @@ impl GuiTargetId {
     pub const fn get(self) -> u64 {
         self.0
     }
+}
+
+/// The direction of one gamepad GUI-navigation move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GuiNavigationDirection {
+    /// No direction: a script selection change, a cleared selection or an
+    /// automatic selection.
+    #[default]
+    None,
+    /// Upward.
+    Up,
+    /// Downward.
+    Down,
+    /// Leftward.
+    Left,
+    /// Rightward.
+    Right,
+}
+
+impl GuiNavigationDirection {
+    /// The item name as script sees it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Up => "Up",
+            Self::Down => "Down",
+            Self::Left => "Left",
+            Self::Right => "Right",
+        }
+    }
+
+    /// The pinned `GuiNavigationDirection` item value.
+    pub const fn value(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Up => 1,
+            Self::Down => 2,
+            Self::Left => 3,
+            Self::Right => 4,
+        }
+    }
+}
+
+/// How gamepad selection leaves a `SelectionGroup`.
+///
+/// The numeric values are the pinned `SelectionBehavior` item values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u32)]
+pub enum SelectionBehavior {
+    /// Prefer targets inside the group, but leave it when none is suitable.
+    #[default]
+    Escape = 0,
+    /// Confine the selection to the group.
+    Stop = 1,
 }
 
 /// The pointer that produced a hit test.
@@ -76,6 +130,34 @@ pub struct GuiTarget {
     /// (`TouchTap`, `TouchLongPress`, `TouchDrag`, `TouchSwipe`, `TouchPan`,
     /// `TouchPinch` or `TouchRotate`).
     pub gesture_handler: bool,
+    /// `GuiObject.Selectable`. Only a selectable object can be selected by
+    /// gamepad navigation.
+    pub selectable: bool,
+    /// `GuiObject.SelectionOrder`. Lower values are selected first when
+    /// selection starts; it does not affect directional navigation.
+    pub selection_order: i32,
+    /// Whether this object is a `SelectionGroup` root.
+    pub selection_group: bool,
+    /// The enclosing `SelectionGroup` roots, innermost first. An object that
+    /// is a group includes itself, so the innermost entry is the group whose
+    /// behavior governs a move away from the object.
+    pub selection_groups: Vec<GuiTargetId>,
+    /// `GuiObject.NextSelectionUp`, resolved to a target identity.
+    pub next_selection_up: Option<GuiTargetId>,
+    /// `GuiObject.NextSelectionDown`.
+    pub next_selection_down: Option<GuiTargetId>,
+    /// `GuiObject.NextSelectionLeft`.
+    pub next_selection_left: Option<GuiTargetId>,
+    /// `GuiObject.NextSelectionRight`.
+    pub next_selection_right: Option<GuiTargetId>,
+    /// The governing group's `SelectionBehaviorUp`; ignored without a group.
+    pub selection_behavior_up: SelectionBehavior,
+    /// The governing group's `SelectionBehaviorDown`.
+    pub selection_behavior_down: SelectionBehavior,
+    /// The governing group's `SelectionBehaviorLeft`.
+    pub selection_behavior_left: SelectionBehavior,
+    /// The governing group's `SelectionBehaviorRight`.
+    pub selection_behavior_right: SelectionBehavior,
 }
 
 impl Default for GuiTarget {
@@ -92,6 +174,18 @@ impl Default for GuiTarget {
             wheel_scrollable: false,
             modal: false,
             gesture_handler: false,
+            selectable: false,
+            selection_order: 0,
+            selection_group: false,
+            selection_groups: Vec::new(),
+            next_selection_up: None,
+            next_selection_down: None,
+            next_selection_left: None,
+            next_selection_right: None,
+            selection_behavior_up: SelectionBehavior::Escape,
+            selection_behavior_down: SelectionBehavior::Escape,
+            selection_behavior_left: SelectionBehavior::Escape,
+            selection_behavior_right: SelectionBehavior::Escape,
         }
     }
 }
@@ -112,8 +206,39 @@ impl GuiTarget {
     }
 }
 
+/// One selectable object and its geometry for gamepad navigation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GuiNavigationTarget {
+    /// The object and its selection properties.
+    pub target: GuiTarget,
+    /// The object's unrotated screen rectangle in GUI space.
+    pub rect: Rect,
+}
+
+impl GuiNavigationTarget {
+    /// The centre of the object in GUI space.
+    pub fn center(&self) -> Vector2 {
+        (self.rect.min() + self.rect.max()) * 0.5
+    }
+}
+
+/// A synchronous observer of the GUI-layer sequence.
+///
+/// The input service calls the observer from inside a dispatch, before the
+/// corresponding `ContextActionService` and `UserInputService` events. A host
+/// uses this to deliver `GuiObject` script signals in the spec's per-event
+/// order. Implementations must not re-enter the input service; script handlers
+/// that mutate service state reuse the queued-mutation rule of section 3.13.7.
+pub trait GuiLayerObserver {
+    /// One pointer hit test, with the front-most-first result.
+    fn observe_hit_test(&mut self, _pointer: GuiPointer, _hits: &[GuiTarget]) {}
+
+    /// One GUI-layer action, in delivery order.
+    fn observe_delivery(&mut self, _delivery: &GuiDelivery<'_>) {}
+}
+
 /// One GUI-layer action, delivered in the order the input subsystem defines.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum GuiDelivery<'a> {
     /// Deliver `GuiObject.InputBegan` to the target.
     InputBegan {
@@ -200,6 +325,19 @@ pub enum GuiDelivery<'a> {
         /// The input that caused the release, when one did.
         input: Option<&'a InputObject>,
     },
+    /// A gamepad-navigation selection change.
+    ///
+    /// The host updates `GuiService.SelectedObject`, fires `SelectionLost` on
+    /// `previous` and `SelectionGained` on `next`, both with `direction`.
+    SelectionChanged {
+        /// The object that lost the selection.
+        previous: Option<&'a GuiTarget>,
+        /// The object that gained the selection.
+        next: Option<&'a GuiTarget>,
+        /// The movement direction; `None` for a cleared or automatic
+        /// selection.
+        direction: GuiNavigationDirection,
+    },
 }
 
 /// The GUI layer supplied by the renderer and DOM integration.
@@ -210,6 +348,12 @@ pub enum GuiDelivery<'a> {
 pub trait GuiHitTest {
     /// Returns the ordered hit list for a pointer position in GUI space.
     fn hit_test(&mut self, pointer: GuiPointer) -> Vec<GuiTarget>;
+
+    /// Returns every visible, selectable object for gamepad navigation, in a
+    /// stable tree/paint order. The default has no navigation candidates.
+    fn navigation_targets(&mut self) -> Vec<GuiNavigationTarget> {
+        Vec::new()
+    }
 
     /// Delivers one GUI-layer action.
     fn deliver(&mut self, delivery: GuiDelivery<'_>);

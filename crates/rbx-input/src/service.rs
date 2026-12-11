@@ -6,7 +6,9 @@
 //! the `UserInputService` signal. Every script-visible signal is appended to
 //! the list returned by [`UserInputService::drain_events`].
 
+use std::cell::RefCell;
 use std::fmt;
+use std::rc::Rc;
 
 use rbx_math::{Vector2, Vector3};
 
@@ -17,7 +19,8 @@ use crate::enums::{
 };
 use crate::events::InputEvent;
 use crate::gui::{
-    GuiDelivery, GuiHitTest, GuiPointer, GuiPointerKind, GuiTarget, GuiTargetId, NoGui, WorldInput,
+    GuiDelivery, GuiHitTest, GuiLayerObserver, GuiNavigationDirection, GuiNavigationTarget,
+    GuiPointer, GuiPointerKind, GuiTarget, GuiTargetId, NoGui, SelectionBehavior, WorldInput,
 };
 use crate::host::{
     GamepadKind, HostEvent, HostGamepadAxis, HostGamepadButton, HostKey, HostMouseButton,
@@ -199,6 +202,11 @@ pub struct UserInputService {
     events: Vec<InputEvent>,
     context_action: ContextActionService,
     gui: Box<dyn GuiHitTest>,
+    gui_observer: Option<Rc<RefCell<dyn GuiLayerObserver>>>,
+    selected: Option<GuiTarget>,
+    navigation_enabled: bool,
+    auto_select_gui_enabled: bool,
+    stick_direction: Option<GuiNavigationDirection>,
     world: Option<Box<dyn WorldInput>>,
     now: f32,
     pending_touch_moves: Vec<u64>,
@@ -262,6 +270,11 @@ impl UserInputService {
             events: Vec::new(),
             context_action: ContextActionService::new(),
             gui: Box::new(NoGui),
+            gui_observer: None,
+            selected: None,
+            navigation_enabled: false,
+            auto_select_gui_enabled: false,
+            stick_direction: None,
             world: None,
             now: 0.0,
             pending_touch_moves: Vec::new(),
@@ -273,6 +286,64 @@ impl UserInputService {
     /// Replaces the GUI layer implementation.
     pub fn set_gui(&mut self, gui: Box<dyn GuiHitTest>) {
         self.gui = gui;
+    }
+
+    /// Installs the synchronous GUI-layer observer.
+    ///
+    /// The observer runs inside the dispatch, before the same input reaches
+    /// `ContextActionService` or `UserInputService`.
+    pub fn set_gui_observer(&mut self, observer: Option<Rc<RefCell<dyn GuiLayerObserver>>>) {
+        self.gui_observer = observer;
+    }
+
+    /// The current gamepad-navigation selection.
+    pub fn selected_object(&self) -> Option<&GuiTarget> {
+        self.selected.as_ref()
+    }
+
+    /// Replaces the gamepad-navigation selection without firing a delivery.
+    ///
+    /// A script write to `GuiService.SelectedObject` uses this path; the
+    /// script layer fires the selection pair itself.
+    pub fn set_selected_object(&mut self, target: Option<GuiTarget>) {
+        self.selected = target;
+    }
+
+    /// Whether gamepad GUI navigation is enabled.
+    pub fn gui_navigation_enabled(&self) -> bool {
+        self.navigation_enabled
+    }
+
+    /// Sets whether gamepad GUI navigation is enabled.
+    pub fn set_gui_navigation_enabled(&mut self, enabled: bool) {
+        self.navigation_enabled = enabled;
+    }
+
+    /// Whether the Select button or Backslash starts a selection.
+    pub fn auto_select_gui_enabled(&self) -> bool {
+        self.auto_select_gui_enabled
+    }
+
+    /// Sets whether the Select button or Backslash starts a selection.
+    pub fn set_auto_select_gui_enabled(&mut self, enabled: bool) {
+        self.auto_select_gui_enabled = enabled;
+    }
+
+    /// Delivers one GUI-layer action, notifying the observer synchronously.
+    fn deliver_gui(&mut self, delivery: GuiDelivery<'_>) {
+        if let Some(observer) = self.gui_observer.clone() {
+            observer.borrow_mut().observe_delivery(&delivery);
+        }
+        self.gui.deliver(delivery);
+    }
+
+    /// Runs one pointer hit test, notifying the observer synchronously.
+    fn query_gui_hits(&mut self, pointer: GuiPointer) -> Vec<GuiTarget> {
+        let hits = self.gui.hit_test(pointer);
+        if let Some(observer) = self.gui_observer.clone() {
+            observer.borrow_mut().observe_hit_test(pointer, &hits);
+        }
+        hits
     }
 
     /// Replaces the world input layer implementation.
@@ -970,7 +1041,7 @@ impl UserInputService {
         let Some(target) = self.focused_text_box.clone() else {
             return;
         };
-        self.gui.deliver(GuiDelivery::TextInput {
+        self.deliver_gui(GuiDelivery::TextInput {
             target: &target,
             text,
         });
@@ -1557,7 +1628,7 @@ impl UserInputService {
             ActiveKind::Key(code) => {
                 self.held_keys.retain(|held| held.code != code);
                 if let Some(target) = self.focused_text_box.clone() {
-                    self.gui.deliver(GuiDelivery::InputEnded {
+                    self.deliver_gui(GuiDelivery::InputEnded {
                         target: &target,
                         input: &input,
                     });
@@ -1566,7 +1637,7 @@ impl UserInputService {
             ActiveKind::MouseButton(button) => {
                 self.held_mouse_buttons.retain(|held| held.button != button);
                 if let Some(capture) = self.take_capture(CaptureKey::Mouse(button)) {
-                    self.gui.deliver(GuiDelivery::InputEnded {
+                    self.deliver_gui(GuiDelivery::InputEnded {
                         target: &capture.target,
                         input: &input,
                     });
@@ -1575,7 +1646,7 @@ impl UserInputService {
             ActiveKind::Touch(id) => {
                 if let Some(contact) = self.touches.get(id).cloned() {
                     if let Some(capture) = contact.capture.clone() {
-                        self.gui.deliver(GuiDelivery::InputEnded {
+                        self.deliver_gui(GuiDelivery::InputEnded {
                             target: &capture,
                             input: &input,
                         });
@@ -1686,7 +1757,230 @@ impl UserInputService {
             | UserInputType::MouseButton2
             | UserInputType::MouseButton3 => self.gui_mouse_button(input),
             UserInputType::Touch => self.gui_touch(input),
+            UserInputType::Gamepad1
+            | UserInputType::Gamepad2
+            | UserInputType::Gamepad3
+            | UserInputType::Gamepad4
+            | UserInputType::Gamepad5
+            | UserInputType::Gamepad6
+            | UserInputType::Gamepad7
+            | UserInputType::Gamepad8 => self.gui_gamepad(input),
             _ => false,
+        }
+    }
+
+    /// Handles gamepad GUI navigation.
+    ///
+    /// Navigation is active only while `GuiService.GuiNavigationEnabled` is
+    /// true. With a selection, the D-pad and the left stick move it, `A`
+    /// activates a selected button and `B` clears it. The Select button (and
+    /// the Backslash key) starts a selection when
+    /// `GuiService.AutoSelectGuiEnabled` is true.
+    fn gui_gamepad(&mut self, input: &InputObject) -> bool {
+        if !self.navigation_enabled {
+            return false;
+        }
+        let state = input.user_input_state();
+        let pressed = state == UserInputState::Begin;
+        match input.key_code() {
+            KeyCode::ButtonA => {
+                if pressed
+                    && let Some(target) = self.selected.clone()
+                    && target.is_button
+                    && target.interactable
+                    && self.is_navigation_candidate(target.id)
+                {
+                    let click_count = self.click_count(target.id);
+                    self.deliver_gui(GuiDelivery::ButtonActivated {
+                        target: &target,
+                        input,
+                        click_count,
+                    });
+                    return true;
+                }
+                self.selected.is_some()
+            }
+            KeyCode::ButtonB => {
+                if pressed && let Some(previous) = self.selected.take() {
+                    self.deliver_gui(GuiDelivery::SelectionChanged {
+                        previous: Some(&previous),
+                        next: None,
+                        direction: GuiNavigationDirection::None,
+                    });
+                    return true;
+                }
+                false
+            }
+            KeyCode::ButtonSelect => {
+                if !self.auto_select_gui_enabled {
+                    return false;
+                }
+                if pressed
+                    && let Some(target) = self.first_selection_target()
+                    && self.selected.as_ref().map(|selected| selected.id) != Some(target.id)
+                {
+                    let previous = self.selected.replace(target.clone());
+                    self.deliver_gui(GuiDelivery::SelectionChanged {
+                        previous: previous.as_ref(),
+                        next: Some(&target),
+                        direction: GuiNavigationDirection::None,
+                    });
+                }
+                true
+            }
+            KeyCode::DPadUp | KeyCode::DPadDown | KeyCode::DPadLeft | KeyCode::DPadRight => {
+                let direction = match input.key_code() {
+                    KeyCode::DPadUp => GuiNavigationDirection::Up,
+                    KeyCode::DPadDown => GuiNavigationDirection::Down,
+                    KeyCode::DPadLeft => GuiNavigationDirection::Left,
+                    _ => GuiNavigationDirection::Right,
+                };
+                if !pressed {
+                    return self.selected.is_some();
+                }
+                let Some(current) = self.selected.clone() else {
+                    return false;
+                };
+                if let Some(next) = self.navigation_next(&current, direction) {
+                    self.selected = Some(next.clone());
+                    self.deliver_gui(GuiDelivery::SelectionChanged {
+                        previous: Some(&current),
+                        next: Some(&next),
+                        direction,
+                    });
+                }
+                true
+            }
+            KeyCode::Thumbstick1 => {
+                if state != UserInputState::Change {
+                    return false;
+                }
+                let Some(current) = self.selected.clone() else {
+                    self.stick_direction = None;
+                    return false;
+                };
+                let position = input.position();
+                let magnitude = (position.x * position.x + position.y * position.y).sqrt();
+                if magnitude < 0.3 {
+                    self.stick_direction = None;
+                    return true;
+                }
+                if magnitude < 0.5 {
+                    return true;
+                }
+                let direction = if position.x.abs() >= position.y.abs() {
+                    if position.x > 0.0 {
+                        GuiNavigationDirection::Right
+                    } else {
+                        GuiNavigationDirection::Left
+                    }
+                } else if position.y > 0.0 {
+                    GuiNavigationDirection::Up
+                } else {
+                    GuiNavigationDirection::Down
+                };
+                if self.stick_direction == Some(direction) {
+                    return true;
+                }
+                self.stick_direction = Some(direction);
+                if let Some(next) = self.navigation_next(&current, direction) {
+                    self.selected = Some(next.clone());
+                    self.deliver_gui(GuiDelivery::SelectionChanged {
+                        previous: Some(&current),
+                        next: Some(&next),
+                        direction,
+                    });
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether an identity is still a visible navigation candidate.
+    fn is_navigation_candidate(&mut self, id: GuiTargetId) -> bool {
+        self.gui
+            .navigation_targets()
+            .iter()
+            .any(|candidate| candidate.target.id == id)
+    }
+
+    /// The first selection target: lowest `SelectionOrder`, then tree order.
+    fn first_selection_target(&mut self) -> Option<GuiTarget> {
+        let targets = self.gui.navigation_targets();
+        targets
+            .iter()
+            .enumerate()
+            .min_by_key(|(index, target)| (target.target.selection_order, *index))
+            .map(|(_, target)| target.target.clone())
+    }
+
+    /// The next selection from `current` in `direction`.
+    fn navigation_next(
+        &mut self,
+        current: &GuiTarget,
+        direction: GuiNavigationDirection,
+    ) -> Option<GuiTarget> {
+        let targets = self.gui.navigation_targets();
+        let Some(current_target) = targets
+            .iter()
+            .find(|candidate| candidate.target.id == current.id)
+            .cloned()
+        else {
+            // The selected object set `Selectable = false`, became invisible
+            // or was destroyed. Restart from the first candidate.
+            return targets
+                .iter()
+                .enumerate()
+                .min_by_key(|(index, target)| (target.target.selection_order, *index))
+                .map(|(_, target)| target.target.clone());
+        };
+        let group = current_target.target.selection_groups.first().copied();
+        let behavior = match direction {
+            GuiNavigationDirection::Up => current_target.target.selection_behavior_up,
+            GuiNavigationDirection::Down => current_target.target.selection_behavior_down,
+            GuiNavigationDirection::Left => current_target.target.selection_behavior_left,
+            GuiNavigationDirection::Right => current_target.target.selection_behavior_right,
+            GuiNavigationDirection::None => return None,
+        };
+        let inside = |candidate: &GuiNavigationTarget| {
+            group.is_some_and(|group| candidate.target.selection_groups.contains(&group))
+        };
+        let override_id = match direction {
+            GuiNavigationDirection::Up => current_target.target.next_selection_up,
+            GuiNavigationDirection::Down => current_target.target.next_selection_down,
+            GuiNavigationDirection::Left => current_target.target.next_selection_left,
+            GuiNavigationDirection::Right => current_target.target.next_selection_right,
+            GuiNavigationDirection::None => None,
+        };
+        if let Some(id) = override_id
+            && let Some(candidate) = targets.iter().find(|candidate| candidate.target.id == id)
+            && candidate.target.id != current_target.target.id
+            && (group.is_none() || behavior == SelectionBehavior::Escape || inside(candidate))
+        {
+            return Some(candidate.target.clone());
+        }
+        let center = current_target.center();
+        let current_id = current_target.target.id;
+        if group.is_some() {
+            let mut inner = targets
+                .iter()
+                .filter(|candidate| candidate.target.id != current_id && inside(candidate));
+            if let Some(next) = nearest_in_direction(&mut inner, center, direction) {
+                return Some(next);
+            }
+            if behavior == SelectionBehavior::Stop {
+                return None;
+            }
+            let mut outer = targets
+                .iter()
+                .filter(|candidate| candidate.target.id != current_id && !inside(candidate));
+            nearest_in_direction(&mut outer, center, direction)
+        } else {
+            let mut all = targets
+                .iter()
+                .filter(|candidate| candidate.target.id != current_id);
+            nearest_in_direction(&mut all, center, direction)
         }
     }
 
@@ -1694,12 +1988,30 @@ impl UserInputService {
         if self.gui.core_ui_has_keyboard_focus() {
             return true;
         }
+        if input.key_code() == KeyCode::BackSlash
+            && input.user_input_state() == UserInputState::Begin
+            && self.navigation_enabled
+            && self.auto_select_gui_enabled
+            && self.focused_text_box.is_none()
+        {
+            if self.selected.is_none()
+                && let Some(target) = self.first_selection_target()
+            {
+                self.selected = Some(target.clone());
+                self.deliver_gui(GuiDelivery::SelectionChanged {
+                    previous: None,
+                    next: Some(&target),
+                    direction: GuiNavigationDirection::None,
+                });
+            }
+            return true;
+        }
         let Some(target) = self.focused_text_box.clone() else {
             return false;
         };
         match input.user_input_state() {
             UserInputState::Begin => {
-                self.gui.deliver(GuiDelivery::InputBegan {
+                self.deliver_gui(GuiDelivery::InputBegan {
                     target: &target,
                     input,
                 });
@@ -1710,7 +2022,7 @@ impl UserInputService {
                 }
             }
             UserInputState::End => {
-                self.gui.deliver(GuiDelivery::InputEnded {
+                self.deliver_gui(GuiDelivery::InputEnded {
                     target: &target,
                     input,
                 });
@@ -1722,14 +2034,13 @@ impl UserInputService {
 
     fn gui_mouse_movement(&mut self, input: &InputObject) -> bool {
         let position = self.gui_pointer_position();
-        let hits = self.gui.hit_test(GuiPointer {
+        let hits = self.query_gui_hits(GuiPointer {
             position,
             kind: GuiPointerKind::Mouse,
         });
         let mut consumed = false;
         for target in &hits {
-            self.gui
-                .deliver(GuiDelivery::InputChanged { target, input });
+            self.deliver_gui(GuiDelivery::InputChanged { target, input });
             if target.effective_sink() == crate::enums::InputSink::All {
                 consumed = true;
             }
@@ -1739,14 +2050,13 @@ impl UserInputService {
 
     fn gui_wheel(&mut self, input: &InputObject) -> bool {
         let position = self.gui_pointer_position();
-        let hits = self.gui.hit_test(GuiPointer {
+        let hits = self.query_gui_hits(GuiPointer {
             position,
             kind: GuiPointerKind::Mouse,
         });
         let mut consumed = false;
         for target in &hits {
-            self.gui
-                .deliver(GuiDelivery::InputChanged { target, input });
+            self.deliver_gui(GuiDelivery::InputChanged { target, input });
             if target.effective_sink() == crate::enums::InputSink::All || target.wheel_scrollable {
                 consumed = true;
             }
@@ -1758,7 +2068,7 @@ impl UserInputService {
         let button = input.user_input_type();
         let press = input.user_input_state() == UserInputState::Begin;
         let position = self.gui_pointer_position();
-        let hits = self.gui.hit_test(GuiPointer {
+        let hits = self.query_gui_hits(GuiPointer {
             position,
             kind: GuiPointerKind::Mouse,
         });
@@ -1772,21 +2082,21 @@ impl UserInputService {
                 self.release_focused_text_box(false, Some(input));
                 if let Some(text_box) = hits.iter().find(|target| target.is_text_box) {
                     for target in &hits {
-                        self.gui.deliver(GuiDelivery::InputBegan { target, input });
+                        self.deliver_gui(GuiDelivery::InputBegan { target, input });
                     }
                     self.focus_text_box_with_input(text_box.clone(), Some(input));
                 }
                 return true;
             }
             if let Some(button_target) = hits.iter().find(|target| target.is_button) {
-                self.gui.deliver(GuiDelivery::ButtonDown {
+                self.deliver_gui(GuiDelivery::ButtonDown {
                     target: button_target,
                     button,
                     position,
                 });
             }
             for target in &hits {
-                self.gui.deliver(GuiDelivery::InputBegan { target, input });
+                self.deliver_gui(GuiDelivery::InputBegan { target, input });
             }
             let primary = button == UserInputType::MouseButton1;
             if primary && let Some(text_box) = hits.iter().find(|target| target.is_text_box) {
@@ -1828,13 +2138,13 @@ impl UserInputService {
             if let Some(capture) = capture {
                 let inside = hits.iter().any(|hit| hit.id == capture.target.id);
                 if capture.target.is_button {
-                    self.gui.deliver(GuiDelivery::ButtonUp {
+                    self.deliver_gui(GuiDelivery::ButtonUp {
                         target: &capture.target,
                         button,
                         position,
                     });
                 }
-                self.gui.deliver(GuiDelivery::InputEnded {
+                self.deliver_gui(GuiDelivery::InputEnded {
                     target: &capture.target,
                     input,
                 });
@@ -1849,7 +2159,7 @@ impl UserInputService {
             } else {
                 let mut consumed = false;
                 for target in &hits {
-                    self.gui.deliver(GuiDelivery::InputEnded { target, input });
+                    self.deliver_gui(GuiDelivery::InputEnded { target, input });
                     if pointer_press_consumes(target, button) {
                         consumed = true;
                     }
@@ -1875,7 +2185,7 @@ impl UserInputService {
             position,
             kind: GuiPointerKind::Touch,
         };
-        let hits = self.gui.hit_test(pointer);
+        let hits = self.query_gui_hits(pointer);
         match input.user_input_state() {
             UserInputState::Begin => {
                 if self.focused_text_box.is_some()
@@ -1887,14 +2197,14 @@ impl UserInputService {
                     self.release_focused_text_box(false, Some(input));
                     if let Some(text_box) = hits.iter().find(|target| target.is_text_box) {
                         for target in &hits {
-                            self.gui.deliver(GuiDelivery::InputBegan { target, input });
+                            self.deliver_gui(GuiDelivery::InputBegan { target, input });
                         }
                         self.focus_text_box_with_input(text_box.clone(), Some(input));
                     }
                     return true;
                 }
                 for target in &hits {
-                    self.gui.deliver(GuiDelivery::InputBegan { target, input });
+                    self.deliver_gui(GuiDelivery::InputBegan { target, input });
                 }
                 if let Some(text_box) = hits.iter().find(|target| target.is_text_box) {
                     self.focus_text_box_with_input(text_box.clone(), Some(input));
@@ -1918,8 +2228,7 @@ impl UserInputService {
             UserInputState::Change => {
                 let mut consumed = false;
                 for target in &hits {
-                    self.gui
-                        .deliver(GuiDelivery::InputChanged { target, input });
+                    self.deliver_gui(GuiDelivery::InputChanged { target, input });
                     if target.effective_sink() == crate::enums::InputSink::All {
                         consumed = true;
                     }
@@ -1929,7 +2238,7 @@ impl UserInputService {
             UserInputState::End | UserInputState::Cancel => {
                 let capture = self.touches.get_mut(id).and_then(|c| c.capture.take());
                 if let Some(target) = capture {
-                    self.gui.deliver(GuiDelivery::InputEnded {
+                    self.deliver_gui(GuiDelivery::InputEnded {
                         target: &target,
                         input,
                     });
@@ -1950,7 +2259,7 @@ impl UserInputService {
                                 false,
                             );
                         } else if duration >= LONG_PRESS_DURATION && moved <= TOUCH_SLOP {
-                            self.gui.deliver(GuiDelivery::SecondaryActivated {
+                            self.deliver_gui(GuiDelivery::SecondaryActivated {
                                 target: &target,
                                 input,
                             });
@@ -1960,7 +2269,7 @@ impl UserInputService {
                 } else {
                     let mut consumed = false;
                     for target in &hits {
-                        self.gui.deliver(GuiDelivery::InputEnded { target, input });
+                        self.deliver_gui(GuiDelivery::InputEnded { target, input });
                         if target.effective_sink() != crate::enums::InputSink::None {
                             consumed = true;
                         }
@@ -1981,22 +2290,19 @@ impl UserInputService {
     ) {
         if button == UserInputType::MouseButton1 {
             if clicked {
-                self.gui
-                    .deliver(GuiDelivery::ButtonClicked { target, button });
+                self.deliver_gui(GuiDelivery::ButtonClicked { target, button });
             }
             let click_count = self.click_count(target.id);
-            self.gui.deliver(GuiDelivery::ButtonActivated {
+            self.deliver_gui(GuiDelivery::ButtonActivated {
                 target,
                 input,
                 click_count,
             });
         } else if button == UserInputType::MouseButton2 {
             if clicked {
-                self.gui
-                    .deliver(GuiDelivery::ButtonClicked { target, button });
+                self.deliver_gui(GuiDelivery::ButtonClicked { target, button });
             }
-            self.gui
-                .deliver(GuiDelivery::SecondaryActivated { target, input });
+            self.deliver_gui(GuiDelivery::SecondaryActivated { target, input });
         }
     }
 
@@ -2032,8 +2338,7 @@ impl UserInputService {
             self.release_focused_text_box(false, input);
         }
         self.focused_text_box = Some(target.clone());
-        self.gui
-            .deliver(GuiDelivery::TextBoxFocused { target: &target });
+        self.deliver_gui(GuiDelivery::TextBoxFocused { target: &target });
         self.events.push(InputEvent::TextBoxFocused {
             text_box: target.id,
         });
@@ -2043,7 +2348,7 @@ impl UserInputService {
         let Some(target) = self.focused_text_box.take() else {
             return;
         };
-        self.gui.deliver(GuiDelivery::TextBoxFocusReleased {
+        self.deliver_gui(GuiDelivery::TextBoxFocusReleased {
             text_box: target.id,
             enter_pressed,
             input,
@@ -2219,4 +2524,56 @@ impl Default for UserInputService {
     fn default() -> Self {
         Self::new(DeviceCapabilities::default())
     }
+}
+
+/// The nearest candidate strictly beyond `center` in `direction`.
+///
+/// Distance is measured centre-to-centre: the component along the direction
+/// plus twice the absolute perpendicular offset. Ties break by
+/// `SelectionOrder` and then by the host's navigation order.
+fn nearest_in_direction<'a>(
+    candidates: impl Iterator<Item = &'a GuiNavigationTarget>,
+    center: Vector2,
+    direction: GuiNavigationDirection,
+) -> Option<GuiTarget> {
+    let mut best: Option<(&GuiNavigationTarget, f32, usize)> = None;
+    for (index, candidate) in candidates.enumerate() {
+        let candidate_center = candidate.center();
+        let (primary, lateral) = match direction {
+            GuiNavigationDirection::Left => {
+                (center.x - candidate_center.x, candidate_center.y - center.y)
+            }
+            GuiNavigationDirection::Right => {
+                (candidate_center.x - center.x, candidate_center.y - center.y)
+            }
+            GuiNavigationDirection::Up => {
+                (center.y - candidate_center.y, candidate_center.x - center.x)
+            }
+            GuiNavigationDirection::Down => {
+                (candidate_center.y - center.y, candidate_center.x - center.x)
+            }
+            GuiNavigationDirection::None => continue,
+        };
+        if primary <= 0.0 {
+            continue;
+        }
+        let score = primary + 2.0 * lateral.abs();
+        let replace = match best {
+            None => true,
+            Some((best_target, best_score, best_index)) => {
+                if score < best_score - 1e-6 {
+                    true
+                } else if (score - best_score).abs() <= 1e-6 {
+                    (candidate.target.selection_order, index)
+                        < (best_target.target.selection_order, best_index)
+                } else {
+                    false
+                }
+            }
+        };
+        if replace {
+            best = Some((candidate, score, index));
+        }
+    }
+    best.map(|(candidate, _, _)| candidate.target.clone())
 }

@@ -52,7 +52,7 @@ pub use character::{CharacterError, CharacterService, PropertyOutcome, PropertyW
 pub use content::{ContentEvent, ContentKind, ContentService, ContentStatus};
 pub use effects::{EffectApiError, EffectService};
 pub use error::{ErrorRecord, OutputKind, OutputRecord, ScriptError};
-pub use gui_api::{GuiInputEvent, GuiInteraction, GuiMouseEvent, GuiSignal};
+pub use gui_api::{GuiInputEvent, GuiInteraction, GuiMouseEvent, GuiSignal, GuiSignalSink};
 pub use host::{ScriptContext, ScriptContextKind};
 pub use input::{
     ActionCallView, ActionInputView, BoundActionInfoView, InputActionHandler, InputEventSink,

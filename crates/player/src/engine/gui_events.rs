@@ -1,25 +1,36 @@
 //! GUI-object signal delivery.
 //!
 //! `rbx_input` decides which `GuiObject`s receive a pointer or keyboard action
-//! and records the ordered [`DeliveredGuiAction`] list in
-//! [`PlayerGuiHitTest`](super::gui::PlayerGuiHitTest). This module owns the
-//! player half of the contract: it mirrors the observable DOM state a GUI
-//! action changes (`GuiState`, `AutoButtonColor`, `TextBox.Text`/`HasFocus`,
-//! `ScrollingFrame.CanvasPosition`), turns hover, wheel and activation
-//! deliveries into the class signals, and hands them to the script host.
+//! and hands each action to a [`GuiLayerObserver`] from inside the dispatch.
+//! This module owns the player half of the contract: it mirrors the observable
+//! DOM state a GUI action changes (`GuiState`, `AutoButtonColor`,
+//! `TextBox.Text`/`HasFocus`, `ScrollingFrame.CanvasPosition`), turns hover,
+//! wheel and activation deliveries into the class signals, and fires them
+//! through a [`GuiSignalSink`](rbx_script::GuiSignalSink) while the input is
+//! still in the GUI layer. That is what gives section 3.6.4 of
+//! `docs/spec/input.md` its per-event order:
+//! `GuiObject` handler, then `ContextActionService`, then
+//! `UserInputService`. A host that dispatches input outside the script frame
+//! leaves the recorded [`DeliveredGuiAction`] list for the fallback path,
+//! which translates it after the batch instead.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use rbx_dom::Dom;
 use rbx_gui::{GuiLayout, Insets, NodeId, Viewport};
-use rbx_input::{GuiPointerKind, GuiTargetId, InputObject, KeyCode, UserInputType};
+use rbx_input::{
+    GuiDelivery, GuiLayerObserver, GuiPointer, GuiPointerKind, GuiTarget, GuiTargetId, InputObject,
+    KeyCode, UserInputType,
+};
 use rbx_math::{Color3, Vector2};
-use rbx_script::{GuiInputEvent, GuiMouseEvent, GuiSignal, InputProvider, ScriptContextKind};
+use rbx_script::{GuiInputEvent, GuiMouseEvent, GuiSignal, ScriptContextKind};
 use rbx_variant::{EnumValue, Ref, Variant};
 
 use super::Engine;
-use super::gui::{DeliveredGuiAction, GuiActionKind, GuiScene, MonospaceFontMetrics};
-use super::input::InputRuntime;
+use super::gui::{
+    DeliveredGuiAction, GuiActionKind, GuiScene, MonospaceFontMetrics, delivered_action,
+};
+use super::input::InputShared;
 use super::scene::{bool_property, color3_property, enum_property, i32_property, string_property};
 
 /// Pixels scrolled per wheel notch.
@@ -44,165 +55,259 @@ pub(crate) struct GuiEventState {
 }
 
 impl Engine {
-    /// Translates and delivers the GUI actions of the last input batch.
+    /// Translates and delivers the GUI actions of the last input batch when
+    /// the synchronous sink is not installed.
+    ///
+    /// The client input frame installs a [`GuiSignalSink`](rbx_script::GuiSignalSink)
+    /// on the input provider, so this path only runs for a host that dispatched
+    /// input outside that frame.
     pub(crate) fn dispatch_gui_events(&mut self) {
         let Some(input) = self.input.clone() else {
             return;
         };
+        if self.context.kind() != ScriptContextKind::Client {
+            return;
+        }
         let deliveries = input.take_gui_deliveries();
         if deliveries.is_empty() {
             return;
         }
-        if self.context.kind() != ScriptContextKind::Client {
-            return;
+        let state = std::mem::take(&mut self.gui_events);
+        let mut translator = GuiTranslator::with_state(Rc::clone(input.shared()), state);
+        translator.begin_batch();
+        let mut signals = Vec::new();
+        for action in &deliveries {
+            signals.extend(translator.push(action));
         }
-        let dom = self.context.dom();
-        let signals = translate(&dom, &input, &mut self.gui_events, deliveries);
+        self.gui_events = translator.into_state();
         let _ = self.context.dispatch_gui_signals(signals);
+    }
+
+    /// The referent of the gamepad-selected object, when one is selected.
+    ///
+    /// The client overlay uses it to append the selection outline to the GUI
+    /// draw list.
+    pub fn selected_gui_object(&self) -> Option<Ref> {
+        self.input
+            .as_ref()
+            .and_then(|input| input.selected_object())
     }
 }
 
-/// Turns one batch of GUI actions into script signals.
-fn translate(
-    dom: &Dom,
-    input: &InputRuntime,
-    state: &mut GuiEventState,
-    deliveries: Vec<DeliveredGuiAction>,
-) -> Vec<GuiSignal> {
-    let scene = GuiScene::from_dom(dom);
-    let mut layout: Option<GuiLayout> = None;
-    let mut signals = Vec::new();
-    let mut index = 0;
-    while index < deliveries.len() {
-        match deliveries[index].kind {
+/// The synchronous GUI observer installed on the input service.
+///
+/// It translates every GUI-layer action as the service produces it, so the
+/// class signals run before the `ContextActionService` handler and the
+/// `UserInputService` event of the same input (input.md section 3.6.4).
+pub(crate) struct GuiDispatchObserver {
+    shared: Rc<InputShared>,
+    translator: GuiTranslator,
+}
+
+impl GuiDispatchObserver {
+    /// Builds an observer over shared runtime state.
+    pub(crate) fn new(shared: Rc<InputShared>) -> Self {
+        Self {
+            translator: GuiTranslator::new(Rc::clone(&shared)),
+            shared,
+        }
+    }
+
+    /// Resets the per-batch caches before a dispatch.
+    pub(crate) fn begin_batch(&mut self) {
+        self.translator.begin_batch();
+    }
+}
+
+impl GuiLayerObserver for GuiDispatchObserver {
+    fn observe_hit_test(&mut self, pointer: GuiPointer, hits: &[GuiTarget]) {
+        let Some(sink) = self.shared.gui_sink() else {
+            return;
+        };
+        let signals = self.translator.observe_hit_test(pointer, hits);
+        deliver(&sink, signals);
+    }
+
+    fn observe_delivery(&mut self, delivery: &GuiDelivery<'_>) {
+        let Some(sink) = self.shared.gui_sink() else {
+            return;
+        };
+        let action = delivered_action(delivery);
+        let signals = self.translator.push(&action);
+        deliver(&sink, signals);
+    }
+}
+
+/// Sends one signal chunk to the script sink.
+///
+/// A handler error is reported through the script error path; it does not
+/// abort the input dispatch or change the sink decision.
+fn deliver(sink: &Rc<dyn rbx_script::GuiSignalSink>, signals: Vec<GuiSignal>) {
+    if signals.is_empty() {
+        return;
+    }
+    let _ = sink.deliver(signals);
+}
+
+/// Translates GUI-layer actions into script signals.
+///
+/// One translator owns the hover, press-colour and drag state across batches.
+/// The synchronous observer keeps one for the lifetime of the runtime; the
+/// post-batch fallback moves [`Engine::gui_events`] in and out.
+pub(crate) struct GuiTranslator {
+    shared: Rc<InputShared>,
+    state: GuiEventState,
+    scene: Option<GuiScene>,
+    layout: Option<GuiLayout>,
+    /// The index of the current `InputChanged` action within its hit fan-out.
+    changed_index: usize,
+    /// The front-most-first identities of the most recent pointer hit test.
+    last_hits: Vec<GuiTargetId>,
+}
+
+impl GuiTranslator {
+    /// Builds a translator with fresh persistent state.
+    pub(crate) fn new(shared: Rc<InputShared>) -> Self {
+        Self::with_state(shared, GuiEventState::default())
+    }
+
+    /// Builds a translator over existing persistent state.
+    pub(crate) fn with_state(shared: Rc<InputShared>, state: GuiEventState) -> Self {
+        Self {
+            shared,
+            state,
+            scene: None,
+            layout: None,
+            changed_index: 0,
+            last_hits: Vec::new(),
+        }
+    }
+
+    /// Returns the persistent hover/press/drag state.
+    pub(crate) fn into_state(self) -> GuiEventState {
+        self.state
+    }
+
+    /// Drops the per-batch layout caches.
+    pub(crate) fn begin_batch(&mut self) {
+        self.scene = None;
+        self.layout = None;
+        self.changed_index = 0;
+        self.last_hits.clear();
+    }
+
+    /// Records one pointer hit test and returns its hover signals.
+    pub(crate) fn observe_hit_test(
+        &mut self,
+        pointer: GuiPointer,
+        hits: &[GuiTarget],
+    ) -> Vec<GuiSignal> {
+        let ids: Vec<GuiTargetId> = hits.iter().map(|hit| hit.id).collect();
+        self.changed_index = 0;
+        self.last_hits = ids.clone();
+        let mut signals = Vec::new();
+        if pointer.kind == GuiPointerKind::Mouse {
+            update_hover(&mut signals, &mut self.state, &ids, pointer.position);
+        }
+        signals
+    }
+
+    /// Translates one recorded GUI-layer action.
+    pub(crate) fn push(&mut self, action: &DeliveredGuiAction) -> Vec<GuiSignal> {
+        let mut signals = Vec::new();
+        match action.kind {
             GuiActionKind::HitTest => {
-                let action = &deliveries[index];
+                self.changed_index = 0;
+                self.last_hits = action.hits.clone();
                 if action.pointer == Some(GuiPointerKind::Mouse) {
                     update_hover(
                         &mut signals,
-                        state,
+                        &mut self.state,
                         &action.hits,
                         action.position.unwrap_or(Vector2::ZERO),
                     );
                 }
-                index += 1;
             }
             GuiActionKind::InputChanged => {
-                let start = index;
-                index += 1;
-                while index < deliveries.len()
-                    && deliveries[index].kind == GuiActionKind::InputChanged
-                    && same_input(&deliveries[start], &deliveries[index])
-                {
-                    index += 1;
-                }
-                let group = &deliveries[start..index];
-                let Some(first) = group.first() else {
-                    continue;
-                };
-                let Some(object) = first.input.as_ref() else {
-                    continue;
+                let index = self.changed_index;
+                self.changed_index += 1;
+                let Some(object) = action.input.as_ref() else {
+                    return signals;
                 };
                 let kind = object.user_input_type();
                 if kind == UserInputType::MouseMovement {
+                    push_input_signal(&mut signals, &self.shared, action, GuiInputEvent::Changed);
                     let position = object_position(object);
-                    for action in group {
-                        push_input_signal(&mut signals, input, action, GuiInputEvent::Changed);
-                        push_mouse(&mut signals, action.target, GuiMouseEvent::Moved, position);
-                    }
-                    if let Some(target) = state.drag {
+                    push_mouse(&mut signals, action.target, GuiMouseEvent::Moved, position);
+                    if index == 0
+                        && let Some(target) = self.state.drag
+                    {
                         let delta = object.delta();
-                        scroll_frame(
-                            &scene,
-                            &mut layout,
-                            input,
-                            target,
-                            Vector2::new(-delta.x, -delta.y),
-                        );
+                        self.scroll_frame(target, Vector2::new(-delta.x, -delta.y));
                     }
                 } else if kind == UserInputType::MouseWheel {
+                    push_input_signal(&mut signals, &self.shared, action, GuiInputEvent::Changed);
                     let position = object_position(object);
-                    for action in group {
-                        push_input_signal(&mut signals, input, action, GuiInputEvent::Changed);
-                    }
-                    // The front-most scrollable target consumes each notch;
-                    // its occurrence count is the notch count of the group.
-                    let scroll_target = group.iter().find_map(|action| {
-                        let instance = scene.instance(NodeId(action.target.get()))?;
-                        is_wheel_scrollable(instance).then_some(action.target)
-                    });
-                    let direction = if object.position().z >= 0.0 {
+                    let forward = object.position().z >= 0.0;
+                    let event = if forward {
                         GuiMouseEvent::WheelForward
                     } else {
                         GuiMouseEvent::WheelBackward
                     };
-                    for action in group {
-                        push_mouse(&mut signals, action.target, direction, position);
-                    }
-                    if let Some(target) = scroll_target {
-                        let notches = group
-                            .iter()
-                            .filter(|action| action.target == target)
-                            .count() as f32;
-                        let step = if object.position().z >= 0.0 {
-                            -WHEEL_STEP
-                        } else {
-                            WHEEL_STEP
-                        };
-                        scroll_frame(
-                            &scene,
-                            &mut layout,
-                            input,
-                            target,
-                            Vector2::new(0.0, step * notches),
-                        );
+                    push_mouse(&mut signals, action.target, event, position);
+                    if index == 0
+                        && let Some(target) = self.scroll_target()
+                    {
+                        let step = if forward { -WHEEL_STEP } else { WHEEL_STEP };
+                        self.scroll_frame(target, Vector2::new(0.0, step));
                     }
                 } else {
-                    for action in group {
-                        push_input_signal(&mut signals, input, action, GuiInputEvent::Changed);
-                    }
+                    push_input_signal(&mut signals, &self.shared, action, GuiInputEvent::Changed);
                 }
             }
             GuiActionKind::InputBegan => {
-                let action = &deliveries[index];
                 if let Some(object) = action.input.as_ref()
                     && object.user_input_type() == UserInputType::Keyboard
                 {
-                    edit_text_box(&scene, input, action, object);
+                    self.edit_text_box(action, object);
                 }
-                push_input_signal(&mut signals, input, action, GuiInputEvent::Began);
-                if state.drag.is_none()
+                push_input_signal(&mut signals, &self.shared, action, GuiInputEvent::Began);
+                if self.state.drag.is_none()
                     && let Some(object) = action.input.as_ref()
                     && matches!(
                         object.user_input_type(),
                         UserInputType::MouseButton1 | UserInputType::Touch
                     )
-                    && let Some(instance) = scene.instance(NodeId(action.target.get()))
+                    && let Some(instance) = self.instance(action.target)
                     && is_scrolling_frame(instance)
                     && scrolling_enabled(instance)
                 {
-                    state.drag = Some(action.target);
+                    self.state.drag = Some(action.target);
                 }
-                index += 1;
             }
             GuiActionKind::InputEnded => {
-                let action = &deliveries[index];
-                push_input_signal(&mut signals, input, action, GuiInputEvent::Ended);
+                push_input_signal(&mut signals, &self.shared, action, GuiInputEvent::Ended);
                 if let Some(object) = action.input.as_ref()
                     && matches!(
                         object.user_input_type(),
                         UserInputType::MouseButton1 | UserInputType::Touch
                     )
                 {
-                    state.drag = None;
+                    self.state.drag = None;
                 }
-                index += 1;
             }
             GuiActionKind::ButtonDown => {
-                let action = &deliveries[index];
                 let secondary = action.button == Some(UserInputType::MouseButton2);
                 let position = action.position.unwrap_or(Vector2::ZERO);
-                press_button(&scene, input, state, action.target, secondary);
+                if let Some(instance) = self.instance(action.target).cloned() {
+                    press_button(
+                        &instance,
+                        &self.shared,
+                        &mut self.state,
+                        action.target,
+                        secondary,
+                    );
+                }
                 signals.push(GuiSignal::MouseButtonPosition {
                     object: referent(action.target),
                     secondary,
@@ -210,13 +315,19 @@ fn translate(
                     x: position.x as i32,
                     y: position.y as i32,
                 });
-                index += 1;
             }
             GuiActionKind::ButtonUp => {
-                let action = &deliveries[index];
                 let secondary = action.button == Some(UserInputType::MouseButton2);
                 let position = action.position.unwrap_or(Vector2::ZERO);
-                release_button(&scene, input, state, action.target, secondary);
+                if let Some(instance) = self.instance(action.target).cloned() {
+                    release_button(
+                        &instance,
+                        &self.shared,
+                        &mut self.state,
+                        action.target,
+                        secondary,
+                    );
+                }
                 signals.push(GuiSignal::MouseButtonPosition {
                     object: referent(action.target),
                     secondary,
@@ -224,81 +335,168 @@ fn translate(
                     x: position.x as i32,
                     y: position.y as i32,
                 });
-                index += 1;
             }
             GuiActionKind::ButtonClicked => {
-                let action = &deliveries[index];
                 signals.push(GuiSignal::MouseButtonClick {
                     object: referent(action.target),
                     secondary: action.button == Some(UserInputType::MouseButton2),
                 });
-                index += 1;
             }
             GuiActionKind::ButtonActivated => {
-                let action = &deliveries[index];
                 let Some(object) = action.input.as_ref() else {
-                    index += 1;
-                    continue;
+                    return signals;
                 };
                 signals.push(GuiSignal::Activated {
                     object: referent(action.target),
-                    input: input.input_view(object),
+                    input: self.shared.input_view(object),
                     click_count: action.click_count.unwrap_or(0) as i32,
                 });
-                index += 1;
             }
             GuiActionKind::SecondaryActivated => {
-                let action = &deliveries[index];
                 let Some(object) = action.input.as_ref() else {
-                    index += 1;
-                    continue;
+                    return signals;
                 };
                 signals.push(GuiSignal::SecondaryActivated {
                     object: referent(action.target),
-                    input: input.input_view(object),
+                    input: self.shared.input_view(object),
                 });
-                index += 1;
             }
             GuiActionKind::TextInput => {
-                let action = &deliveries[index];
                 let Some(text) = action.text.as_deref() else {
-                    index += 1;
-                    continue;
+                    return signals;
                 };
-                if let Some(instance) = scene.instance(NodeId(action.target.get())) {
-                    insert_text(input, instance, text);
+                if let Some(instance) = self.instance(action.target).cloned() {
+                    insert_text(&self.shared, &instance, text);
                 }
-                index += 1;
             }
             GuiActionKind::TextBoxFocused => {
-                let action = &deliveries[index];
-                if let Some(instance) = scene.instance(NodeId(action.target.get())) {
-                    focus_text_box(instance, input);
-                    if !input.consume_focus_suppression(action.target) {
+                if let Some(instance) = self.instance(action.target).cloned() {
+                    focus_text_box(&instance, &self.shared);
+                    if !self.shared.consume_focus_suppression(action.target) {
                         signals.push(GuiSignal::TextBoxFocused {
                             object: referent(action.target),
                         });
                     }
                 }
-                index += 1;
             }
             GuiActionKind::TextBoxFocusReleased => {
-                let action = &deliveries[index];
-                if let Some(instance) = scene.instance(NodeId(action.target.get())) {
-                    blur_text_box(instance);
-                    if !input.consume_release_suppression(action.target) {
+                if let Some(instance) = self.instance(action.target).cloned() {
+                    blur_text_box(&instance);
+                    if !self.shared.consume_release_suppression(action.target) {
                         signals.push(GuiSignal::TextBoxFocusLost {
                             object: referent(action.target),
                             enter_pressed: action.enter_pressed.unwrap_or(false),
-                            input: action.input.as_ref().map(|object| input.input_view(object)),
+                            input: action
+                                .input
+                                .as_ref()
+                                .map(|object| self.shared.input_view(object)),
                         });
                     }
                 }
-                index += 1;
+            }
+            GuiActionKind::SelectionChanged => {
+                self.shared.set_selected(action.next_target.clone());
+                signals.push(GuiSignal::SelectionChanged {
+                    previous: action
+                        .previous_target
+                        .as_ref()
+                        .map(|target| referent(target.id)),
+                    next: action
+                        .next_target
+                        .as_ref()
+                        .map(|target| referent(target.id)),
+                    direction: action.direction.unwrap_or(0),
+                });
             }
         }
+        signals
     }
-    signals
+
+    /// The scene mapped from the current tree, built once per batch.
+    fn scene(&mut self) -> Option<&GuiScene> {
+        if self.scene.is_none() {
+            self.scene = Some(GuiScene::from_dom(self.shared.dom()));
+        }
+        self.scene.as_ref()
+    }
+
+    /// The instance behind one target identity.
+    fn instance(&mut self, id: GuiTargetId) -> Option<&rbx_dom::Instance> {
+        self.scene()?.instance(NodeId(id.get()))
+    }
+
+    /// The front-most wheel-scrollable target of the last hit test.
+    fn scroll_target(&mut self) -> Option<GuiTargetId> {
+        let ids = self.last_hits.clone();
+        let scene = self.scene()?;
+        ids.into_iter().find(|id| {
+            scene
+                .instance(NodeId(id.get()))
+                .is_some_and(is_wheel_scrollable)
+        })
+    }
+
+    /// Edits a text box for one keyboard press.
+    fn edit_text_box(&mut self, action: &DeliveredGuiAction, object: &InputObject) {
+        let Some(instance) = self.instance(action.target).cloned() else {
+            return;
+        };
+        if !is_text_box(&instance) || !text_editable(&instance, &self.shared) {
+            return;
+        }
+        edit_text_box(&instance, &self.shared, object);
+    }
+
+    /// Scrolls one frame by `delta`, clamped to its resolved canvas.
+    fn scroll_frame(&mut self, target: GuiTargetId, delta: Vector2) {
+        let Some(instance) = self.instance(target).cloned() else {
+            return;
+        };
+        if !is_scrolling_frame(&instance) || !scrolling_enabled(&instance) {
+            return;
+        }
+        let axes = scrolling_direction(&instance);
+        let delta = Vector2::new(
+            if axes.0 { delta.x } else { 0.0 },
+            if axes.1 { delta.y } else { 0.0 },
+        );
+        if delta == Vector2::ZERO {
+            return;
+        }
+        let shared = Rc::clone(&self.shared);
+        let scene = self.scene.as_ref().expect("the scene was built above");
+        let layout = self.layout.get_or_insert_with(|| {
+            let viewport = Viewport::new(shared.client_size(), Insets::default());
+            scene.layout(&viewport, &MonospaceFontMetrics::default())
+        });
+        let Some(node) = layout
+            .nodes
+            .iter()
+            .find(|node| node.id == NodeId(target.get()))
+        else {
+            return;
+        };
+        let (Some(canvas), Some(window)) = (node.canvas_size, node.window_size) else {
+            return;
+        };
+        let maximum = Vector2::new(
+            (canvas.x - window.x).max(0.0),
+            (canvas.y - window.y).max(0.0),
+        );
+        let current = super::scene::vector2_property(&instance, "CanvasPosition")
+            .or(node.canvas_position)
+            .unwrap_or(Vector2::ZERO);
+        let next = Vector2::new(
+            (current.x + delta.x).clamp(0.0, maximum.x),
+            (current.y + delta.y).clamp(0.0, maximum.y),
+        );
+        if next == current {
+            return;
+        }
+        let _ = instance.set_property("CanvasPosition", Variant::Vector2(next));
+        let _ = instance.load_property("AbsoluteCanvasSize", Variant::Vector2(canvas));
+        let _ = instance.load_property("AbsoluteWindowSize", Variant::Vector2(window));
+    }
 }
 
 /// The instance referent of a target identity.
@@ -315,7 +513,7 @@ fn object_position(input: &InputObject) -> Vector2 {
 /// Pushes one `InputBegan`/`InputChanged`/`InputEnded` signal.
 fn push_input_signal(
     signals: &mut Vec<GuiSignal>,
-    runtime: &InputRuntime,
+    shared: &InputShared,
     action: &DeliveredGuiAction,
     event: GuiInputEvent,
 ) {
@@ -323,7 +521,7 @@ fn push_input_signal(
         signals.push(GuiSignal::Input {
             object: referent(action.target),
             event,
-            input: runtime.input_view(object),
+            input: shared.input_view(object),
         });
     }
 }
@@ -363,15 +561,6 @@ fn update_hover(
     state.hovered = hits.to_vec();
 }
 
-/// Whether two deliveries share the same input identity.
-fn same_input(left: &DeliveredGuiAction, right: &DeliveredGuiAction) -> bool {
-    match (&left.input, &right.input) {
-        (Some(left), Some(right)) => left == right,
-        (None, None) => true,
-        _ => false,
-    }
-}
-
 /// The stored `GuiState` value.
 fn gui_state(instance: &rbx_dom::Instance, value: u32) {
     let _ = instance.load_property("GuiState", Variant::Enum(EnumValue(value)));
@@ -396,7 +585,7 @@ fn is_scrolling_frame(instance: &rbx_dom::Instance) -> bool {
 }
 
 /// Whether a text box clears its text on focus.
-fn clear_text_on_focus(instance: &rbx_dom::Instance, input: &InputRuntime) -> bool {
+fn clear_text_on_focus(instance: &rbx_dom::Instance, input: &InputShared) -> bool {
     bool_property(instance, "ClearTextOnFocus")
         .or_else(|| {
             input
@@ -410,7 +599,7 @@ fn clear_text_on_focus(instance: &rbx_dom::Instance, input: &InputRuntime) -> bo
 }
 
 /// Whether a text box accepts multiple lines.
-fn multiline(instance: &rbx_dom::Instance, input: &InputRuntime) -> bool {
+fn multiline(instance: &rbx_dom::Instance, input: &InputShared) -> bool {
     bool_property(instance, "MultiLine")
         .or_else(|| {
             input
@@ -424,7 +613,7 @@ fn multiline(instance: &rbx_dom::Instance, input: &InputRuntime) -> bool {
 }
 
 /// Whether a text box accepts edits.
-fn text_editable(instance: &rbx_dom::Instance, input: &InputRuntime) -> bool {
+fn text_editable(instance: &rbx_dom::Instance, input: &InputShared) -> bool {
     bool_property(instance, "TextEditable")
         .or_else(|| {
             input
@@ -438,7 +627,7 @@ fn text_editable(instance: &rbx_dom::Instance, input: &InputRuntime) -> bool {
 }
 
 /// Whether a button draws the automatic pressed colour.
-fn auto_button_color(instance: &rbx_dom::Instance, input: &InputRuntime) -> bool {
+fn auto_button_color(instance: &rbx_dom::Instance, input: &InputShared) -> bool {
     bool_property(instance, "AutoButtonColor")
         .or_else(|| {
             input
@@ -468,15 +657,12 @@ fn set_background_color(instance: &rbx_dom::Instance, color: Color3) {
 
 /// Applies the press visual state of one button.
 fn press_button(
-    scene: &GuiScene,
-    input: &InputRuntime,
+    instance: &rbx_dom::Instance,
+    shared: &InputShared,
     state: &mut GuiEventState,
     target: GuiTargetId,
     _secondary: bool,
 ) {
-    let Some(instance) = scene.instance(NodeId(target.get())) else {
-        return;
-    };
     if !is_button(instance) {
         return;
     }
@@ -485,7 +671,7 @@ fn press_button(
         return;
     }
     gui_state(instance, GUI_STATE_PRESS);
-    if auto_button_color(instance, input) && !state.base_colors.contains_key(&target) {
+    if auto_button_color(instance, shared) && !state.base_colors.contains_key(&target) {
         let base = background_color(instance);
         state.base_colors.insert(target, base);
         set_background_color(
@@ -501,20 +687,17 @@ fn press_button(
 
 /// Applies the release visual state of one button.
 fn release_button(
-    scene: &GuiScene,
-    input: &InputRuntime,
+    instance: &rbx_dom::Instance,
+    shared: &InputShared,
     state: &mut GuiEventState,
     target: GuiTargetId,
     _secondary: bool,
 ) {
-    let Some(instance) = scene.instance(NodeId(target.get())) else {
-        return;
-    };
     if !is_button(instance) {
         return;
     }
     if let Some(base) = state.base_colors.remove(&target)
-        && auto_button_color(instance, input)
+        && auto_button_color(instance, shared)
     {
         set_background_color(instance, base);
     }
@@ -528,11 +711,11 @@ fn release_button(
 }
 
 /// Applies focus state to a text box delivery.
-fn focus_text_box(instance: &rbx_dom::Instance, input: &InputRuntime) {
+fn focus_text_box(instance: &rbx_dom::Instance, shared: &InputShared) {
     if !is_text_box(instance) {
         return;
     }
-    let cleared = clear_text_on_focus(instance, input);
+    let cleared = clear_text_on_focus(instance, shared);
     if cleared {
         let _ = instance.load_property("Text", Variant::String(String::new()));
     }
@@ -557,22 +740,14 @@ fn blur_text_box(instance: &rbx_dom::Instance) {
 }
 
 /// Edits a text box for one keyboard press.
-fn edit_text_box(
-    scene: &GuiScene,
-    input: &InputRuntime,
-    action: &DeliveredGuiAction,
-    object: &InputObject,
-) {
-    let Some(instance) = scene.instance(NodeId(action.target.get())) else {
-        return;
-    };
-    if !is_text_box(instance) || !text_editable(instance, input) {
+fn edit_text_box(instance: &rbx_dom::Instance, shared: &InputShared, object: &InputObject) {
+    if !is_text_box(instance) || !text_editable(instance, shared) {
         return;
     }
-    let shift = input.is_key_down(KeyCode::LeftShift as u32)
-        || input.is_key_down(KeyCode::RightShift as u32);
-    let control = input.is_key_down(KeyCode::LeftControl as u32)
-        || input.is_key_down(KeyCode::RightControl as u32);
+    let shift = shared.is_key_down(KeyCode::LeftShift as u32)
+        || shared.is_key_down(KeyCode::RightShift as u32);
+    let control = shared.is_key_down(KeyCode::LeftControl as u32)
+        || shared.is_key_down(KeyCode::RightControl as u32);
     let key = object.key_code();
     match key {
         KeyCode::Backspace => delete_before(instance),
@@ -582,8 +757,8 @@ fn edit_text_box(
         KeyCode::Home => move_cursor(instance, CursorMove::LineStart),
         KeyCode::End => move_cursor(instance, CursorMove::LineEnd),
         KeyCode::Return | KeyCode::KeypadEnter => {
-            if multiline(instance, input) {
-                insert_text(input, instance, "\n");
+            if multiline(instance, shared) {
+                insert_text(shared, instance, "\n");
             }
         }
         KeyCode::Tab | KeyCode::Escape => {}
@@ -591,7 +766,7 @@ fn edit_text_box(
             if !control && let Some(character) = key_character(key, shift) {
                 let mut buffer = [0u8; 4];
                 let text = character.encode_utf8(&mut buffer).to_owned();
-                insert_text(input, instance, &text);
+                insert_text(shared, instance, &text);
             }
         }
     }
@@ -827,7 +1002,7 @@ fn move_cursor(instance: &rbx_dom::Instance, movement: CursorMove) {
 }
 
 /// Inserts text at the caret, replacing an active selection.
-fn insert_text(input: &InputRuntime, instance: &rbx_dom::Instance, insert: &str) {
+fn insert_text(input: &InputShared, instance: &rbx_dom::Instance, insert: &str) {
     if !text_editable(instance, input) {
         return;
     }
@@ -873,59 +1048,4 @@ fn scrolling_direction(instance: &rbx_dom::Instance) -> (bool, bool) {
         4 => (true, true),
         _ => (false, false),
     }
-}
-
-/// Scrolls one frame by `delta`, clamped to its resolved canvas.
-fn scroll_frame(
-    scene: &GuiScene,
-    layout: &mut Option<GuiLayout>,
-    input: &InputRuntime,
-    target: GuiTargetId,
-    delta: Vector2,
-) {
-    let Some(instance) = scene.instance(NodeId(target.get())) else {
-        return;
-    };
-    if !is_scrolling_frame(instance) || !scrolling_enabled(instance) {
-        return;
-    }
-    let axes = scrolling_direction(instance);
-    let delta = Vector2::new(
-        if axes.0 { delta.x } else { 0.0 },
-        if axes.1 { delta.y } else { 0.0 },
-    );
-    if delta == Vector2::ZERO {
-        return;
-    }
-    let layout = layout.get_or_insert_with(|| {
-        let viewport = Viewport::new(input.client_size(), Insets::default());
-        scene.layout(&viewport, &MonospaceFontMetrics::default())
-    });
-    let Some(node) = layout
-        .nodes
-        .iter()
-        .find(|node| node.id == NodeId(target.get()))
-    else {
-        return;
-    };
-    let (Some(canvas), Some(window)) = (node.canvas_size, node.window_size) else {
-        return;
-    };
-    let maximum = Vector2::new(
-        (canvas.x - window.x).max(0.0),
-        (canvas.y - window.y).max(0.0),
-    );
-    let current = super::scene::vector2_property(instance, "CanvasPosition")
-        .or(node.canvas_position)
-        .unwrap_or(Vector2::ZERO);
-    let next = Vector2::new(
-        (current.x + delta.x).clamp(0.0, maximum.x),
-        (current.y + delta.y).clamp(0.0, maximum.y),
-    );
-    if next == current {
-        return;
-    }
-    let _ = instance.set_property("CanvasPosition", Variant::Vector2(next));
-    let _ = instance.load_property("AbsoluteCanvasSize", Variant::Vector2(canvas));
-    let _ = instance.load_property("AbsoluteWindowSize", Variant::Vector2(window));
 }

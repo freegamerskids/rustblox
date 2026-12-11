@@ -136,13 +136,26 @@ pub enum GuiSignal {
         /// Pointer Y in GUI space, truncated to whole pixels.
         y: i32,
     },
-    /// `GuiObject.SelectionGained` or `SelectionLost` caused by
-    /// `GuiService.SelectedObject`.
+    /// `GuiObject.SelectionGained` or `SelectionLost` caused by a script
+    /// write to `GuiService.SelectedObject`.
     Selection {
         /// The gaining or losing object.
         object: Ref,
         /// Whether the object gained selection.
         gained: bool,
+    },
+    /// A navigation selection change.
+    ///
+    /// The dispatcher updates the host-owned `GuiService.SelectedObject` and
+    /// fires `SelectionLost` on `previous` before `SelectionGained` on `next`,
+    /// both with `direction` (a numeric `GuiNavigationDirection`).
+    SelectionChanged {
+        /// The object that lost the selection.
+        previous: Option<Ref>,
+        /// The object that gained the selection.
+        next: Option<Ref>,
+        /// The numeric `GuiNavigationDirection`.
+        direction: u32,
     },
     /// `TextBox.Focused`.
     TextBoxFocused {
@@ -174,6 +187,21 @@ pub trait GuiInteraction {
     fn focused_text_box(&self) -> Option<Ref>;
     /// Whether one specific text box currently has focus.
     fn is_text_box_focused(&self, object: Ref) -> bool;
+    /// Notifies the client that a script assigned
+    /// `GuiService.SelectedObject`, so gamepad navigation starts from the new
+    /// object. The script layer fires the selection pair itself.
+    fn set_selected_object(&self, _object: Option<Ref>) {}
+}
+
+/// The receiver of GUI-layer signals delivered from inside an input dispatch.
+///
+/// The script frame installs an implementation on the input provider, which
+/// calls it synchronously for each GUI-layer delivery. This is what places
+/// `GuiObject` signals before the `ContextActionService` and
+/// `UserInputService` events of the same input (input.md section 3.6.4).
+pub trait GuiSignalSink {
+    /// Fires one ordered chunk of GUI signals.
+    fn deliver(&self, signals: Vec<GuiSignal>) -> Result<(), ScriptError>;
 }
 
 /// The signal name and arguments for one occurrence.
@@ -263,6 +291,11 @@ fn signal_parts(
                 vec![Value::UserData(direction)],
             )
         }
+        GuiSignal::SelectionChanged { .. } => {
+            return Err(ScriptError::WrongContext(
+                "selection changes are applied by the dispatcher",
+            ));
+        }
         GuiSignal::TextBoxFocused { object } => ("Focused", *object, Vec::new()),
         GuiSignal::TextBoxFocusLost {
             object,
@@ -297,10 +330,66 @@ pub(crate) fn dispatch(
     signals: Vec<GuiSignal>,
 ) -> Result<(), ScriptError> {
     for signal in signals {
+        if let GuiSignal::SelectionChanged {
+            previous,
+            next,
+            direction,
+        } = &signal
+        {
+            fire_selection(lua, host, *previous, *next, *direction)?;
+            continue;
+        }
         let (name, object, args) = signal_parts(lua, host, &signal)?;
         signal_api::fire_named(lua, host, object, name, args)?;
     }
     Ok(())
+}
+
+/// Applies a navigation selection change and fires the pair.
+///
+/// `previous` and `next` are referents; both events carry `direction`.
+fn fire_selection(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    previous: Option<Ref>,
+    next: Option<Ref>,
+    direction: u32,
+) -> Result<(), ScriptError> {
+    host.borrow_mut().selected_object = next;
+    if previous == next {
+        return Ok(());
+    }
+    let direction = direction_name(direction);
+    if let Some(previous) = previous {
+        signal_api::fire_named(
+            lua,
+            host,
+            previous,
+            "SelectionLost",
+            selection_args(lua, host, direction)?,
+        )?;
+    }
+    if let Some(next) = next {
+        signal_api::fire_named(
+            lua,
+            host,
+            next,
+            "SelectionGained",
+            selection_args(lua, host, direction)?,
+        )?;
+    }
+    Ok(())
+}
+
+/// The `GuiNavigationDirection` name for a numeric item value.
+fn direction_name(value: u32) -> &'static str {
+    match value {
+        1 => "Up",
+        2 => "Down",
+        3 => "Left",
+        4 => "Right",
+        _ => "None",
+    }
 }
 
 /// Reads the host-owned `GuiService.SelectedObject` property.
@@ -371,13 +460,17 @@ pub(crate) fn write_member(
         return Ok(true);
     }
     host.borrow_mut().selected_object = next;
+    let gui = host.borrow().gui.clone();
+    if let Some(gui) = gui {
+        gui.set_selected_object(next);
+    }
     if let Some(previous) = previous {
         signal_api::fire_named(
             lua,
             host,
             previous,
             "SelectionLost",
-            selection_args(lua, host)?,
+            selection_args(lua, host, "None")?,
         )?;
     }
     if let Some(next) = next {
@@ -386,15 +479,19 @@ pub(crate) fn write_member(
             host,
             next,
             "SelectionGained",
-            selection_args(lua, host)?,
+            selection_args(lua, host, "None")?,
         )?;
     }
     Ok(true)
 }
 
-/// The `GuiNavigationDirection.None` argument of a selection event.
-fn selection_args(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<Vec<Value>, ScriptError> {
-    let direction = enum_api::item_value(lua, host, "GuiNavigationDirection", "None")?;
+/// The `GuiNavigationDirection` argument of a selection event.
+fn selection_args(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    direction: &str,
+) -> Result<Vec<Value>, ScriptError> {
+    let direction = enum_api::item_value(lua, host, "GuiNavigationDirection", direction)?;
     Ok(vec![Value::UserData(direction)])
 }
 

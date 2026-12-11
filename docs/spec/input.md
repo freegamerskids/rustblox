@@ -40,6 +40,10 @@ This spec covers:
 - GUI input sinking: hit testing, `GuiObject.InputSink`, the legacy `Active`
   property, `GuiButton` activation, `TextBox` consumption, core UI and the
   resulting `gameProcessedEvent` value;
+- gamepad GUI navigation: `GuiService.GuiNavigationEnabled`,
+  `AutoSelectGuiEnabled` and `SelectedObject`, `Selectable`/`SelectionOrder`,
+  `NextSelection*`, `SelectionGroup`/`SelectionBehavior*`, the movement
+  algorithm and the selection events;
 - the client frame position of input dispatch and the interaction with
   deferred signals.
 
@@ -48,9 +52,6 @@ Out of scope:
 - GUI layout, rendering, `ZIndexBehavior` internals, text shaping, and the
   exact geometry of rotated or non-rectangular GUI objects; this spec consumes
   the renderer's ordered hit list and defines only the sink decisions;
-- gamepad GUI navigation and selection algorithms (`GuiService.SelectedObject`,
-  `NextSelection*`, `Selectable`/`SelectionOrder`), beyond marking the inputs
-  that the GUI layer consumes;
 - character and camera control logic: the default movement, jump, tool and
   camera bindings are ordinary core actions; only their sink results are in
   scope;
@@ -100,6 +101,9 @@ by the other specs in this directory.
 | S23 | Roblox Creator Hub, `UserInputService:GetStringForKeyCode`: <https://create.roblox.com/docs/reference/engine/classes/UserInputService/GetStringForKeyCode> | Keyboard-layout independence and gamepad label normalization |
 | S24 | Roblox Creator Hub, `UserInputService.WindowFocused` and `:WindowFocusReleased`: <https://create.roblox.com/docs/reference/engine/classes/UserInputService> | Window focus semantics |
 | S25 | Roblox Creator Hub, `GuiButton.Activated`: <https://create.roblox.com/docs/reference/engine/classes/GuiButton/Activated> | Activation across mouse, touch and gamepad A |
+| S26 | Roblox Creator Hub, `GuiBase2d.SelectionGroup`, `SelectionBehaviorUp/Down/Left/Right`: <https://create.roblox.com/docs/reference/engine/classes/GuiBase2d> | Selection-group behavior semantics |
+| S27 | Roblox Creator Hub, `SelectionBehavior` enum: <https://create.roblox.com/docs/reference/engine/enums/SelectionBehavior> | `Escape` and `Stop` item meanings and values |
+| S28 | Roblox Creator Hub, `GuiObject.Selectable`, `SelectionOrder`, `NextSelectionUp/Down/Left/Right`, `GuiService.AutoSelectGuiEnabled`, `GuiService.GuiNavigationEnabled`: <https://create.roblox.com/docs/reference/engine/classes/GuiObject>, <https://create.roblox.com/docs/reference/engine/classes/GuiService> | Selection properties, defaults, Select-button behavior |
 
 ### 2.2 Tracker reference
 
@@ -1184,26 +1188,64 @@ the activation `InputObject` and `clickCount`; `SecondaryActivated` passes the
 
 #### 3.10.5 GUI gamepad navigation
 
-GUI navigation has a separate selection model (`GuiService.GuiNavigationEnabled`,
-`SelectedObject`, `Selectable`, `SelectionOrder`, `NextSelection*`,
-`SelectionGained`/`SelectionLost`). Its full algorithm is a GUI-subsystem
-concern and out of scope, but its input consumption is in scope:
+`GuiService.GuiNavigationEnabled` gates the default controller GUI
+navigation. While it is false the GUI layer consumes no gamepad navigation
+input and the events reach `ContextActionService` and `UserInputService`
+normally. While it is true and a selectable object is selected:
 
-- while navigation mode is active and a selectable object is selected, D-pad
-  directions and `Thumbstick1` movement move the selection; the GUI layer
-  consumes those events and `UserInputService` reports
-  `gameProcessedEvent = true`;
+- a **D-pad press** in one of the four directions moves the selection; the
+  press and release are consumed. A held D-pad button does not auto-repeat.
+- a **`Thumbstick1` change** whose reported direction differs from the last
+  one moves the selection. Direction comes from the dominant axis with a
+  `0.5` magnitude threshold; the latch clears below `0.3`. All `Thumbstick1`
+  changes are consumed while a selection exists, whether or not they move it.
 - `ButtonA` activates the selected `GuiButton`, producing `Activated` with the
-  gamepad `InputObject`, and is consumed;
-- `ButtonB` may leave navigation/clear selection; when it does, it is
-  consumed;
-- `ButtonSelect` toggles navigation mode; that press is consumed;
-- navigation-mode buttons and axes are still delivered to `UserInputService`
-  after the GUI layer with the processed flag, never before it.
+  gamepad `InputObject` and `clickCount`, and is consumed. `A` on a selected
+  non-button is consumed without an activation.
+- `ButtonB` clears the selection, fires `SelectionLost` with
+  `GuiNavigationDirection.None` and is consumed. With no selection it is not
+  consumed.
+- `ButtonSelect`, or the Backslash key, starts a selection when
+  `GuiService.AutoSelectGuiEnabled` is true (S28). The new selection is the
+  visible `Selectable` object with the lowest `SelectionOrder`, ties broken by
+  tree/paint order; `SelectionGained` fires with
+  `GuiNavigationDirection.None`. The input is consumed even when a selection
+  already exists.
+- every navigation button and stick event still reaches `UserInputService`
+  after the GUI layer with `gameProcessedEvent = true`.
+
+Selection movement is the rustblox **Decision**; the public pages describe
+the properties but not the spatial algorithm (see section 5, item 25):
+
+1. If the current object's `NextSelectionUp`/`Down`/`Left`/`Right` for the
+   direction resolves to a visible `Selectable` object, that object is chosen.
+   A dangling reference or a target with `Selectable = false` is ignored.
+2. Otherwise the engine searches all visible `Selectable` objects whose
+   unrotated layout rectangle's centre is strictly beyond the current object's
+   centre in that direction. The score
+   is the centre-to-centre distance along the direction plus twice the
+   absolute perpendicular offset; the lowest score wins. Ties break by lower
+   `SelectionOrder`, then by tree/paint order.
+3. `SelectionGroup = true` starts a group. Moving out of the group uses the
+   behaviour on the group root for that direction:
+   `SelectionBehavior.Escape` (default) first searches targets inside the
+   group and leaves it only when none is found; `SelectionBehavior.Stop`
+   searches inside the group only. A group root itself counts as inside its
+   own group. Without an enclosing group the behaviour properties have no
+   effect.
+4. A movement that finds no allowed candidate leaves the selection unchanged,
+   but the navigation input is still consumed.
+
+`GuiService.SelectedObject` is host-owned. `SelectionLost` fires on the
+previous object before `SelectionGained` on the new one; both carry the
+numeric `GuiNavigationDirection` of the move (`None` for script writes,
+cleared selection and automatic selection). A script write also updates the
+navigator's current object immediately. If the current object stops being a
+visible candidate (hidden, unparented, `Selectable = false` or destroyed), the
+next directional move restarts from the first auto-selection candidate.
 
 The engine's default UI navigation is an ordinary core action set; it may be
-rebound or disabled by the same mechanisms as other core actions. This spec
-does not define selection ordering beyond the input consumption rules.
+rebound or disabled by the same mechanisms as other core actions.
 
 ### 3.11 Touch and gestures
 
@@ -2690,6 +2732,99 @@ Assertions:
   both are empty/false;
 - `IsMouseButtonPressed` is false for `MouseWheel`, `Touch` and `Keyboard`.
 
+### V15. Gamepad GUI navigation
+
+```lua
+--!strict
+local GuiService = game:GetService("GuiService")
+local UserInputService = game:GetService("UserInputService")
+GuiService.GuiNavigationEnabled = true
+
+local screen = Instance.new("ScreenGui")
+screen.Parent = game:GetService("Players").LocalPlayer.PlayerGui
+
+local function button(name: string, x: number, y: number, order: number)
+    local b = Instance.new("TextButton")
+    b.Name = name
+    b.Size = UDim2.fromOffset(100, 50)
+    b.Position = UDim2.fromOffset(x, y)
+    b.Selectable = true
+    b.SelectionOrder = order
+    b.Parent = screen
+    b.SelectionGained:Connect(function(direction)
+        print(name .. ":gained:" .. direction.Name)
+    end)
+    b.SelectionLost:Connect(function(direction)
+        print(name .. ":lost:" .. direction.Name)
+    end)
+    b.Activated:Connect(function(input, clickCount)
+        print(name .. ":activated:" .. input.UserInputType.Name .. ":" .. clickCount)
+    end)
+    return b
+end
+
+local a = button("a", 0, 0, 0)
+local b = button("b", 200, 0, 10)
+local c = button("c", 0, 100, 20)
+a.NextSelectionRight = b
+
+UserInputService.InputBegan:Connect(function(input, processed)
+    print("uis:" .. input.KeyCode.Name .. ":" .. tostring(processed))
+end)
+UserInputService.InputEnded:Connect(function(input, processed)
+    print("end:" .. input.KeyCode.Name .. ":" .. tostring(processed))
+end)
+GuiService.SelectedObject = a
+```
+
+Host events on pad one:
+
+```text
+pad connect 1
+pad button 1 DPadRight 1 t=10
+pad button 1 DPadRight 0 t=20
+pad button 1 DPadDown 1 t=30
+pad button 1 DPadDown 0 t=40
+pad button 1 A 1 t=50
+pad button 1 A 0 t=60
+pad button 1 B 1 t=70
+```
+
+Expected:
+
+```text
+a:gained:None
+a:lost:Right
+b:gained:Right
+uis:DPadRight:true
+end:DPadRight:true
+b:lost:Down
+c:gained:Down
+uis:DPadDown:true
+end:DPadDown:true
+c:activated:Gamepad1:0
+uis:ButtonA:true
+end:ButtonA:true
+c:lost:None
+uis:ButtonB:true
+end:ButtonB:false
+```
+
+Assertions:
+
+- `a.NextSelectionRight = b` overrides the spatial nearest right neighbour;
+- the D-pad presses move the selection with the movement direction in the
+  selection events and are reported as processed by `UserInputService`;
+- the D-pad releases are consumed while a selection exists;
+- `A` activates the selected button with the gamepad `InputObject` and a
+  `clickCount` of `0`, and the press and release are processed;
+- `B` clears the selection with direction `None` and the press is processed.
+  The release is unprocessed because no selection remains.
+
+This vector is asserted at the player layer by
+`crates/player/tests/gui_navigation.rs`; the `rbx-input` vector file covers
+V1–V14.
+
 ## 5. Open questions
 
 Each item records the canonical decision made above and the source gap.
@@ -2807,10 +2942,15 @@ Each item records the canonical decision made above and the source gap.
     `GamepadSupports`/`GetSupportedGamepadKeyCodes`. The exact per-device
     support table (Xbox/PlayStation/Switch/unknown) is not public beyond the
     documented label mappings [S5][S23].
-25. **Gamepad navigation consumption.** Canonical marks D-pad/thumbstick
-    navigation and `ButtonA` activation as processed when the GUI navigation
-    layer consumes them. The full selection algorithm and its exact key set
-    belong to a future GUI specification.
+25. **Gamepad navigation algorithm.** Canonical uses the spatial
+    nearest-in-direction search with `NextSelection*` overrides, group
+    behavior and auto-selection described in section 3.10.5. The public
+    pages document the properties and `Escape`/`Stop` but not the spatial
+    search, the scoring weights, the centre-to-centre eligibility rule, the
+    left-stick threshold/latch or the no-repeat rule. The original may use a
+    different geometric test and may auto-repeat a held D-pad button. The
+    player tests in `crates/player/tests/gui_navigation.rs` pin the canonical
+    behaviour.
 26. **CAS ownership model.** The original documents a per-event stack and says
     `Pass` continues; it does not state whether an action that did not receive
     `Begin` can receive `End`. Canonical uses the participant list from
@@ -2971,7 +3111,8 @@ are descriptive, not additional behaviour.
   normalized set. Labels returned by `get_string_for_key_code` are the
   non-empty display strings described in 3.8.4.
 - **Vectors.** `crates/rbx-input/tests/vectors.rs` translates V1–V14 to Rust
-  and asserts the listed lines. Two clarifications: V2's expected list omits
+  and asserts the listed lines; V15 is asserted at the player layer because it
+  needs the DOM-backed GUI scene and the script host. Two clarifications: V2's expected list omits
   the second movement's `UIS.InputChanged:false`, which section 3.6.3 requires
   and the test asserts; V11's script prints `input.KeyCode.Name` for a
   cancelled mouse button, while section 3.2.2 gives mouse and wheel inputs
@@ -3031,11 +3172,8 @@ are descriptive, not additional behaviour.
 - **GUI script signals.** `PlayerGuiHitTest` records every hit test and every
   GUI-layer delivery in one ordered buffer. After the client frame's input
   row, the player translates the buffer into `GuiObject` signals and hands
-  them to the script host. The translation runs after the batch's
-  `UserInputService` signals rather than inside the sink traversal, so a GUI
-  handler observes the same live `InputObject` but not the per-event
-  interleaving of section 3.6.4. Signals still fire in the relative order
-  section 3.10.4 gives for button activation.
+  them to the script host. Signals fire in the relative order section 3.10.4
+  gives for button activation.
 - **Hover.** A mouse hit test updates the hover set for every batch, including
   a hit test with an empty list. The first object in each set difference gets
   `MouseEnter` and the last gets `MouseLeave` at the current GUI-space
@@ -3072,6 +3210,13 @@ are descriptive, not additional behaviour.
 - **GuiService selection.** `GuiService.SelectedObject` is host-owned state,
   not a stored instance property: it accepts a `GuiObject` or `nil`, returns
   the object, and fires `SelectionLost` on the previous object before
-  `SelectionGained` on the new one, both with
-  `GuiNavigationDirection.None`. GUI navigation and automatic selection are
-  outside this revision.
+  `SelectionGained` on the new one. Script writes use
+  `GuiNavigationDirection.None`; gamepad navigation moves use the movement
+  direction, and a cleared or automatic selection uses `None`. Script writes
+  notify the input runtime through `GuiInteraction::set_selected_object` so
+  the navigator starts from the new object. `GuiService.AutoSelectGuiEnabled`
+  and `GuiService.GuiNavigationEnabled` are read from the service each batch.
+- **Selection outline.** `GuiScene::draw_list_with_selection` appends one
+  simple `DrawCommand::Stroke` band for the selected object, clipped to its
+  layer; `Engine::selected_gui_object` exposes the referent to the overlay.
+  See `docs/spec/gui-layout.md` section 13.18.

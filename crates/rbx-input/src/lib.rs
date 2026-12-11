@@ -28,7 +28,8 @@ pub use enums::{
 };
 pub use events::InputEvent;
 pub use gui::{
-    GuiDelivery, GuiHitTest, GuiPointer, GuiPointerKind, GuiTarget, GuiTargetId, NoGui, WorldInput,
+    GuiDelivery, GuiHitTest, GuiLayerObserver, GuiNavigationDirection, GuiNavigationTarget,
+    GuiPointer, GuiPointerKind, GuiTarget, GuiTargetId, NoGui, SelectionBehavior, WorldInput,
 };
 pub use host::{
     DeviceMotionKind, GamepadKind, HostButtonState, HostEvent, HostGamepadAxis, HostGamepadButton,
