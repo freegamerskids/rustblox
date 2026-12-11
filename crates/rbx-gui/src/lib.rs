@@ -44,4 +44,6 @@ pub use node::{
 pub use rich_text::{
     MarkStyle, RichText, StyledCluster, TextStrokeStyle, TextStyle, parse as parse_rich_text,
 };
-pub use text::{FontMetrics, TextLayout, TextLine, TextLineOrigin, TextRun};
+pub use text::{
+    FontMetrics, TextCaret, TextLayout, TextLine, TextLineOrigin, TextRun, TextSelection,
+};

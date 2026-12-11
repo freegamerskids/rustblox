@@ -221,9 +221,10 @@ action in this release. Setting `Forward = true` moves the character; setting
 Every client frame, after `RenderStepped`:
 
 1. refresh the held sources;
-2. if the controller is disabled, the movement mode is `Scriptable`, the
-   movement mode is `ClickToMove`, or the click-to-move controller is enabled,
-   publish `(0,0,0)` and stop (the current `MoveTo` goal is not cancelled);
+2. if the controller is disabled, a `TextBox` has keyboard focus, the
+   movement mode is `Scriptable`, the movement mode is `ClickToMove`, or the
+   click-to-move controller is enabled, publish `(0,0,0)` and stop (the current
+   `MoveTo` goal is not cancelled);
 3. compute the focused axes from `Forward`/`Back`/`Left`/`Right`;
 4. project them onto the current camera's horizontal look and right vectors;
 5. clamp the world vector to magnitude 1 and call `Humanoid:Move(world, false)`;
@@ -242,9 +243,20 @@ Bindings are created with `BindActionAtPriority` at priority `2000` (the CAS
 matching the public default-script behaviour. `Disable` unbinds, so the same
 keys reach place scripts with `gameProcessedEvent = false`.
 
+The focused-`TextBox` stop exists because the movement and camera modules also
+query `UserInputService:IsKeyDown` as a fallback for held sources. The GUI layer
+consumes the key event (so CAS is not dispatched and `gameProcessedEvent` is
+true), but `IsKeyDown` still reports the physical key. Without the explicit
+focus check, typing `W` into chat would walk the character, and the arrow keys
+would rotate the camera. While a `TextBox` is focused the controller also calls
+`Humanoid:Move(Vector3.zero, false)` and `Humanoid.Jump = false` once per frame
+so a movement started before focus does not continue.
+
 Camera look and zoom are handled by the CameraModule, not by these actions:
 right-mouse drag, left/right arrows, the right thumbstick, the wheel, `I`/`O`
-and the D-pad are read through `UserInputService`.
+and the D-pad are read through `UserInputService`. Its `InputChanged` handler
+ignores events whose `gameProcessedEvent` is true, so wheel scrolling over a
+GUI `ScrollingFrame` does not also zoom the camera.
 
 ### 5.4 `Select` and `Deselect`
 

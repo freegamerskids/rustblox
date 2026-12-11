@@ -1335,6 +1335,20 @@ impl<'a> Builder<'a> {
         }
         let text_offset = node.render_center - (node.absolute_position + node.absolute_size * 0.5);
         if let Some(text) = &node.text {
+            for selected in &text.selection {
+                let min = node.content_origin + selected.rect.min() + text_offset;
+                let max = node.content_origin + selected.rect.max() + text_offset;
+                commands.push(DrawCommand::Rect(RectDraw {
+                    rect: quad.map_local(Rect::new(
+                        min - node.absolute_position,
+                        max - node.absolute_position,
+                    )),
+                    color: selected.color,
+                    transparency: selected.transparency,
+                    corner: CornerRadii::default(),
+                    z_index: node.z_index,
+                }));
+            }
             let stroke = text_contextual_stroke.map(|stroke| TextStrokeStyle {
                 color: stroke.color,
                 transparency: stroke.transparency,
@@ -1362,6 +1376,20 @@ impl<'a> Builder<'a> {
                     stroke,
                     rotation: node.absolute_rotation,
                     pivot: quad.center,
+                    z_index: node.z_index,
+                }));
+            }
+            if let Some(caret) = &text.caret {
+                let min = node.content_origin + caret.position + text_offset;
+                let max = min + Vector2::new(caret.width, caret.height);
+                commands.push(DrawCommand::Rect(RectDraw {
+                    rect: quad.map_local(Rect::new(
+                        min - node.absolute_position,
+                        max - node.absolute_position,
+                    )),
+                    color: caret.color,
+                    transparency: caret.transparency,
+                    corner: CornerRadii::default(),
                     z_index: node.z_index,
                 }));
             }

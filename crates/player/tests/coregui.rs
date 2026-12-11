@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use player::engine::{Engine, GuiScene, MonospaceFontMetrics, PlaceClasses};
 use rbx_dom::{Dom, Instance};
-use rbx_gui::Viewport as GuiViewport;
+use rbx_gui::{DrawCommand, NodeId, Viewport as GuiViewport};
 use rbx_input::{HostButtonState, HostEvent, HostKey, HostMouseButton};
-use rbx_math::Vector2;
+use rbx_math::{Rect, Vector2};
 use rbx_script::ScriptContextKind;
 use rbx_variant::{ProtectedString, Variant};
 
@@ -52,6 +52,33 @@ fn client_with_scripts(sources: &[&str]) -> Engine {
         );
     }
     let mut engine = Engine::new(dom, ScriptContextKind::Client).expect("client engine");
+    engine.boot();
+    assert!(
+        engine.core_gui_error().is_none(),
+        "{:?}",
+        engine.core_gui_error()
+    );
+    assert!(engine.errors().is_empty(), "{:?}", engine.errors());
+    engine
+}
+
+/// A client whose camera reports `size`, so the resize-aware core modules lay
+/// themselves out against the same viewport the window host uses.
+fn client_with_viewport(size: Vector2) -> Engine {
+    let dom = Dom::new(PlaceClasses::default());
+    let workspace = dom
+        .root()
+        .get_service("Workspace")
+        .expect("workspace lookup")
+        .expect("workspace service");
+    let camera = dom.new_instance("Camera").expect("camera instance");
+    camera.set_name("Camera").expect("camera name");
+    camera.set_parent(Some(&workspace)).expect("camera parent");
+    workspace
+        .load_property("CurrentCamera", Variant::Ref(Some(camera.referent())))
+        .expect("current camera");
+    let mut engine = Engine::new(dom, ScriptContextKind::Client).expect("client engine");
+    engine.set_client_size(size).expect("client size");
     engine.boot();
     assert!(
         engine.core_gui_error().is_none(),
@@ -106,6 +133,14 @@ fn find_direct(instance: &Instance, name: &str) -> Option<Instance> {
 
 fn bool_property(instance: &Instance, property: &str) -> Option<bool> {
     match instance.get_property(property) {
+        Some(Variant::Bool(value)) => Some(value),
+        _ => None,
+    }
+}
+
+/// Reads a hidden engine-owned boolean that the script filter hides.
+fn hidden_bool_property(instance: &Instance, property: &str) -> Option<bool> {
+    match instance.get_property_for_load(property) {
         Some(Variant::Bool(value)) => Some(value),
         _ => None,
     }
@@ -254,8 +289,121 @@ fn escape_opens_the_menu_and_reports_it() {
     assert!(engine.errors().is_empty(), "{:?}", engine.errors());
 }
 
+/// The layout rectangle of one resolved instance.
+fn resolved_rect(layout: &rbx_gui::GuiLayout, instance: &Instance) -> Rect {
+    let node = layout
+        .node(NodeId(instance.referent().get()))
+        .unwrap_or_else(|| panic!("{} is resolved", instance.name()));
+    Rect::new(
+        node.absolute_position,
+        node.absolute_position + node.absolute_size,
+    )
+}
+
+fn intersects(a: Rect, b: Rect) -> bool {
+    a.min().x < b.max().x && b.min().x < a.max().x && a.min().y < b.max().y && b.min().y < a.max().y
+}
+
+/// Whether the draw list contains an axis-aligned fill exactly covering `rect`.
+fn draw_rect_matches(command: &DrawCommand, rect: Rect) -> bool {
+    let DrawCommand::Rect(draw) = command else {
+        return false;
+    };
+    let center = (rect.min() + rect.max()) * 0.5;
+    let half = (rect.max() - rect.min()) * 0.5;
+    draw.rect.rotation.abs() < 0.01
+        && (draw.rect.center - center).magnitude() < 0.01
+        && (draw.rect.half_size - half).magnitude() < 0.01
+}
+
+fn open_chat(engine: &mut Engine) -> Instance {
+    press(engine, HostKey::Enter);
+    let core = core_gui(engine);
+    let screen = find_direct(&core, "CoreChat").expect("chat ScreenGui");
+    assert_eq!(bool_property(&screen, "Enabled"), Some(true));
+    screen
+}
+
+fn type_text(engine: &mut Engine, text: &str) {
+    engine.push_input(vec![HostEvent::Text {
+        text: text.to_owned(),
+    }]);
+    engine.advance(DT);
+}
+
 #[test]
-fn typing_in_chat_adds_a_message() {
+fn chat_panel_is_above_the_health_bar_and_hotbar() {
+    let size = Vector2::new(1280.0, 720.0);
+    let mut engine = client_with_viewport(size);
+    let screen = open_chat(&mut engine);
+    let core = core_gui(&engine);
+
+    // The health layer hides without a local Humanoid; force it on for the
+    // geometry check so the chat panel is measured against its real position.
+    let health_screen = find_direct(&core, "CoreHealth").expect("health ScreenGui");
+    set(&health_screen, "Enabled", Variant::Bool(true));
+
+    let panel = find(&screen, "Panel").expect("chat panel");
+    let log = find(&screen, "Log").expect("chat log");
+    let input = find(&screen, "ChatInput").expect("chat input");
+    let health = find(&health_screen, "Health").expect("health bar");
+    let hotbar = find(&core, "Hotbar").expect("hotbar");
+    let topbar_screen = find_direct(&core, "CoreTopbar").expect("topbar ScreenGui");
+    let topbar = find(&topbar_screen, "Topbar").expect("topbar");
+
+    let scene = GuiScene::from_dom(&engine.context().dom());
+    let viewport = GuiViewport::desktop(size, engine.gui_inset());
+    let layout = scene.layout(&viewport, &MonospaceFontMetrics::default());
+    let panel_rect = resolved_rect(&layout, &panel);
+    let log_rect = resolved_rect(&layout, &log);
+    let input_rect = resolved_rect(&layout, &input);
+    let health_rect = resolved_rect(&layout, &health);
+    let hotbar_rect = resolved_rect(&layout, &hotbar);
+    let topbar_rect = resolved_rect(&layout, &topbar);
+
+    assert!(
+        panel_rect.height() <= size.y * 0.35 + 1.0,
+        "chat panel is {} high, over 35% of {}",
+        panel_rect.height(),
+        size.y
+    );
+    assert!(
+        panel_rect.min().y >= topbar_rect.max().y,
+        "chat panel {panel_rect:?} overlaps the topbar {topbar_rect:?}"
+    );
+    assert!(
+        panel_rect.max().y <= health_rect.min().y,
+        "chat panel {panel_rect:?} overlaps the health bar {health_rect:?}"
+    );
+    assert!(
+        health_rect.max().y <= hotbar_rect.min().y,
+        "health bar {health_rect:?} overlaps the hotbar {hotbar_rect:?}"
+    );
+    assert!(!intersects(panel_rect, health_rect));
+    assert!(!intersects(panel_rect, hotbar_rect));
+    assert!(!intersects(panel_rect, topbar_rect));
+    assert!(
+        log_rect.max().y <= input_rect.min().y,
+        "log {log_rect:?} overlaps the input row {input_rect:?}"
+    );
+    assert!(
+        panel_rect.min().y <= log_rect.min().y && input_rect.max().y <= panel_rect.max().y,
+        "log and input row stay inside the panel"
+    );
+
+    assert!(
+        layout
+            .draw_list()
+            .commands
+            .iter()
+            .any(|command| draw_rect_matches(command, panel_rect)),
+        "the chat panel fill is not in the draw list"
+    );
+    assert!(engine.errors().is_empty(), "{:?}", engine.errors());
+}
+
+#[test]
+fn sending_a_chat_message_appends_one_line_and_clears_the_input() {
     let mut engine = client_with_scripts(&[]);
     let core = core_gui(&engine);
     let screen = find_direct(&core, "CoreChat").expect("chat ScreenGui");
@@ -263,18 +411,235 @@ fn typing_in_chat_adds_a_message() {
 
     press(&mut engine, HostKey::Slash);
     assert_eq!(bool_property(&screen, "Enabled"), Some(true));
-
-    for physical in [HostKey::KeyH, HostKey::KeyI] {
-        press(&mut engine, physical);
-    }
-    press(&mut engine, HostKey::Enter);
-
-    let messages = chat_messages(&core);
-    assert!(
-        messages.iter().any(|message| message == "You: hi"),
-        "{messages:?}"
+    type_text(&mut engine, "hello rustblox");
+    let input = find(&screen, "ChatInput").expect("chat input");
+    assert_eq!(
+        string_property(&input, "Text").as_deref(),
+        Some("hello rustblox")
     );
+
+    press(&mut engine, HostKey::Enter);
+    assert_eq!(
+        chat_messages(&core),
+        vec!["[You]: hello rustblox".to_owned()],
+        "one send appends exactly one log line"
+    );
+    assert_eq!(string_property(&input, "Text").as_deref(), Some(""));
     assert_eq!(bool_property(&screen, "Enabled"), Some(true));
+
+    engine.advance(1.0);
+    assert_eq!(
+        bool_property(&screen, "Enabled"),
+        Some(true),
+        "the panel stays open for a few seconds after sending"
+    );
+    engine.advance(5.0);
+    assert_eq!(
+        bool_property(&screen, "Enabled"),
+        Some(false),
+        "the panel auto-closes after the idle window"
+    );
+    assert_eq!(
+        chat_messages(&core),
+        vec!["[You]: hello rustblox".to_owned()],
+        "closing the panel keeps the log"
+    );
+    assert!(engine.errors().is_empty(), "{:?}", engine.errors());
+}
+
+#[test]
+fn a_system_message_appends_to_the_chat_log() {
+    let mut engine = client_with_scripts(&[]);
+    let core = core_gui(&engine);
+    core.set_attribute(
+        "RustbloxChatSystem",
+        Variant::String("Server restarting".to_owned()),
+    )
+    .expect("system message attribute");
+    engine.advance(DT);
+
+    let screen = find_direct(&core, "CoreChat").expect("chat ScreenGui");
+    press(&mut engine, HostKey::Enter);
+    assert_eq!(bool_property(&screen, "Enabled"), Some(true));
+    assert_eq!(
+        chat_messages(&core),
+        vec!["[System]: Server restarting".to_owned()]
+    );
+    assert_eq!(
+        core.get_attribute("RustbloxChatSystem"),
+        Some(Variant::String(String::new())),
+        "the consumed system message is cleared"
+    );
+    assert!(engine.errors().is_empty(), "{:?}", engine.errors());
+}
+
+#[test]
+fn chat_focus_marks_keyboard_input_processed() {
+    let mut engine = client_with_scripts(&[r#"
+local UserInputService = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
+ContextActionService:BindActionAtPriority(
+    "ProbeW",
+    function(_, state)
+        print("cas:" .. state.Name)
+        return Enum.ContextActionResult.Pass
+    end,
+    false,
+    2000,
+    Enum.KeyCode.W
+)
+UserInputService.InputBegan:Connect(function(input, processed)
+    if input.KeyCode == Enum.KeyCode.W then
+        print("uis:" .. tostring(processed))
+    end
+end)
+"#]);
+    let _ = lines(&mut engine);
+
+    let screen = open_chat(&mut engine);
+    press(&mut engine, HostKey::KeyW);
+    let output = lines(&mut engine);
+    assert!(
+        output.iter().any(|line| line == "uis:true"),
+        "UserInputService did not see the key as processed: {output:?}"
+    );
+    assert!(
+        !output.iter().any(|line| line.starts_with("cas:")),
+        "the place ContextActionService handler ran while chat had focus: {output:?}"
+    );
+    let input = find(&screen, "ChatInput").expect("chat input");
+    assert_eq!(string_property(&input, "Text").as_deref(), Some("w"));
+    assert!(engine.errors().is_empty(), "{:?}", engine.errors());
+}
+
+#[test]
+fn escape_closes_the_chat_panel() {
+    let mut engine = client_with_scripts(&[]);
+    let core = core_gui(&engine);
+    let screen = find_direct(&core, "CoreChat").expect("chat ScreenGui");
+    press(&mut engine, HostKey::Enter);
+    assert_eq!(bool_property(&screen, "Enabled"), Some(true));
+    type_text(&mut engine, "draft");
+    let input = find(&screen, "ChatInput").expect("chat input");
+    assert_eq!(
+        hidden_bool_property(&input, "HasFocus"),
+        Some(true),
+        "the chat input has keyboard focus"
+    );
+
+    press(&mut engine, HostKey::Escape);
+    assert_eq!(bool_property(&screen, "Enabled"), Some(false));
+    assert_eq!(hidden_bool_property(&input, "HasFocus"), Some(false));
+    assert!(chat_messages(&core).is_empty());
+    assert!(engine.errors().is_empty(), "{:?}", engine.errors());
+}
+
+#[test]
+fn wheel_scrolls_the_chat_log_when_it_overflows() {
+    let size = Vector2::new(1280.0, 720.0);
+    let mut engine = client_with_viewport(size);
+    let screen = open_chat(&mut engine);
+
+    for index in 0..12 {
+        type_text(&mut engine, &format!("message {index}"));
+        press(&mut engine, HostKey::Enter);
+    }
+    engine.advance(DT);
+    engine.advance(0.2);
+
+    let log = find(&screen, "Log").expect("chat log");
+    let scene = GuiScene::from_dom(&engine.context().dom());
+    let viewport = GuiViewport::desktop(size, engine.gui_inset());
+    let layout = scene.layout(&viewport, &MonospaceFontMetrics::default());
+    let log_rect = resolved_rect(&layout, &log);
+    let center = (log_rect.min() + log_rect.max()) * 0.5;
+
+    let canvas_y = |log: &Instance| match log.get_property("CanvasPosition") {
+        Some(Variant::Vector2(position)) => position.y,
+        other => panic!("CanvasPosition = {other:?}"),
+    };
+    let bottom = canvas_y(&log);
+    assert!(
+        bottom > 0.0,
+        "the newest message is not pinned into the overflowing log: {bottom}"
+    );
+
+    engine.push_input(vec![HostEvent::CursorMove {
+        x: center.x,
+        y: center.y,
+        dx: 0.0,
+        dy: 0.0,
+    }]);
+    engine.advance(DT);
+    engine.push_input(vec![HostEvent::Wheel { notches: 1.0 }]);
+    engine.advance(DT);
+    let scrolled = canvas_y(&log);
+    assert!(
+        scrolled < bottom,
+        "one wheel notch up did not scroll the log: {scrolled} >= {bottom}"
+    );
+
+    engine.push_input(vec![HostEvent::Wheel { notches: -1.0 }]);
+    engine.advance(DT);
+    assert!(
+        canvas_y(&log) > scrolled,
+        "one wheel notch down did not scroll the log back"
+    );
+    assert!(engine.errors().is_empty(), "{:?}", engine.errors());
+}
+
+#[test]
+fn focused_chat_input_renders_a_caret_and_selection() {
+    let size = Vector2::new(1280.0, 720.0);
+    let mut engine = client_with_viewport(size);
+    let screen = open_chat(&mut engine);
+    type_text(&mut engine, "hi");
+    let input = find(&screen, "ChatInput").expect("chat input");
+    set(&input, "CursorPosition", Variant::Int32(3));
+    set(&input, "SelectionStart", Variant::Int32(1));
+
+    let scene = GuiScene::from_dom(&engine.context().dom());
+    let viewport = GuiViewport::desktop(size, engine.gui_inset());
+    let layout = scene.layout(&viewport, &MonospaceFontMetrics::default());
+    let node = layout
+        .node(NodeId(input.referent().get()))
+        .expect("laid-out chat input");
+    let text = node.text.as_ref().expect("chat input text layout");
+    let caret = text.caret.expect("focused text box caret");
+    assert!(caret.height > 0.0 && caret.width > 0.0);
+    assert!(
+        caret.position.x > 0.0,
+        "the caret is after the typed text: {caret:?}"
+    );
+    let selection = text
+        .selection
+        .first()
+        .expect("an active selection highlight");
+    assert!(selection.rect.width() > 0.0 && selection.rect.height() > 0.0);
+
+    let caret_rect = Rect::new(
+        node.content_origin + caret.position,
+        node.content_origin + caret.position + Vector2::new(caret.width, caret.height),
+    );
+    let draws = layout.draw_list();
+    assert!(
+        draws
+            .commands
+            .iter()
+            .any(|command| draw_rect_matches(command, caret_rect)),
+        "the caret bar is not in the draw list"
+    );
+    let selection_rect = Rect::new(
+        node.content_origin + selection.rect.min(),
+        node.content_origin + selection.rect.max(),
+    );
+    assert!(
+        draws
+            .commands
+            .iter()
+            .any(|command| draw_rect_matches(command, selection_rect)),
+        "the selection highlight is not in the draw list"
+    );
     assert!(engine.errors().is_empty(), "{:?}", engine.errors());
 }
 

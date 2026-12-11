@@ -1012,7 +1012,12 @@ fn text_props(instance: &Instance, kind: GuiKind) -> TextProps {
         editable: bool_property(instance, "TextEditable").unwrap_or(true),
         cursor_position: i32_property(instance, "CursorPosition").unwrap_or(-1),
         selection_start: i32_property(instance, "SelectionStart").unwrap_or(-1),
-        focused: bool_property(instance, "HasFocus").unwrap_or(false),
+        // `HasFocus` is a `RobloxSecurity`, `NotScriptable` mirror the engine
+        // owns; the script-facing read filter would hide it here.
+        focused: matches!(
+            instance.get_property_for_load("HasFocus"),
+            Some(Variant::Bool(true))
+        ),
     });
     props
 }

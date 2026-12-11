@@ -412,6 +412,18 @@ function Controls:_step()
         return
     end
 
+    -- Text entry owns the keyboard. The GUI layer marks the key events
+    -- processed, but the held-key query below still sees the physical keys, so
+    -- typing into chat must explicitly cancel movement and jumping.
+    if UserInputService:GetFocusedTextBox() ~= nil then
+        self._focused = newVector()
+        self._moveVector = newVector()
+        self._jumpQueued = false
+        humanoid:Move(newVector(), false)
+        humanoid.Jump = false
+        return
+    end
+
     local movementMode = player and player.DevComputerMovementMode or nil
     if movementMode == Enum.DevComputerMovementMode.Scriptable then
         self._focused = newVector()
@@ -536,8 +548,8 @@ function Cameras:_connect()
             end
         end
     end)
-    UserInputService.InputChanged:Connect(function(input)
-        if not self._enabled then
+    UserInputService.InputChanged:Connect(function(input, gameProcessed)
+        if not self._enabled or gameProcessed then
             return
         end
         if input.UserInputType == Enum.UserInputType.MouseWheel then
@@ -727,6 +739,9 @@ function Cameras:_updateLook(dt)
     local yaw = 0
     local pitch = 0
     local firstPerson = self._distance < FIRST_PERSON_DISTANCE
+    if UserInputService:GetFocusedTextBox() ~= nil then
+        return firstPerson
+    end
     local player = localPlayer()
     if player ~= nil and player.CameraMode == Enum.CameraMode.LockFirstPerson then
         firstPerson = true
@@ -765,6 +780,12 @@ end
 
 function Cameras:_updateZoom(time)
     local minimum, maximum = zoomBounds(localPlayer())
+    if UserInputService:GetFocusedTextBox() ~= nil then
+        self._wheel = 0
+        self._previousKeys[Enum.KeyCode.I] = UserInputService:IsKeyDown(Enum.KeyCode.I)
+        self._previousKeys[Enum.KeyCode.O] = UserInputService:IsKeyDown(Enum.KeyCode.O)
+        return
+    end
     if self._wheel ~= 0 then
         self._distance = clamp(self._distance * ZOOM_STEP ^ self._wheel, minimum, maximum)
         self._wheel = 0

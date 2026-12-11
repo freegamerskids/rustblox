@@ -230,6 +230,7 @@ local screen = Instance.new("ScreenGui")
 screen.Parent = game:GetService("StarterGui")
 
 local frame = Instance.new("ScrollingFrame")
+frame.Name = "PlaceScroll"
 frame.Size = UDim2.fromOffset(200, 100)
 frame.Position = UDim2.fromOffset(0, 0)
 frame.CanvasSize = UDim2.fromOffset(0, 500)
@@ -254,7 +255,7 @@ end
     engine.advance(DT);
     assert_eq!(lines(&mut engine), ["wheel-back:10,10"]);
 
-    let frame = find_descendant(&engine, "ScrollingFrame").expect("scrolling frame");
+    let frame = find_descendant_named(&engine, "PlaceScroll").expect("scrolling frame");
     let position = frame
         .get_property("CanvasPosition")
         .expect("canvas position was written");
@@ -265,7 +266,7 @@ end
 
     engine.push_input(vec![HostEvent::Wheel { notches: -20.0 }]);
     engine.advance(DT);
-    let frame = find_descendant(&engine, "ScrollingFrame").expect("scrolling frame");
+    let frame = find_descendant_named(&engine, "PlaceScroll").expect("scrolling frame");
     let position = frame
         .get_property("CanvasPosition")
         .expect("canvas position was written");
@@ -325,17 +326,19 @@ print("final:" .. tostring(GuiService.SelectedObject))
 }
 
 /// Finds the first descendant with `class` in the engine's tree.
-fn find_descendant(engine: &Engine, class: &str) -> Option<rbx_dom::Instance> {
-    fn walk(instance: &rbx_dom::Instance, class: &str) -> Option<rbx_dom::Instance> {
-        if instance.class_name() == class {
+/// Finds one descendant by its instance name, which disambiguates the core
+/// chat log's `ScrollingFrame` from a place frame of the same class.
+fn find_descendant_named(engine: &Engine, name: &str) -> Option<rbx_dom::Instance> {
+    fn walk(instance: &rbx_dom::Instance, name: &str) -> Option<rbx_dom::Instance> {
+        if instance.name() == name {
             return Some(instance.clone());
         }
         for child in instance.children() {
-            if let Some(found) = walk(&child, class) {
+            if let Some(found) = walk(&child, name) {
                 return Some(found);
             }
         }
         None
     }
-    walk(&engine.data_model(), class)
+    walk(&engine.data_model(), name)
 }

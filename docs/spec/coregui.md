@@ -370,11 +370,32 @@ equipped or unequipped.
 
 ### 7.4 `Chat`
 
-A 420×220 panel at the bottom-left above the hotbar. It has an eight-line log
-with `UIListLayout` and a single-line `TextBox`. Opening the panel captures
-focus; Enter sends the current text as `You: <text>`, clears the box and keeps
-focus; Escape (a `FocusLost` without Enter) closes the panel. The log is local
-to this module. There are no channels, whispers, filtering or moderation hooks.
+A 420-pixel-wide panel anchored at the bottom-left, above the health bar and
+the hotbar. Its height is `clamp(floor(viewport height * 0.35), 120, 300)`
+pixels, reduced when the space between the topbar and the health bar is
+smaller; it never overlaps the topbar, health bar or hotbar. A header row holds
+the title and the `Enter to send · Esc to close` hint, a `ScrollingFrame` log
+fills the middle and a single-line `TextBox` occupies the bottom row. The log
+keeps the newest 64 messages, wraps long lines, follows new messages to the
+bottom, and scrolls with the wheel or a pointer drag; it retains its history
+while the panel is closed.
+
+Return or Slash opens the panel and focuses the input. Typing goes only to the
+focused `TextBox`; the GUI layer marks the key events processed, so place
+`ContextActionService` bindings and `UserInputService` handlers see
+`gameProcessedEvent = true`, and the default movement controller publishes a
+zero move vector instead of reading the physically held keys. Enter sends the
+current text as `[name]: <text>`, where `name` is `LocalPlayer.DisplayName`,
+then `LocalPlayer.Name`, then `You`; the box clears and the panel stays focused
+and open for a few seconds. A send schedules a four-second idle close, reset by
+another send and postponed while the input contains text. Escape (a
+`FocusLost` without Enter) closes the panel immediately.
+
+A core module or the host appends a system line by writing a non-empty string
+to the `RustbloxChatSystem` attribute on `CoreGui`. The module consumes it,
+renders `[System]: <text>` in the muted colour, and clears the attribute so the
+same text can be sent again. The log is local to this module. There are no
+channels, whispers, filtering or moderation hooks.
 
 ### 7.5 `EscapeMenu`
 
@@ -471,11 +492,17 @@ Default tests (no GPU/display/network):
   notification FIFO/bound, manifest order, missing-file warnings, compile
   failure fallback, double install and server refusal.
 - `crates/player/tests/coregui.rs` covers boot creating `CoreGui` and the
-  topbar, Tab toggling the player list, Escape opening the menu, typing in chat
-  producing a message, `SetCoreGuiEnabled(Chat,false)` hiding the toggle and
+  topbar, Tab toggling the player list, Escape opening the menu, the chat
+  panel's geometry against the topbar, health bar and hotbar, sending exactly
+  one `[name]: text` line and clearing the input, the idle close, Escape
+  closing the panel, wheel scrolling of an overflowing log, system-message
+  appends, processed keyboard input while the chat input is focused, caret and
+  selection rendering, `SetCoreGuiEnabled(Chat,false)` hiding the toggle and
   panel, `TopbarInset`/`GetGuiInset` pushing a place `ScreenGui` down,
   `SendNotification` reaching the notification module, external marker
   scripts, broken-file warnings and the embedded fallback.
+- `crates/player/tests/player_module.rs` checks that typing `W` into the chat
+  input does not move the character through the scripted controls.
 - `crates/player/tests/gui_signals.rs` exercises a place button below the
   topbar with the real core inset.
 - `crates/player/tests/ui_design.rs` snapshots the token table and the

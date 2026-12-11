@@ -1,6 +1,6 @@
 //! Text measurement, wrapping, truncation and alignment.
 
-use rbx_math::Vector2;
+use rbx_math::{Color3, Rect, Vector2};
 
 use crate::enums::{TextTruncate, TextXAlignment, TextYAlignment};
 use crate::node::{TextProps, TextSizeConstraint};
@@ -53,6 +53,33 @@ pub struct TextRun {
     pub width: f32,
 }
 
+/// A focused text box's caret, relative to the content-box origin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextCaret {
+    /// The caret bar's top-left corner.
+    pub position: Vector2,
+    /// The bar's width in pixels.
+    pub width: f32,
+    /// The bar's height in pixels.
+    pub height: f32,
+    /// The bar's colour.
+    pub color: Color3,
+    /// The bar's transparency, `1` invisible.
+    pub transparency: f32,
+}
+
+/// One selection highlight of a focused text box, relative to the content-box
+/// origin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextSelection {
+    /// The highlighted rectangle.
+    pub rect: Rect,
+    /// The highlight colour.
+    pub color: Color3,
+    /// The highlight transparency, `1` invisible.
+    pub transparency: f32,
+}
+
 /// The measured result of laying text out in a content box.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TextLayout {
@@ -73,7 +100,18 @@ pub struct TextLayout {
     pub truncated: bool,
     /// The number of lines dropped because they exceeded the content height.
     pub dropped_lines: usize,
+    /// The caret bar of a focused text box.
+    pub caret: Option<TextCaret>,
+    /// Selection highlights of a focused text box.
+    pub selection: Vec<TextSelection>,
 }
+
+/// The caret bar width in logical pixels.
+const CARET_WIDTH: f32 = 2.0;
+/// The accent used for a text selection highlight.
+const SELECTION_COLOR: Color3 = Color3::new(0.35, 0.55, 1.0);
+/// The transparency of a text selection highlight.
+const SELECTION_TRANSPARENCY: f32 = 0.55;
 
 const EPSILON: f32 = 1e-4;
 
@@ -181,12 +219,21 @@ impl TextLayout {
             stroke.thickness *= scale;
         }
         let parsed = parse(props.displayed_text(), props.rich_text, &base, range);
+        let editing = caret_range(props, parsed.content_text.len());
         if parsed.clusters.is_empty() {
+            let caret = editing.map(|_| TextCaret {
+                position: Vector2::ZERO,
+                width: CARET_WIDTH,
+                height: text_size * multiplier,
+                color: props.color,
+                transparency: props.transparency,
+            });
             return Self {
                 content_text: parsed.content_text,
                 effective_text_size: text_size,
                 line_height: multiplier,
                 text_fits: true,
+                caret,
                 ..Self::default()
             };
         }
@@ -294,6 +341,9 @@ impl TextLayout {
         };
         let mut visible_budget = props.max_visible_graphemes;
         let mut rendered_lines = Vec::with_capacity(retained.len());
+        let mut caret = None;
+        let mut selection = Vec::new();
+        let mut content_index = 0usize;
         for (line, height, y) in retained {
             let width = line_width(&line);
             let x = match props.x_alignment {
@@ -302,6 +352,48 @@ impl TextLayout {
                 TextXAlignment::Right => content_size.x - width,
             };
             let origin = TextLineOrigin { x, y: block_y + y };
+            let line_bytes = line.iter().map(|cluster| cluster.text.len()).sum::<usize>();
+            let line_start = content_index;
+            let line_end = line_start + line_bytes;
+            if let Some((cursor, selected)) = editing {
+                if caret.is_none()
+                    && cursor >= line_start
+                    && cursor <= line_end
+                    && (cursor < line_end || cursor == parsed.content_text.len())
+                {
+                    let column = cursor - line_start;
+                    let caret_x = (origin.x + cluster_x(&line, column))
+                        .min((content_size.x - CARET_WIDTH).max(0.0))
+                        .max(0.0);
+                    caret = Some(TextCaret {
+                        position: Vector2::new(caret_x, origin.y),
+                        width: CARET_WIDTH,
+                        height,
+                        color: props.color,
+                        transparency: props.transparency,
+                    });
+                }
+                if let Some((start, end)) = selected {
+                    let from = start.max(line_start);
+                    let to = end.min(line_end);
+                    if from < to {
+                        let x1 = origin.x + cluster_x(&line, from - line_start);
+                        let x2 = origin.x + cluster_x(&line, to - line_start);
+                        selection.push(TextSelection {
+                            rect: Rect::new(
+                                Vector2::new(x1, origin.y),
+                                Vector2::new(x2, origin.y + height),
+                            ),
+                            color: SELECTION_COLOR,
+                            transparency: SELECTION_TRANSPARENCY,
+                        });
+                    }
+                }
+            }
+            content_index = line_end;
+            if parsed.content_text.as_bytes().get(content_index) == Some(&b'\n') {
+                content_index += 1;
+            }
             let runs = build_runs(&line, origin, &mut visible_budget);
             rendered_lines.push(TextLine {
                 clusters: line
@@ -328,6 +420,8 @@ impl TextLayout {
             lines: rendered_lines,
             truncated,
             dropped_lines,
+            caret,
+            selection,
         }
     }
 }
@@ -374,6 +468,52 @@ fn line_height(line: &[MeasuredCluster], text_size: f32, multiplier: f32) -> f32
 
 fn line_width(line: &[MeasuredCluster]) -> f32 {
     line.iter().map(|cluster| cluster.width).sum()
+}
+
+/// The caret byte offset and optional selection range of a focused box.
+///
+/// `CursorPosition` and `SelectionStart` are 1-based with `-1` meaning
+/// unfocused or unset, matching the reflected `TextBox` properties. The
+/// returned caret offset is 0-based into `content_text`.
+fn caret_range(props: &TextProps, text_len: usize) -> Option<(usize, Option<(usize, usize)>)> {
+    let text_box = props.text_box.as_ref()?;
+    if !text_box.focused {
+        return None;
+    }
+    let cursor = if text_box.cursor_position <= 0 {
+        text_len
+    } else {
+        ((text_box.cursor_position - 1) as usize).min(text_len)
+    };
+    let selected = (text_box.selection_start > 0).then(|| {
+        let start = ((text_box.selection_start - 1) as usize).min(text_len);
+        (start != cursor).then(|| (start.min(cursor), start.max(cursor)))
+    });
+    Some((cursor, selected.flatten()))
+}
+
+/// The advance from the start of one line to a UTF-8 byte column.
+///
+/// A column inside a multi-byte cluster interpolates by byte fraction; the
+/// editing contract moves the caret by whole clusters, so callers normally
+/// pass a cluster boundary.
+fn cluster_x(line: &[MeasuredCluster], byte: usize) -> f32 {
+    let mut x = 0.0;
+    let mut seen = 0usize;
+    for cluster in line {
+        let end = seen + cluster.text.len();
+        if byte >= end {
+            x += cluster.width;
+            seen = end;
+            continue;
+        }
+        if !cluster.text.is_empty() {
+            let fraction = (byte - seen) as f32 / cluster.text.len() as f32;
+            x += cluster.width * fraction;
+        }
+        return x;
+    }
+    x
 }
 
 fn is_whitespace(cluster: &MeasuredCluster) -> bool {

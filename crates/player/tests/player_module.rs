@@ -329,6 +329,71 @@ fn w_moves_the_character_through_the_scripted_controls() {
     );
 }
 
+#[test]
+fn typing_in_chat_does_not_move_the_character() {
+    let mut session = Session::new(place(true, None), 1, DT).expect("session");
+    session.run(240);
+    let server_dom = session.server().context().dom().clone();
+    let server_root = root_of(&character_of(&server_dom, "Player1"));
+    let client_dom = session.client(0).expect("client").context().dom().clone();
+    let core = rbx_coregui::core_gui_root(&client_dom).expect("CoreGui is installed");
+    let chat = core
+        .find_first_child("CoreChat", false)
+        .expect("chat ScreenGui");
+    assert_eq!(chat.get_property("Enabled"), Some(Variant::Bool(false)));
+
+    session
+        .client_mut(0)
+        .expect("client")
+        .push_input(vec![key(HostButtonState::Down, HostKey::Enter)]);
+    session.advance();
+    session
+        .client_mut(0)
+        .expect("client")
+        .push_input(vec![key(HostButtonState::Up, HostKey::Enter)]);
+    session.advance();
+    assert_eq!(
+        chat.get_property("Enabled"),
+        Some(Variant::Bool(true)),
+        "Return opens the chat panel"
+    );
+
+    let start = position(&server_root);
+    session
+        .client_mut(0)
+        .expect("client")
+        .push_input(vec![key(HostButtonState::Down, HostKey::KeyW)]);
+    session.run(60);
+    let moved = horizontal(position(&server_root) - start);
+    assert!(
+        moved.magnitude() < 1.0e-3,
+        "typing W into chat moved the character {moved:?}"
+    );
+    session
+        .client_mut(0)
+        .expect("client")
+        .push_input(vec![key(HostButtonState::Up, HostKey::KeyW)]);
+    session.run(2);
+
+    let client_dom = session.client(0).expect("client").context().dom().clone();
+    let chat = rbx_coregui::core_gui_root(&client_dom)
+        .expect("CoreGui")
+        .find_first_child("CoreChat", false)
+        .expect("chat ScreenGui");
+    let input = chat
+        .descendants()
+        .into_iter()
+        .find(|candidate| candidate.name() == "ChatInput")
+        .expect("chat input");
+    assert_eq!(
+        input.get_property("Text"),
+        Some(Variant::String("w".to_owned())),
+        "the key went into the chat input"
+    );
+    let errors = session.take_errors();
+    assert!(errors.is_empty(), "chat focus raised an error: {errors:#?}");
+}
+
 const DISABLE_PROBE: &str = r#"
 local Players = game:GetService("Players")
 local controls = require(Players.LocalPlayer.PlayerScripts:WaitForChild("PlayerModule")):GetControls()
