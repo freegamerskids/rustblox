@@ -407,9 +407,9 @@ mod tests {
 
     use super::{BindingKind, COMMON, SHADERS, ShaderDef, source};
     use crate::gpu::uniforms::{
-        BloomUniforms, BlurUniforms, CorrectionUniform, DrawUniforms, EffectUniforms,
-        FrameUniforms, FullscreenUniforms, HighlightCompositeUniforms, HighlightDilateUniforms,
-        LightUniform, ShadowUniforms, SunRaysUniforms, TonemapUniforms,
+        BloomUniforms, BlurUniforms, DrawUniforms, EffectUniforms, FrameUniforms,
+        FullscreenUniforms, HighlightCompositeUniforms, HighlightDilateUniforms, LightUniform,
+        ShadowUniforms, SunRaysUniforms, TonemapUniforms,
     };
 
     fn validate(def: &ShaderDef) {
@@ -528,12 +528,11 @@ mod tests {
         assert_eq!(std::mem::size_of::<LightUniform>(), 112);
         assert_eq!(std::mem::size_of::<ShadowUniforms>(), 64);
         assert_eq!(std::mem::size_of::<BlurUniforms>(), 256);
-        assert_eq!(std::mem::size_of::<BloomUniforms>(), 32);
+        assert_eq!(std::mem::size_of::<BloomUniforms>(), 48);
         assert_eq!(std::mem::size_of::<FullscreenUniforms>(), 16);
         assert_eq!(std::mem::size_of::<SunRaysUniforms>(), 48);
         assert_eq!(std::mem::size_of::<HighlightDilateUniforms>(), 32);
         assert_eq!(std::mem::size_of::<HighlightCompositeUniforms>(), 48);
-        assert_eq!(std::mem::size_of::<CorrectionUniform>(), 32);
-        assert_eq!(std::mem::size_of::<TonemapUniforms>(), 1040);
+        assert_eq!(std::mem::size_of::<TonemapUniforms>(), 64);
     }
 }

@@ -792,6 +792,318 @@ mod tests {
         );
     }
 
+    /// A saturated emissive block whose *luminance* is below the default
+    /// threshold but whose maximum channel is far above it. The reference's
+    /// `DownSampleGjoelFS` keys the bright pass on the maximum channel, so the
+    /// block blooms even though a luminance threshold would suppress it.
+    fn bloom_test_frame(camera: Camera, color: Color3, bloom: Option<crate::Bloom>) -> FrameInput {
+        let part = ScenePart {
+            id: RenderId(1),
+            path: "Workspace.BloomEmissive".to_owned(),
+            cframe: CFrame::IDENTITY,
+            geometry: Geometry::Primitive {
+                shape: PartShape::Block,
+                size: Vector3::new(6.0, 6.0, 1.0),
+            },
+            appearance: crate::Appearance {
+                material: crate::Material::Neon,
+                color,
+                ..crate::Appearance::default()
+            },
+            ..ScenePart::default()
+        };
+        FrameInput {
+            camera: Some(camera),
+            scene: Scene {
+                parts: vec![part],
+                ..Scene::default()
+            },
+            lighting: Lighting {
+                technology: Technology::Compatibility,
+                ambient: Color3::new(0.5, 0.5, 0.5),
+                global_shadows: false,
+                clock_time: 12.0,
+                geographic_latitude: 0.0,
+                ..Lighting::default()
+            },
+            quality: QualityLevel(10),
+            post_effects: bloom.map(crate::PostEffect::Bloom).into_iter().collect(),
+            ..FrameInput::default()
+        }
+    }
+
+    /// The emission radiance of a `Neon` block at the test camera's distance.
+    fn neon_test_radiance(color: Color3) -> [f32; 3] {
+        let fog = 1.0 - crate::lighting::Fog::default().factor(10.0);
+        [
+            2.0 * color.r * color.r * fog,
+            2.0 * color.g * color.g * fog,
+            2.0 * color.b * color.b * fog,
+        ]
+    }
+
+    fn write_capture(name: &str, pixels: &[u8], width: u32, height: u32) {
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/headless/bloom");
+        std::fs::create_dir_all(&directory).expect("bloom capture directory");
+        let path = directory.join(name);
+        std::fs::write(&path, encode_png(pixels, width, height)).expect("capture written");
+        println!("wrote {}", path.display());
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; writes bloom captures to target/headless/bloom"]
+    fn bloom_layer_model_uses_the_reference_bright_pass() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored bloom test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 128_u32;
+        let height = 128_u32;
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 0.0, 10.0), Vector3::ZERO),
+            ..Camera::with_viewport(Vector2::new(width as f32, height as f32))
+        };
+        // `Color3::from_rgb` normalises to [0, 1]; the block's emission is
+        // `2 * colour^2` after fog, so the blue channel reaches ~2.0 while
+        // the luminance stays below 0.95.
+        let color = Color3::from_rgb(40.0, 90.0, 255.0);
+        let radiance = neon_test_radiance(color);
+        let luminance = 0.2126 * radiance[0] + 0.7152 * radiance[1] + 0.0722 * radiance[2];
+        let peak = radiance[0].max(radiance[1]).max(radiance[2]);
+        let default_bloom = crate::Bloom::default();
+        assert!(
+            luminance < default_bloom.threshold && peak > default_bloom.threshold,
+            "the test colour must split the luminance and max-channel thresholds: luminance {luminance}, peak {peak}"
+        );
+        assert!(
+            default_bloom.bright_weight(Color3::new(radiance[0], radiance[1], radiance[2])) > 0.4,
+            "the max-channel bright pass must admit the saturated emission"
+        );
+        let render = |renderer: &mut GpuRenderer, bloom: Option<crate::Bloom>| {
+            let input = bloom_test_frame(camera, color, bloom);
+            let snapshot = input.build().expect("camera present");
+            renderer
+                .render_to_rgba(&snapshot, width, height)
+                .expect("bloom render succeeds")
+        };
+        let off = render(&mut renderer, None);
+        let on = render(&mut renderer, Some(default_bloom));
+        let wide = render(
+            &mut renderer,
+            Some(crate::Bloom {
+                intensity: 1.0,
+                ..default_bloom
+            }),
+        );
+        let above_peak = render(
+            &mut renderer,
+            Some(crate::Bloom {
+                threshold: 4.0,
+                ..default_bloom
+            }),
+        );
+        let zero_intensity = render(
+            &mut renderer,
+            Some(crate::Bloom {
+                intensity: 0.0,
+                ..default_bloom
+            }),
+        );
+
+        // The block is the only blue-dominant surface; everything else is sky.
+        let is_block = |pixels: &[u8], x: usize, y: usize| {
+            let pixel = pixel_rgba(pixels, width as usize, x, y);
+            pixel[2] > pixel[1].saturating_add(40) && pixel[2] > pixel[0].saturating_add(40)
+        };
+        let halo = |pixels: &[u8]| {
+            let mut count = 0_usize;
+            let mut max_delta = 0_u8;
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    if is_block(&off, x, y) {
+                        continue;
+                    }
+                    let base = pixel_rgba(&off, width as usize, x, y);
+                    let lit = pixel_rgba(pixels, width as usize, x, y);
+                    let delta = lit
+                        .iter()
+                        .take(3)
+                        .zip(base.iter().take(3))
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap_or(0);
+                    if delta > 2 {
+                        count += 1;
+                        max_delta = max_delta.max(delta);
+                    }
+                }
+            }
+            (count, max_delta)
+        };
+        let (halo_on, max_on) = halo(&on);
+        let (halo_wide, max_wide) = halo(&wide);
+        write_capture("emissive-bloom-off.png", &off, width, height);
+        write_capture("emissive-bloom-on.png", &on, width, height);
+        assert!(
+            halo_wide > 500 && max_wide > 4,
+            "the reference bright pass did not bloom the saturated emission: default {halo_on}/{max_on}, intensity 1 {halo_wide}/{max_wide}"
+        );
+        assert!(
+            halo_on > 0,
+            "the default intensity should still light outside the block: {halo_on} pixels"
+        );
+        assert_eq!(
+            above_peak, off,
+            "a threshold above the peak must leave the frame byte-identical"
+        );
+        assert_eq!(
+            zero_intensity, off,
+            "Intensity = 0 must leave the frame byte-identical"
+        );
+        // The centre receives the scene plus the bloom layer, so it can only
+        // get brighter, and a stronger intensity cannot reduce it.
+        let centre_off = mean_linear(&off, width as usize, 60, 60, 8);
+        let centre_on = mean_linear(&on, width as usize, 60, 60, 8);
+        let centre_wide = mean_linear(&wide, width as usize, 60, 60, 8);
+        assert!(
+            linear_luminance(centre_on) > linear_luminance(centre_off),
+            "bloom must add energy at the emissive centre: {centre_on:?} vs {centre_off:?}"
+        );
+        assert!(
+            linear_luminance(centre_wide) > linear_luminance(centre_on),
+            "a higher intensity must raise the bloom layer: {centre_wide:?} vs {centre_on:?}"
+        );
+        println!(
+            "bloom halo pixels default {halo_on}/{max_on}, intensity 1 {halo_wide}/{max_wide}, centre linear off {centre_off:?} on {centre_on:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; writes the colour-correction captures to target/headless/bloom"]
+    fn color_correction_matrix_matches_the_reference_position() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored colour-correction test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 128_u32;
+        let height = 128_u32;
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 0.0, 10.0), Vector3::ZERO),
+            ..Camera::with_viewport(Vector2::new(width as f32, height as f32))
+        };
+        let color = Color3::from_rgb(230.0, 40.0, 25.0);
+        let radiance = neon_test_radiance(color);
+        let render = |renderer: &mut GpuRenderer, corrections: Vec<crate::ColorCorrection>| {
+            let mut input = bloom_test_frame(camera, color, None);
+            input.post_effects = corrections
+                .into_iter()
+                .map(crate::PostEffect::ColorCorrection)
+                .collect();
+            let snapshot = input.build().expect("camera present");
+            renderer
+                .render_to_rgba(&snapshot, width, height)
+                .expect("colour-correction render succeeds")
+        };
+        let plain = render(&mut renderer, Vec::new());
+        let neutral = render(&mut renderer, vec![crate::ColorCorrection::default()]);
+        assert_eq!(
+            neutral, plain,
+            "a default ColorCorrectionEffect is the identity matrix"
+        );
+        let correction = crate::ColorCorrection {
+            saturation: 2.0,
+            contrast: 0.8,
+            brightness: 0.05,
+            tint: Color3::new(1.1, 0.9, 0.8),
+            ..crate::ColorCorrection::default()
+        };
+        let corrected = render(&mut renderer, vec![correction]);
+        let measured = mean_linear(&corrected, width as usize, 60, 60, 8);
+        let matrix = crate::post::DisplayMatrix::from_correction(correction);
+        let expected = crate::post::tonemap_with_matrix(
+            Color3::new(radiance[0], radiance[1], radiance[2]),
+            0.0,
+            crate::TonemapperPreset::Default,
+            matrix,
+        );
+        for (index, channel) in [expected.r, expected.g, expected.b].iter().enumerate() {
+            let linear =
+                srgb_decode_byte((channel.clamp(0.0, 1.0) * 255.0).round().clamp(0.0, 255.0) as u8);
+            assert!(
+                (measured[index] - linear).abs() < 4.0e-3,
+                "corrected channel {index} is {} not the post-curve matrix value {linear}",
+                measured[index]
+            );
+        }
+        // The old display-space formula computed the correction on sRGB
+        // bytes; the extreme contrast makes the two positions visibly
+        // different, which is the documented behaviour change. The sky pixel
+        // is mid-tone, so neither path clamps it.
+        let old_model = |pixels: &[u8], x: usize, y: usize| {
+            let pixel = pixel_rgba(pixels, width as usize, x, y);
+            let display = Color3::new(
+                f32::from(pixel[0]) / 255.0,
+                f32::from(pixel[1]) / 255.0,
+                f32::from(pixel[2]) / 255.0,
+            );
+            let corrected = correction.apply(display);
+            [
+                (corrected.r * 255.0).round().clamp(0.0, 255.0) as u8,
+                (corrected.g * 255.0).round().clamp(0.0, 255.0) as u8,
+                (corrected.b * 255.0).round().clamp(0.0, 255.0) as u8,
+            ]
+        };
+        let new_sky = pixel_rgba(&corrected, width as usize, 8, 8);
+        let old_sky = old_model(&plain, 8, 8);
+        assert!(
+            (0..3).any(|index| new_sky[index].abs_diff(old_sky[index]) > 12),
+            "the reference matrix position should differ from the display-space formula: new {new_sky:?} old {old_sky:?}"
+        );
+        let new_pixel = pixel_rgba(&corrected, width as usize, 64, 64);
+        // Saturation = -1 collapses every output channel onto the luminance
+        // row.
+        let grey = render(
+            &mut renderer,
+            vec![crate::ColorCorrection {
+                saturation: -1.0,
+                ..crate::ColorCorrection::default()
+            }],
+        );
+        let grey_pixel = pixel_rgba(&grey, width as usize, 64, 64);
+        assert!(
+            grey_pixel[0].abs_diff(grey_pixel[1]) <= 1
+                && grey_pixel[1].abs_diff(grey_pixel[2]) <= 1,
+            "Saturation = -1 must produce a neutral pixel: {grey_pixel:?}"
+        );
+        // An extreme positive saturation widens the red/green separation of
+        // a red-dominant emission.
+        let boosted = render(
+            &mut renderer,
+            vec![crate::ColorCorrection {
+                saturation: 8.0,
+                ..crate::ColorCorrection::default()
+            }],
+        );
+        let plain_pixel = pixel_rgba(&plain, width as usize, 64, 64);
+        let boosted_pixel = pixel_rgba(&boosted, width as usize, 64, 64);
+        assert!(
+            boosted_pixel[0].saturating_sub(boosted_pixel[1])
+                > plain_pixel[0].saturating_sub(plain_pixel[1]),
+            "Saturation = 8 must widen the channel separation: {boosted_pixel:?} vs {plain_pixel:?}"
+        );
+        write_capture("color-correction-extreme.png", &corrected, width, height);
+        write_capture("color-correction-neutral.png", &neutral, width, height);
+        write_capture("color-correction-grey.png", &grey, width, height);
+        println!(
+            "corrected centre {measured:?}, sky new {new_sky:?} old {old_sky:?}, new centre {new_pixel:?}"
+        );
+    }
+
     #[test]
     #[ignore = "requires a GPU adapter"]
     fn highlight_fill_and_outline_respect_transparency() {

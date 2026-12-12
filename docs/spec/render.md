@@ -43,9 +43,9 @@ file maps it to the reference and lists the remaining gaps.
 | `AdvSunFS`/`VS`, `AdvStarsFS`/`VS` | `common.wgsl` sun/moon discs and star sheet, `shaders/sky.wgsl` textured sprites | Matched model | `SunTextureId`/`MoonTextureId` sprites are drawn in the tangent plane at `SunAngularSize`/`MoonAngularSize`; `StarCount` selects the density of the deterministic star sheet; `CelestialBodiesShown` hides all three. |
 | `CloudsVS`, `CloudsCompFS`, `CloudsCompSingleTapFS`, `CloudsWindFS`, `CloudsWind2dFS`, `CloudsBsmFS`, `CloudsSunCoverFS`, `CloudsDistFS`, `CloudsClearToSkyColorFS` | — | Not implemented | No volumetric cloud model or cloud shadow map. |
 | `ParticleCustomFS`/`VS`, `ParticleCustomVS_Soft`, `ParticleCurveFS`/`VS`, `ParticleCurveAddFS`, `ParticleCurveModulateFS`, `ParticleCurveCrazyFS`, `ParticleLightingFS`/`VS`, `TrailFS`, `TrailFSLight`, `TrailFSLightUnified`, `TrailVS`, `TrailVSLight`, `TrailVSLightUnified` | `shaders/effects.wgsl` | Partial | Our effects pass covers the billboard/ribbon geometry, layered textures, lighting influence and fog fade. The reference's `LightingAtlas` 3D grid, soft-particle depth fade and curve-driven blend modes are not modelled. |
-| `ImageProcessFS`, `ImageProcessBloomFS`, `ImageProcessBlurBloomFS`, `ImageProcessAlphaFS`, `ImageProcessLQNeonFS` | `shaders/tonemap.wgsl`, `shaders/bloom.wgsl`, `post.rs` | Matched curve, partial chain | The reference applies its rational curve per channel, then a 3×3 colour matrix with per-channel offsets. We match the curve, exposure placement and sRGB encode; corrections use the display-referred formula in `rendering.md` §3.12.6 and bloom uses a bright pass plus Gaussian rather than the reference's `sqrt(Σ x²·4)` composite. |
-| `FXCompositingFS`, `FXCompositingLinearFS`, `ImageProcessFXCompositionFS`, `ImageProcessBlurFXCompositionFS` | `shaders/fullscreen.wgsl`, post accumulation in `renderer.rs` | Partial | The reference composites three textures with `sqrt((4x² + 4y² + z²)·0.25)`. We add the bloom and sun-ray targets in linear radiance; no sqrt re-encoding is needed because our targets are `Rgba16Float`. |
-| `Bloom1`/`Blur1FS`, `Blur3FS`, `Blur5FS`, `Blur7FS`, `DownSample4x4AvgFS`, `DownSample4x4MaxFS`, `DownSampleGjoelFS`, `DownSampleGlowTemporal8x8FS`, `FastConvolutionPS`, `FastConvDownsamplePS` | `shaders/bloom.wgsl`, `shaders/blur.wgsl` | Partial | Same separable Gaussian structure; our sigmas and tap caps are our own and no temporal glow accumulation or detiling exists. |
+| `ImageProcessFS`, `ImageProcessBloomFS`, `ImageProcessBlurBloomFS`, `ImageProcessAlphaFS`, `ImageProcessLQNeonFS` | `shaders/tonemap.wgsl`, `shaders/bloom.wgsl`, `post.rs` | Matched display model | The reference applies its rational curve per channel, then one 3×3 colour matrix with per-channel offsets and a single clamp. We match the curve, exposure placement, the matrix position and the sRGB encode (section 2.14.5); `ColorCorrectionEffect` maps onto that matrix. The `ImageProcessAlphaFS` and `ImageProcessLQNeonFS` permutations are still not modelled. |
+| `FXCompositingFS`, `FXCompositingLinearFS`, `ImageProcessFXCompositionFS`, `ImageProcessBlurFXCompositionFS` | `shaders/tonemap.wgsl`, `shaders/bloom.wgsl` | Matched model | The reference stores each layer as `sqrt(clamp(x·0.25))`, adds the decoded layer values, then curves. We store the bloom layer in the same encoding and decode it once in the display pass; scene and sun-ray targets stay linear `Rgba16Float`, so their 4.0 storage ceiling is not imposed (section 2.14.4). |
+| `Bloom1`/`Blur1FS`, `Blur3FS`, `Blur5FS`, `Blur7FS`, `DownSample4x4AvgFS`, `DownSample4x4MaxFS`, `DownSampleGjoelFS`, `DownSampleGjoelMipFS`, `UpSampleTentFS`, `DownSampleGlowTemporal8x8FS`, `FastConvolutionPS`, `FastConvDownsamplePS` | `shaders/bloom.wgsl` | Matched bloom model | The bright pass, mip pyramid, Gaussian taps, tent upsample and stored-domain composition follow the reference (section 2.14); our four-level pyramid, per-level weight `0.5` and `Size / 3` sigma mapping are documented choices. `DownSample4x4*`, temporal glow accumulation, `FastConvolution*` and detiling are not modelled. |
 | `SunRays6FS`, `SunRays9FS`, `SunRays12FS`, `RadialBlur3FS`, `RadialBlur6FS`, `RadialBlur9FS`, `RadialBlur12FS` | `shaders/sun_rays.wgsl` | Partial | Radial march with depth occlusion; direction count and decay are our choices. |
 | `DOFDownSample*`, `DOFResolveNearFS`, `DOFResolveFarFS`, `DOFFullscreen*CoC*`, `BokehNearCoCFS`, `BokehFarCoCFS`, `CheapBokehFS` | `shaders/blur.wgsl` depth-of-field mode | Partial | We blur by the per-pixel CoC with a separable Gaussian; no bokeh disc or near/far CoC dilation. |
 | `SSAOFS`, `SSAOVS`, `SSAOCompositFS`/`VS`, `SSAOBlurXFS`, `SSAOBlurYFS`, `SSAODepthDownFS` | — | Not implemented | Ambient occlusion is fixed to `occ = 0`, `ao = 1`, so the outdoor ambient is always selected. |
@@ -90,8 +90,10 @@ colour; `gpu::tests::neon_outshines_diffuse_and_follows_the_reference_tonemap`
 renders `Neon` and checks the display pixels against the same curve at three
 exposures.
 
-Differs by: the reference's 3×3 matrix is replaced by the documented
-`ColorCorrectionEffect` chain, applied to the sRGB-encoded image.
+Differs by: the reference's 3×3 matrix is the `ColorCorrectionEffect` chain,
+applied after the curve and before the sRGB encode, with one clamp
+(section 2.14.5); its recovered constants are rustblox's mapping of the public
+formula, not the reference's own coefficients.
 
 ### 2.2 Fog — the `CB0[18]`/`FogParams` path of every lighting shader
 
@@ -366,6 +368,114 @@ grass surface, a varied brick wall and a reflecting water region;
 Differs by: no terrain texture arrays, top/side/bottom atlas slices, grass
 blades, wind or screen-space water refraction.
 
+### 2.14 Post chain — bloom layers and the post-curve colour matrix
+
+The reference's bloom is a fixed pyramid rather than one blur, and its display
+pass ends with a colour matrix. Both were reconstructed from the pinned pack.
+
+#### 2.14.1 Bright pass — `DownSampleGjoelFS`, `DownSampleGjoel8UVVS`
+
+The bright pass runs at half resolution and takes nine taps of the scene on
+the 2x2 downsample grid the vertex shader builds: UV offsets of
+`±0.75` texels on the axes and `±0.7051227` texels on the diagonals, plus the
+centre. Each tap is decoded from the sqrt encoding (`4 * x^2`), the nine are
+averaged, and the **maximum channel** of the average drives the knee:
+
+```text
+peak   = max(r, g, b)
+weight = max(peak - Threshold, 0) / (peak + 0.001)
+bright = average * weight * Intensity
+stored = sqrt(clamp(bright * 0.25, 0, 1))
+```
+
+`Threshold` is compared against the maximum channel, not a luminance: a
+saturated emissive whose luminance is below `Threshold` still blooms when one
+channel is above it. `0.001` is the reference's division tail, so a black
+pixel produces zero rather than a NaN. The stored radiance is capped at `4`,
+the value its encoded `1` decodes to.
+
+#### 2.14.2 Mip pyramid — `DownSampleGjoelMipFS`, `UpSampleTentFS`
+
+rustblox builds four levels: half, quarter, eighth and sixteenth resolution.
+The coarser levels are the same nine-tap average with no knee, and they
+average the *stored* sqrt-encoded values of the previous level
+(`DownSampleGjoelMipFS` does not decode). The tent upsample (`UpSampleTentFS`)
+is the separable `(1, 2, 1)^2 / 16` kernel drawn with additive blending into
+the next-higher level, scaled by one runtime weight; we use `0.5` per level
+and divide the bright pass by `1 + 0.5 + 0.25 + 0.125 = 1.875`, so
+`Intensity` keeps its meaning as the layer's average strength.
+
+#### 2.14.3 Blur — `Blur1FS`, `Blur3FS`, `Blur5FS`, `Blur7FS`
+
+`BlurNFS` is an `N`-pair separable Gaussian along one axis with taps at
+`1.5, 3.5, ..., 2N - 0.5` texels and weights `exp(-d^2 / (2 sigma^2))`,
+normalised by `1 + 2 * sum(w)`. rustblox blurs the half-resolution bright
+level with `sigma = Size / 6` (the public `Size / 3` in full-resolution
+pixels) and selects `clamp(ceil(1.5 * sigma), 1, 7)` pairs, so the kernel
+never exceeds `Blur7FS`.
+
+#### 2.14.4 Composition — `FXCompositingFS`, `FXCompositingLinearFS`, `ImageProcessFXCompositionFS`, `ImageProcessBloomFS`, `ImageProcessBloomLinearFS`
+
+`FXCompositingFS` combines three stored layers as
+
+```text
+out = sqrt(clamp((4a^2 + 4b^2 + c^2 * w^2) * 0.25, 0, 1))
+```
+
+where `a` is the scene, `b` the bloom and `c` the third layer scaled by a
+runtime weight. `ImageProcessBloomFS` instead decodes the scene and bloom
+layers and adds them before the curve (`4a^2 + 4b^2`), so the square root is
+the storage encoding, not an extra compositing operation.
+
+rustblox stores the scene in linear `Rgba16Float`, which makes the decode the
+identity. The bloom layer is stored in the reference's sqrt encoding and
+decoded once in the display pass, and the sun-ray target keeps the third
+layer's linear role. The bloom layer is capped at `4.0` (its encoded `1`); the
+scene and ray layers are not, because they never pass through the reference's
+8-bit storage.
+
+#### 2.14.5 Colour matrix — `ImageProcessFS`
+
+`ImageProcessFS` decodes its input, applies the rational curve per channel,
+then one 3x3 matrix with per-channel offsets, and clamps:
+
+```text
+display_linear = clamp(matrix * curve(exposed_radiance) + offset, 0, 1)
+```
+
+The matrix sees the curve's output, before the display's sRGB encode; the
+dithered variants clamp explicitly after the matrix, the plain variants rely
+on the render target's `[0, 1]` range. rustblox folds the whole
+`ColorCorrectionEffect` chain into that matrix: the public formula's
+saturation, contrast, tint and brightness phases are affine, so
+`post::DisplayMatrix` composes them into three rows plus offsets and the
+display pass applies them after the curve. The clamp happens once, after the
+whole chain, as in the reference. A default `ColorCorrectionEffect` is exactly
+the identity matrix.
+
+**Behaviour change.** The public formula is documented on display-referred
+sRGB bytes, and `ColorCorrection::apply` still mirrors that. The display pass
+now applies the same affine map to the curve's *display-linear* output,
+before the sRGB encode, which is where the reference puts it. `Brightness` and
+`Contrast` are therefore linear-display shifts rather than sRGB-byte shifts;
+for the extreme `Contrast = 0.8` capture below, a mid-tone sky pixel reads
+`(0, 239, 255)` in the old position and `(0, 194, 255)` in the reference
+position. Multiple corrections fold into one matrix, so intermediate clamps
+between effects no longer occur.
+
+**NaN handling.** The reference pass has no NaN guard: a non-finite tap would
+propagate through the pyramid. rustblox sanitises non-finite bloom taps to
+zero so one bad radiance value cannot spread, keeps the `0.001` tail, and
+clamps the encoded layer to `[0, 1]` before decoding.
+
+Evidence: `post::tests::display_matrix_reproduces_the_public_correction_formula`,
+`post::tests::display_matrix_composes_in_chain_order`,
+`post::tests::bloom_bright_knee_matches_the_reference_curve`,
+`post::tests::tonemap_applies_the_matrix_after_the_curve`, the updated spec
+vector V11 (`spec_vectors::v11_bloom_threshold`), and the GPU tests
+`gpu::tests::bloom_layer_model_uses_the_reference_bright_pass` and
+`gpu::tests::color_correction_matrix_matches_the_reference_position`.
+
 ## 3. Reference parameters adopted
 
 | Parameter | Value | Where |
@@ -385,6 +495,13 @@ blades, wind or screen-space water refraction.
 | Star sheet density | 45000 cells; threshold `1 - StarCount/45000` | `common.wgsl` |
 | Sky face order | `+X, -X, +Y, -Y, +Z, -Z` | `gpu/sky.rs`, `scene.rs` `SkyFace` |
 | Default sky faces | `rbxasset://textures/sky/sky512_{rt,lf,up,dn,ft,bk}.tex` | reflection defaults, loaded at runtime |
+| Bloom bright-pass grid | 9 taps, `0.75`-texel axes, `0.7051227`-texel diagonals | `bloom.wgsl` |
+| Bloom knee | `max(peak - Threshold, 0) / (peak + 0.001)` on the maximum channel | `bloom.wgsl`, `post.rs` |
+| Bloom layer encoding | `sqrt(clamp(x * 0.25, 0, 1))`, decoded `4x^2`, cap `4.0` | `bloom.wgsl`, `tonemap.wgsl` |
+| Bloom pyramid | 4 levels (1/2, 1/4, 1/8, 1/16), tent weight `0.5`, normalisation `1.875` | `bloom.wgsl`, `renderer.rs`, `targets.rs` |
+| Bloom Gaussian taps | `1.5, 3.5, ... 2N-0.5` texels, `exp(-d^2/2sigma^2)`, `N <= 7` | `bloom.wgsl` |
+| Colour matrix position | after the curve, before the sRGB encode, one clamp | `tonemap.wgsl`, `post.rs` |
+| Correction matrix luma weights | `0.2126, 0.7152, 0.0722` | `post.rs` |
 
 ## 4. Before/after evidence
 
@@ -416,6 +533,39 @@ property blobs; the terrain path is verified through the GPU capture above and
 the engine's terrain tests. That replication gap is tracked with the
 session/network slice, not with the renderer.
 
+### 4.1 Post chain (gaps 2 and 3)
+
+The demo capture `gpu_screenshots_render_reference` is **byte-identical**
+between the parent revision and this change: 0 of 921,600 pixels differ. The
+demo scene enables no post effects, so the display pass reads a zero bloom
+layer and an identity colour matrix; the post-chain rework changes nothing
+where no effect is active. This is the regression baseline: content changes
+only when a `BloomEffect` or a non-default `ColorCorrectionEffect` is present.
+
+The new captures below are build outputs under the git-ignored
+`target/headless/bloom/` and are never committed. They come from the ignored
+GPU tests `gpu::tests::bloom_layer_model_uses_the_reference_bright_pass` and
+`gpu::tests::color_correction_matrix_matches_the_reference_position`.
+
+| Capture | Scene | Observed |
+|:--|:--|:--|
+| `emissive-bloom-off.png` | saturated blue Neon block, no bloom | baseline |
+| `emissive-bloom-on.png` | same, default `BloomEffect` | 1,340 background pixels gain more than 2 sRGB levels, max +32; the block's centre rises from linear `(0.044, 0.366, 0.888)` to `(0.072, 0.479, 0.922)`; at `Intensity 1` the halo is 2,040 pixels, max +54 |
+| `color-correction-neutral.png` | default `ColorCorrectionEffect` | byte-identical to the frame with no effect (identity matrix) |
+| `color-correction-extreme.png` | `Saturation 2`, `Contrast 0.8`, `Brightness 0.05`, tint `(1.1, 0.9, 0.8)` | matches `post::tonemap_with_matrix` at the block centre; the mid-tone sky reads `(0, 194, 255)` against `(0, 239, 255)` for the old display-space position |
+| `color-correction-grey.png` | `Saturation -1` | every channel collapses onto the luminance row |
+
+Measured cost, 1280×720, `render_to_rgba` (including the blocking readback),
+40-frame mean in the debug test profile: 2.83 ms/frame without bloom and
+4.59 ms/frame with the default effect, a **+1.76 ms** delta for the ten-pass
+chain (bright, two blurs, one level-0 accumulate, three mip downsamples and
+three tent upsamples). The previous four-pass chain shaded four
+full-resolution passes; the new chain shades 1.16 full-frame equivalents, and
+its Gaussian runs at half resolution with at most 15 taps instead of up to 65
+full-resolution taps. HDR target memory falls from 22.1 MB (three
+full-resolution `Rgba16Float` targets) to 6.1 MB (two half-resolution scratch
+targets plus the four mip levels), a 16.0 MB reduction.
+
 ## 5. Gaps and open questions
 
 1. **Sky tint and clouds.** The reference's `SkyFS` also tints the faces by a
@@ -423,12 +573,20 @@ session/network slice, not with the renderer.
    The reference's volumetric cloud model (`CloudsVS`/`CloudsCompFS`) is still
    unimplemented, although the default skybox face images themselves already
    contain the stock cloud layer.
-2. **Colour matrix.** `ImageProcessFS` applies a 3×3 matrix plus offsets after
-   the curve. We apply the public `ColorCorrectionEffect` formula in display
-   space instead; the two differ for extreme saturation/contrast values.
-3. **Bloom composition.** The reference composites `sqrt(Σ 4x²)` layers with
-   `FXCompositingFS`; we add linear targets. Our bright pass and Gaussian
-   sigmas are our own.
+2. **Colour matrix — resolved, with caveats.** `ImageProcessFS`'s 3×3 matrix
+   plus offsets is now the post-curve stage and the whole
+   `ColorCorrectionEffect` chain folds into it (section 2.14.5). Remaining:
+   the matrix coefficients are rustblox's mapping of the public formula, not
+   the reference's own constants, and `ColorLutContent` is still applied on
+   the CPU only (the GPU composes the affine chain and ignores the LUT).
+3. **Bloom composition — resolved, with caveats.** The bright pass (9-tap
+   rotated grid, max-channel knee, `sqrt(clamp(x/4))` storage), four-level
+   mip pyramid, `Blur1FS`..`Blur7FS` taps, `UpSampleTentFS` and the layer
+   composition now follow the reference (section 2.14). Remaining: our mip
+   count (4), per-level weight (0.5) and `Size / 3` sigma mapping are
+   documented choices because the reference uploads them as uniforms;
+   `DownSample4x4*`, `FastConvolution*`, temporal glow accumulation and
+   detiling are not modelled.
 4. **Local-light shadows.** `ShadowEvsm*` is used for sun/moon only; local
    light shadow maps remain unimplemented.
 5. **Light grid.** The reference's 3D lightmap, skylight volume, ambient cube

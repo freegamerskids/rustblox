@@ -187,7 +187,11 @@ pub(crate) struct Pipelines {
     pub highlight_composite: RenderPipeline,
     pub sky: RenderPipeline,
     pub blur: RenderPipeline,
+    /// Additive bloom shader: the tent upsample accumulates into the
+    /// next-higher level instead of overwriting it.
     pub bloom: RenderPipeline,
+    /// Additive fullscreen copy, used to accumulate the blurred bright level
+    /// into the bloom result.
     pub fullscreen_add: RenderPipeline,
     pub sun_rays: RenderPipeline,
     pub tonemap: RenderPipeline,
@@ -681,7 +685,7 @@ impl Pipelines {
             &bloom_module,
             &bloom_module,
             HDR_FORMAT,
-            None,
+            Some(additive_blend()),
         );
         let fullscreen_copy = fullscreen_pipeline(
             device,
@@ -692,8 +696,6 @@ impl Pipelines {
             FINAL_FORMAT,
             None,
         );
-        let mut final_pipelines = HashMap::new();
-        final_pipelines.insert(FINAL_FORMAT, fullscreen_copy);
         let fullscreen_add = fullscreen_pipeline(
             device,
             "rbx-render fullscreen add",
@@ -703,6 +705,8 @@ impl Pipelines {
             HDR_FORMAT,
             Some(additive_blend()),
         );
+        let mut final_pipelines = HashMap::new();
+        final_pipelines.insert(FINAL_FORMAT, fullscreen_copy);
         let sun_rays = fullscreen_pipeline(
             device,
             "rbx-render sun rays",

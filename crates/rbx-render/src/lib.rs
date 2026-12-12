@@ -62,10 +62,11 @@ pub use mesh::{
     rounded_box_mesh, special_mesh_unit,
 };
 pub use post::{
-    Bloom, Blur, ColorCorrection, ColorGrading, ColorLut, ColorLutError, DepthOfField,
-    GaussianKernel, PostEffect, PostEffectKind, SunRays, TonemapperPreset, combine_blur_sigmas,
-    depth_of_field_strength, exposure_scale, gaussian_kernel, select_blur, srgb_encode,
-    srgb_encode_color, tonemap, tonemap_channel,
+    BLOOM_LAYER_MAX, Bloom, Blur, ColorCorrection, ColorGrading, ColorLut, ColorLutError,
+    DepthOfField, DisplayMatrix, GaussianKernel, PostEffect, PostEffectKind, SunRays,
+    TonemapperPreset, combine_blur_sigmas, depth_of_field_strength, exposure_scale,
+    gaussian_kernel, select_blur, srgb_encode, srgb_encode_color, tonemap, tonemap_channel,
+    tonemap_with_matrix,
 };
 pub use quality::{
     LightingStyle, PostEffectSupport, QualityLevel, ResolvedQuality, Technology, resolve,

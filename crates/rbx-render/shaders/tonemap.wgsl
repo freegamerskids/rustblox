@@ -1,15 +1,25 @@
-// Exposure, tonemap, sRGB display encoding and the ColorCorrectionEffect
-// chain, in the spec's fixed order. The curve is the reference display pass
-// (ImageProcessFS), applied per channel as the reference does.
-
-struct Correction {
-    params: vec4<f32>, // saturation, contrast, brightness, unused
-    tint: vec4<f32>,   // rgb
-};
+// Exposure, the reference tone curve, the post-curve 3x3 colour matrix, sRGB
+// display encoding and the layer composite, in the reference's order.
+//
+// `ImageProcessFS` decodes its sqrt-encoded input, maps each channel with the
+// rational curve, then applies a 3x3 matrix with per-channel offsets before
+// the display encode. `ColorCorrectionEffect` maps onto that matrix; the
+// matrix rows and offsets arrive pre-composed on the CPU (see
+// `post::DisplayMatrix`). The matrix sees the curve's output, which is
+// display-linear: the reference's swapchain performs the sRGB encode after
+// this shader, and rustblox performs it here, immediately after the matrix.
+//
+// The reference composes up to three sqrt-encoded layers with
+// `sqrt((4a^2 + 4b^2 + c^2) * 0.25)` (`FXCompositingFS`) and decodes them
+// again before the curve (`ImageProcessBloomFS`). The bloom layer keeps the
+// reference's storage window, so it is capped at the 4.0 that an encoded
+// value of 1 decodes to; the float scene and sun-ray targets are not.
 
 struct TonemapUniforms {
-    params: vec4<f32>, // unused (exposure is in the scene radiance), preset (0 default, 1 retro), correction count, unused
-    corrections: array<Correction, 32>,
+    // exposure (already applied to the scene radiance), preset, unused, unused
+    params: vec4<f32>,
+    // One row per output channel; xyz are the matrix row and w the offset.
+    matrix: array<vec4<f32>, 3>,
 };
 
 @group(0) @binding(0) var<uniform> tonemap_params: TonemapUniforms;
@@ -23,22 +33,25 @@ fn vs_main(@builtin(vertex_index) index: u32) -> FullscreenVertexOutput {
     return fullscreen_vertex(fullscreen_corner(index));
 }
 
-fn apply_correction(color: vec3<f32>, correction: Correction) -> vec3<f32> {
-    let y = luminance(color);
-    let saturation = correction.params.x;
-    let contrast = correction.params.y;
-    let brightness = correction.params.z;
-    let c1 = vec3<f32>(y) + (color - vec3<f32>(y)) * (1.0 + saturation);
-    let c2 = (c1 - vec3<f32>(0.5)) * (1.0 + contrast) + vec3<f32>(0.5);
-    let c3 = c2 * correction.tint.rgb;
-    return clamp(c3 + vec3<f32>(brightness), vec3<f32>(0.0), vec3<f32>(1.0));
+fn matrix_row(index: u32) -> vec4<f32> {
+    return tonemap_params.matrix[index];
 }
 
 @fragment
 fn fs_main(input: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let scene = textureSampleLevel(scene_color, color_sampler, input.uv, 0.0).rgb;
-    let bloom = textureSampleLevel(bloom_color, color_sampler, input.uv, 0.0).rgb;
-    let rays = textureSampleLevel(rays_color, color_sampler, input.uv, 0.0).rgb;
+    // The bloom layer is stored sqrt-encoded, as in the reference: the
+    // encoded value 1 decodes to 4, so the layer is capped at 4.0 radiance.
+    let bloom_stored = clamp(
+        textureSampleLevel(bloom_color, color_sampler, input.uv, 0.0).rgb,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    let bloom = bloom_stored * bloom_stored * 4.0;
+    // The third `FXCompositingFS` layer is stored linearly with a weight; our
+    // sun-ray target keeps that role.
+    let rays = clamp(textureSampleLevel(rays_color, color_sampler, input.uv, 0.0).rgb,
+        vec3<f32>(0.0), vec3<f32>(4.0));
     let exposed = max(scene + bloom + rays, vec3<f32>(0.0)) * tonemap_params.params.x;
     var toned: vec3<f32>;
     if tonemap_params.params.y >= 0.5 {
@@ -53,14 +66,18 @@ fn fs_main(input: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         );
     }
     toned = clamp(toned, vec3<f32>(0.0), vec3<f32>(1.0));
-    var display = vec3<f32>(
-        srgb_encode(toned.r),
-        srgb_encode(toned.g),
-        srgb_encode(toned.b),
+    // The reference `ImageProcessFS` applies one matrix plus offsets here and
+    // clamps once (the dithering variant clamps explicitly after the matrix).
+    let corrected = vec3<f32>(
+        dot(toned, matrix_row(0u).xyz) + matrix_row(0u).w,
+        dot(toned, matrix_row(1u).xyz) + matrix_row(1u).w,
+        dot(toned, matrix_row(2u).xyz) + matrix_row(2u).w,
     );
-    let count = min(u32(tonemap_params.params.z + 0.5), 32u);
-    for (var i = 0u; i < count; i = i + 1u) {
-        display = apply_correction(display, tonemap_params.corrections[i]);
-    }
-    return vec4<f32>(display, 1.0);
+    let display_linear = clamp(corrected, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(
+        srgb_encode(display_linear.r),
+        srgb_encode(display_linear.g),
+        srgb_encode(display_linear.b),
+        1.0,
+    );
 }

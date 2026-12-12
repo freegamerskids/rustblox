@@ -8,11 +8,11 @@ use bytemuck::{Pod, Zeroable};
 use rbx_math::{Color3, Vector3};
 
 use crate::decal::face_basis;
+use crate::finite_or;
 use crate::local_light::{LocalLight, LocalLightKind, surface_light_sample_count};
 use crate::material::MaterialCategory;
 use crate::post::{Bloom, PostEffect, TonemapperPreset};
 use crate::scene::{DrawItem, Geometry, RenderSnapshot, TerrainDraw};
-use crate::{finite_clamp, finite_or};
 
 use super::math::{Mat4, sun_light_matrix, view_projection};
 
@@ -20,8 +20,6 @@ use super::math::{Mat4, sun_light_matrix, view_projection};
 pub(crate) const MAX_LIGHTS: usize = 32;
 /// The maximum number of depth-of-field effects a frame uploads.
 pub(crate) const MAX_DOF_EFFECTS: usize = 8;
-/// The maximum number of colour-correction effects a frame uploads.
-pub(crate) const MAX_CORRECTIONS: usize = 32;
 /// The half-angle size of the default sun sprite, in degrees.
 const SUN_ANGULAR_HALF_DEGREES: f32 = 10.5;
 /// The half-angle size of the default moon sprite, in degrees.
@@ -158,7 +156,8 @@ pub(crate) struct BlurUniforms {
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(crate) struct BloomUniforms {
     pub params: [f32; 4],
-    pub texel_dir: [f32; 4],
+    pub texel: [f32; 4],
+    pub misc: [f32; 4],
 }
 
 /// Fullscreen copy/add uniforms, mirroring `FullscreenUniforms` in
@@ -197,20 +196,16 @@ pub(crate) struct HighlightCompositeUniforms {
     pub alpha: [f32; 4],
 }
 
-/// One colour correction, mirroring `Correction` in `tonemap.wgsl`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
-pub(crate) struct CorrectionUniform {
-    pub params: [f32; 4],
-    pub tint: [f32; 4],
-}
-
 /// Tonemap uniforms, mirroring `TonemapUniforms` in `tonemap.wgsl`.
+///
+/// `matrix` holds one row per output channel; `xyz` is the matrix row and `w`
+/// the offset. The CPU folds every enabled `ColorCorrectionEffect` into it
+/// with [`DisplayMatrix::from_corrections`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(crate) struct TonemapUniforms {
     pub params: [f32; 4],
-    pub corrections: [CorrectionUniform; MAX_CORRECTIONS],
+    pub matrix: [[f32; 4]; 3],
 }
 
 /// The per-frame values that are not part of the snapshot but come from the
@@ -734,28 +729,12 @@ pub(crate) fn tonemap_uniforms(snapshot: &RenderSnapshot) -> TonemapUniforms {
             break;
         }
     }
-    let mut corrections = [CorrectionUniform::zeroed(); MAX_CORRECTIONS];
-    let mut count = 0_usize;
+    // The reference uploads one post-curve matrix per frame, so the whole
+    // `ColorCorrectionEffect` chain folds into a single row set here.
+    let mut matrix = crate::post::DisplayMatrix::IDENTITY;
     for effect in &snapshot.post_effects {
         if let PostEffect::ColorCorrection(correction) = effect {
-            if count >= MAX_CORRECTIONS {
-                break;
-            }
-            corrections[count] = CorrectionUniform {
-                params: [
-                    finite_or(correction.saturation, 0.0).max(-1.0),
-                    finite_clamp(correction.contrast, -1.0, 1.0, 0.0),
-                    finite_clamp(correction.brightness, -1.0, 1.0, 0.0),
-                    0.0,
-                ],
-                tint: [
-                    finite_or(correction.tint.r, 1.0),
-                    finite_or(correction.tint.g, 1.0),
-                    finite_or(correction.tint.b, 1.0),
-                    0.0,
-                ],
-            };
-            count += 1;
+            matrix = crate::post::DisplayMatrix::from_correction(*correction).after(matrix);
         }
     }
     TonemapUniforms {
@@ -769,10 +748,58 @@ pub(crate) fn tonemap_uniforms(snapshot: &RenderSnapshot) -> TonemapUniforms {
             } else {
                 0.0
             },
-            count as f32,
+            0.0,
             0.0,
         ],
-        corrections,
+        matrix: matrix.rows,
+    }
+}
+
+/// The bright-pass stage for one bloom effect.
+///
+/// `source_texel` is the texel size of the full-resolution source the pass
+/// reads; the 9-tap grid is relative to that size.
+pub(crate) fn bloom_bright_uniforms(bloom: Bloom, source_texel: [f32; 2]) -> BloomUniforms {
+    BloomUniforms {
+        params: [
+            0.0,
+            finite_or(bloom.threshold, 0.95),
+            finite_or(bloom.intensity, 0.4).max(0.0),
+            bloom.sigma(),
+        ],
+        texel: [source_texel[0], source_texel[1], 0.0, 0.0],
+        misc: [0.0; 4],
+    }
+}
+
+/// One mip level's 9-tap average.
+pub(crate) fn bloom_downsample_uniforms(source_texel: [f32; 2]) -> BloomUniforms {
+    BloomUniforms {
+        params: [1.0, 0.0, 0.0, 0.0],
+        texel: [source_texel[0], source_texel[1], 0.0, 0.0],
+        misc: [0.0; 4],
+    }
+}
+
+/// One direction of the separable Gaussian over the bright level.
+pub(crate) fn bloom_blur_uniforms(
+    sigma: f32,
+    source_texel: [f32; 2],
+    horizontal: bool,
+) -> BloomUniforms {
+    BloomUniforms {
+        params: [2.0, 0.0, 0.0, finite_or(sigma, 0.0)],
+        texel: [source_texel[0], source_texel[1], 0.0, 0.0],
+        misc: [0.0, if horizontal { 0.0 } else { 1.0 }, 0.0, 0.0],
+    }
+}
+
+/// The tent upsample of a lower mip level into the next higher one.
+pub(crate) fn bloom_upsample_uniforms(destination_texel: [f32; 2], weight: f32) -> BloomUniforms {
+    BloomUniforms {
+        params: [3.0, 0.0, 0.0, 0.0],
+        texel: [destination_texel[0], destination_texel[1], 0.0, 0.0],
+        misc: [weight, 0.0, 0.0, 0.0],
     }
 }
 

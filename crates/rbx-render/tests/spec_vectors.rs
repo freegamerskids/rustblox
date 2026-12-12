@@ -622,16 +622,25 @@ fn v11_bloom_threshold() {
         intensity: 0.4,
         size: 0.0,
     };
+    // The reference knee is `max(peak - Threshold, 0) / (peak + 0.001)` on
+    // the maximum channel, not a luminance.
+    let white_weight = (1.0 - 0.95) / 1.001;
     let white = bloom.bright_pass(Color3::new(1.0, 1.0, 1.0));
-    color_near(white, Color3::new(0.05, 0.05, 0.05), TOL);
     color_near(
-        bloom.contribution(white),
-        Color3::new(0.02, 0.02, 0.02),
-        1e-6,
+        white,
+        Color3::new(white_weight, white_weight, white_weight),
+        TOL,
     );
     color_near(
+        bloom.contribution(white),
+        Color3::new(white_weight * 0.4, white_weight * 0.4, white_weight * 0.4),
+        1e-6,
+    );
+    // `(1, 0.9, 0.8)` has luminance 0.914 but a maximum channel of 1, so the
+    // reference bright pass admits it.
+    color_near(
         bloom.bright_pass(Color3::new(1.0, 0.9, 0.8)),
-        Color3::new(0.0, 0.0, 0.0),
+        Color3::new(white_weight, 0.9 * white_weight, 0.8 * white_weight),
         TOL,
     );
     color_near(

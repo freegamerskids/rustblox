@@ -40,6 +40,10 @@ fn create_texture(
     TextureWithView { texture, view }
 }
 
+/// Number of bloom mip levels: the half-, quarter-, eighth- and
+/// sixteenth-resolution levels of the reference's downsample pyramid.
+pub(crate) const BLOOM_MIP_COUNT: usize = 4;
+
 /// The per-size render targets.
 #[derive(Debug)]
 pub(crate) struct Targets {
@@ -49,9 +53,12 @@ pub(crate) struct Targets {
     pub depth: TextureWithView,
     pub a: TextureWithView,
     pub b: TextureWithView,
-    pub bloom: TextureWithView,
-    pub bloom_a: TextureWithView,
-    pub bloom_b: TextureWithView,
+    /// Bloom pyramid. Level 0 accumulates the final bloom at half resolution;
+    /// levels 1.. are the quarter, eighth and sixteenth resolution mips.
+    pub bloom_mips: [TextureWithView; BLOOM_MIP_COUNT],
+    /// Half-resolution ping-pong pair for the bright pass and the separable
+    /// Gaussian (the mip chain is built from the blurred bright level).
+    pub bloom_scratch: [TextureWithView; 2],
     pub rays: TextureWithView,
     pub final_color: TextureWithView,
     pub highlight_mask: TextureWithView,
@@ -76,6 +83,22 @@ impl Targets {
                 hdr_usage,
             )
         };
+        let hdr_sized = |label: &str, level_width: u32, level_height: u32| {
+            create_texture(
+                device,
+                label,
+                level_width,
+                level_height,
+                super::pipelines::HDR_FORMAT,
+                hdr_usage,
+            )
+        };
+        let mip_size = |level: usize| {
+            (
+                (width >> (level + 1)).max(1),
+                (height >> (level + 1)).max(1),
+            )
+        };
         Self {
             width,
             height,
@@ -90,9 +113,22 @@ impl Targets {
             ),
             a: hdr("rbx-render post a"),
             b: hdr("rbx-render post b"),
-            bloom: hdr("rbx-render bloom accumulation"),
-            bloom_a: hdr("rbx-render bloom a"),
-            bloom_b: hdr("rbx-render bloom b"),
+            bloom_mips: std::array::from_fn(|level| {
+                let (level_width, level_height) = mip_size(level);
+                hdr_sized("rbx-render bloom mip", level_width, level_height)
+            }),
+            bloom_scratch: std::array::from_fn(|index| {
+                let (level_width, level_height) = mip_size(0);
+                hdr_sized(
+                    if index == 0 {
+                        "rbx-render bloom bright"
+                    } else {
+                        "rbx-render bloom blur"
+                    },
+                    level_width,
+                    level_height,
+                )
+            }),
             rays: hdr("rbx-render sun rays"),
             final_color: create_texture(
                 device,

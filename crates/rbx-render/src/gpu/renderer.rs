@@ -24,9 +24,8 @@ use super::sky::SkyTextures;
 use super::targets::{Samplers, ShadowTargets, Targets, placeholder_shadow, shadow_texture};
 use super::texture_cache::TextureCache;
 use super::uniforms::{
-    self, BloomUniforms, EffectUniforms, FrameUniforms, FullscreenUniforms,
-    HighlightCompositeUniforms, HighlightDilateUniforms, LightUniform, MAX_LIGHTS, ShadowUniforms,
-    SunRaysUniforms,
+    self, EffectUniforms, FrameUniforms, FullscreenUniforms, HighlightCompositeUniforms,
+    HighlightDilateUniforms, LightUniform, MAX_LIGHTS, ShadowUniforms, SunRaysUniforms,
 };
 use super::world_gui::{WorldGuiPass, WorldGuiSubmission};
 
@@ -1268,7 +1267,7 @@ impl GpuRenderer {
         height: u32,
         view_proj: &Mat4,
     ) -> &'a wgpu::TextureView {
-        clear_texture(encoder, &targets.bloom.view, CLEAR_HDR);
+        clear_texture(encoder, &targets.bloom_mips[0].view, CLEAR_HDR);
         clear_texture(encoder, &targets.rays.view, CLEAR_HDR);
         let mut color_source: &wgpu::TextureView = &targets.scene.view;
         if uniforms::needs_blur(snapshot) {
@@ -1305,13 +1304,15 @@ impl GpuRenderer {
             );
             color_source = &targets.b.view;
         }
-        let texel = [1.0 / width as f32, 1.0 / height as f32];
+        let full_texel = [1.0 / width.max(1) as f32, 1.0 / height.max(1) as f32];
+        let mip_texel = |level: usize| {
+            let level_width = (width >> (level + 1)).max(1);
+            let level_height = (height >> (level + 1)).max(1);
+            [1.0 / level_width as f32, 1.0 / level_height as f32]
+        };
         for bloom in uniforms::bloom_effects(snapshot) {
-            let sigma = bloom.sigma();
-            let bright = BloomUniforms {
-                params: [0.0, bloom.threshold, bloom.intensity, sigma],
-                texel_dir: [texel[0], texel[1], 0.0, 0.0],
-            };
+            // Bright pass into the half-resolution scratch level.
+            let bright = uniforms::bloom_bright_uniforms(bloom, full_texel);
             run_fullscreen(
                 encoder,
                 &self.device,
@@ -1321,56 +1322,80 @@ impl GpuRenderer {
                 bytes_of(&bright),
                 &[(1, color_source)],
                 &[(2, &self.samplers.color)],
-                &targets.bloom_a.view,
+                &targets.bloom_scratch[0].view,
                 wgpu::LoadOp::Clear(CLEAR_HDR),
             );
-            let horizontal = BloomUniforms {
-                params: [1.0, bloom.threshold, bloom.intensity, sigma],
-                texel_dir: [1.0, 0.0, texel[0], texel[1]],
-            };
-            run_fullscreen(
-                encoder,
-                &self.device,
-                "rbx-render bloom horizontal",
-                &self.pipelines.bloom,
-                &self.layouts.bloom,
-                bytes_of(&horizontal),
-                &[(1, &targets.bloom_a.view)],
-                &[(2, &self.samplers.color)],
-                &targets.bloom_b.view,
-                wgpu::LoadOp::Clear(CLEAR_HDR),
-            );
-            let vertical = BloomUniforms {
-                params: [1.0, bloom.threshold, bloom.intensity, sigma],
-                texel_dir: [0.0, 1.0, texel[0], texel[1]],
-            };
-            run_fullscreen(
-                encoder,
-                &self.device,
-                "rbx-render bloom vertical",
-                &self.pipelines.bloom,
-                &self.layouts.bloom,
-                bytes_of(&vertical),
-                &[(1, &targets.bloom_b.view)],
-                &[(2, &self.samplers.color)],
-                &targets.bloom_a.view,
-                wgpu::LoadOp::Clear(CLEAR_HDR),
-            );
-            let add = FullscreenUniforms {
-                params: [0.0, 0.0, 0.0, 0.0],
-            };
+            // The bright half-resolution level blurs with the reference
+            // kernel; the radius is `Size / 3` in full-resolution pixels, so
+            // the half-resolution sigma is half of that.
+            let half_sigma = bloom.sigma() * 0.5;
+            let half_texel = mip_texel(0);
+            for (horizontal, source, destination) in [(true, 0_usize, 1_usize), (false, 1, 0)] {
+                let blur = uniforms::bloom_blur_uniforms(half_sigma, half_texel, horizontal);
+                run_fullscreen(
+                    encoder,
+                    &self.device,
+                    "rbx-render bloom blur",
+                    &self.pipelines.bloom,
+                    &self.layouts.bloom,
+                    bytes_of(&blur),
+                    &[(1, &targets.bloom_scratch[source].view)],
+                    &[(2, &self.samplers.color)],
+                    &targets.bloom_scratch[destination].view,
+                    wgpu::LoadOp::Clear(CLEAR_HDR),
+                );
+            }
+            // The half-resolution blurred level is the pyramid's finest
+            // level; accumulate it into the result level at full weight.
+            let accumulate = FullscreenUniforms { params: [0.0; 4] };
             run_fullscreen(
                 encoder,
                 &self.device,
                 "rbx-render bloom accumulate",
                 &self.pipelines.fullscreen_add,
                 &self.layouts.fullscreen,
-                bytes_of(&add),
-                &[(1, &targets.bloom_a.view)],
+                bytes_of(&accumulate),
+                &[(1, &targets.bloom_scratch[0].view)],
                 &[(2, &self.samplers.color)],
-                &targets.bloom.view,
+                &targets.bloom_mips[0].view,
                 wgpu::LoadOp::Load,
             );
+            let blurred_source = &targets.bloom_scratch[0].view;
+            let mut carried: &wgpu::TextureView = blurred_source;
+            for (level, mip) in targets.bloom_mips.iter().enumerate().skip(1) {
+                let source_texel = mip_texel(level - 1);
+                let downsample = uniforms::bloom_downsample_uniforms(source_texel);
+                run_fullscreen(
+                    encoder,
+                    &self.device,
+                    "rbx-render bloom downsample",
+                    &self.pipelines.bloom,
+                    &self.layouts.bloom,
+                    bytes_of(&downsample),
+                    &[(1, carried)],
+                    &[(2, &self.samplers.color)],
+                    &mip.view,
+                    wgpu::LoadOp::Clear(CLEAR_HDR),
+                );
+                carried = &mip.view;
+            }
+            // Tent upsample accumulates the coarse levels into the finer ones
+            // and finally into level 0, which the tonemap reads.
+            for level in (0..crate::gpu::targets::BLOOM_MIP_COUNT - 1).rev() {
+                let upsample = uniforms::bloom_upsample_uniforms(mip_texel(level), 0.5);
+                run_fullscreen(
+                    encoder,
+                    &self.device,
+                    "rbx-render bloom upsample",
+                    &self.pipelines.bloom,
+                    &self.layouts.bloom,
+                    bytes_of(&upsample),
+                    &[(1, &targets.bloom_mips[level + 1].view)],
+                    &[(2, &self.samplers.color)],
+                    &targets.bloom_mips[level].view,
+                    wgpu::LoadOp::Load,
+                );
+            }
         }
         let effects = uniforms::sun_ray_effects(snapshot);
         if !effects.is_empty()
@@ -1418,7 +1443,7 @@ impl GpuRenderer {
             bytes_of(&uniforms),
             &[
                 (1, color_source),
-                (2, &targets.bloom.view),
+                (2, &targets.bloom_mips[0].view),
                 (3, &targets.rays.view),
             ],
             &[(4, &self.samplers.color)],

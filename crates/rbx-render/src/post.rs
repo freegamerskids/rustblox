@@ -84,6 +84,109 @@ pub struct ColorCorrection {
     pub lut_intensity: f32,
 }
 
+/// A 3x3 colour matrix with per-channel offsets: the reference's post-curve
+/// stage.
+///
+/// `ImageProcessFS` maps the curve's output with one matrix row per output
+/// channel plus an offset. `ColorCorrectionEffect`'s public formula is
+/// affine, so a chain of effects folds into one [`DisplayMatrix`] that the
+/// display pass applies in the reference's position: after the tone curve and
+/// before the sRGB encode. The matrix therefore operates on display-linear
+/// values, while the public formula is documented on display-referred sRGB
+/// bytes; [`ColorCorrection::apply`] remains the byte-domain mirror.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayMatrix {
+    /// One row per output channel; `xyz` is the matrix row and `w` the offset.
+    pub rows: [[f32; 4]; 3],
+}
+
+impl Default for DisplayMatrix {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl DisplayMatrix {
+    /// The identity transform.
+    pub const IDENTITY: Self = Self {
+        rows: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+    };
+
+    /// Applies the matrix to a display-linear value, before the final clamp.
+    pub fn apply(self, color: Color3) -> Color3 {
+        let channel =
+            |row: [f32; 4]| row[0] * color.r + row[1] * color.g + row[2] * color.b + row[3];
+        Color3::new(
+            channel(self.rows[0]),
+            channel(self.rows[1]),
+            channel(self.rows[2]),
+        )
+    }
+
+    /// The transform that applies `self` after `other`.
+    pub fn after(self, other: Self) -> Self {
+        let mut rows = [[0.0_f32; 4]; 3];
+        for (row_index, row) in rows.iter_mut().enumerate() {
+            let first = self.rows[row_index];
+            for (column, value) in row.iter_mut().enumerate().take(3) {
+                *value = first[0] * other.rows[0][column]
+                    + first[1] * other.rows[1][column]
+                    + first[2] * other.rows[2][column];
+            }
+            row[3] = first[0] * other.rows[0][3]
+                + first[1] * other.rows[1][3]
+                + first[2] * other.rows[2][3]
+                + first[3];
+        }
+        Self { rows }
+    }
+
+    /// The matrix for one `ColorCorrectionEffect`'s public formula.
+    ///
+    /// The public formula is
+    /// `c1 = Y + (c - Y)(1 + S)`, `c2 = (c1 - 0.5)(1 + C) + 0.5`,
+    /// `c3 = c2 * TintColor`, `c4 = clamp(c3 + Brightness, 0, 1)`; the first
+    /// three lines are affine and map onto one matrix row set. The clamp
+    /// happens once after the composed matrix, as in the reference.
+    pub fn from_correction(correction: ColorCorrection) -> Self {
+        let saturation = finite_or(correction.saturation, 0.0).max(-1.0);
+        let contrast = finite_or(correction.contrast, 0.0).clamp(-1.0, 1.0);
+        let brightness = finite_or(correction.brightness, 0.0).clamp(-1.0, 1.0);
+        let tint = [
+            finite_or(correction.tint.r, 1.0),
+            finite_or(correction.tint.g, 1.0),
+            finite_or(correction.tint.b, 1.0),
+        ];
+        let luma = [0.2126_f32, 0.7152, 0.0722];
+        let saturate = 1.0 + saturation;
+        let contrast_scale = 1.0 + contrast;
+        let mut rows = [[0.0_f32; 4]; 3];
+        for (row_index, row) in rows.iter_mut().enumerate() {
+            for (column, value) in row.iter_mut().enumerate().take(3) {
+                let identity = if row_index == column { 1.0 } else { 0.0 };
+                *value = contrast_scale
+                    * tint[row_index]
+                    * (saturate * identity - saturation * luma[column]);
+            }
+            row[3] = tint[row_index] * (-0.5 * contrast) + brightness;
+        }
+        Self { rows }
+    }
+
+    /// Folds a chain of corrections in order (the first is applied first).
+    pub fn from_corrections(corrections: &[ColorCorrection]) -> Self {
+        let mut matrix = Self::IDENTITY;
+        for correction in corrections {
+            matrix = Self::from_correction(*correction).after(matrix);
+        }
+        matrix
+    }
+}
+
 impl Default for ColorCorrection {
     fn default() -> Self {
         Self {
@@ -260,26 +363,49 @@ impl Default for Bloom {
     }
 }
 
+/// The decoded radiance of one stored bloom layer.
+///
+/// The reference stores bloom as `sqrt(clamp(x * 0.25, 0, 1))`, so one layer
+/// can represent at most `4.0`.
+pub const BLOOM_LAYER_MAX: f32 = 4.0;
+
 impl Bloom {
-    /// The bright-pass weight for one HDR pixel.
+    /// The bright-pass knee for one HDR pixel.
+    ///
+    /// `DownSampleGjoelFS` drives the knee with the maximum channel, not a
+    /// luminance: `max(peak - Threshold, 0) / (peak + 0.001)`. The factor is
+    /// zero at the threshold and approaches one above it; the `0.001` tail
+    /// keeps a black pixel at zero intensity. The factor is *before*
+    /// `Intensity`, which the shader folds into the same expression.
     pub fn bright_weight(self, color: Color3) -> f32 {
         let threshold = finite_or(self.threshold, 0.95);
-        let y = luminance(color);
-        if threshold >= 1.0 {
-            if y >= 1.0 - 1e-6 { 1.0 } else { 0.0 }
-        } else {
-            (1.0 - threshold / y.max(1e-6)).max(0.0)
-        }
+        let peak = finite_or(color.r, 0.0)
+            .max(finite_or(color.g, 0.0))
+            .max(finite_or(color.b, 0.0))
+            .max(0.0);
+        (peak - threshold).max(0.0) / (peak + 0.001)
     }
 
-    /// The bright-pass contribution before the Gaussian blur.
+    /// The bright-pass contribution before the Gaussian blur, capped at the
+    /// decoded range of one stored bloom layer.
     pub fn bright_pass(self, color: Color3) -> Color3 {
-        color_scale(color, self.bright_weight(color))
+        let scaled = color_scale(color, self.bright_weight(color));
+        Color3::new(
+            scaled.r.clamp(0.0, BLOOM_LAYER_MAX),
+            scaled.g.clamp(0.0, BLOOM_LAYER_MAX),
+            scaled.b.clamp(0.0, BLOOM_LAYER_MAX),
+        )
     }
 
-    /// The additive bloom term for an already blurred bright pass.
+    /// The additive bloom term for an already blurred bright pass, capped at
+    /// the decoded range of one stored bloom layer.
     pub fn contribution(self, bright_blurred: Color3) -> Color3 {
-        color_scale(bright_blurred, finite_or(self.intensity, 0.4))
+        let scaled = color_scale(bright_blurred, finite_or(self.intensity, 0.4));
+        Color3::new(
+            scaled.r.clamp(0.0, BLOOM_LAYER_MAX),
+            scaled.g.clamp(0.0, BLOOM_LAYER_MAX),
+            scaled.b.clamp(0.0, BLOOM_LAYER_MAX),
+        )
     }
 
     /// The Gaussian sigma used when `size` is above zero.
@@ -551,8 +677,47 @@ pub fn tonemap_channel(radiance: f32, exposure_compensation: f32, preset: Tonema
 ///
 /// Every channel passes through the curve independently, as in the reference
 /// display pass (`ImageProcessFS`). `Retro` uses the same per-channel mapping
-/// and then mixes 15% luminance for its documented slight desaturation.
+/// and then mixes 15% luminance for its documented slight desaturation. The
+/// colour matrix is the identity, so this mirrors a frame with no active
+/// `ColorCorrectionEffect`; [`tonemap_with_matrix`] is the whole operator.
 pub fn tonemap(color: Color3, exposure_compensation: f32, preset: TonemapperPreset) -> Color3 {
+    tonemap_with_matrix(
+        color,
+        exposure_compensation,
+        preset,
+        DisplayMatrix::IDENTITY,
+    )
+}
+
+/// Applies exposure, the tonemap preset, the post-curve colour matrix and
+/// sRGB encoding.
+///
+/// This is the whole display pass in `ImageProcessFS`'s order: curve, then
+/// matrix plus offsets (the `ColorCorrectionEffect` chain), then the display
+/// encode. The matrix sees the curve's output, which is display-linear, and
+/// the result is clamped once afterwards, exactly as the reference's dithered
+/// display variant clamps after its matrix.
+pub fn tonemap_with_matrix(
+    color: Color3,
+    exposure_compensation: f32,
+    preset: TonemapperPreset,
+    matrix: DisplayMatrix,
+) -> Color3 {
+    let display = tonemap_display_linear(color, exposure_compensation, preset);
+    let corrected = matrix.apply(display);
+    Color3::new(
+        srgb_encode(corrected.r.clamp(0.0, 1.0)),
+        srgb_encode(corrected.g.clamp(0.0, 1.0)),
+        srgb_encode(corrected.b.clamp(0.0, 1.0)),
+    )
+}
+
+/// The curve's output for one colour, display-linear and bounded to `[0, 1]`.
+fn tonemap_display_linear(
+    color: Color3,
+    exposure_compensation: f32,
+    preset: TonemapperPreset,
+) -> Color3 {
     let scale = exposure_scale(exposure_compensation);
     let exposed = [
         finite_or(color.r, 0.0).max(0.0) * scale,
@@ -568,9 +733,9 @@ pub fn tonemap(color: Color3, exposure_compensation: f32, preset: TonemapperPres
         toned = toned.map(|channel| grey + (channel - grey) * (1.0 - 0.15));
     }
     Color3::new(
-        srgb_encode(toned[0].clamp(0.0, 1.0)),
-        srgb_encode(toned[1].clamp(0.0, 1.0)),
-        srgb_encode(toned[2].clamp(0.0, 1.0)),
+        toned[0].clamp(0.0, 1.0),
+        toned[1].clamp(0.0, 1.0),
+        toned[2].clamp(0.0, 1.0),
     )
 }
 
@@ -650,5 +815,120 @@ mod tests {
         let lut = super::ColorLut::from_fn(Color3::new);
         let white = lut.sample(Color3::new(1.0, 1.0, 1.0));
         assert!((white.r - 1.0).abs() < 1e-6 && (white.g - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn display_matrix_reproduces_the_public_correction_formula() {
+        let corrections = [
+            ColorCorrection::default(),
+            ColorCorrection {
+                saturation: 2.0,
+                ..ColorCorrection::default()
+            },
+            ColorCorrection {
+                contrast: 0.8,
+                brightness: 0.1,
+                ..ColorCorrection::default()
+            },
+            ColorCorrection {
+                saturation: -1.0,
+                contrast: -0.5,
+                brightness: -0.25,
+                tint: Color3::new(1.2, 0.8, 0.6),
+                ..ColorCorrection::default()
+            },
+        ];
+        let colors = [
+            Color3::new(0.0, 0.0, 0.0),
+            Color3::new(0.25, 0.5, 0.75),
+            Color3::new(1.0, 0.0, 0.2),
+            Color3::new(0.1, 0.9, 0.4),
+        ];
+        for correction in corrections {
+            let matrix = super::DisplayMatrix::from_correction(correction);
+            for color in colors {
+                let through_matrix = matrix.apply(color);
+                let through_formula = correction.apply(color);
+                for (a, b) in [
+                    (through_matrix.r, through_formula.r),
+                    (through_matrix.g, through_formula.g),
+                    (through_matrix.b, through_formula.b),
+                ] {
+                    assert!(
+                        (a.clamp(0.0, 1.0) - b).abs() < 1e-5,
+                        "{correction:?} on {color:?}: matrix {a} vs formula {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn display_matrix_composes_in_chain_order() {
+        let first = ColorCorrection {
+            saturation: 1.5,
+            ..ColorCorrection::default()
+        };
+        let second = ColorCorrection {
+            contrast: 0.6,
+            tint: Color3::new(0.9, 1.1, 1.0),
+            ..ColorCorrection::default()
+        };
+        let composed = super::DisplayMatrix::from_corrections(&[first, second]);
+        let sequential = super::DisplayMatrix::from_correction(second)
+            .apply(super::DisplayMatrix::from_correction(first).apply(Color3::new(0.2, 0.6, 0.9)));
+        let through = composed.apply(Color3::new(0.2, 0.6, 0.9));
+        assert!((through.r - sequential.r).abs() < 1e-6);
+        assert!((through.g - sequential.g).abs() < 1e-6);
+        assert!((through.b - sequential.b).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bloom_bright_knee_matches_the_reference_curve() {
+        let bloom = Bloom::default();
+        assert_eq!(bloom.bright_weight(Color3::new(0.0, 0.0, 0.0)), 0.0);
+        assert_eq!(bloom.bright_weight(Color3::new(0.95, 0.0, 0.0)), 0.0);
+        // The maximum channel drives the knee, not the luminance.
+        let red = bloom.bright_weight(Color3::new(2.0, 0.0, 0.0));
+        assert!((red - (2.0 - 0.95) / 2.001).abs() < 1e-6);
+        let green = Color3::new(0.0, 2.0, 0.0);
+        assert_eq!(bloom.bright_weight(green), red);
+        // Threshold zero still gives zero weight at zero radiance.
+        let open = Bloom {
+            threshold: 0.0,
+            ..bloom
+        };
+        assert_eq!(open.bright_weight(Color3::new(0.0, 0.0, 0.0)), 0.0);
+        // A bright pixel approaches one.
+        assert!(bloom.bright_weight(Color3::new(100.0, 100.0, 100.0)) > 0.99);
+    }
+
+    #[test]
+    fn tonemap_applies_the_matrix_after_the_curve() {
+        let color = Color3::new(1.0, 0.2, 0.1);
+        let matrix = super::DisplayMatrix::from_correction(ColorCorrection {
+            saturation: 2.0,
+            contrast: 0.5,
+            ..ColorCorrection::default()
+        });
+        let through = super::tonemap_with_matrix(color, 0.0, TonemapperPreset::Default, matrix);
+        let curve = super::tonemap(color, 0.0, TonemapperPreset::Default);
+        let curve_linear = Color3::new(
+            srgb_decode(curve.r),
+            srgb_decode(curve.g),
+            srgb_decode(curve.b),
+        );
+        let expected = matrix.apply(curve_linear);
+        assert!((srgb_decode(through.r) - expected.r.clamp(0.0, 1.0)).abs() < 1e-5);
+        assert!((srgb_decode(through.g) - expected.g.clamp(0.0, 1.0)).abs() < 1e-5);
+        assert!((srgb_decode(through.b) - expected.b.clamp(0.0, 1.0)).abs() < 1e-5);
+        // The identity matrix is the neutral display pass.
+        let neutral = super::tonemap_with_matrix(
+            color,
+            0.0,
+            TonemapperPreset::Default,
+            super::DisplayMatrix::IDENTITY,
+        );
+        assert_eq!(neutral, curve);
     }
 }

@@ -1579,7 +1579,8 @@ order:
 3. `BloomEffect`
 4. `SunRaysEffect`
 5. tonemap (§3.10.4), including `ColorGradingEffect`
-6. `ColorCorrectionEffect`
+6. `ColorCorrectionEffect`, folded into the display pass's post-curve matrix
+   (see below)
 
 Exposure is not a separate post step: `ExposureCompensation` multiplies the
 scene radiance while the lighting passes write it, before bloom and sun rays
@@ -1611,7 +1612,10 @@ Parameters and defaults [S25]:
 | `ColorLutIntensity` | `1` | Blend factor for the LUT |
 
 The canonical per-pixel formula is **rustblox choice**, ordered as documented
-by the parameter meanings [S25]:
+by the parameter meanings [S25]. It is affine before the final clamp, and the
+display pass applies it in the reference's position: after the tone curve and
+before the sRGB encode. `ColorCorrection::apply` is the display-referred byte
+mirror; `DisplayMatrix` is the affine part the GPU applies.
 
 ```text
 Y = 0.2126*R + 0.7152*G + 0.0722*B
@@ -1626,8 +1630,12 @@ if ColorLutContent is present:
 `Brightness` and `Contrast` are clamped to `[-1, 1]`; `Saturation` is clamped
 to at least `-1` and has no upper clamp. The LUT is a 32×32×32 RGB cube
 sampled with trilinear filtering; the asset encoding is out of scope and an
-unreadable LUT is ignored. The formula operates on display-referred `[0, 1]`
-values, after the tonemap.
+unreadable LUT is ignored. The five phases fold into one 3×3 matrix plus
+offsets; a chain of effects composes its matrices and clamps once after the
+whole chain, matching `ImageProcessFS`'s single matrix and clamp. The matrix
+is applied to the tone curve's display-linear output, before the sRGB encode,
+so `Brightness` and `Contrast` are linear-display shifts rather than
+sRGB-byte shifts. A default `ColorCorrectionEffect` is the identity.
 
 #### 3.12.3 BloomEffect
 
@@ -1635,29 +1643,30 @@ Parameters and defaults [S26]:
 
 | Parameter | Default | Meaning |
 |:----------|:--------|:--------|
-| `Threshold` | `0.95` | Luminance above which a pixel blooms; `0` blooms everything, `1` only white |
+| `Threshold` | `0.95` | Maximum channel above which a pixel blooms; `0` blooms every non-black pixel, `1` needs more than full white |
 | `Intensity` | `0.4` | Additive strength of the blurred bright pass |
-| `Size` | `24` | Bloom radius in pixels; `0` disables bleed but keeps the colour adjustment |
+| `Size` | `24` | Bloom radius in pixels; `0` removes the Gaussian blur but the fixed pyramid still bleeds |
 
-The canonical bright-pass weight is **rustblox choice**:
+The canonical bright-pass weight is the reference's
+`DownSampleGjoelFS` knee (`docs/spec/render.md` §2.14):
 
 ```text
-Y = 0.2126*R + 0.7152*G + 0.0722*B
-if Threshold >= 1:
-    weight = 1 if Y >= 1 - 1e-6 else 0
-else:
-    weight = max(0, 1 - Threshold / max(Y, 1e-6))
-bright = color * weight
-bloom = Intensity * gaussian_blur(bright, sigma = Size / 3)
-out = color + bloom
+peak = max(R, G, B)
+weight = max(peak - Threshold, 0) / (peak + 0.001)
+bright = min(color * weight, 4)
 ```
 
-The `Threshold = 1` case is a **rustblox choice** that keeps the documented
-"only pure white blooms" behaviour at the endpoint; for `Threshold < 1` the
-weight is zero at or below the threshold and rises toward `1` as luminance
-grows. When `Size = 0`, `bloom = Intensity * bright` without the blur. Multiple
-`BloomEffect` objects add their `bloom` terms. The bright pass is computed on
-HDR radiance before the tonemap, so `Neon` and the sun can bloom.
+The maximum channel, not a luminance, selects the pixel: a saturated emissive
+whose luminance is below `Threshold` still blooms when one channel is above
+it. The `0.001` tail keeps a black pixel at zero. The GPU spreads the bright
+layer over a fixed four-level pyramid (half, quarter, eighth and sixteenth
+resolution); `Size / 3` is the Gaussian sigma in full-resolution pixels
+(`Size / 6` at the half-resolution bright level, capped at `Blur7FS`'s seven
+tap pairs). `Size` therefore scales the blur but the pyramid still bleeds at
+`Size = 0`. `Bloom::bright_pass` and `Bloom::contribution` are the CPU mirror
+of the pre-pyramid layer. Multiple `BloomEffect` objects add their layers. The
+bright pass is computed on HDR radiance before the tonemap, so `Neon` and the
+sun can bloom.
 
 #### 3.12.4 BlurEffect
 
@@ -2111,16 +2120,18 @@ Additional one-channel checks:
 
 ### V11. Bloom threshold
 
-`Threshold = 0.95`, `Intensity = 0.4`, `Size = 0` (no blur), one pixel:
+`Threshold = 0.95`, `Intensity = 0.4`, one pixel. The weight is
+`max(peak - 0.95, 0) / (peak + 0.001)` on the maximum channel:
 
-| Pixel | Luminance | Weight | Added radiance |
-|:------|----------:|-------:|---------------:|
-| `(1, 1, 1)` | `1` | `0.05` | `(0.02, 0.02, 0.02)` |
-| `(1, 0.9, 0.8)` | `0.91404` | `0` | `(0, 0, 0)` |
-| `(0.5, 0.5, 0.5)` | `0.5` | `0` | `(0, 0, 0)` |
+| Pixel | Peak | Weight | Bright layer | Added radiance |
+|:------|-----:|-------:|-------------:|---------------:|
+| `(1, 1, 1)` | `1` | `0.04995005` | `(0.04995005, ...)` | `(0.01998002, ...)` |
+| `(1, 0.9, 0.8)` | `1` | `0.04995005` | `(0.04995005, 0.04495505, 0.03996004)` | `0.4 ×` the layer |
+| `(0.5, 0.5, 0.5)` | `0.5` | `0` | `(0, 0, 0)` | `(0, 0, 0)` |
 
-With `Size = 24`, the same added energy is spread by a Gaussian with
-`sigma = 8` pixels.
+With `Size = 24`, the bright layer is blurred with `sigma = 8` pixels at full
+resolution and spread over the four-level pyramid; the pyramid adds the coarse
+levels with weight `0.5` and the bright pass is normalised by `1.875`.
 
 ### V12. Depth of field
 
