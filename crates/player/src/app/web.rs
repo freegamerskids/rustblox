@@ -11,6 +11,7 @@
 //! zero, which is what the app's own error and empty states consume. No test
 //! constructs the production transport.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
@@ -45,6 +46,8 @@ pub struct AppWeb {
     credential: Option<SessionCredential>,
     agent: Option<ureq::Agent>,
     offline_identity: Option<AuthenticatedUser>,
+    /// The latest CSRF token handed out by a 403 response for this session.
+    csrf_token: RefCell<Option<String>>,
 }
 
 impl fmt::Debug for AppWeb {
@@ -64,6 +67,7 @@ impl AppWeb {
             credential: None,
             agent: None,
             offline_identity: None,
+            csrf_token: RefCell::new(None),
         }
     }
 
@@ -77,6 +81,7 @@ impl AppWeb {
             credential,
             agent: Some(agent),
             offline_identity: None,
+            csrf_token: RefCell::new(None),
         }
     }
 
@@ -184,6 +189,39 @@ impl AppWeb {
     fn may_receive_credential(host: &str) -> bool {
         is_roblox_host(host) && !CREDENTIAL_EXEMPT.contains(&host)
     }
+
+    /// The headers this transport adds to one outgoing request.
+    fn outgoing_headers(
+        &self,
+        method: &str,
+        host: &str,
+        request: &WebRequest,
+    ) -> Vec<(String, String)> {
+        let mut headers = vec![("User-Agent".to_owned(), APP_USER_AGENT.to_owned())];
+        for (name, value) in &request.headers {
+            if is_forbidden_header(name) {
+                continue;
+            }
+            headers.push((name.clone(), value.clone()));
+        }
+        if let Some(credential) = &self.credential
+            && AppWeb::may_receive_credential(host)
+        {
+            headers.push((
+                "Cookie".to_owned(),
+                format!(
+                    ".ROBLOSECURITY={}",
+                    String::from_utf8_lossy(credential.expose())
+                ),
+            ));
+        }
+        if is_mutating_method(method)
+            && let Some(token) = self.csrf_token.borrow().as_ref()
+        {
+            headers.push(("X-CSRF-TOKEN".to_owned(), token.clone()));
+        }
+        headers
+    }
 }
 
 /// The user the web session belongs to.
@@ -208,6 +246,7 @@ impl WebApi for AppWeb {
         let mut url = request.url.clone();
         let mut method = request.method.to_ascii_uppercase();
         let mut body = request.body.clone();
+        let mut csrf_retried = false;
         for _ in 0..=MAX_REDIRECTS {
             let parsed = parse_url(&url)?;
             if !is_roblox_host(&parsed.host) {
@@ -216,22 +255,10 @@ impl WebApi for AppWeb {
                     parsed.host
                 )));
             }
+            let headers = self.outgoing_headers(&method, &parsed.host, &request);
             let mut outgoing = agent.request(&method, &url);
-            outgoing = outgoing.set("User-Agent", APP_USER_AGENT);
-            for (name, value) in &request.headers {
-                if is_forbidden_header(name) {
-                    continue;
-                }
+            for (name, value) in &headers {
                 outgoing = outgoing.set(name, value);
-            }
-            if let Some(credential) = &self.credential
-                && AppWeb::may_receive_credential(&parsed.host)
-            {
-                let value = format!(
-                    ".ROBLOSECURITY={}",
-                    String::from_utf8_lossy(credential.expose())
-                );
-                outgoing = outgoing.set("Cookie", &value);
             }
             let response = if body.is_empty() {
                 outgoing.call()
@@ -241,6 +268,14 @@ impl WebApi for AppWeb {
             let response = match response {
                 Ok(response) => response,
                 Err(ureq::Error::Status(status, response)) => {
+                    if status == 403
+                        && !csrf_retried
+                        && let Some(token) = response.header("x-csrf-token")
+                    {
+                        *self.csrf_token.borrow_mut() = Some(token.to_owned());
+                        csrf_retried = true;
+                        continue;
+                    }
                     return response_from_ureq(status, response, &method, &mut body);
                 }
                 Err(ureq::Error::Transport(error)) => {
@@ -343,6 +378,11 @@ fn is_roblox_host(host: &str) -> bool {
         || host.ends_with(".rbxcdn.com")
 }
 
+/// Whether a method changes server state and should carry the CSRF token.
+fn is_mutating_method(method: &str) -> bool {
+    !matches!(method, "GET" | "HEAD" | "OPTIONS")
+}
+
 /// Headers a script may not set on an app request.
 fn is_forbidden_header(name: &str) -> bool {
     matches!(
@@ -404,6 +444,25 @@ mod tests {
             resolve_location("https://a.roblox.com/x", "//b.roblox.com/q"),
             "https://b.roblox.com/q"
         );
+    }
+
+    #[test]
+    fn the_csrf_token_is_cached_for_mutating_requests_only() {
+        let web = AppWeb::online(None);
+        let request = WebRequest::get("https://apis.roblox.com/v1/test");
+        assert!(
+            !web.outgoing_headers("GET", "apis.roblox.com", &request)
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("x-csrf-token"))
+        );
+        *web.csrf_token.borrow_mut() = Some("csrf-test-token".to_owned());
+        let headers = web.outgoing_headers("POST", "apis.roblox.com", &request);
+        assert!(headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("x-csrf-token") && value == "csrf-test-token"
+        }));
+        assert!(!is_mutating_method("GET"));
+        assert!(is_mutating_method("POST"));
+        assert!(is_mutating_method("DELETE"));
     }
 
     #[test]
