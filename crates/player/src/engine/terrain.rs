@@ -64,6 +64,17 @@ pub struct TerrainEligibility {
     pub collision_group: String,
 }
 
+/// One configured Expanded-Terrain material slot.
+#[derive(Debug, Clone)]
+struct MaterialSlot {
+    /// The base material the slot uses for physical behaviour.
+    base: rbx_terrain::Material,
+    /// The `MaterialVariant` name, empty when the slot only tints the base.
+    variant: String,
+    /// The slot's colour tint.
+    color: Color3,
+}
+
 /// One live terrain value and its derived products.
 pub struct TerrainEngine {
     dom: Rc<Dom>,
@@ -76,6 +87,8 @@ pub struct TerrainEngine {
     regions: HashMap<u64, rbx_terrain::TerrainRegion>,
     next_region: u64,
     diagnostics: Vec<String>,
+    /// The Expanded-Terrain material slots. Slots 0 and 1 are reserved.
+    slots: [Option<MaterialSlot>; 64],
 }
 
 impl std::fmt::Debug for TerrainEngine {
@@ -186,6 +199,7 @@ impl TerrainEngine {
             regions: HashMap::new(),
             next_region: 1,
             diagnostics: Vec::new(),
+            slots: std::array::from_fn(|_| None),
         };
         engine.world = engine.dom.identity();
         engine.collect_diagnostics();
@@ -917,6 +931,139 @@ impl TerrainProvider for TerrainEngine {
         cell_vector(self.terrain.world_to_cell_prefer_empty(position))
     }
 
+    fn get_cell(&mut self, cell: Vector3int16) -> Result<(u32, u32, u32), TerrainApiError> {
+        let voxel = self.terrain.voxel_at(cell);
+        let material = if voxel.is_solid() {
+            legacy_material_value(voxel.solid_material())
+        } else {
+            // `Empty` for an empty or water-only cell.
+            0
+        };
+        // The legacy block and orientation have no smooth-terrain analogue;
+        // the documented compatibility value is `Solid`/`NegZ`.
+        Ok((material, 0, 0))
+    }
+
+    fn set_cell(&mut self, cell: Vector3int16, material: u32) -> Result<(), TerrainApiError> {
+        let material = legacy_material(material)?;
+        let region = cell_region(cell)?;
+        self.write_legacy_region(region, material, [1, 1, 1])?;
+        self.after_edit()
+    }
+
+    fn set_cells(&mut self, region: Region3int16, material: u32) -> Result<(), TerrainApiError> {
+        let material = legacy_material(material)?;
+        let size = [
+            i32::from(region.max.x) - i32::from(region.min.x),
+            i32::from(region.max.y) - i32::from(region.min.y),
+            i32::from(region.max.z) - i32::from(region.min.z),
+        ];
+        if size.iter().any(|value| *value <= 0) {
+            return Err(TerrainApiError::new(
+                "SetCells expects a region ordered on every axis",
+            ));
+        }
+        let size = [size[0] as usize, size[1] as usize, size[2] as usize];
+        let volume = size[0]
+            .checked_mul(size[1])
+            .and_then(|value| value.checked_mul(size[2]))
+            .ok_or_else(|| TerrainApiError::new("the cell region is too large"))?;
+        if volume > 4_194_304 {
+            return Err(TerrainApiError::new(
+                "SetCells exceeds the 4,194,304-cell region limit",
+            ));
+        }
+        let studs = Region3::new(
+            Vector3::new(
+                f32::from(region.min.x) * 4.0,
+                f32::from(region.min.y) * 4.0,
+                f32::from(region.min.z) * 4.0,
+            ),
+            Vector3::new(
+                f32::from(region.max.x) * 4.0,
+                f32::from(region.max.y) * 4.0,
+                f32::from(region.max.z) * 4.0,
+            ),
+        );
+        self.write_legacy_region(studs, material, size)?;
+        self.after_edit()
+    }
+
+    fn get_water_cell(&mut self, cell: Vector3int16) -> Result<(bool, u32, u32), TerrainApiError> {
+        let voxel = self.terrain.voxel_at(cell);
+        // `WaterForce.None` and `WaterDirection.NegX` are the compatibility
+        // values; the force fields have no smooth-terrain analogue.
+        Ok((voxel.liquid_occupancy() > 0.0, 0, 0))
+    }
+
+    fn set_water_cell(&mut self, cell: Vector3int16) -> Result<(), TerrainApiError> {
+        let region = cell_region(cell)?;
+        let channels = ChannelWrite {
+            liquid_occupancy: Some(vec![1.0]),
+            ..ChannelWrite::default()
+        };
+        self.terrain
+            .write_voxel_channels(region, 4.0, &channels)
+            .map_err(Self::terrain_error)?;
+        self.after_edit()
+    }
+
+    fn get_material_slot(
+        &mut self,
+        slot: u32,
+    ) -> Result<Option<(u32, String, Color3)>, TerrainApiError> {
+        let Some(index) = slot_read_index(slot)? else {
+            return Ok(None);
+        };
+        let Some(entry) = self.slots[index].as_ref() else {
+            return Ok(None);
+        };
+        Ok(Some((
+            Self::material_value(entry.base),
+            entry.variant.clone(),
+            entry.color,
+        )))
+    }
+
+    fn set_material_slot(
+        &mut self,
+        slot: u32,
+        base_material: u32,
+        variant: &str,
+        color: Color3,
+    ) -> Result<(), TerrainApiError> {
+        let index = slot_index(slot)?;
+        let base = Self::material(base_material)?;
+        if matches!(
+            base,
+            rbx_terrain::Material::Air | rbx_terrain::Material::Water
+        ) {
+            return Err(TerrainApiError::new(
+                "a material slot's base material cannot be Air or Water",
+            ));
+        }
+        if !color.r.is_finite() || !color.g.is_finite() || !color.b.is_finite() {
+            return Err(TerrainApiError::new("the slot colour must be finite"));
+        }
+        if !variant.is_empty() && !self.find_material_variant(base, variant) {
+            return Err(TerrainApiError::new(format!(
+                "no MaterialVariant named {variant:?} exists for this base material"
+            )));
+        }
+        self.slots[index] = Some(MaterialSlot {
+            base,
+            variant: variant.to_owned(),
+            color,
+        });
+        Ok(())
+    }
+
+    fn reset_material_slot(&mut self, slot: u32) -> Result<(), TerrainApiError> {
+        let index = slot_index(slot)?;
+        self.slots[index] = None;
+        Ok(())
+    }
+
     fn get_material_color(&mut self, material: u32) -> Result<Color3, TerrainApiError> {
         let material = Self::material(material)?;
         self.terrain
@@ -931,6 +1078,116 @@ impl TerrainProvider for TerrainEngine {
             .map_err(Self::terrain_error)?;
         self.after_edit()
     }
+}
+
+impl TerrainEngine {
+    /// Writes a legacy whole-cell region at full occupancy.
+    fn write_legacy_region(
+        &mut self,
+        region: Region3,
+        material: rbx_terrain::Material,
+        size: [usize; 3],
+    ) -> Result<(), TerrainApiError> {
+        let volume = size[0]
+            .checked_mul(size[1])
+            .and_then(|value| value.checked_mul(size[2]))
+            .ok_or_else(|| TerrainApiError::new("the cell region is too large"))?;
+        let occupancy = if material == rbx_terrain::Material::Air {
+            0.0
+        } else {
+            1.0
+        };
+        let data = VoxelData::new(size, vec![material; volume], vec![occupancy; volume])
+            .map_err(Self::terrain_error)?;
+        self.terrain
+            .write_voxels(region, 4.0, &data)
+            .map_err(Self::terrain_error)
+    }
+
+    /// Whether a `MaterialVariant` with this name exists for `base`.
+    fn find_material_variant(&self, base: rbx_terrain::Material, name: &str) -> bool {
+        let base_value = Self::material_value(base);
+        self.dom
+            .root()
+            .descendants()
+            .into_iter()
+            .filter(|instance| instance.class_name() == "MaterialVariant")
+            .any(|instance| {
+                instance.name() == name
+                    && matches!(
+                        instance.get_property("BaseMaterial"),
+                        Some(Variant::Enum(value)) if value.0 == base_value
+                    )
+            })
+    }
+}
+
+/// The root region of one legacy cell.
+fn cell_region(cell: Vector3int16) -> Result<Region3, TerrainApiError> {
+    let min = Vector3::new(
+        f32::from(cell.x) * 4.0,
+        f32::from(cell.y) * 4.0,
+        f32::from(cell.z) * 4.0,
+    );
+    Ok(Region3::new(min, min + Vector3::new(4.0, 4.0, 4.0)))
+}
+
+/// The slot a `GetMaterialSlot` call may read, or `None` for the reserved
+/// slots 0 and 1.
+fn slot_read_index(slot: u32) -> Result<Option<usize>, TerrainApiError> {
+    if slot > 63 {
+        return Err(TerrainApiError::new(format!(
+            "material slot {slot} is out of range (0..63)"
+        )));
+    }
+    Ok((slot >= 2).then_some(slot as usize))
+}
+
+/// A validated writable material-slot index.
+fn slot_index(slot: u32) -> Result<usize, TerrainApiError> {
+    if !(2..64).contains(&slot) {
+        return Err(TerrainApiError::new(format!(
+            "material slot {slot} is reserved or out of range (2..63)"
+        )));
+    }
+    Ok(slot as usize)
+}
+
+/// The documented `Enum.CellMaterial` to smooth-terrain material conversion.
+fn legacy_material(value: u32) -> Result<rbx_terrain::Material, TerrainApiError> {
+    use rbx_terrain::Material;
+    let material = match value {
+        0 => Material::Air,
+        1 => Material::Grass,
+        2 => Material::Sand,
+        3 => Material::Brick,
+        4 => Material::Slate,
+        5 => Material::Asphalt,
+        6 | 7 | 8 | 12 | 14 => Material::Concrete,
+        9 | 10 => Material::WoodPlanks,
+        11 => Material::Asphalt,
+        13 => Material::Pavement,
+        15 => Material::Sandstone,
+        16 => Material::Ice,
+        17 => Material::Water,
+        other => {
+            return Err(TerrainApiError::new(format!(
+                "unknown CellMaterial value {other}"
+            )));
+        }
+    };
+    Ok(material)
+}
+
+/// The legacy cell material that best matches a smooth material.
+///
+/// The reverse of the documented conversion is not specified; the first
+/// `Enum.CellMaterial` item whose conversion names `material` wins, and a
+/// material with no legacy equivalent reads as `Empty`.
+fn legacy_material_value(material: rbx_terrain::Material) -> u32 {
+    (0..=17)
+        .find(|value| legacy_material(*value).is_ok_and(|candidate| candidate == material))
+        .unwrap_or(0)
 }
 
 fn cell_vector(cell: Vector3int16) -> Vector3 {
