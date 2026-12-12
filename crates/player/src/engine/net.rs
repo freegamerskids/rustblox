@@ -1532,17 +1532,20 @@ impl ServerNetwork {
 
     /// Queues `Players.PlayerRemoving` and the deferred destroy for one peer.
     fn queue_removal(&mut self, index: usize) {
+        // The session reports local closes here.
+        self.queue_removal_with_reason(index, 0);
+    }
+
+    /// Queues a removal whose `PlayerRemoving` carries `reason`.
+    fn queue_removal_with_reason(&mut self, index: usize, reason: u32) {
         if index >= self.peers.len() || self.peers[index].removing {
             return;
         }
         self.peers[index].removing = true;
         let player = self.peers[index].player;
         if self.peers[index].reported {
-            self.events.push(NetworkEvent::PlayerRemoving {
-                player,
-                // The session reports only local closes here.
-                reason: 0,
-            });
+            self.events
+                .push(NetworkEvent::PlayerRemoving { player, reason });
         }
         if self.queued_removals.insert(player) {
             self.pending_removals.push(player);
@@ -1998,6 +2001,21 @@ impl ServerNetwork {
 impl NetworkService for ServerNetwork {
     fn local_player(&self) -> Option<Ref> {
         None
+    }
+
+    fn kick_player(&mut self, player: Ref, _message: Option<&str>) -> bool {
+        let Some(index) = self.peer_for_player(player) else {
+            return false;
+        };
+        let now = self.tick();
+        if let Some(session) = self.peers[index].session.as_mut()
+            && !session.state().is_closed()
+        {
+            let _ = session.disconnect(now, Some(0));
+        }
+        // `Enum.PlayerExitReason.CreatorKick`.
+        self.queue_removal_with_reason(index, 2);
+        true
     }
 
     fn receive(&mut self) -> Result<(), NetworkError> {
