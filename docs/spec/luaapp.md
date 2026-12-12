@@ -800,7 +800,24 @@ Observed from `player app --headless --frames 300`, the deep-link run with
     values and the session-check inputs); the remaining piece is the native
     launcher call itself, not a Lua-visible storage key.
 
+12. **Native launcher bridge.** `player app` now installs a core script that
+    reproduces the native app controller call after the React root mounts. It
+    resolves the `LuauForgeChunks.bundled` chunk through its own `mount` export,
+    gets the chunk's `loadModule`, and calls the launcher module's factory with
+    a request bridge; the factory returns the launch callable, which receives
+    the app's Rodux store built by the store module's `createStore`. The
+    request bridge has the observed `(url, method, options)` shape, returns the
+    app Promise package's promise, and settles it from
+    `HttpService:RequestInternal` (so it uses the session credential and the
+    CSRF handling). The bridge is version-gated to `0.750.0.7502041`; other
+    versions and synthetic text patches skip it, and a missing chunk, entry or
+    store produces a logged `rustblox app launcher:` warning instead of a
+    guess. This is the host-side equivalent of `initializeWithAppStarter` →
+    `initializeLuaAppWithLoggedInUser` → `startLuaApp`/`userDidLogin`, not a
+    script-name special case in the engine.
+
 Confidence: High for items 1–5 (captured GUI tree, request log, message-bus
 trace); item 6 is untested on the current shell. Item 11 is inferred from the
 bundled module's exports and the official startup log, not from a captured
-native call.
+native call. Item 12's entry names and argument shape are observed in the
+pinned chunk; the launch call is reproduced, not decompiled.

@@ -15,6 +15,7 @@
 //! The visible contract is `docs/spec/luaapp.md`.
 
 pub mod cli;
+mod launcher;
 pub mod web;
 
 use std::cell::RefCell;
@@ -296,7 +297,7 @@ impl App {
         };
         let web = Rc::new(web);
 
-        let warnings = patch.warnings().to_vec();
+        let mut warnings = patch.warnings().to_vec();
 
         let mut engine =
             Engine::with_content(loaded.dom, ScriptContextKind::Client, content.clone())?;
@@ -322,6 +323,7 @@ impl App {
             Variant::Bool(true),
         );
         engine.install_app_core_gui(&patch)?;
+        warnings.extend(launcher::install(&mut engine, &options.version(), &patch)?);
         let player = install_local_player(engine.context().dom().as_ref(), &user)?;
         engine.context_mut().set_local_user_id(Some(user.id));
         // The native shell seeds the home-page session's OmniSessionId before

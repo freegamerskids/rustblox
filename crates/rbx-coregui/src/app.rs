@@ -82,6 +82,16 @@ impl AppPatch {
             .any(|entry| entry.path == "CoreScripts/LuaAppStarterScript")
     }
 
+    /// Whether any patch entry carries compiled bytecode.
+    ///
+    /// The native launcher bridge only applies to the compiled chunk; a
+    /// synthetic text patch boots without it.
+    pub fn has_compiled_modules(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| matches!(entry.module, Some(AppModule::Bytecode(_))))
+    }
+
     /// Builds a patch from text ModuleScripts and folders.
     ///
     /// Test and tooling callers use this to boot a synthetic app tree without

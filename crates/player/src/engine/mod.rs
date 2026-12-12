@@ -275,6 +275,8 @@ pub enum EngineError {
     Service(rbx_services::ServiceError),
     /// The native core UI could not be installed.
     CoreGui(rbx_coregui::CoreGuiError),
+    /// The app shell could not install one of its host pieces.
+    App(String),
     /// The default player scripts could not be installed.
     PlayerModule(String),
     /// The host configuration or a host-owned tree operation is invalid.
@@ -299,6 +301,7 @@ impl fmt::Display for EngineError {
             Self::Content(error) => write!(formatter, "{error}"),
             Self::Service(error) => write!(formatter, "service backend error: {error}"),
             Self::CoreGui(error) => write!(formatter, "core UI error: {error}"),
+            Self::App(message) => write!(formatter, "app host error: {message}"),
             Self::PlayerModule(message) => write!(formatter, "player module error: {message}"),
             Self::Config(message) => formatter.write_str(message),
             Self::CharacterScripts(message) => {
@@ -321,7 +324,7 @@ impl std::error::Error for EngineError {
             Self::Content(error) => Some(error),
             Self::Service(error) => Some(error),
             Self::CoreGui(error) => Some(error),
-            Self::PlayerModule(_) | Self::CharacterScripts(_) => None,
+            Self::App(_) | Self::PlayerModule(_) | Self::CharacterScripts(_) => None,
             Self::Config(_) => None,
             Self::UnrecognizedFormat => None,
         }

@@ -36,6 +36,11 @@ fn the_lua_app_root_mounts_without_script_errors() {
     );
     let core = rbx_coregui::core_gui_root(&app.engine().context().dom())
         .expect("the app DataModel has CoreGui");
+    assert_eq!(
+        core.get_attribute("RustbloxAppLauncher"),
+        Some(rbx_variant::Variant::String("launched".to_owned())),
+        "the native app launcher ran"
+    );
     assert!(
         core.descendants()
             .iter()
