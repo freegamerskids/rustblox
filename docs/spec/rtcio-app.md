@@ -84,18 +84,21 @@ Recovered from the streaming header decoder at 0x3298224 (complete, with a
 
 After byte 6 the stream payload is a sequence of size-prefixed messages (§4).
 
-**Directionality (live, 2026-12-12, MED).** A live edge answered a
-client-opened app-4 control/data pair on **server-initiated unidirectional
-streams**, each beginning with the same 7-byte header (magic 6, version 1,
-app 4, channel id) followed by a 6-byte size-prefixed message consistent with
-`OpenReliableChannelControl`. The client-initiated bidirectional streams
-carried only the client's direction. A Rust client must accept
-`accept_uni` streams and apply the same header and framing rules there; it
-must not assume the server replies on the client's bidirectional stream.
-The 6-byte payload itself was not decoded because the edge closed the
-connection in the same flight; its shape is the reliable-open message of §5.
-The header is not encrypted separately: it is inside the TLS-protected QUIC
-stream and is needed to demultiplex before any payload processing.
+**Directionality (live, 2026-12-12, HIGH after the capture refresh).** A live
+edge answered a client-opened app-4 control/data pair on **server-initiated
+unidirectional streams**: one app-0 and one app-4 stream, each beginning with
+the same 7-byte header (magic 6, version 1, app, channel slot `0x20`) followed
+by `80 00 00 02 00 00` — a 4-byte size prefix (length 2) and the 2-byte
+control payload `00 00`. The client-initiated bidirectional streams carried
+only the client's direction. A Rust client must accept `accept_uni` streams
+and apply the same header and framing rules there; it must not assume the
+server replies on the client's bidirectional stream.
+Earlier capture runs recorded the 6-byte payload as undecoded because the
+edge closed in the same flight. That was an artifact of the receive adapter
+dropping all but the first GRO-coalesced datagram; the refreshed capture reads
+the stream header and the 6-byte message before the close. The header is not
+encrypted separately: it is inside the TLS-protected QUIC stream and is needed
+to demultiplex before any payload processing.
 
 The control channel's id on the wire is `0x6374726c` (ASCII `ctrl`, bytes
 `63 74 72 6c` as a big-endian 4CC). Both the sender (`openSendChannel` at
@@ -164,6 +167,13 @@ A third serializer (0x329830a) writes `01 08 <u32> <u32>`. It is used from
 `RtcAppConnection` vtable method at index 20 (`set/ack`). The exact semantics
 of the two u32s (channel id / wire id pair versus sequence numbers) is
 **OPEN**; it is sent on the control channel like the open messages.
+
+**Live 2026-12-12 (GRO fix).** After the client opens the app-0 and app-4
+control streams, the edge sends `80 00 00 02 00 00` on each: the 4-byte size
+prefix declares the 2-byte payload `00 00`. This is not the 10-byte
+`01 08 …` form above. It behaves as a channel-ready/ack: the client can gate
+application data on receiving one on each control stream. The `00 00`
+message's semantics remain OPEN.
 
 ## 6. Applications
 

@@ -182,15 +182,25 @@ Rules proven live:
   dropped. HIGH.
 * The server's Retry carries TLV1 with version byte `0x02` and a new 16-byte
   server token, and no TLV2. The client keeps its own join `TokenValue`
-  (version `0x01`) in subsequent datagrams. Adopting the server token
-  immediately after Retry causes the edge to stop answering. HIGH (live A/B).
-  **Conflicting observation (2026-12-12, capture analysis):** in a full
-  official-client capture the client does adopt the server's `kind 0x02` token
-  from the third Initial onward and the edge keeps answering; see
-  `rtcio-prefix.md` §6. The two observations differ in *when* adoption starts
-  (immediately vs. after the server's first response). Treat "keep the join
-  token until the server's first reply" as HIGH and later adoption as MED;
-  `RtcioNet`'s live probe must A/B both timings before this is settled.
+  (version `0x01`) in subsequent datagrams. Token-adoption matrix (2026-12-12,
+  re-run after fixing the GRO-coalescing receive bug in `rbx-rtcio`, which had
+  dropped all but the first datagram of a coalesced receive):
+  - **Keep the join token** (every run): Retry, TLS 1.3, exporter and RtcIo
+    channels complete.
+  - **Adopt the server token immediately / before the first server packet**
+    (`AdoptServerToken`): after the Retry the edge stops answering; no server
+    Initial, client PTO, connect timeout. HIGH (unchanged by the receive fix).
+  - **Adopt after the first server packet**
+    (`AdoptServerTokenAfterFirstServerPacket`): previously recorded as a
+    20-server-Initial PTO loop; that run was measured through the dropping
+    adapter. After the fix one probe run completed TLS/ALPN/exporter/channels
+    (11 server Initials), while one live-join run still stalled in Handshake
+    PTO. MED and variable; not a hard rejection.
+  **Official-client capture (2026-12-12):** the client adopts the server's
+  `kind 0x02` token from the third Initial onward and the edge keeps
+  answering; see `rtcio-prefix.md` §6. Treat "keep the join token until the
+  server's first reply" as HIGH; immediate adoption as HIGH-negative; later
+  adoption as MED.
 * Every QUIC reply observed from the edge was RUPP-wrapped. A receiver should
   still accept a bare QUIC packet defensively, but no such reply was seen on
   this transport. HIGH for the observed direction; the bare form is only a
@@ -233,9 +243,19 @@ Header length is 23 (`0x0017`); total 136 bytes. Token bytes are redacted.
   MED for why two are sent (edge/backend layering).
 * A client without timer-driven retransmission sees an ACK-only server Initial
   and no progress. Implement `handle_timer`/PTO retransmission. HIGH
-  (probe-observed; not a server rejection).
-* After the handshake the server sends 1-RTT short-header packets; a native run
-  in this study received them (42-byte payloads) and ACKed successfully.
+  (probe-observed; not a server rejection). **Capture caveat (2026-12-12):**
+  earlier flight traces were taken through `rbx-rtcio`'s GRO-coalescing bug,
+  which kept only the first datagram of a coalesced receive. With the fixed
+  adapter the keep-join-token run processes the server's single 1200-byte
+  Initial datagram (Initial + Handshake CRYPTO coalesced) in full and
+  completes TLS; the earlier "server Initial then nothing" observation does
+  not reproduce for that mode. Immediate token adoption still stalls.
+* After the handshake the server opens its own app-0 and app-4 control
+  streams on server-initiated unidirectional streams: a 7-byte RtcIo header
+  (app, channel slot `0x20`), then `80 00 00 02 00 00` (4-byte size prefix
+  length 2, payload `00 00`). A keep-token join then closes with
+  `APPLICATION_CLOSE` error code 0 (empty reason) 11 ms after the client's
+  first join data; adopt-immediate stays silent; adopt-after is variable.
 
 ### 4.2 ALPN
 
@@ -532,7 +552,7 @@ The probe programs are development tools and are not part of this repository.
 | E6 | ALPN probes | `rbx-rtcio` and `h3` complete; `webtransport-h3` and `h3-29` fail |
 | E7 | Certificate capture + pin comparison | Leaf SHA-256 equals `certHashes[0]`; stock verification fails (no SAN) |
 | E8 | WebTransport CONNECT (`/wt?...`, `X-Rbx-Capabilities`) | No response; OPEN |
-| E9 | Post-handshake native traffic | In one native run the server sent 1-RTT packets (42-byte payloads) and the client ACKed; no application stream data before the client sent any |
+| E9 | Post-handshake native traffic (re-captured with the GRO fix) | Server-initiated uni streams for app 0 and app 4 (channel slot `0x20`), each header + `80 00 00 02 00 00`; keep-token joins then receive `APPLICATION_CLOSE` code 0 ~11 ms after the first client data. Earlier 42-byte/ACK-only traces were measured through the dropping adapter |
 | E10 | Fresh-join OCR1 on the RakNet port with the same RUPP/TLV2 | Reply 1 (`0x7E`), confirming the envelope/token format independently |
 | E11 | rustls CH1 with only a secp384r1 key share | Edge sends an HRR for x25519; the client's CH2 is ignored; handshake stalls |
 | E12 | Same client with `kx_groups = [X25519, SECP256R1, SECP384R1]` | ServerHello, pinned certificate, exporter, RtcIo channels and first application bytes complete live |
@@ -544,11 +564,13 @@ client: 01 00 00 1f | 01 11 01 <TokenValue> | 02 06 <MachineAddress> <ServerPort
 server: 01 00 00 17 | 01 11 02 <server token> | <113B QUIC Retry>
 ```
 
-Handshake variance: in repeated attempts, some connections received only an
-ACK-only server Initial and stalled. Adding QUIC timer-driven retransmission
-and repeated fresh joins showed that the edge does complete the handshake; the
-stall is consistent with lost flights/lack of PTO, not a protocol rejection.
-An implementer must run QUIC timers. MED–HIGH.
+Handshake variance: earlier runs recorded an ACK-only server Initial and a
+stall. Those captures were taken through an adapter that dropped every
+coalesced receive segment except the first; with the GRO fix the
+keep-join-token run reads the server Initial + Handshake CRYPTO from one
+1200-byte datagram and completes TLS. Timer-driven retransmission is still
+required (PTO occurs on lossy flights). Immediate server-token adoption
+(`AdoptServerToken`) remains a genuine silence, not a capture artifact. MED–HIGH.
 
 ## 9. Corrections to earlier specs
 
