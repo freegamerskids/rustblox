@@ -514,7 +514,7 @@ against a native session nor identifies the rejected hash.
 ### 8.8 Live run with the official `0x92` nonce (2026-12-13)
 
 The baseline rows above sent the place id in `0x92`. The desktop writer is
-`0x1057c773f`: it draws one 32-bit random word and writes
+`0x1057c772e`: it draws one 32-bit random word and writes
 `(random32 << 32) | (random32 ^ 0xB04E784F)` as a zigzag varint. The build
 word `0xB04E784F` is the XOR of `mix(0x0867D029)` and the low 16 bits of
 `mix(0xEAFBDF7F) | 0xF7B30000`; the mixer `0x105aa0dc9` was executed from a
@@ -583,7 +583,7 @@ successful open replaces the join script's 1.1 KB `SessionId` JSON with the
 server-supplied value; without the open the join-script value is what the
 current client sends.
 
-**`0x92` nonce (HIGH; builder `0x1057c773f`).** One fresh random 32-bit word,
+**`0x92` nonce (HIGH; builder `0x1057c772e`).** One fresh random 32-bit word,
 written as `(r << 32) | (r ^ 0xB04E784F)` in a zigzag varint. The build word is
 derived from the mixer at `0x105aa0dc9`; the generator is `0x102e1aa90`. rustblox
 previously wrote the place id, which was synthesised; it now writes the

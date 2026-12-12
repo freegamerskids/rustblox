@@ -3358,7 +3358,7 @@ fn client_config_from_ticket(ticket: &PlaceTicket) -> Result<ClientConfig, LiveJ
         // or only its framing.
         Some("6") => Some(PlaceNonce { value: 1_i64 << 40 }),
         // A deterministic diagnostic value; the official writer never sends
-        // the place id (`0x1057c773f` uses a fresh random word).
+        // the place id (`0x1057c772e` uses a fresh random word).
         Some("place") => Some(PlaceNonce {
             value: join.place_id,
         }),

@@ -374,7 +374,7 @@ pub struct PlaceNonce {
 impl PlaceNonce {
     /// Builds the current build's `0x92` nonce from one fresh random word.
     ///
-    /// The official writer (`0x1057c773f`) draws a 32-bit random value and
+    /// The official writer (`0x1057c772e`) draws a 32-bit random value and
     /// writes `(random << 32) | (random ^ build_word)` as a zigzag varint.
     /// [`place_nonce`] and the build word are recorded in
     /// [`crate::roblox::build_security`].

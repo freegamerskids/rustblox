@@ -45,7 +45,7 @@
 
 /// The build word XORed into the `0x92` place nonce (`0x105aa0fbf`).
 ///
-/// The official `0x92` writer (`0x1057c773f`) draws one random 32-bit word,
+/// The official `0x92` writer (`0x1057c772e`) draws one random 32-bit word,
 /// calls the constant mixer at `0x105aa0fbf`, and writes the zigzag varint
 /// `(random << 32) | (random ^ PLACE_NONCE_MIX)`. The mixer is the desktop
 /// table mixer at `0x105aa0dc9` over

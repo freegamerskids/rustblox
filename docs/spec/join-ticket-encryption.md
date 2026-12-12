@@ -704,7 +704,7 @@ Resolved in this revision:
   build constant and are implemented in `rbx-net`.
 * **`0x1057c4400` mixer output (Q3).** §6.5 records the reduced mixer and the
   `h2` vectors; the wire `crypto_hash` is empty in this build.
-* **`0x92` nonce (Q7).** The official writer (`0x1057c773f`) sends
+* **`0x92` nonce (Q7).** The official writer (`0x1057c772e`) sends
   `(random32 << 32) | (random32 ^ 0xB04E784F)` as a zigzag varint, where
   `0xB04E784F = mix(0x0867D029) ^ ((mix(0xEAFBDF7F) & 0xFFFF) | 0xF7B30000)`
   and `mix` is the table mixer at `0x105aa0dc9` (checked by executing the
@@ -768,6 +768,9 @@ Still open:
 | `crypto_hash` | mixer seed `0x105aa1860` (args `esi = h2`, `edx = h1`); in-place keystream `0x102d725cb`; base String `0x107ae6000` empty via `0x105aa2197`; early return `0x102d725ee`; field empty |
 | Mixer verification | `0x105aa0dc9` and `0x1057c4400` executed natively from a relocated image; `mix32` checked on 200 random inputs; XXH32 checked on the §9.2 vectors |
 | Scalar provenance (negative) | §5.5: no key-sized private field in `joinScript`/`SerializedClientFields`; `RandomSeed1` presence-only (`0x1058afb2c`); Game Join body field list (`0x105568202`/`0x10556c800`); `ClientPublicKeyData` template `0x1069a3a92` and parser `0x1058ace40`/`0x102569066`; two-String setter `0x105977704`; WebTransport P-256 keygen `0x1031a33c6`/`0x1030f956f` |
+| `0x92` nonce build word | writer `0x1057c772e`, random generator `0x102e1aa90`, constant `0x105aa0fbf` over mixer `0x105aa0dc9`; value `0xB04E784F` (executed from the relocated image); §10 Q7 |
+| `RandomSeed2` | nested in the join script's `SessionId` JSON, 64-byte base64; §5.7 |
+| Join publication negative | Game Join body `0x105568202`/`0x10556c800`; no TLS client-certificate request on `gamejoin.roblox.com:443`; only P-256 keygen `0x1030f94c2`/`0x1031a33c6` (RtcIo WebTransport); §5.7 |
 | Close/fallback strings | `0x106d…` cluster (`ConnectionClosed*`, `rbxTransportReasonCode`, RakNet fallback log) |
 | Android cross-check | same decrypt shape: `0x63336bf` (checks), `0x6333d0a` (HKDF), `0x6333e93` (derive), `0x6333f06` (AES-GCM), `0x6333fed` (plaintext); the 40-byte `security_key` literal is absent from the 2.748.0.1527 image, so only the desktop value is recorded |
 
