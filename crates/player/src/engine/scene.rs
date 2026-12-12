@@ -43,7 +43,7 @@ use std::sync::Arc;
 use rbx_dom::{Dom, Instance};
 use rbx_math::{CFrame, Color3, NormalId, Vector2, Vector3};
 use rbx_render::{
-    Appearance, Atmosphere, Bloom, Blur, Camera, CameraType, ColorCorrection, ColorGrading,
+    Appearance, Atmosphere, Bloom, Blur, Camera, CameraType, Clouds, ColorCorrection, ColorGrading,
     DecalPlacement, DecalUv, DepthOfField, FieldOfViewMode, Fog, FrameInput, Geometry, Highlight,
     HighlightDepthMode, HighlightTargets, LightAttenuationMode, Lighting, LightingStyle,
     LocalLight, LocalLightKind, Material, MaterialMaps, OrthographicMode, OverlayPlacement,
@@ -283,6 +283,7 @@ fn collect_scene(
         scene.materials = Some(host.material_textures());
     }
     scene.sky = Some(sky_from(dom, content));
+    scene.clouds = clouds_from(dom, workspace);
     scene
 }
 
@@ -597,6 +598,34 @@ fn sky_from(dom: &Dom, content: &mut Option<RefMut<'_, ContentHost>>) -> Sky {
         sky.moon = Some(texture);
     }
     sky
+}
+
+/// The `Clouds` layer: the first `Clouds` under `Lighting`.
+///
+/// A place without one draws no volumetric clouds, matching the previous
+/// renderer. `Cover` is the reflected property name; `Coverage` is accepted
+/// for API revisions that use it. `Workspace.GlobalWind` advects the layer
+/// horizontally and a `Clouds.Offset` (when the client exposes one) shifts
+/// the pattern.
+fn clouds_from(dom: &Dom, workspace: &Instance) -> Option<Clouds> {
+    let instance = dom
+        .root()
+        .get_service("Lighting")
+        .ok()
+        .flatten()
+        .and_then(|lighting| lighting.find_first_child_which_is_a("Clouds", true))?;
+    let default = Clouds::default();
+    let wind = vector3_property(workspace, "GlobalWind").unwrap_or(Vector3::ZERO);
+    Some(Clouds {
+        color: color3_property(&instance, "Color").unwrap_or(default.color),
+        cover: f32_property(&instance, "Cover")
+            .or_else(|| f32_property(&instance, "Coverage"))
+            .unwrap_or(default.cover),
+        density: f32_property(&instance, "Density").unwrap_or(default.density),
+        enabled: bool_property(&instance, "Enabled").unwrap_or(default.enabled),
+        wind: Vector2::new(wind.x, wind.z),
+        offset: vector2_property(&instance, "Offset").unwrap_or(default.offset),
+    })
 }
 
 /// The baked R15 clothing texture of one body part.
@@ -1379,7 +1408,7 @@ mod tests {
     use rbx_dom::Dom;
     use rbx_variant::{EnumValue, Variant};
 
-    use super::{MaterialVariants, material_maps_from, sky_from};
+    use super::{MaterialVariants, clouds_from, material_maps_from, sky_from};
     use rbx_render::Material;
 
     fn set(instance: &rbx_dom::Instance, name: &str, value: Variant) {
@@ -1499,6 +1528,53 @@ mod tests {
         assert!((defaulted.sun_angular_size - 21.0).abs() < 1e-6);
         assert!((defaulted.moon_angular_size - 11.0).abs() < 1e-6);
         assert!(defaulted.celestial_bodies_shown);
+    }
+
+    #[test]
+    fn clouds_read_the_documented_properties_and_defaults() {
+        let dom = Dom::with_reflection();
+        let lighting = dom
+            .root()
+            .get_service("Lighting")
+            .expect("lighting lookup")
+            .expect("Lighting");
+        let workspace = dom
+            .root()
+            .get_service("Workspace")
+            .expect("workspace lookup")
+            .expect("Workspace");
+        set(
+            &workspace,
+            "GlobalWind",
+            Variant::Vector3(rbx_math::Vector3::new(2.0, 3.0, 4.0)),
+        );
+        let clouds = dom
+            .new_instance_with_parent("Clouds", Some(&lighting))
+            .expect("clouds");
+        set(
+            &clouds,
+            "Color",
+            Variant::Color3(rbx_math::Color3::new(0.2, 0.4, 0.6)),
+        );
+        set(&clouds, "Cover", Variant::Float32(0.8));
+        set(&clouds, "Density", Variant::Float32(0.3));
+        set(&clouds, "Enabled", Variant::Bool(false));
+        let parsed = clouds_from(&dom, &workspace).expect("clouds layer");
+        assert!((parsed.color.r - 0.2).abs() < 1e-6);
+        assert!((parsed.color.g - 0.4).abs() < 1e-6);
+        assert!((parsed.color.b - 0.6).abs() < 1e-6);
+        assert!((parsed.cover - 0.8).abs() < 1e-6);
+        assert!((parsed.density - 0.3).abs() < 1e-6);
+        assert!(!parsed.enabled);
+        assert_eq!(parsed.wind, rbx_math::Vector2::new(2.0, 4.0));
+
+        let empty = Dom::with_reflection();
+        let workspace = empty
+            .root()
+            .get_service("Workspace")
+            .expect("workspace lookup")
+            .expect("Workspace");
+        assert!(clouds_from(&empty, &workspace).is_none());
     }
 
     #[test]
