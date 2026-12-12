@@ -6,9 +6,14 @@
 //! the types the reflection database declares instead of guessing from the
 //! element tag.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
+
 use rbx_dom::{ClassRegistry, PropertyRegistry, ReflectionClasses};
 use rbx_formats::xml::PropertyType;
-use rbx_reflection::{PropertyTag, PropertyValueType, ReflectionDatabase, Security};
+use rbx_reflection::{
+    ClassDescriptor, PropertyTag, PropertyValueType, ReflectionDatabase, Security,
+};
 use rbx_script::{MemberSecurity, PropertySpec, ScriptMetadata};
 use rbx_variant::{Variant, VariantType};
 
@@ -18,9 +23,16 @@ use rbx_variant::{Variant, VariantType};
 /// built with it keeps reflection-backed property defaults and write
 /// validation. [`ScriptMetadata`] additionally answers the host with property
 /// types, enum declarations and member presence.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone)]
 pub struct ReflectionMetadata {
     classes: ReflectionClasses,
+    aliases: Arc<MemberAliases>,
+}
+
+impl Default for ReflectionMetadata {
+    fn default() -> Self {
+        Self::new(rbx_reflection::database())
+    }
 }
 
 impl ReflectionMetadata {
@@ -28,6 +40,7 @@ impl ReflectionMetadata {
     pub fn new(database: &'static ReflectionDatabase) -> Self {
         Self {
             classes: ReflectionClasses::new(database),
+            aliases: alias_table(database),
         }
     }
 
@@ -35,6 +48,217 @@ impl ReflectionMetadata {
     pub fn database(&self) -> &'static ReflectionDatabase {
         self.classes.database()
     }
+}
+
+/// The member namespace a legacy spelling can alias within.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberKind {
+    Property,
+    Function,
+    Callback,
+    Event,
+}
+
+/// Documented legacy spellings that are not capitalisation variants of the
+/// member they name.
+///
+/// The pinned API dump declares each one `Deprecated` beside its canonical
+/// function on the same class. The Creator Hub documents the replacements:
+/// `Instance:children` → `GetChildren`, `Model:move` → `MoveTo`,
+/// `BodyMover:lastForce` → `GetLastForce`, `Players:players` /
+/// `Players:playerFromCharacter` → `GetPlayers` / `GetPlayerFromCharacter`,
+/// and `ServiceProvider:service` → `GetService`.
+const LEGACY_ALIASES: [(&str, &str); 6] = [
+    ("children", "GetChildren"),
+    ("lastForce", "GetLastForce"),
+    ("move", "MoveTo"),
+    ("playerFromCharacter", "GetPlayerFromCharacter"),
+    ("players", "GetPlayers"),
+    ("service", "GetService"),
+];
+
+/// A database's precomputed legacy-spelling index.
+///
+/// The index answers the canonical member a declared legacy spelling names. It
+/// is built once per decoded database, so a script member lookup is a single
+/// hash-map hit that neither walks the inheritance chain nor allocates.
+#[derive(Debug)]
+struct MemberAliases {
+    /// Class name → declared alias spelling → canonical member name.
+    classes: HashMap<&'static str, HashMap<&'static str, &'static str>>,
+}
+
+impl MemberAliases {
+    /// Builds the index for one database.
+    ///
+    /// Only members a class declares *itself* can alias each other; a spelling
+    /// a subclass declares itself shadows the inherited alias instead of
+    /// resolving through it, so two different members are never merged. The
+    /// resulting per-class map therefore folds every inherited declaration
+    /// pair into one lookup, nearest declaration first.
+    fn build(database: &'static ReflectionDatabase) -> Self {
+        let mut declared: HashMap<&'static str, HashMap<&'static str, &'static str>> =
+            HashMap::new();
+        for class in database.classes() {
+            let aliases = declared_aliases(class);
+            if !aliases.is_empty() {
+                declared.insert(class.name.as_str(), aliases);
+            }
+        }
+        let mut classes = HashMap::new();
+        for class in database.classes() {
+            let mut aliases: HashMap<&'static str, &'static str> = HashMap::new();
+            let mut shadowed: HashSet<&'static str> = HashSet::new();
+            for descriptor in database.inheritance_chain(&class.name) {
+                if let Some(map) = declared.get(descriptor.name.as_str()) {
+                    for (alias, canonical) in map {
+                        if !shadowed.contains(alias) {
+                            aliases.insert(*alias, *canonical);
+                        }
+                    }
+                }
+                shadowed.extend(
+                    descriptor
+                        .properties
+                        .iter()
+                        .map(|property| property.name.as_str()),
+                );
+                shadowed.extend(descriptor.events.iter().map(|event| event.name.as_str()));
+                shadowed.extend(
+                    descriptor
+                        .functions
+                        .iter()
+                        .map(|function| function.name.as_str()),
+                );
+                shadowed.extend(
+                    descriptor
+                        .callbacks
+                        .iter()
+                        .map(|callback| callback.name.as_str()),
+                );
+            }
+            if !aliases.is_empty() {
+                classes.insert(class.name.as_str(), aliases);
+            }
+        }
+        Self { classes }
+    }
+}
+
+/// The alias entries one class declares itself.
+fn declared_aliases(class: &'static ClassDescriptor) -> HashMap<&'static str, &'static str> {
+    let mut aliases = HashMap::new();
+    let mut groups: HashMap<String, Vec<(MemberKind, &'static str)>> = HashMap::new();
+    for (kind, name) in class
+        .properties
+        .iter()
+        .map(|property| (MemberKind::Property, property.name.as_str()))
+        .chain(
+            class
+                .events
+                .iter()
+                .map(|event| (MemberKind::Event, event.name.as_str())),
+        )
+        .chain(
+            class
+                .functions
+                .iter()
+                .map(|function| (MemberKind::Function, function.name.as_str())),
+        )
+        .chain(
+            class
+                .callbacks
+                .iter()
+                .map(|callback| (MemberKind::Callback, callback.name.as_str())),
+        )
+    {
+        groups
+            .entry(name.to_ascii_lowercase())
+            .or_default()
+            .push((kind, name));
+    }
+    for group in groups.values() {
+        let Some(canonical) = case_alias_target(group) else {
+            continue;
+        };
+        for (_, name) in group {
+            if *name != canonical {
+                aliases.insert(*name, canonical);
+            }
+        }
+    }
+    for (alias, canonical) in LEGACY_ALIASES {
+        let declared_function = |name: &str| {
+            class
+                .functions
+                .iter()
+                .find(|function| function.name == name)
+                .map(|function| function.name.as_str())
+        };
+        if let (Some(alias), Some(canonical)) =
+            (declared_function(alias), declared_function(canonical))
+        {
+            aliases.insert(alias, canonical);
+        }
+    }
+    aliases
+}
+
+/// The canonical spelling of one class's capitalisation-only member group.
+///
+/// Every entry must be one member kind, and every spelling must be identical
+/// apart from the first letter's case. Exactly one entry must start with an
+/// uppercase letter (the canonical capitalisation); a group with no such entry
+/// or with more than one is left unresolved, so two different members are
+/// never silently merged.
+fn case_alias_target(group: &[(MemberKind, &'static str)]) -> Option<&'static str> {
+    let kind = group[0].0;
+    if group.iter().any(|(other, _)| *other != kind) {
+        return None;
+    }
+    let mut canonical = None;
+    for (_, name) in group {
+        let mut characters = name.chars();
+        let first = characters.next()?;
+        let rest = characters.as_str();
+        let capitalisation_only = group.iter().all(|(_, other)| {
+            let mut other_characters = other.chars();
+            let other_first = other_characters.next().unwrap_or('\0');
+            other_first.eq_ignore_ascii_case(&first) && other_characters.as_str() == rest
+        });
+        if !capitalisation_only {
+            return None;
+        }
+        if first.is_ascii_uppercase() {
+            if canonical.is_some() {
+                return None;
+            }
+            canonical = Some(*name);
+        }
+    }
+    canonical
+}
+
+/// The alias tables already built, keyed by database address.
+static ALIAS_TABLES: LazyLock<Mutex<HashMap<usize, Arc<MemberAliases>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The precomputed alias table for `database`, built on first use.
+///
+/// One database decodes once per process, so the cache holds one index per
+/// database; the index borrows the database's member names, which live for the
+/// process because the database reference is `'static`.
+fn alias_table(database: &'static ReflectionDatabase) -> Arc<MemberAliases> {
+    let key = std::ptr::from_ref(database) as usize;
+    let mut tables = ALIAS_TABLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(table) = tables.get(&key) {
+        return Arc::clone(table);
+    }
+    let table = Arc::new(MemberAliases::build(database));
+    tables.insert(key, Arc::clone(&table));
+    table
 }
 
 impl ClassRegistry for ReflectionMetadata {
@@ -130,6 +354,13 @@ impl ScriptMetadata for ReflectionMetadata {
 
     fn has_callback(&self, class: &str, callback: &str) -> bool {
         self.database().callback(class, callback).is_some()
+    }
+
+    fn canonical_member(&self, class: &str, name: &str) -> Option<&'static str> {
+        self.aliases
+            .classes
+            .get(class)
+            .and_then(|members| members.get(name).copied())
     }
 
     fn property_security(

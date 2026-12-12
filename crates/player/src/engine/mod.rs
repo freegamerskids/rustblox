@@ -2223,6 +2223,65 @@ mod tests {
         assert!(!loader.is_creatable("DataModel"));
     }
 
+    /// The real database's legacy spellings resolve to the declared canonical
+    /// member the host implements, and nothing else resolves.
+    #[test]
+    fn legacy_spellings_fold_to_the_declared_canonical_member() {
+        use rbx_script::ScriptMetadata;
+
+        let metadata = super::ReflectionMetadata::default();
+        for (class, alias, canonical) in [
+            ("Instance", "findFirstChild", "FindFirstChild"),
+            ("Instance", "getChildren", "GetChildren"),
+            ("Instance", "children", "GetChildren"),
+            ("Instance", "isA", "IsA"),
+            ("Instance", "clone", "Clone"),
+            ("Instance", "destroy", "Destroy"),
+            ("Instance", "remove", "Remove"),
+            ("Instance", "archivable", "Archivable"),
+            ("Instance", "className", "ClassName"),
+            ("Model", "move", "MoveTo"),
+            ("Debris", "addItem", "AddItem"),
+            ("Players", "players", "GetPlayers"),
+            ("Players", "playerFromCharacter", "GetPlayerFromCharacter"),
+            ("ServiceProvider", "service", "GetService"),
+            ("BodyVelocity", "lastForce", "GetLastForce"),
+        ] {
+            assert_eq!(
+                metadata.canonical_member(class, alias),
+                Some(canonical),
+                "{class}.{alias}"
+            );
+            // The canonical spelling keeps its own implementation.
+            assert_eq!(
+                metadata.canonical_member(class, canonical),
+                None,
+                "{class}.{canonical}"
+            );
+        }
+        // Only declared members resolve: an invented casing, an unknown name
+        // and a lowercase-only declaration with no canonical sibling do not.
+        assert_eq!(
+            metadata.canonical_member("Instance", "findFirstChilds"),
+            None
+        );
+        assert_eq!(
+            metadata.canonical_member("Instance", "Findfirstchild"),
+            None
+        );
+        assert_eq!(metadata.canonical_member("Instance", "NoSuchMember"), None);
+        assert_eq!(
+            metadata.canonical_member("TestService", "isFeatureEnabled"),
+            None
+        );
+        // Two spellings that differ beyond the first letter's case are two
+        // members; neither is silently folded into the other.
+        assert_eq!(
+            metadata.canonical_member("AudioSearchParams", "AudioSubtype"),
+            None
+        );
+    }
+
     #[test]
     fn sniffing_recognizes_both_containers() {
         assert_eq!(
