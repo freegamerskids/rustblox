@@ -637,7 +637,8 @@ pub struct RtcioTransport {
     /// both directions are present (`RbxTransportClientLog`).
     global_control: Box<dyn RtcioSender>,
     control: Box<dyn RtcioSender>,
-    data: Box<dyn RtcioSender>,
+    /// The data channel; `None` while delayed until the control acks (G).
+    data: Option<Box<dyn RtcioSender>>,
     peer: Address,
     app: u8,
     channel: u32,
@@ -652,6 +653,53 @@ pub struct RtcioTransport {
     opened_at: Instant,
     /// Matrix-only extra data channels (1 and 13) for split join probes.
     split_data: Vec<(u32, Box<dyn RtcioSender>)>,
+    /// Drop all payloads once the control acks arrive (experiment A).
+    matrix_idle: bool,
+    /// Replace the join payloads with one opaque 16-byte message (C).
+    matrix_garbage: bool,
+    /// Send one queued payload every N ms (B).
+    matrix_step_ms: Option<u64>,
+    /// Do not open any client channel (D, E).
+    matrix_no_open: bool,
+    /// Try to write on a server-initiated stream (D).
+    matrix_send_on_server: bool,
+    /// When the last stepped payload was sent.
+    last_step_at: Instant,
+    /// Reply to the server's control ack before the join (experiment F).
+    matrix_control_reply: Option<String>,
+    /// Open the data channel only after both control acks (G).
+    matrix_delay_data: bool,
+    /// Split-mode extra channels are opened with the data channel.
+    matrix_split: bool,
+    /// Open the control streams only, no data channel (G).
+    matrix_controls_only: bool,
+}
+
+/// A sender used by the no-open experiments: server-initiated QUIC streams
+/// are one-way, so any write is a typed stream error.
+struct NoSender;
+
+impl RtcioSender for NoSender {
+    fn send(&self, _payload: &[u8]) -> Result<(), RtcioError> {
+        Err(RtcioError::Stream(
+            "server-initiated streams are receive-only".to_owned(),
+        ))
+    }
+
+    fn finish(&self) -> Result<(), RtcioError> {
+        Ok(())
+    }
+}
+
+type ChannelSet = (
+    Box<dyn RtcioSender>,
+    Box<dyn RtcioSender>,
+    Option<Box<dyn RtcioSender>>,
+    Vec<(u32, Box<dyn RtcioSender>)>,
+);
+
+fn matrix_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| value == "1" || value == "true")
 }
 
 impl fmt::Debug for RtcioTransport {
@@ -682,20 +730,84 @@ impl RtcioTransport {
         app: u8,
         channel: u32,
     ) -> Result<Self, RtcioError> {
-        let global_control = link.open_reliable(APP_CONTROL, CONTROL_CHANNEL_ID)?;
-        let control = link.open_reliable(app, CONTROL_CHANNEL_ID)?;
-        // OpenReliableChannelControl: tag 0x01, app, channel id (rtcio-app §5).
-        control
-            .send(&rbx_rtcio::channel::ControlMessage::OpenReliable { app, channel }.encode())?;
-        let data = link.open_reliable(app, channel)?;
-        let mut split_data = Vec::new();
-        if std::env::var("RUSTBLOX_MATRIX_CHANNELS").as_deref() == Ok("split")
-            && channel == GAME_CHANNEL
-        {
-            for extra in [1_u32, 13_u32] {
-                split_data.push((extra, link.open_reliable(app, extra)?));
+        let matrix_no_open = matrix_flag("RUSTBLOX_MATRIX_NO_OPEN");
+        let matrix_delay_data = matrix_flag("RUSTBLOX_MATRIX_DELAY_DATA");
+        let matrix_controls_only = matrix_flag("RUSTBLOX_MATRIX_CONTROLS_ONLY");
+        let matrix_no_global = matrix_flag("RUSTBLOX_MATRIX_NO_OPEN_GLOBAL");
+        let matrix_no_control = matrix_flag("RUSTBLOX_MATRIX_NO_OPEN_CONTROL");
+        let matrix_no_open_message = matrix_flag("RUSTBLOX_MATRIX_NO_OPEN_MESSAGE");
+        let matrix_split = std::env::var("RUSTBLOX_MATRIX_CHANNELS").as_deref() == Ok("split");
+        let (global_control, control, data, split_data): ChannelSet = if matrix_no_open {
+            (Box::new(NoSender), Box::new(NoSender), None, Vec::new())
+        } else {
+            let global_control: Box<dyn RtcioSender> = if matrix_no_global {
+                Box::new(NoSender)
+            } else {
+                link.open_reliable(APP_CONTROL, CONTROL_CHANNEL_ID)?
+            };
+            let control: Box<dyn RtcioSender> = if matrix_no_control {
+                Box::new(NoSender)
+            } else {
+                link.open_reliable(app, CONTROL_CHANNEL_ID)?
+            };
+            // OpenReliableChannelControl: tag 0x01, app, channel id
+            // (rtcio-app §5).
+            if let Ok(ms) = std::env::var("RUSTBLOX_MATRIX_OPEN_MSG_DELAY_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or(())
+            {
+                std::thread::sleep(Duration::from_millis(ms));
             }
-        }
+            if !matrix_no_control && !matrix_no_open_message {
+                let open_mode = std::env::var("RUSTBLOX_MATRIX_OPEN_CHANNEL")
+                    .unwrap_or_else(|_| "data".to_owned());
+                let mut opens = Vec::new();
+                if open_mode == "control" || open_mode == "both" {
+                    opens.push(rbx_rtcio::channel::ControlMessage::OpenReliable {
+                        app,
+                        channel: CONTROL_CHANNEL_ID,
+                    });
+                }
+                if open_mode == "data" || open_mode == "both" {
+                    opens.push(rbx_rtcio::channel::ControlMessage::OpenReliable { app, channel });
+                }
+                for open in opens {
+                    control.send(&open.encode())?;
+                }
+                if matrix_flag("RUSTBLOX_MATRIX_OPEN_GLOBAL") {
+                    global_control.send(
+                        &rbx_rtcio::channel::ControlMessage::OpenReliable {
+                            app: APP_CONTROL,
+                            channel: CONTROL_CHANNEL_ID,
+                        }
+                        .encode(),
+                    )?;
+                }
+                if let Some(ms) = std::env::var("RUSTBLOX_MATRIX_AFTER_OPEN_MSG_DELAY_MS")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+            }
+            let data = if matrix_delay_data || matrix_controls_only {
+                None
+            } else {
+                Some(link.open_reliable(app, channel)?)
+            };
+            let mut split_data = Vec::new();
+            if !matrix_delay_data
+                && !matrix_controls_only
+                && matrix_split
+                && channel == GAME_CHANNEL
+            {
+                for extra in [1_u32, 13_u32] {
+                    split_data.push((extra, link.open_reliable(app, extra)?));
+                }
+            }
+            (global_control, control, data, split_data)
+        };
         Ok(Self {
             link,
             global_control,
@@ -710,6 +822,19 @@ impl RtcioTransport {
             ready: false,
             opened_at: Instant::now(),
             split_data,
+            matrix_idle: matrix_flag("RUSTBLOX_MATRIX_IDLE"),
+            matrix_garbage: matrix_flag("RUSTBLOX_MATRIX_GARBAGE"),
+            matrix_step_ms: std::env::var("RUSTBLOX_MATRIX_STEP_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|value| *value > 0),
+            matrix_no_open,
+            matrix_send_on_server: matrix_flag("RUSTBLOX_MATRIX_SEND_ON_SERVER"),
+            last_step_at: Instant::now(),
+            matrix_control_reply: std::env::var("RUSTBLOX_MATRIX_CONTROL_REPLY").ok(),
+            matrix_delay_data,
+            matrix_split,
+            matrix_controls_only,
         })
     }
 
@@ -742,7 +867,10 @@ impl RtcioTransport {
         if self.closed {
             return Err(TransportError::Closed);
         }
-        if !self.ready {
+        if self.matrix_idle || self.matrix_controls_only || self.matrix_no_open {
+            return Ok(());
+        }
+        if !self.ready || self.matrix_step_ms.is_some() {
             self.pending_sends.push_back(payload.to_vec());
             return Ok(());
         }
@@ -764,17 +892,20 @@ impl RtcioTransport {
                 _ => self.channel,
             }
         };
+        let Some(data) = self.data.as_ref() else {
+            return Err(TransportError::Rtcio(
+                "the data channel has not been opened".to_owned(),
+            ));
+        };
         if channel == self.channel {
-            self.data
-                .send(payload)
+            data.send(payload)
                 .map_err(|error| TransportError::Rtcio(error.to_string()))
         } else if let Some((_, sender)) = self.split_data.iter().find(|(id, _)| *id == channel) {
             sender
                 .send(payload)
                 .map_err(|error| TransportError::Rtcio(error.to_string()))
         } else {
-            self.data
-                .send(payload)
+            data.send(payload)
                 .map_err(|error| TransportError::Rtcio(error.to_string()))
         }
     }
@@ -782,6 +913,37 @@ impl RtcioTransport {
     /// Sends every queued session payload once both peer control channels
     /// have acknowledged their opens.
     fn flush_pending(&mut self) -> Result<(), TransportError> {
+        if self.matrix_idle {
+            let queued = self.pending_sends.len();
+            self.pending_sends.clear();
+            log::debug!(
+                "rbx-net: matrix idle after acks; dropped {queued} payloads at {} ms",
+                self.opened_at.elapsed().as_millis()
+            );
+            return Ok(());
+        }
+        if self.matrix_garbage {
+            let queued = self.pending_sends.len();
+            self.pending_sends.clear();
+            let payload = [
+                0xde, 0xad, 0xbe, 0xef, 0x51, 0x7a, 0x00, 0x11, 0x23, 0x42, 0x77, 0x99, 0xab, 0xcd,
+                0xef, 0x10,
+            ];
+            self.send_on(&payload)?;
+            log::debug!(
+                "rbx-net: matrix garbage sent 16 bytes after acks (dropped {queued}) at {} ms",
+                self.opened_at.elapsed().as_millis()
+            );
+            return Ok(());
+        }
+        if self.matrix_step_ms.is_some() {
+            if let Some(payload) = self.pending_sends.pop_front() {
+                self.send_on(&payload)?;
+                self.last_step_at = Instant::now();
+                self.log_step(&payload);
+            }
+            return Ok(());
+        }
         let mut first = true;
         while let Some(payload) = self.pending_sends.pop_front() {
             self.send_on(&payload)?;
@@ -796,11 +958,41 @@ impl RtcioTransport {
         Ok(())
     }
 
+    /// Logs one stepped payload without its body.
+    fn log_step(&self, payload: &[u8]) {
+        let id = payload.first().copied().unwrap_or(0);
+        log::debug!(
+            "rbx-net: matrix step id=0x{id:02x} len={} at {} ms",
+            payload.len(),
+            self.opened_at.elapsed().as_millis()
+        );
+    }
+
+    /// Sends the next queued payload when the step interval has elapsed.
+    fn pump_step(&mut self) -> Result<(), TransportError> {
+        let Some(step_ms) = self.matrix_step_ms else {
+            return Ok(());
+        };
+        if !self.ready || self.pending_sends.is_empty() {
+            return Ok(());
+        }
+        if self.last_step_at.elapsed().as_millis() < u128::from(step_ms) {
+            return Ok(());
+        }
+        if let Some(payload) = self.pending_sends.pop_front() {
+            self.send_on(&payload)?;
+            self.last_step_at = Instant::now();
+            self.log_step(&payload);
+        }
+        Ok(())
+    }
+
     /// Returns the next complete inbound message, or `None`.
     pub fn receive_message(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
         if self.closed {
             return Ok(None);
         }
+        self.pump_step()?;
         loop {
             match self.link.recv(Duration::ZERO) {
                 Ok(Some(RtcioEvent::ChannelOpened { app, channel })) => {
@@ -823,14 +1015,85 @@ impl RtcioTransport {
                             "rbx-net: rtcio control ack app={app} after {} ms",
                             self.opened_at.elapsed().as_millis()
                         );
+                        if self.matrix_no_open {
+                            log::debug!(
+                                "rbx-net: matrix no-open received server stream app={app} len={} at {} ms",
+                                data.len(),
+                                self.opened_at.elapsed().as_millis()
+                            );
+                            if self.matrix_send_on_server && !self.ready {
+                                self.ready = true;
+                                log::debug!(
+                                    "rbx-net: matrix attempting a write on a server-initiated stream at {} ms",
+                                    self.opened_at.elapsed().as_millis()
+                                );
+                                match self.flush_pending() {
+                                    Ok(()) => log::debug!(
+                                        "rbx-net: matrix server-stream write was accepted"
+                                    ),
+                                    Err(error) => {
+                                        log::debug!(
+                                            "rbx-net: matrix server-stream write failed typed: {error}"
+                                        );
+                                        return Err(error);
+                                    }
+                                }
+                            }
+                        }
                         let needed = (1u32 << APP_CONTROL) | (1u32 << self.app);
-                        if !self.ready && self.server_controls & needed == needed {
+                        if !self.matrix_no_open
+                            && !self.ready
+                            && self.server_controls & needed == needed
+                        {
                             self.ready = true;
                             log::debug!(
                                 "rbx-net: rtcio gate open after {} ms queued={}",
                                 self.opened_at.elapsed().as_millis(),
                                 self.pending_sends.len()
                             );
+                            if self.matrix_delay_data
+                                && !self.matrix_controls_only
+                                && self.data.is_none()
+                            {
+                                let data = self
+                                    .link
+                                    .open_reliable(self.app, self.channel)
+                                    .map_err(|error| TransportError::Rtcio(error.to_string()))?;
+                                self.data = Some(data);
+                                if self.matrix_split && self.channel == GAME_CHANNEL {
+                                    for extra in [1_u32, 13_u32] {
+                                        let sender =
+                                            self.link.open_reliable(self.app, extra).map_err(
+                                                |error| TransportError::Rtcio(error.to_string()),
+                                            )?;
+                                        self.split_data.push((extra, sender));
+                                    }
+                                }
+                                log::debug!(
+                                    "rbx-net: matrix data channel opened after acks at {} ms",
+                                    self.opened_at.elapsed().as_millis()
+                                );
+                            }
+                            if let Some(mode) = self.matrix_control_reply.clone() {
+                                let reply: &[u8] = if mode == "appcontrol" {
+                                    &[0x01, 0x08, 0, 0, 0, 0, 0, 0, 0, 0]
+                                } else {
+                                    &[0x00, 0x00]
+                                };
+                                self.control
+                                    .send(reply)
+                                    .map_err(|error| TransportError::Rtcio(error.to_string()))?;
+                                if mode == "both" {
+                                    self.global_control.send(reply).map_err(|error| {
+                                        TransportError::Rtcio(error.to_string())
+                                    })?;
+                                }
+                                log::debug!(
+                                    "rbx-net: matrix control reply mode={mode} len={} at {} ms",
+                                    reply.len(),
+                                    self.opened_at.elapsed().as_millis()
+                                );
+                            }
                             self.flush_pending()?;
                         }
                         match rbx_rtcio::channel::ControlMessage::decode(&data) {
@@ -886,7 +1149,9 @@ impl Transport for RtcioTransport {
     fn close(&mut self) {
         self.closed = true;
         self.pending_sends.clear();
-        let _ = self.data.finish();
+        if let Some(data) = &self.data {
+            let _ = data.finish();
+        }
         for (_, sender) in &self.split_data {
             let _ = sender.finish();
         }
@@ -902,6 +1167,10 @@ fn log_packet(direction: &str, payload: &[u8]) {
             "rbx-net: rtcio {direction} id=0x{id:02x} len={}",
             payload.len()
         );
+        if id == 0x90 && std::env::var_os("RUSTBLOX_MATRIX_DUMP").is_some() {
+            let prefix = &payload[..payload.len().min(8)];
+            log::debug!("rbx-net: rtcio 0x90 prefix={prefix:02x?}");
+        }
     }
 }
 
