@@ -300,6 +300,16 @@ pub struct RuppTransport {
     bare_rx: u64,
 }
 
+impl Drop for RuppTransport {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.token.zeroize();
+        if let Some((token, _)) = self.server_token.as_mut() {
+            token.zeroize();
+        }
+    }
+}
+
 impl std::fmt::Debug for RuppTransport {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
