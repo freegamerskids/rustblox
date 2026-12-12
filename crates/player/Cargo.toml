@@ -24,6 +24,7 @@ rbx-clientpack.workspace = true
 rbx-render.workspace = true
 rbx-net.workspace = true
 rbx-raknet.workspace = true
+rbx-rtcio.workspace = true
 rbx-audio.workspace = true
 rbx-input.workspace = true
 rbx-gui.workspace = true

@@ -15,6 +15,7 @@ use player::client::{
     self, HeadlessCapture, HeadlessLimit, HeadlessOptions, PlayError, PlayOptions,
 };
 use player::engine::auth::{self, JobId, PlaceTarget, TicketProvider};
+use player::engine::live::TransportChoice;
 use player::engine::{
     self, AvatarConfig, AvatarHost, ClientPackageConfig, ContentConfig, ContentHost, Engine,
     EngineError, RemoteConfig, ServicesConfig, ServicesHost, Session,
@@ -111,6 +112,8 @@ Auth-ticket and join options:
                      Read the .ROBLOSECURITY value from FILE (default: RUSTBLOX_ROBLOX_COOKIE)
   --job <ID>         Join a specific server job
   --teleport         Mark the join as a teleport
+  --transport <MODE> auto, raknet or rtcio (default auto: RbxTransport, the
+                     client flag default; rtcio probes and reports handshake stages)
   --join <ID>        Join this live place and run its client replica
   --frames <N>       Frames to advance after the live join (default 60)
   --headless         Render the live replica offscreen (join only)
@@ -330,6 +333,7 @@ struct TicketOptions {
     job_id: Option<JobId>,
     teleport: bool,
     frames: u64,
+    transport: TransportChoice,
 }
 
 impl TicketOptions {
@@ -539,6 +543,54 @@ fn execute_auth_ticket(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Probes the live RbxTransport edge and reports the furthest handshake stage.
+///
+/// This is what `join --transport rtcio` runs: the RtcIo application
+/// handshake is still OPEN (`docs/spec/quic-transport.md` §6.4), so the probe
+/// stops at the furthest of RUPP, QUIC Initial, Retry, TLS, ALPN, the
+/// exporter, a reliable channel and the first application bytes.
+fn execute_rtcio_probe(
+    ticket: &auth::PlaceTicket,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<ExitCode, CliError> {
+    let report = engine::live::probe_rtcio(ticket, std::time::Duration::from_secs(3))
+        .map_err(CliError::Live)?;
+    write_rtcio_probe(&report, stdout, stderr)?;
+    if report.reached(engine::live::RtcioProbeStage::TlsEstablished) {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(2))
+    }
+}
+
+/// Writes the stages of one RbxTransport probe. Never writes a token or key.
+fn write_rtcio_probe(
+    report: &engine::live::RtcioProbeReport,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<(), CliError> {
+    for attempt in &report.attempts {
+        writeln!(
+            stdout,
+            "rtcio: attempt sni={} token={}",
+            attempt.sni.as_str(),
+            attempt.token.as_str()
+        )
+        .map_err(CliError::Output)?;
+        for stage in &attempt.stages {
+            writeln!(stdout, "rtcio:   stage: {stage}").map_err(CliError::Output)?;
+        }
+        if let Some(error) = &attempt.error {
+            writeln!(stderr, "rtcio:   stopped: {error}").map_err(CliError::Output)?;
+        }
+    }
+    if let Some(stage) = report.furthest() {
+        writeln!(stdout, "rtcio: furthest stage: {stage}").map_err(CliError::Output)?;
+    }
+    Ok(())
+}
+
 /// Acquires one ticket, joins the live place and runs its client replica.
 fn execute_join(
     options: TicketOptions,
@@ -552,6 +604,9 @@ fn execute_join(
     let ticket = provider
         .place_ticket(&credential, &options.target())
         .map_err(CliError::Auth)?;
+    if options.transport == TransportChoice::Rtcio {
+        return execute_rtcio_probe(&ticket, stdout, stderr);
+    }
     let content = live_content_host(
         None,
         true,
@@ -560,8 +615,12 @@ fn execute_join(
     )
     .map_err(EngineError::from)
     .map_err(CliError::Engine)?;
-    let mut client =
-        engine::live::LiveClient::connect_with_content(&ticket, content).map_err(CliError::Live)?;
+    let mut client = engine::live::LiveClient::connect_with_content_and_transport(
+        &ticket,
+        content,
+        options.transport,
+    )
+    .map_err(CliError::Live)?;
     let live_user = client.player_id();
     install_avatar_host(
         client.engine_mut(),
@@ -607,6 +666,9 @@ fn execute_join_headless(
     let ticket = provider
         .place_ticket(&credential, &options.ticket.target())
         .map_err(CliError::Auth)?;
+    if options.ticket.transport == TransportChoice::Rtcio {
+        return execute_rtcio_probe(&ticket, stdout, stderr);
+    }
     let version = options
         .play
         .client_version
@@ -659,9 +721,13 @@ fn execute_join_headless(
         player_scripts_source,
         character_scripts,
     };
-    let mut client =
-        engine::live::LiveClient::connect_with_content_and_boot_config(&ticket, content, boot)
-            .map_err(CliError::Live)?;
+    let mut client = engine::live::LiveClient::connect_with_content_and_boot_config_and_transport(
+        &ticket,
+        content,
+        boot,
+        options.ticket.transport,
+    )
+    .map_err(CliError::Live)?;
     writeln!(
         stdout,
         "joined: place_id={} player_id={} peer_id={} mtu={}",
@@ -1172,8 +1238,12 @@ fn execute_play_join(
     )
     .map_err(PlayError::from)
     .map_err(CliError::Play)?;
-    let client = engine::live::LiveClient::connect_with_content_and_player_module(&ticket, content)
-        .map_err(CliError::Live)?;
+    let client = engine::live::LiveClient::connect_with_content_and_player_module_and_transport(
+        &ticket,
+        content,
+        options.ticket.transport,
+    )
+    .map_err(CliError::Live)?;
     writeln!(
         stdout,
         "joined: place_id={} player_id={} peer_id={} mtu={}",
@@ -1312,6 +1382,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut credential_file = None;
     let mut job_id = None;
     let mut teleport = false;
+    let mut transport = None;
     let mut join_place = None;
     let mut positional_only = false;
 
@@ -1342,6 +1413,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                                 | "credential-file"
                                 | "job"
                                 | "teleport"
+                                | "transport"
                                 | "frames"
                                 | "headless"
                                 | "size"
@@ -1399,6 +1471,17 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                     "teleport" => {
                         no_value(inline, "--teleport")?;
                         teleport = true;
+                    }
+                    "transport" => {
+                        if !matches!(command, Command::Join | Command::Play) {
+                            return Err(
+                                "--transport is only valid for `join` and `play --join`".to_owned()
+                            );
+                        }
+                        let value = option_value(&mut args, inline, "--transport")?;
+                        transport = Some(TransportChoice::parse(&value).ok_or_else(|| {
+                            format!("--transport expects auto, raknet or rtcio, got `{value}`")
+                        })?);
                     }
                     "join" => {
                         if !matches!(command, Command::Run | Command::Session | Command::Play) {
@@ -1919,6 +2002,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             job_id,
             teleport,
             frames: frames.unwrap_or(DEFAULT_FRAMES),
+            transport: transport.unwrap_or_default(),
         };
         if command == Command::Play {
             if headless {
@@ -1991,6 +2075,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             job_id,
             teleport,
             frames: frames.unwrap_or(DEFAULT_FRAMES),
+            transport: transport.unwrap_or_default(),
         };
         if command == Command::Join {
             let headless_only = size.is_some()
@@ -2102,6 +2187,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             }));
         }
         return Ok(Invocation::AuthTicket(options));
+    }
+    if transport.is_some() {
+        return Err("--transport requires `join` or `play --join`".to_owned());
     }
     if place_id.is_some() {
         return Err("--place is only valid for `auth-ticket` and `join`".to_owned());
@@ -3189,6 +3277,41 @@ mod tests {
         assert!(parse_args(&["auth-ticket", "--place", "1", "--frames", "1"]).is_err());
         assert!(parse_args(&["run", "place.rbxl", "--join", "1"]).is_err());
         assert!(parse_args(&["run", "place.rbxl", "--credential-file", "c"]).is_ok());
+    }
+
+    #[test]
+    fn transport_option_selects_the_live_transport() {
+        let Invocation::Join(options) =
+            parse_args(&["join", "123", "--transport", "rtcio"]).expect("parse")
+        else {
+            panic!("expected a join");
+        };
+        assert_eq!(options.transport, TransportChoice::Rtcio);
+        let Invocation::JoinHeadless(options) =
+            parse_args(&["join", "123", "--headless", "--transport=raknet"]).expect("parse")
+        else {
+            panic!("expected a headless join");
+        };
+        assert_eq!(options.ticket.transport, TransportChoice::RakNet);
+        let Invocation::PlayJoin(options) =
+            parse_args(&["play", "--join", "123", "--transport", "auto"]).expect("parse")
+        else {
+            panic!("expected play --join");
+        };
+        assert_eq!(options.ticket.transport, TransportChoice::Auto);
+        let Invocation::Join(options) = parse_args(&["join", "123"]).expect("parse") else {
+            panic!("expected a join");
+        };
+        assert_eq!(options.transport, TransportChoice::Auto);
+
+        let error = parse_args(&["join", "123", "--transport", "quic"]).expect_err("bad value");
+        assert!(error.contains("auto, raknet or rtcio"), "{error}");
+        let error =
+            parse_args(&["play", "place.rbxl", "--transport", "rtcio"]).expect_err("not a join");
+        assert!(error.contains("requires"), "{error}");
+        let error = parse_args(&["auth-ticket", "--place", "1", "--transport", "rtcio"])
+            .expect_err("not a join command");
+        assert!(error.contains("--transport"), "{error}");
     }
 
     #[test]

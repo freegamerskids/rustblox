@@ -35,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rbx_net::roblox::UdpTransport;
 use rbx_net::roblox::{
     ClientConfig, ClientEvent, ClientInfo, ClientJoinInfo, ClientSession, JoinLimits,
-    JoinRejection, PlaceNonce,
+    JoinRejection, PlaceNonce, RbxTransportJoin, RbxTransportJoinError,
 };
 use rbx_raknet::{Address, DisconnectReason};
 use serde_json::{Map, Value, json};
@@ -493,6 +493,9 @@ pub struct PlaceJoin {
     netstack_port: Option<u16>,
     /// The percent-decoded `NetStackConfig` JSON document.
     netstack_config: Option<Zeroizing<String>>,
+    /// The parsed RbxTransport edge, or the typed reason an advertised one
+    /// cannot be used. `None` means the join does not advertise RbxTransport.
+    rbx_transport: Option<Result<RbxTransportJoin, RbxTransportJoinError>>,
     /// The `APIsecurityToken` session JWT the client echoes in `0x90`.
     api_security_token: Option<Zeroizing<String>>,
     /// The client public-key document (`ClientPublicKeyData`).
@@ -540,6 +543,21 @@ impl PlaceJoin {
     /// The percent-decoded `NetStackConfig` JSON document.
     pub fn netstack_config(&self) -> Option<&str> {
         self.netstack_config.as_deref().map(String::as_str)
+    }
+
+    /// The RbxTransport edge parameters of this join.
+    ///
+    /// `Ok(None)` means the join does not advertise RbxTransport; `Ok(Some)`
+    /// carries the parsed endpoint, RUPP token and certificate pins; `Err`
+    /// means the join advertised the transport but a required field was
+    /// missing or malformed. The token inside is session material and is
+    /// redacted by `Debug`.
+    pub fn rbx_transport(&self) -> Result<Option<&RbxTransportJoin>, &RbxTransportJoinError> {
+        match self.rbx_transport.as_ref() {
+            None => Ok(None),
+            Some(Ok(join)) => Ok(Some(join)),
+            Some(Err(error)) => Err(error),
+        }
     }
 
     /// The session JWT the client echoes in its `0x90` join data.
@@ -696,6 +714,7 @@ impl fmt::Debug for PlaceJoin {
             .field("netstack_token_value", &"<redacted>")
             .field("netstack_port", &self.netstack_port)
             .field("netstack_config", &"<redacted>")
+            .field("rbx_transport", &self.rbx_transport)
             .field("api_security_token", &"<redacted>")
             .field("client_public_key_data", &self.client_public_key_data)
             .field(
@@ -2217,6 +2236,11 @@ fn place_ticket_from_script(
             .map(|text| percent_decode(&text))
             .filter(|text| !text.is_empty())
             .map(Zeroizing::new),
+        rbx_transport: match RbxTransportJoin::from_script(script) {
+            Ok(None) => None,
+            Ok(Some(join)) => Some(Ok(join)),
+            Err(error) => Some(Err(error)),
+        },
         api_security_token: json_string(script, "APIsecurityToken").map(Zeroizing::new),
         client_public_key_data: json_string(script, "ClientPublicKeyData"),
         ephemeral_early_public_key: json_string(script, "EphemeralEarlyPubKey")
@@ -3446,6 +3470,80 @@ pub fn is_roblox_host(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn percent_encode(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for byte in text.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                out.push(char::from(byte));
+            } else {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        out
+    }
+
+    fn netstack_join_script() -> Value {
+        let config = json!({
+            "pubKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "port": 59042,
+            "caps": "AAAAAAAAAAAAAAAA",
+            "certHashes": ["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]
+        })
+        .to_string();
+        json!({
+            "ClientTicket": "1700000000;RkFLRQ==;VkVDVE9S;VElDS0VU;17",
+            "PlaceId": 123i64,
+            "UserId": 1i64,
+            "UdmuxEndpoints": [{"Address": "128.116.5.33", "Port": 52256}],
+            "NetStackPort": 59042,
+            "TokenValue": "AAAAAAAAAAAAAAAAAAAAAA==",
+            "NetStackTokenValue": "EREREREREREREREREREREQ==",
+            "MachineAddress": "10.206.17.140",
+            "ServerPort": 52256,
+            "NetStackConfig": percent_encode(&config)
+        })
+    }
+
+    #[test]
+    fn a_join_script_builds_the_rupp_transport_fields() {
+        let script = netstack_join_script();
+        let (_, join) =
+            place_ticket_from_script(&script, &PlaceTarget::matchmaking(123), None, None)
+                .expect("join script");
+        let rtcio = join
+            .rbx_transport()
+            .expect("parsed")
+            .expect("advertised transport");
+        assert_eq!(rtcio.edge_address(), [128, 116, 5, 33]);
+        assert_eq!(rtcio.edge_port(), 59042);
+        assert_eq!(rtcio.machine_address(), [10, 206, 17, 140]);
+        assert_eq!(rtcio.server_port(), 52256);
+        assert_eq!(rtcio.token(), &[0; 16]);
+        assert_eq!(rtcio.cert_hashes(), &[[0; 32]]);
+        // The SNI uses NetStackTokenValue, the RUPP TLV uses TokenValue.
+        assert_eq!(
+            rtcio.sni_hostname(),
+            "11111111111111111111111111111111-0ace118c-cc20.80740521.qdmux.roblox.com"
+        );
+        let debug = format!("{join:?}");
+        assert!(!debug.contains("11111111"));
+    }
+
+    #[test]
+    fn a_join_script_without_netstack_fields_is_not_rtcio() {
+        let script = json!({
+            "ClientTicket": "1700000000;RkFLRQ==;VkVDVE9S;VElDS0VU;17",
+            "PlaceId": 123i64,
+            "UserId": 1i64,
+            "MachineAddress": "10.206.17.140",
+            "ServerPort": 52256
+        });
+        let (_, join) =
+            place_ticket_from_script(&script, &PlaceTarget::matchmaking(123), None, None)
+                .expect("join script");
+        assert!(join.rbx_transport().expect("parsed").is_none());
+    }
 
     #[test]
     fn credential_scrubs_its_buffer() {

@@ -28,6 +28,8 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rbx_assets::AssetKind;
@@ -35,11 +37,14 @@ use rbx_dom::{Dom, EventArgs, EventObserver, Instance, SignalKind, SignalTarget}
 use rbx_formats::dom::ImportReport;
 use rbx_net::roblox::join::NetValueLimits;
 use rbx_net::roblox::{
-    ApplicationMessage, ClientEvent, ClientSession, JoinError, JoinRejection, JoinSchema, Referent,
-    RuppHeader, RuppTransport, SecureTransport, SecurityError, Transport, UdpTransport,
-    with_remote_events,
+    ApplicationMessage, ClientEvent, ClientSession, JoinError, JoinRejection, JoinSchema,
+    RTCIO_ALPN, RbxTransportJoin, RbxTransportJoinError, Referent, RtcioTransport, RuppEnvelope,
+    RuppHeader, RuppTransport, SecureTransport, SecurityError, TokenAdoption, Transport,
+    UdpTransport, with_remote_events,
 };
 use rbx_raknet::{Address, DisconnectReason};
+use rbx_rtcio::client::{ExporterKeys, RtcioClient};
+use rbx_rtcio::envelope::EdgeEnvelope;
 use rbx_script::{ErrorRecord, NetworkError, NetworkService, OutputRecord, ScriptContextKind};
 use rbx_variant::{Content, Ref, Variant};
 
@@ -51,6 +56,59 @@ use net::{LiveMessage, LiveNetwork, LiveNetworkSetup};
 pub const LIVE_JOIN_TIMEOUT_MS: u64 = 45_000;
 /// The delay between polls of the wall-clock join loop.
 const LIVE_JOIN_POLL: Duration = Duration::from_millis(2);
+/// The QUIC/TLS handshake budget for one RbxTransport edge.
+const RTCIO_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// The TLS exporter budget once the handshake completes.
+const RTCIO_EXPORTER_TIMEOUT: f64 = 1.0;
+/// The longest redacted transport diagnostic a caller sees.
+const RTCIO_ERROR_CHARS: usize = 1024;
+
+/// Which transport a live join may use.
+///
+/// The default is [`TransportChoice::Auto`]: RbxTransport (QUIC/RtcIo), which
+/// mirrors the client flag `UseRbxTransportClient` (default 1,
+/// `docs/spec/net-transport-roblox.md` §5.6b). Every live Game Join carries
+/// the NetStack fields; a synthetic join without them fails `Auto` with a
+/// typed error. `RakNet` keeps the pre-RbxTransport UDP edge, and `Rtcio` is
+/// the same choice named explicitly (the `join` command uses it for the live
+/// handshake probe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransportChoice {
+    /// Prefer RbxTransport when the join advertises it.
+    #[default]
+    Auto,
+    /// The UDP RakNet edge only.
+    RakNet,
+    /// The QUIC/RtcIo edge only.
+    Rtcio,
+}
+
+impl TransportChoice {
+    /// Parses the `--transport` value.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "auto" => Some(Self::Auto),
+            "raknet" => Some(Self::RakNet),
+            "rtcio" => Some(Self::Rtcio),
+            _ => None,
+        }
+    }
+
+    /// The value spelled on the command line.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::RakNet => "raknet",
+            Self::Rtcio => "rtcio",
+        }
+    }
+}
+
+impl fmt::Display for TransportChoice {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
 
 /// A failure to connect, decode or run a live client.
 pub enum LiveError {
@@ -64,6 +122,11 @@ pub enum LiveError {
     Bind(io::ErrorKind),
     /// The session or transport failed.
     Session(rbx_net::roblox::Error),
+    /// The join advertised RbxTransport but its fields are unusable, or the
+    /// caller selected `rtcio` for a join that does not advertise it.
+    RbxTransport(RbxTransportJoinError),
+    /// The RtcIo/QUIC transport failed. The message is redacted.
+    Rtcio(String),
     /// A live join security step failed.
     Security(SecurityError),
     /// The join schema or snapshot could not be decoded.
@@ -105,6 +168,8 @@ impl fmt::Display for LiveError {
             }
             Self::Bind(kind) => write!(formatter, "could not bind a local UDP socket ({kind:?})"),
             Self::Session(error) => write!(formatter, "the live session failed: {error}"),
+            Self::RbxTransport(error) => write!(formatter, "RbxTransport: {error}"),
+            Self::Rtcio(message) => write!(formatter, "RtcIo transport: {message}"),
             Self::Security(error) => {
                 write!(formatter, "the live join's security step failed: {error}")
             }
@@ -183,12 +248,14 @@ impl std::error::Error for LiveError {
             | Self::MissingMetadata(_)
             | Self::ServerAddress
             | Self::Bind(_)
+            | Self::Rtcio(_)
             | Self::Rejected { .. }
             | Self::Disconnected(_)
             | Self::ChallengeUnsupported
             | Self::Timeout
             | Self::NotJoined
             | Self::MissingJoinData => None,
+            Self::RbxTransport(error) => Some(error),
         }
     }
 }
@@ -276,6 +343,23 @@ impl PendingJoin {
     /// its own buffer. No credential or ticket value is ever placed in an
     /// error message.
     pub fn connect(ticket: &PlaceTicket) -> Result<Self, LiveError> {
+        // The no-choice constructor is the synthetic/local join path. The
+        // command line goes through [`Self::connect_with_transport`] with
+        // [`TransportChoice::Auto`], which prefers RbxTransport.
+        Self::connect_with_transport(ticket, TransportChoice::RakNet)
+    }
+
+    /// Opens the transport the caller selected and sends the join request.
+    ///
+    /// `Auto` follows the join script: RbxTransport when the join advertises
+    /// it, the RakNet edge otherwise. `Rtcio` against a join without
+    /// RbxTransport is a typed [`LiveError::RbxTransport`]. The session's
+    /// application messages are unchanged in both cases; the transport is the
+    /// only difference.
+    pub fn connect_with_transport(
+        ticket: &PlaceTicket,
+        choice: TransportChoice,
+    ) -> Result<Self, LiveError> {
         let join = ticket.join();
         if ticket.is_empty()
             || ticket
@@ -290,53 +374,17 @@ impl PendingJoin {
         let live =
             live_join_config(ticket).map_err(|error| LiveError::Config(error.to_string()))?;
         let player_id = live.player_id();
-        let config = live.into_client_config();
-        let (server, rupp) = live_endpoint(join)?;
-        let (relay, relay_port) = match server {
-            Address::V4 { address, port } => (address, port),
-            Address::V6 { .. } => {
-                return Err(LiveError::Config(
-                    "the live join target has no IPv4 relay address".to_owned(),
-                ));
+        let session_config = live.into_client_config();
+        let mut session = match select_rbx_transport(join, choice)? {
+            Some(rtcio) => {
+                let transport = rtcio_transport(rtcio, join)?;
+                ClientSession::new_rtcio(transport, session_config)
+            }
+            None => {
+                let (server, transport) = raknet_transport(join)?;
+                ClientSession::new(transport, server, client_guid(), session_config)
             }
         };
-        let server_public = join.server_early_public_key();
-        let bind = match server {
-            Address::V4 { .. } => "0.0.0.0:0",
-            Address::V6 { .. } => "[::]:0",
-        };
-        let udp: Box<dyn Transport> =
-            Box::new(UdpTransport::bind(bind).map_err(|error| match error {
-                rbx_net::roblox::TransportError::Io { kind, .. } => LiveError::Bind(kind),
-                _ => LiveError::Bind(io::ErrorKind::Other),
-            })?);
-        // RUPP is the outer envelope: it frames the datagram the secure layer
-        // already sealed. Wrapping the other way round puts the RUPP header
-        // inside the AEAD and the edge cannot route it.
-        let framed: Box<dyn Transport> = match rupp {
-            Some((token, endpoint)) => Box::new(RuppTransport::new(udp, token, endpoint)),
-            None => udp,
-        };
-        let transport: Box<dyn Transport> = match server_public {
-            Some(server_public) => {
-                let mut secure =
-                    SecureTransport::generate(framed, server_public, relay, relay_port)
-                        .map_err(LiveError::Security)?;
-                // The official client's 1160-byte UDP OCR2 is a 1129-byte
-                // inner message plus the 31-byte RUPP header, i.e. the whole
-                // datagram is padded to mtu-40. The sealed layer pads before
-                // RUPP, so it reserves both the native 40 and the header.
-                secure.set_ocr2_overhead(40 + 31);
-                if let Some(version) = join.client_key_exchange_version() {
-                    secure.set_kex_version(version);
-                }
-                Box::new(secure)
-            }
-            // A synthetic or local join script has no early key; keep the
-            // plaintext profile for those sessions.
-            None => framed,
-        };
-        let mut session = ClientSession::new(transport, server, client_guid(), config);
         let payloads = Rc::new(RefCell::new(Vec::new()));
         let queue = Rc::clone(&payloads);
         let join_data_end = Rc::new(Cell::new(false));
@@ -661,7 +709,15 @@ impl LiveClient {
     /// This is the command-line path. Tests should drive [`PendingJoin::poll`]
     /// and [`LiveClient::advance`] with their own clock instead.
     pub fn connect(ticket: &PlaceTicket) -> Result<Self, LiveError> {
-        Self::connect_with(ticket, None, false)
+        Self::connect_with(ticket, None, false, TransportChoice::Auto)
+    }
+
+    /// Performs a wall-clock join with an explicit transport choice.
+    pub fn connect_with_transport(
+        ticket: &PlaceTicket,
+        choice: TransportChoice,
+    ) -> Result<Self, LiveError> {
+        Self::connect_with(ticket, None, false, choice)
     }
 
     /// Performs a wall-clock join and builds the client over `content`.
@@ -674,7 +730,16 @@ impl LiveClient {
         ticket: &PlaceTicket,
         content: SharedContentHost,
     ) -> Result<Self, LiveError> {
-        Self::connect_with(ticket, Some(content), false)
+        Self::connect_with(ticket, Some(content), false, TransportChoice::Auto)
+    }
+
+    /// Performs a wall-clock join over `content` with an explicit transport.
+    pub fn connect_with_content_and_transport(
+        ticket: &PlaceTicket,
+        content: SharedContentHost,
+        choice: TransportChoice,
+    ) -> Result<Self, LiveError> {
+        Self::connect_with(ticket, Some(content), false, choice)
     }
 
     /// Performs a wall-clock join for a displayed live window.
@@ -686,7 +751,16 @@ impl LiveClient {
         ticket: &PlaceTicket,
         content: SharedContentHost,
     ) -> Result<Self, LiveError> {
-        Self::connect_with(ticket, Some(content), true)
+        Self::connect_with(ticket, Some(content), true, TransportChoice::Auto)
+    }
+
+    /// Performs a wall-clock windowed join with an explicit transport.
+    pub fn connect_with_content_and_player_module_and_transport(
+        ticket: &PlaceTicket,
+        content: SharedContentHost,
+        choice: TransportChoice,
+    ) -> Result<Self, LiveError> {
+        Self::connect_with(ticket, Some(content), true, choice)
     }
 
     /// Performs a wall-clock join with explicit boot configuration.
@@ -699,7 +773,18 @@ impl LiveClient {
         content: SharedContentHost,
         boot: LiveBootConfig,
     ) -> Result<Self, LiveError> {
-        Self::connect_with_boot(ticket, Some(content), boot)
+        Self::connect_with_boot(ticket, Some(content), boot, TransportChoice::Auto)
+    }
+
+    /// Performs a wall-clock join with explicit boot configuration and
+    /// transport.
+    pub fn connect_with_content_and_boot_config_and_transport(
+        ticket: &PlaceTicket,
+        content: SharedContentHost,
+        boot: LiveBootConfig,
+        choice: TransportChoice,
+    ) -> Result<Self, LiveError> {
+        Self::connect_with_boot(ticket, Some(content), boot, choice)
     }
 
     /// Performs a wall-clock join with Roblox's default player and character
@@ -719,6 +804,7 @@ impl LiveClient {
                 character_scripts,
                 ..LiveBootConfig::default()
             },
+            TransportChoice::Auto,
         )
     }
 
@@ -726,20 +812,22 @@ impl LiveClient {
         ticket: &PlaceTicket,
         content: Option<SharedContentHost>,
         scripted_player_module: bool,
+        choice: TransportChoice,
     ) -> Result<Self, LiveError> {
         let boot = LiveBootConfig {
             scripted_player_module,
             ..LiveBootConfig::default()
         };
-        Self::connect_with_boot(ticket, content, boot)
+        Self::connect_with_boot(ticket, content, boot, choice)
     }
 
     fn connect_with_boot(
         ticket: &PlaceTicket,
         content: Option<SharedContentHost>,
         boot: LiveBootConfig,
+        choice: TransportChoice,
     ) -> Result<Self, LiveError> {
-        let mut pending = PendingJoin::connect(ticket)?;
+        let mut pending = PendingJoin::connect_with_transport(ticket, choice)?;
         let start = Instant::now();
         loop {
             let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1291,6 +1379,113 @@ pub(crate) fn live_endpoint(
     Ok((server_address(join)?, None))
 }
 
+/// Applies the caller's transport choice to one join.
+fn select_rbx_transport(
+    join: &PlaceJoin,
+    choice: TransportChoice,
+) -> Result<Option<&RbxTransportJoin>, LiveError> {
+    match choice {
+        TransportChoice::RakNet => Ok(None),
+        // `Auto` mirrors the client flag `UseRbxTransportClient`, whose
+        // default is 1 (`net-transport-roblox.md` §5.6b): RbxTransport when
+        // the join carries its NetStack fields, and a typed failure when it
+        // does not. The fields are always present on a live Game Join.
+        TransportChoice::Auto | TransportChoice::Rtcio => match join.rbx_transport() {
+            Ok(Some(rtcio)) => Ok(Some(rtcio)),
+            Ok(None) => Err(LiveError::RbxTransport(RbxTransportJoinError::NotEnabled)),
+            Err(error) => Err(LiveError::RbxTransport(error.clone())),
+        },
+    }
+}
+
+/// Opens the QUIC/RtcIo edge and wraps it as the session's datagram transport.
+fn rtcio_transport(
+    rtcio: &RbxTransportJoin,
+    join: &PlaceJoin,
+) -> Result<RtcioTransport, LiveError> {
+    let config = rtcio.client_config(RTCIO_ALPN);
+    let envelope = Arc::new(RuppEnvelope::from_join(rtcio));
+    let connection = RtcioClient::connect(&config, envelope, RTCIO_CONNECT_TIMEOUT)
+        .map_err(|error| LiveError::Rtcio(redact_rtcio_error(&error.to_string(), join)))?;
+    // The peer address labels inbound datagrams; the QUIC connection is
+    // already bound to the edge.
+    let edge = Address::V4 {
+        address: rtcio.edge_address(),
+        port: rtcio.edge_port(),
+    };
+    RtcioTransport::from_connection(connection, edge)
+        .map_err(|error| LiveError::Rtcio(redact_rtcio_error(&error.to_string(), join)))
+}
+
+/// Opens the UDP RakNet edge with its RUPP and sealed-OCR2 layers.
+fn raknet_transport(join: &PlaceJoin) -> Result<(Address, Box<dyn Transport>), LiveError> {
+    let (server, rupp) = live_endpoint(join)?;
+    let (relay, relay_port) = match server {
+        Address::V4 { address, port } => (address, port),
+        Address::V6 { .. } => {
+            return Err(LiveError::Config(
+                "the live join target has no IPv4 relay address".to_owned(),
+            ));
+        }
+    };
+    let server_public = join.server_early_public_key();
+    let bind = match server {
+        Address::V4 { .. } => "0.0.0.0:0",
+        Address::V6 { .. } => "[::]:0",
+    };
+    let udp: Box<dyn Transport> =
+        Box::new(UdpTransport::bind(bind).map_err(|error| match error {
+            rbx_net::roblox::TransportError::Io { kind, .. } => LiveError::Bind(kind),
+            _ => LiveError::Bind(io::ErrorKind::Other),
+        })?);
+    // RUPP is the outer envelope: it frames the datagram the secure layer
+    // already sealed. Wrapping the other way round puts the RUPP header
+    // inside the AEAD and the edge cannot route it.
+    let framed: Box<dyn Transport> = match rupp {
+        Some((token, endpoint)) => Box::new(RuppTransport::new(udp, token, endpoint)),
+        None => udp,
+    };
+    let transport: Box<dyn Transport> = match server_public {
+        Some(server_public) => {
+            let mut secure = SecureTransport::generate(framed, server_public, relay, relay_port)
+                .map_err(LiveError::Security)?;
+            // The official client's 1160-byte UDP OCR2 is a 1129-byte inner
+            // message plus the 31-byte RUPP header, i.e. the whole datagram is
+            // padded to mtu-40. The sealed layer pads before RUPP, so it
+            // reserves both the native 40 and the header.
+            secure.set_ocr2_overhead(40 + 31);
+            if let Some(version) = join.client_key_exchange_version() {
+                secure.set_kex_version(version);
+            }
+            Box::new(secure)
+        }
+        // A synthetic or local join script has no early key; keep the
+        // plaintext profile for those sessions.
+        None => framed,
+    };
+    Ok((server, transport))
+}
+
+/// Removes the RUPP token and the qdmux SNI from a transport diagnostic.
+///
+/// The SNI embeds the token as hex, so both forms count as session material.
+/// The message is also capped at [`RTCIO_ERROR_CHARS`] characters.
+fn redact_rtcio_error(message: &str, join: &PlaceJoin) -> String {
+    let mut text: String = message.chars().take(RTCIO_ERROR_CHARS).collect();
+    if let Ok(Some(rtcio)) = join.rbx_transport() {
+        let sni = rtcio.sni_hostname();
+        if let Some(label) = sni.split('-').next()
+            && !label.is_empty()
+        {
+            text = text.replace(label, "<redacted-token>");
+        }
+        if !sni.is_empty() {
+            text = text.replace(&sni, "<redacted-sni>");
+        }
+    }
+    text
+}
+
 /// Resolves a host and port to a RakNet address.
 fn resolve_address(host: &str, port: u16) -> Result<Address, LiveError> {
     let mut resolved = (host, port)
@@ -1347,6 +1542,763 @@ fn client_guid() -> u64 {
     nanos ^ (u64::from(std::process::id()) << 32) ^ 0x5A5A_A55A_0BAD_F00D
 }
 
+/// One stage a live RbxTransport probe can reach.
+///
+/// The order is the order the stages become observable: the envelope counters
+/// cover the datagrams `rbx-rtcio` exchanges, then connect returns after TLS,
+/// then the exporter and the first RtcIo channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RtcioProbeStage {
+    /// The probe produced at least one RUPP-wrapped QUIC datagram.
+    RuppSent,
+    /// The first wrapped datagram was the QUIC Initial (same observation as
+    /// [`Self::RuppSent`] at this layer).
+    QuicInitialSent,
+    /// The edge answered with at least one RUPP-wrapped QUIC datagram; before
+    /// TLS completes this is the QUIC Retry.
+    Retry,
+    /// A client datagram was wrapped after the edge's first reply: the
+    /// post-Retry Initial. A stall here with no TLS is the Initial-key
+    /// derivation gap of `rtcio-prefix.md` §5.
+    PostRetryInitialSent,
+    /// The QUIC/TLS handshake completed and the pinned certificate matched.
+    TlsEstablished,
+    /// The negotiated ALPN was the requested `rbx-rtcio`.
+    Alpn,
+    /// The TLS exporter returned both directional keys.
+    Exporter,
+    /// One RtcIo reliable channel opened locally.
+    ChannelOpen,
+    /// The edge sent application bytes after the handshake.
+    FirstAppBytes,
+}
+
+impl RtcioProbeStage {
+    /// The stage name reported on the command line.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RuppSent => "RUPP sent",
+            Self::QuicInitialSent => "QUIC Initial sent",
+            Self::Retry => "Retry",
+            Self::PostRetryInitialSent => "post-Retry Initial sent",
+            Self::TlsEstablished => "TLS established",
+            Self::Alpn => "ALPN",
+            Self::Exporter => "exporter",
+            Self::ChannelOpen => "channel open",
+            Self::FirstAppBytes => "first app bytes",
+        }
+    }
+}
+
+impl fmt::Display for RtcioProbeStage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// The SNI form one probe attempt used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtcioSni {
+    /// The edge address string, as the official client's ClientHello carried
+    /// it (`rtcio-prefix.md` §4).
+    EdgeAddress,
+    /// The qdmux hostname of `quic-transport.md` §2.3.
+    Hostname,
+}
+
+impl RtcioSni {
+    /// The value reported on the command line.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EdgeAddress => "edge-address",
+            Self::Hostname => "qdmux-hostname",
+        }
+    }
+}
+
+/// One live probe attempt: one SNI form and one token-adoption policy.
+///
+/// `error` is already redacted of the RUPP token and the qdmux SNI. An attempt
+/// never carries a token, a certificate hash or an exporter key.
+#[derive(Debug, Clone)]
+pub struct RtcioProbeAttempt {
+    /// The SNI form this attempt used.
+    pub sni: RtcioSni,
+    /// The RUPP token policy this attempt used.
+    pub token: TokenAdoption,
+    /// Every stage reached, in order.
+    pub stages: Vec<RtcioProbeStage>,
+    /// Whether TLS completed with a certificate that matched a join pin.
+    pub pin_match: bool,
+    /// Whether the exporter returned two distinct, nonzero 32-byte keys.
+    pub exporter_keys_ok: bool,
+    /// The redacted reason the attempt stopped, if it did.
+    pub error: Option<String>,
+}
+
+impl RtcioProbeAttempt {
+    /// Whether `stage` was reached.
+    pub fn reached(&self, stage: RtcioProbeStage) -> bool {
+        self.stages.contains(&stage)
+    }
+
+    /// The furthest stage reached, if any.
+    pub fn furthest(&self) -> Option<RtcioProbeStage> {
+        self.stages.last().copied()
+    }
+}
+
+/// Every live probe attempt for one join, and the best result.
+///
+/// The probe A/Bs the two token timings that `quic-transport.md` §3 and
+/// `rtcio-prefix.md` §6 disagree on, using the edge-address SNI first and
+/// retrying with the qdmux hostname only when the address form never reaches
+/// TLS.
+#[derive(Debug, Clone)]
+pub struct RtcioProbeReport {
+    /// The place id of the join the probe used.
+    pub place_id: i64,
+    /// Each attempt, in run order.
+    pub attempts: Vec<RtcioProbeAttempt>,
+}
+
+impl RtcioProbeReport {
+    /// The attempt that reached the most stages.
+    pub fn best(&self) -> Option<&RtcioProbeAttempt> {
+        self.attempts
+            .iter()
+            .max_by_key(|attempt| attempt.stages.len())
+    }
+
+    /// Whether any attempt reached `stage`.
+    pub fn reached(&self, stage: RtcioProbeStage) -> bool {
+        self.attempts.iter().any(|attempt| attempt.reached(stage))
+    }
+
+    /// The furthest stage any attempt reached, if any.
+    pub fn furthest(&self) -> Option<RtcioProbeStage> {
+        self.attempts
+            .iter()
+            .filter_map(RtcioProbeAttempt::furthest)
+            .max()
+    }
+
+    /// Whether any attempt completed TLS against a pinned certificate.
+    pub fn pin_match(&self) -> bool {
+        self.attempts.iter().any(|attempt| attempt.pin_match)
+    }
+
+    /// Whether any attempt derived two distinct, nonzero exporter keys.
+    pub fn exporter_keys_ok(&self) -> bool {
+        self.attempts.iter().any(|attempt| attempt.exporter_keys_ok)
+    }
+
+    /// The best attempt's redacted failure, if it failed.
+    pub fn error(&self) -> Option<&str> {
+        self.best().and_then(|attempt| attempt.error.as_deref())
+    }
+}
+
+/// Attempts the live RbxTransport edge of `ticket` and reports every stage.
+///
+/// Each attempt opens a fresh QUIC connection with the join's RUPP envelope,
+/// completes TLS against the pinned certificate, exports the RtcIo session
+/// keys, opens the `Replication` control and data channels, sends the normal
+/// `0x8A` join and waits up to `wait` for the edge's first application event.
+/// The probe runs both token policies with the edge-address SNI; only when
+/// neither reaches TLS does it retry with the qdmux hostname. Stages reached
+/// before a failure are still reported, so a caller sees how far the live edge
+/// got (including a stall right after the post-Retry Initial).
+///
+/// # Errors
+///
+/// Returns [`LiveError::RbxTransport`] when the join does not advertise
+/// RbxTransport or its fields are invalid. Transport failures are recorded in
+/// [`RtcioProbeAttempt::error`] instead, because partial progress is the
+/// result.
+pub fn probe_rtcio(ticket: &PlaceTicket, wait: Duration) -> Result<RtcioProbeReport, LiveError> {
+    let join = ticket.join();
+    let rtcio = match join.rbx_transport() {
+        Ok(Some(rtcio)) => rtcio,
+        Ok(None) => return Err(LiveError::RbxTransport(RbxTransportJoinError::NotEnabled)),
+        Err(error) => return Err(LiveError::RbxTransport(error.clone())),
+    };
+    let mut attempts = Vec::new();
+    for sni in [RtcioSni::EdgeAddress, RtcioSni::Hostname] {
+        let mut reached_tls = false;
+        for token in [
+            TokenAdoption::KeepJoinToken,
+            TokenAdoption::AdoptServerTokenAfterFirstServerPacket,
+        ] {
+            let label = format!(
+                "attempt={} sni={} token={}",
+                attempts.len() + 1,
+                sni.as_str(),
+                token.as_str()
+            );
+            let attempt = probe_attempt(ticket, join, rtcio, sni, token, &label, wait);
+            reached_tls |= attempt.reached(RtcioProbeStage::TlsEstablished);
+            attempts.push(attempt);
+        }
+        if reached_tls {
+            break;
+        }
+    }
+    Ok(RtcioProbeReport {
+        place_id: join.place_id,
+        attempts,
+    })
+}
+
+fn probe_attempt(
+    ticket: &PlaceTicket,
+    join: &PlaceJoin,
+    rtcio: &RbxTransportJoin,
+    sni: RtcioSni,
+    token: TokenAdoption,
+    label: &str,
+    wait: Duration,
+) -> RtcioProbeAttempt {
+    let mut attempt = RtcioProbeAttempt {
+        sni,
+        token,
+        stages: Vec::new(),
+        pin_match: false,
+        exporter_keys_ok: false,
+        error: None,
+    };
+    let sni_value = match sni {
+        RtcioSni::EdgeAddress => rtcio.sni_ip(),
+        RtcioSni::Hostname => rtcio.sni_hostname(),
+    };
+    let config = rtcio.client_config_with_sni(&sni_value, RTCIO_ALPN);
+    let stage = Arc::new(StageEnvelope::new(RuppEnvelope::from_join_with(
+        rtcio, token,
+    )));
+    let trace = trace_enabled();
+    let capture = capture_enabled().then(|| Mutex::new(ProbeCapture::new(label)));
+    let envelope: Arc<dyn EdgeEnvelope> = if trace || capture.is_some() {
+        Arc::new(TraceEnvelope::new(
+            Arc::clone(&stage),
+            label.to_owned(),
+            trace,
+            capture,
+        ))
+    } else {
+        Arc::clone(&stage) as Arc<dyn EdgeEnvelope>
+    };
+    let connection = match RtcioClient::connect(&config, envelope, RTCIO_CONNECT_TIMEOUT) {
+        Ok(connection) => connection,
+        Err(error) => {
+            stage.record_into(&mut attempt.stages);
+            attempt.error = Some(redact_rtcio_error(&error.to_string(), join));
+            return attempt;
+        }
+    };
+    attempt.pin_match = true;
+    stage.record_into(&mut attempt.stages);
+    attempt.stages.push(RtcioProbeStage::TlsEstablished);
+    attempt.stages.push(RtcioProbeStage::Alpn);
+    let keys = match connection.exporter(RTCIO_EXPORTER_TIMEOUT) {
+        Ok(keys) => keys,
+        Err(error) => {
+            attempt.error = Some(redact_rtcio_error(&error.to_string(), join));
+            return attempt;
+        }
+    };
+    attempt.exporter_keys_ok = exporter_keys_ok(&keys);
+    attempt.stages.push(RtcioProbeStage::Exporter);
+    let peer = Address::V4 {
+        address: rtcio.edge_address(),
+        port: rtcio.edge_port(),
+    };
+    let transport = match RtcioTransport::from_connection(connection, peer) {
+        Ok(transport) => transport,
+        Err(error) => {
+            attempt.error = Some(redact_rtcio_error(&error.to_string(), join));
+            return attempt;
+        }
+    };
+    attempt.stages.push(RtcioProbeStage::ChannelOpen);
+    let session_config = match live_join_config(ticket) {
+        Ok(config) => config.into_client_config(),
+        Err(error) => {
+            attempt.error = Some(redact_rtcio_error(&error.to_string(), join));
+            return attempt;
+        }
+    };
+    let mut session = ClientSession::new_rtcio(transport, session_config);
+    let start = Instant::now();
+    let deadline = start + wait;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match session.poll(now_ms) {
+            Ok(events) => {
+                if events.iter().any(|event| {
+                    !matches!(event, ClientEvent::Connected | ClientEvent::Ping { .. })
+                }) || session.is_joined()
+                {
+                    attempt.stages.push(RtcioProbeStage::FirstAppBytes);
+                    break;
+                }
+            }
+            Err(error) => {
+                attempt.error = Some(redact_rtcio_error(&error.to_string(), join));
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    attempt
+}
+
+fn exporter_keys_ok(keys: &ExporterKeys) -> bool {
+    keys.c2s != keys.s2c
+        && keys.c2s.iter().any(|byte| *byte != 0)
+        && keys.s2c.iter().any(|byte| *byte != 0)
+}
+
+/// Counts the envelope operations `rbx-rtcio` performs during one connect.
+struct StageEnvelope {
+    inner: RuppEnvelope,
+    wrapped: AtomicU64,
+    unwrapped: AtomicU64,
+    wraps_after_reply: AtomicU64,
+}
+
+impl StageEnvelope {
+    fn new(inner: RuppEnvelope) -> Self {
+        Self {
+            inner,
+            wrapped: AtomicU64::new(0),
+            unwrapped: AtomicU64::new(0),
+            wraps_after_reply: AtomicU64::new(0),
+        }
+    }
+
+    fn record_into(&self, stages: &mut Vec<RtcioProbeStage>) {
+        if self.wrapped.load(Ordering::Relaxed) > 0 {
+            stages.push(RtcioProbeStage::RuppSent);
+            stages.push(RtcioProbeStage::QuicInitialSent);
+        }
+        if self.unwrapped.load(Ordering::Relaxed) > 0 {
+            stages.push(RtcioProbeStage::Retry);
+        }
+        if self.wraps_after_reply.load(Ordering::Relaxed) > 0 {
+            stages.push(RtcioProbeStage::PostRetryInitialSent);
+        }
+    }
+}
+
+impl EdgeEnvelope for StageEnvelope {
+    fn wrap(&self, inner: &[u8], out: &mut Vec<u8>) {
+        if self.unwrapped.load(Ordering::Relaxed) > 0 {
+            self.wraps_after_reply.fetch_add(1, Ordering::Relaxed);
+        }
+        self.wrapped.fetch_add(1, Ordering::Relaxed);
+        self.inner.wrap(inner, out);
+    }
+
+    fn unwrap<'q>(&self, datagram: &'q [u8]) -> Option<&'q [u8]> {
+        let payload = self.inner.unwrap(datagram);
+        if payload.is_some() {
+            self.unwrapped.fetch_add(1, Ordering::Relaxed);
+        }
+        payload
+    }
+}
+
+/// Whether the live probe writes the QUIC bytes for offline analysis.
+fn capture_enabled() -> bool {
+    matches!(
+        std::env::var("RUSTBLOX_RTCIO_CAPTURE").ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "on")
+    )
+}
+
+fn capture_root() -> PathBuf {
+    std::env::var_os("RUSTBLOX_RTCIO_CAPTURE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/rtcio-live"))
+}
+
+/// A UTC timestamp of the form `YYYYMMDDTHHMMSSZ`.
+fn utc_stamp() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let days = i64::try_from(seconds / 86_400).unwrap_or(0);
+    let rest = seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
+        rest / 3600,
+        (rest / 60) % 60,
+        rest % 60
+    )
+}
+
+/// Converts days since the Unix epoch to a civil date.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    // Howard Hinnant's `civil_from_days`.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    (year + i64::from(month <= 2), month as u32, day as u32)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// The parts of a QUIC long header the offline analysis needs.
+struct LongHeader {
+    form: &'static str,
+    dcid: Vec<u8>,
+    scid: Vec<u8>,
+    token: Vec<u8>,
+}
+
+/// Parses the DCID, SCID and token of a QUIC long-header packet.
+fn parse_quic_long(datagram: &[u8]) -> Option<LongHeader> {
+    if datagram.len() < 7 || datagram[0] & 0x80 == 0 {
+        return None;
+    }
+    let form = quic_form(datagram[0]);
+    let mut offset = 5usize;
+    let dcid_len = usize::from(*datagram.get(offset)?);
+    offset += 1;
+    let dcid = datagram
+        .get(offset..offset.checked_add(dcid_len)?)?
+        .to_vec();
+    offset += dcid_len;
+    let scid_len = usize::from(*datagram.get(offset)?);
+    offset += 1;
+    let scid = datagram
+        .get(offset..offset.checked_add(scid_len)?)?
+        .to_vec();
+    offset += scid_len;
+    let token = match form {
+        "long/retry" => {
+            let end = datagram.len().checked_sub(16)?;
+            if offset > end {
+                return None;
+            }
+            datagram[offset..end].to_vec()
+        }
+        "long/initial" => {
+            let (length, used) = quic_varint(datagram.get(offset..)?)?;
+            offset += used;
+            let length = usize::try_from(length).ok()?;
+            datagram
+                .get(offset..offset.checked_add(length)?)
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    Some(LongHeader {
+        form,
+        dcid,
+        scid,
+        token,
+    })
+}
+
+/// Decodes a QUIC variable-length integer (RFC 9000 §16).
+fn quic_varint(bytes: &[u8]) -> Option<(u64, usize)> {
+    let first = *bytes.first()?;
+    let width = 1usize << (first >> 6);
+    let mut value = u64::from(first & 0x3f);
+    for byte in bytes.get(1..width)? {
+        value = (value << 8) | u64::from(*byte);
+    }
+    Some((value, width))
+}
+
+/// One captured datagram, as recorded in `capture.json`.
+#[derive(Clone, serde::Serialize)]
+struct CaptureDatagram {
+    file: String,
+    len: usize,
+    t_ms: f64,
+    form: String,
+    dcid: String,
+    scid: String,
+    token: String,
+}
+
+/// A best-effort `/tmp` capture of the QUIC bytes around one probe attempt.
+///
+/// The directory holds the first client Initial, the Retry and every server
+/// Initial with the RUPP prefix stripped, plus `capture.json`. The Retry token
+/// is session material; it is written only here, never logged or committed.
+struct ProbeCapture {
+    dir: PathBuf,
+    label: String,
+    stamp: String,
+    start: Instant,
+    client_initial: Option<CaptureDatagram>,
+    retry: Option<CaptureDatagram>,
+    server_initials: Vec<CaptureDatagram>,
+    inbound: Vec<serde_json::Value>,
+}
+
+impl ProbeCapture {
+    fn new(label: &str) -> Self {
+        let stamp = utc_stamp();
+        let safe: String = label
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || character == '-' {
+                    character
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let dir = capture_root().join(format!("{stamp}-{safe}"));
+        let _ = std::fs::create_dir_all(&dir);
+        eprintln!("rtcio-capture dir={}", dir.display());
+        Self {
+            dir,
+            label: label.to_owned(),
+            stamp,
+            start: Instant::now(),
+            client_initial: None,
+            retry: None,
+            server_initials: Vec::new(),
+            inbound: Vec::new(),
+        }
+    }
+
+    fn save(&self, file: &str, inner: &[u8], header: &LongHeader) -> CaptureDatagram {
+        let _ = std::fs::write(self.dir.join(file), inner);
+        CaptureDatagram {
+            file: file.to_owned(),
+            len: inner.len(),
+            t_ms: self.start.elapsed().as_secs_f64() * 1000.0,
+            form: header.form.to_owned(),
+            dcid: hex(&header.dcid),
+            scid: hex(&header.scid),
+            token: hex(&header.token),
+        }
+    }
+
+    fn record_outbound(&mut self, datagram: &[u8]) {
+        if self.client_initial.is_some() {
+            return;
+        }
+        if let Some(header) = parse_quic_long(datagram)
+            && header.form == "long/initial"
+        {
+            self.client_initial = Some(self.save("client-initial-1.bin", datagram, &header));
+        }
+    }
+
+    fn record_inbound(&mut self, datagram: &[u8]) {
+        let rupp = rupp_prefix_len(datagram);
+        let Some(inner) = datagram.get(rupp..) else {
+            return;
+        };
+        let form = inner
+            .first()
+            .map(|first| quic_form(*first))
+            .unwrap_or("empty");
+        let mut summary = serde_json::json!({
+            "t_ms": self.start.elapsed().as_secs_f64() * 1000.0,
+            "len": datagram.len(),
+            "rupp": rupp,
+            "form": form,
+        });
+        if form == "long/retry" && self.retry.is_none() {
+            if let Some(header) = parse_quic_long(inner) {
+                let captured = self.save("retry-1.bin", inner, &header);
+                summary["file"] = serde_json::json!(captured.file);
+                self.retry = Some(captured);
+            }
+        } else if form == "long/initial"
+            && let Some(header) = parse_quic_long(inner)
+        {
+            let file = format!("server-initial-{}.bin", self.server_initials.len() + 1);
+            let captured = self.save(&file, inner, &header);
+            summary["file"] = serde_json::json!(captured.file);
+            self.server_initials.push(captured);
+        }
+        self.inbound.push(summary);
+    }
+
+    fn sidecar(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema": "rtcio-live-capture-v1",
+            "label": self.label,
+            "utc": self.stamp,
+            "client_initial": self.client_initial,
+            "our_scid": self.client_initial.as_ref().map(|item| item.scid.clone()),
+            "pre_retry_dcid": self.client_initial.as_ref().map(|item| item.dcid.clone()),
+            "retry": self.retry,
+            "retry_scid": self.retry.as_ref().map(|item| item.scid.clone()),
+            "retry_token_hex": self.retry.as_ref().map(|item| item.token.clone()),
+            "server_initials": self.server_initials,
+            "inbound": self.inbound,
+        })
+    }
+}
+
+impl Drop for ProbeCapture {
+    fn drop(&mut self) {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&self.sidecar()) {
+            let _ = std::fs::write(self.dir.join("capture.json"), bytes);
+        }
+    }
+}
+
+/// Whether the live probe prints its datagram trace.
+fn trace_enabled() -> bool {
+    matches!(
+        std::env::var("RUSTBLOX_RTCIO_TRACE").ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "on")
+    )
+}
+
+/// The declared RUPP prefix length, or zero for a bare datagram.
+fn rupp_prefix_len(datagram: &[u8]) -> usize {
+    if datagram.len() < 4 || datagram[..2] != [0x01, 0x00] {
+        return 0;
+    }
+    let declared = usize::from(u16::from_be_bytes([datagram[2], datagram[3]]));
+    if (4..=datagram.len()).contains(&declared) {
+        declared
+    } else {
+        0
+    }
+}
+
+/// The RUPP TLV1 token kind (`0x01` join, `0x02` server), when present.
+fn rupp_token_kind(datagram: &[u8]) -> Option<u8> {
+    let declared = rupp_prefix_len(datagram);
+    let mut offset = 4usize;
+    while offset + 2 <= declared {
+        let tag = datagram[offset];
+        let length = usize::from(datagram[offset + 1]);
+        let start = offset + 2;
+        let end = start + length;
+        if end > declared {
+            return None;
+        }
+        if tag == 0x01 && length == 0x11 {
+            return Some(datagram[start]);
+        }
+        offset = end;
+    }
+    None
+}
+
+/// The QUIC header form named from its first byte (`rtcio-prefix.md` §2).
+fn quic_form(first: u8) -> &'static str {
+    // RFC 9000 §17.2: the header-form bit is 0x80; 0x40 is the fixed bit in a
+    // long header and the spin bit in a short header.
+    if first & 0x80 == 0 {
+        return "short/1rtt";
+    }
+    match (first >> 4) & 0x03 {
+        0 => "long/initial",
+        1 => "long/0rtt",
+        2 => "long/handshake",
+        _ => "long/retry",
+    }
+}
+
+/// Prints one line per datagram: sizes, RUPP token kind and QUIC form only.
+///
+/// Payload bytes, RUPP tokens and connection IDs never reach the log.
+struct TraceEnvelope {
+    inner: Arc<StageEnvelope>,
+    label: String,
+    start: Instant,
+    trace: bool,
+    capture: Option<Mutex<ProbeCapture>>,
+}
+
+impl TraceEnvelope {
+    fn new(
+        inner: Arc<StageEnvelope>,
+        label: String,
+        trace: bool,
+        capture: Option<Mutex<ProbeCapture>>,
+    ) -> Self {
+        Self {
+            inner,
+            label,
+            start: Instant::now(),
+            trace,
+            capture,
+        }
+    }
+
+    fn emit(&self, direction: &str, datagram: &[u8]) {
+        if !self.trace {
+            return;
+        }
+        let rupp = rupp_prefix_len(datagram);
+        let first = datagram.get(rupp).copied().unwrap_or(0);
+        let kind = rupp_token_kind(datagram)
+            .map(|kind| kind.to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        let millis = self.start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "rtcio-trace {} t={millis:.1}ms dir={direction} len={} rupp={rupp} \
+             token_kind={kind} quic={} first=0x{first:02x}",
+            self.label,
+            datagram.len(),
+            quic_form(first)
+        );
+    }
+}
+
+impl EdgeEnvelope for TraceEnvelope {
+    fn wrap(&self, inner: &[u8], out: &mut Vec<u8>) {
+        let start = out.len();
+        self.inner.wrap(inner, out);
+        let framed = &out[start..];
+        if let Some(capture) = &self.capture {
+            let rupp = rupp_prefix_len(framed);
+            capture
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .record_outbound(&framed[rupp..]);
+        }
+        self.emit("tx", framed);
+    }
+
+    fn unwrap<'q>(&self, datagram: &'q [u8]) -> Option<&'q [u8]> {
+        if let Some(capture) = &self.capture {
+            capture
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .record_inbound(datagram);
+        }
+        self.emit("rx", datagram);
+        self.inner.unwrap(datagram)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1390,6 +2342,120 @@ mod tests {
         assert!(is_end_tag(&[13, 0, 0, 0]));
         assert!(!is_end_tag(&[0, 0, 0, 12]));
         assert!(!is_end_tag(&[]));
+    }
+
+    #[test]
+    fn the_capture_reads_long_header_cids_and_tokens() {
+        let initial = [0xc0, 0, 0, 0, 1, 2, 0xaa, 0xbb, 2, 0xcc, 0xdd, 0x00, 0x00];
+        let header = parse_quic_long(&initial).expect("initial");
+        assert_eq!(header.form, "long/initial");
+        assert_eq!(header.dcid, [0xaa, 0xbb]);
+        assert_eq!(header.scid, [0xcc, 0xdd]);
+        assert!(header.token.is_empty());
+
+        let mut retry = vec![0xf0, 0, 0, 0, 1, 0, 1, 0xee];
+        retry.extend_from_slice(&[0x12, 0x34]);
+        retry.extend_from_slice(&[0u8; 16]);
+        let header = parse_quic_long(&retry).expect("retry");
+        assert_eq!(header.form, "long/retry");
+        assert!(header.dcid.is_empty());
+        assert_eq!(header.scid, [0xee]);
+        assert_eq!(header.token, [0x12, 0x34]);
+    }
+
+    #[test]
+    fn capture_timestamps_use_the_civil_calendar() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(1), (1970, 1, 2));
+        assert_eq!(civil_from_days(19_723), (2024, 1, 1));
+    }
+
+    #[test]
+    fn the_trace_classifies_quic_headers_and_rupp_tokens() {
+        assert_eq!(quic_form(0xc3), "long/initial");
+        assert_eq!(quic_form(0xf0), "long/retry");
+        assert_eq!(quic_form(0xe2), "long/handshake");
+        assert_eq!(quic_form(0xd0), "long/0rtt");
+        assert_eq!(quic_form(0x40), "short/1rtt");
+        assert_eq!(quic_form(0x00), "short/1rtt");
+
+        let mut retry = vec![0x01, 0x00, 0x00, 0x17, 0x01, 0x11, 0x02];
+        retry.extend_from_slice(&[0x77; 16]);
+        retry.push(0xf0);
+        assert_eq!(rupp_prefix_len(&retry), 23);
+        assert_eq!(rupp_token_kind(&retry), Some(2));
+        assert_eq!(rupp_prefix_len(b"bare"), 0);
+        assert_eq!(rupp_token_kind(b"bare"), None);
+    }
+
+    #[test]
+    fn the_probe_separates_retry_from_the_post_retry_initial() {
+        let envelope = StageEnvelope::new(RuppEnvelope::new([0x11; 16], [10, 0, 0, 1, 0, 80]));
+        let mut out = Vec::new();
+        envelope.wrap(b"initial", &mut out);
+        let mut stages = Vec::new();
+        envelope.record_into(&mut stages);
+        assert_eq!(
+            stages,
+            vec![RtcioProbeStage::RuppSent, RtcioProbeStage::QuicInitialSent]
+        );
+
+        // A four-byte RUPP header with no TLVs is a valid reply envelope.
+        assert!(envelope.unwrap(&[0x01, 0x00, 0x00, 0x04]).is_some());
+        let mut stages = Vec::new();
+        envelope.record_into(&mut stages);
+        assert_eq!(
+            stages,
+            vec![
+                RtcioProbeStage::RuppSent,
+                RtcioProbeStage::QuicInitialSent,
+                RtcioProbeStage::Retry
+            ]
+        );
+
+        envelope.wrap(b"post-retry", &mut Vec::new());
+        let mut stages = Vec::new();
+        envelope.record_into(&mut stages);
+        assert_eq!(
+            stages,
+            vec![
+                RtcioProbeStage::RuppSent,
+                RtcioProbeStage::QuicInitialSent,
+                RtcioProbeStage::Retry,
+                RtcioProbeStage::PostRetryInitialSent
+            ]
+        );
+    }
+
+    #[test]
+    fn the_transport_names_round_trip() {
+        assert_eq!(TransportChoice::parse("auto"), Some(TransportChoice::Auto));
+        assert_eq!(
+            TransportChoice::parse("raknet"),
+            Some(TransportChoice::RakNet)
+        );
+        assert_eq!(
+            TransportChoice::parse("rtcio"),
+            Some(TransportChoice::Rtcio)
+        );
+        assert_eq!(TransportChoice::parse("quic"), None);
+        assert_eq!(TransportChoice::default().as_str(), "auto");
+    }
+
+    #[test]
+    fn auto_and_rtcio_require_the_netstack_fields() {
+        let join = PlaceJoin::default();
+        for choice in [TransportChoice::Auto, TransportChoice::Rtcio] {
+            assert!(matches!(
+                select_rbx_transport(&join, choice),
+                Err(LiveError::RbxTransport(RbxTransportJoinError::NotEnabled))
+            ));
+        }
+        assert!(
+            select_rbx_transport(&join, TransportChoice::RakNet)
+                .expect("raknet")
+                .is_none()
+        );
     }
 
     #[test]
