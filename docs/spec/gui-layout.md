@@ -226,6 +226,9 @@ the `AbsolutePosition`/`AbsoluteSize` values observed by scripts are canvas
 pixels, not screen pixels. The renderer is responsible for projecting and
 occluding the canvas.
 
+The placement math, offset composition, depth/occlusion rules and pointer
+mapping for both world collectors are specified in `docs/spec/world-gui.md`.
+
 ### 3.3 `ScreenGui` and layer collectors
 
 #### 3.3.1 Root rectangle and `IgnoreGuiInset`
@@ -1762,8 +1765,8 @@ what rustblox implements; the original may differ.
 23. **`BillboardGui` pixels-per-stud.** Canonical: a perspective projection
     using the camera's vertical FOV and the billboard distance; offsets are
     screen pixels. Orthographic cameras, camera roll, and the exact
-    `ExtentsOffset`/`StudsOffset` composition are renderer concerns and are not
-    pinned. Tests inject a known `pixelsPerStud(d)`.
+    `ExtentsOffset`/`StudsOffset` composition are specified in
+    `docs/spec/world-gui.md` §4. Tests inject a known `pixelsPerStud(d)`.
 
 24. **`ScreenGui` insets on non-desktop devices.** Canonical: the root rectangle
     is the viewport minus `GetGuiInset()` for `CoreUISafeInsets`; `IgnoreGuiInset
@@ -1815,7 +1818,8 @@ observable rules; section 11 remains the acceptance contract.
    `ScreenGui` layers, because the renderer composites projected canvases with
    world geometry. Screen layers paint in ascending `DisplayOrder`, ties by
    insertion. The hit list is the reverse of the global paint order. This is a
-   layer-integration decision; the spec leaves 3D layer order to the renderer.
+   layer-integration decision; `docs/spec/world-gui.md` owns the world-layer
+   order, projection and input mapping.
 
 3. **Layer hit clipping.** Every layer's hit test is clipped to its canvas
    rectangle. For `ScreenGui` this is the inset content rectangle, which is why

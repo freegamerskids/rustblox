@@ -1104,9 +1104,13 @@ delivered message appears once in the window (`TextChannel:SendAsync` fires the
 optimistic local record and the server's copy carries the same `MessageId`, so
 the UI replaces rather than appends). `session::
 text_chat_defaults_and_client_send_reach_the_server` covers the transport side.
-Bubble chat creates its `BillboardGui` under the character, but the headless
-GUI host only maps `ScreenGui` roots, so no bubble is drawn over the avatar
-yet.
+Bubble chat's `BillboardGui` is a world-space layer: the player GUI host maps
+`SurfaceGui`/`BillboardGui` layers under `PlayerGui`, `CoreGui` and
+`Workspace`, projects them into the 3D scene and composites them after the
+display transform, so the bubble now draws over the avatar in the headless
+capture. The capture sends `/`, the text and `Return` through the input
+timeline; the bubble's small authored size is a legacy `TextBounds` sizing
+issue tracked in `docs/spec/world-gui.md` §8, not a placement failure.
 
 **Backpack and tools.** The backpack CoreScript mounts the hotbar from
 `Backpack` and shows the tool's `TextureId` in each slot; the engine's

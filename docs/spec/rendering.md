@@ -2598,6 +2598,18 @@ leaves implicit. They do not change the contract above.
   uploaded by `ImageHandle` through `GpuRenderer::upload_overlay_image`; the
   pass keeps the RGBA8 textures and their bind groups, rewriting a handle in
   place while its size is unchanged.
+- **World-space GUI pass.** `gpu::WorldGuiPass` rasterises a `SurfaceGui` or
+  `BillboardGui` draw list with the overlay pass into a per-layer
+  `Rgba8Unorm` texture, then composites a camera-facing or face-aligned quad
+  into the encoded display target after tone mapping and before the 2D
+  overlay. Non-`AlwaysOnTop` quads compare their projected depth against the
+  scene depth texture with a `2e-4` NDC tolerance; `AlwaysOnTop` quads skip the
+  test. Canvases are display-referred, premultiplied and cached by layer
+  identity, so a camera move over an offset-sized billboard does not
+  re-rasterise it. The public entry points are
+  `render_to_*_with_overlay_and_world`; the older `*_with_overlay` variants
+  delegate with no world work. The placement and caching contract is
+  `docs/spec/world-gui.md`.
 - **Fonts and text.** `rbx_render::text` loads the platform font set through
   `fontdb` and bundles no font files. A request resolves the named family
   case-insensitively (comma-separated alternatives first), then the

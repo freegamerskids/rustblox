@@ -52,6 +52,7 @@ file maps it to the reference and lists the remaining gaps.
 | `HighlightIdsFS_`, `HighlightDispatchIdsFS_`, `HighlightPostprocessFS_`, `HighlightInPlaceFS_`, `HighlightMarkDepthFS_`, `SelectionOutlineFS`, `SelectionOutlineHoverFS`, `SelectionOutlineNegatedFS_New`, `AdornOutlineFS`, `AdornFS` | `shaders/highlight_mask.wgsl`, `highlight_dilate.wgsl`, `highlight_composite.wgsl` | Partial | Our silhouette mask, separable maximum dilation and fill/outline composite produce the documented `Highlight` behaviour. The reference's id-mask dispatch and four-tap outline shape are not reproduced; our `LineThickness` dilation is spec-defined. |
 | `LightGridPointSplatFS`/`VS`, `LightGridAvgLightCountCS`, `SmoothClusterTileGenVS_`, `SmoothClusterTileGenFS_`, `SmoothClusterDepthVS`, `SmoothClusterVTFSUnified`, froxel upload passes | local lights in `scene.wgsl` | Not implemented | We loop over at most 32 snapshot lights per fragment; no light grid, froxel or tile culling. |
 | `UIFS`, `UIFSAdvSDBox`, `UIFSMdrSDBox`, `UIFSRRectClip`, `ImGuiFS`, `ImGui2DFS`, `ImGui3DFS`, `UIFog*FS`, `UILitFog*` | `shaders/overlay.wgsl` (our chrome) | Not matched | The 2D overlay is rustblox's own renderer for its own UI design system; reference UI shading is out of scope. |
+| World-space GUI canvases (no single reference family; reference composites UI after the scene) | `shaders/overlay.wgsl` into per-layer textures, `shaders/world_gui.wgsl` quad composite | Partial | Canvases are display-referred and depth-tested against the scene; the reference's exact world-UI depth bias and spatial lightmap are not modelled. See `docs/spec/world-gui.md`. |
 | `DepthCaptureFS`, `OutputDepthFS`, `LinearizeDepthFS`, `SmoothClusterDepthFS`, `PassThroughFS`, `PassThroughClampedFS`, `PassThroughLodFS`, `SRGBToLinearFS`, `Lanczos*FS`, `TexComp*`, `ProfilerFS`/`VS`, `PerformanceOverlay*` | render targets, `fullscreen.wgsl`, mip and blit helpers | Not modelled | Utility passes; we use wgpu's blit/mip machinery and our own debug output. |
 
 ## 2. Matched passes and their evidence
@@ -316,3 +317,9 @@ Observed differences (mean of sampled regions, sRGB bytes):
    would look darker than authored; the reference has the same assumption.
 8. **UI.** Reference `UIFS`/`ImGui` shading is not part of our chrome by
    design; `overlay.wgsl` implements the rustblox design system.
+9. **World-space GUI.** `SurfaceGui` and `BillboardGui` canvases are authored
+   from `docs/spec/world-gui.md`. They rasterise through the 2D overlay into
+   display-referred textures and composite after the tone curve, with a manual
+   scene-depth test for non-`AlwaysOnTop` quads. The reference's world-UI pass
+   has no separate named shader family we can match; its exact depth bias and
+   lightmap sampling are open questions there.

@@ -201,6 +201,14 @@ They are compared for equality only and wrap safely.
   `AUDIO_CLASSES` (`Sound`, `SoundGroup`, `Wire`, `SoundService`, the wirable
   audio classes, legacy sound effects and `Workspace`) changed. Resolved
   assets force a walk through `invalidate_sync`.
+- **World-space GUI canvases**: a `SurfaceGui`/`BillboardGui` canvas is
+  rasterised into its own display-referred texture only when the newest
+  `Instance::last_change_epoch()` in its own subtree or its physical pixel size
+  changed. The layer list
+  itself is cached on the structure tag, so a camera move over an
+  offset-sized billboard costs one quad draw rather than a 2D layout and glyph
+  rasterisation. Placement and cache keys are specified in
+  `docs/spec/world-gui.md` §5.1.
 - **Effects**: the mirror walks only when the structure tag, `Terrain`,
   `Workspace` or an effect class changed. A parent part or attachment moving
   does not force a walk: each effect's anchor dependencies (its parent, an
@@ -278,6 +286,10 @@ Warm boot reads and decodes the ~108 MB cache in ~0.12 s instead of reading
 - The style resolver is cached as described above.
 - The overlay still maps, lays out, flattens the draw list and installs a hit
   tester every frame; these are the remaining steady costs (Section 6).
+- World-space canvases add no steady layout work when their content and
+  physical size are unchanged: `GuiOverlay::prepare_world` reuses the prepared
+  frame and `WorldGuiPass` reuses the texture. Only the composite quad is
+  submitted each frame.
 
 ## 5. Results
 
