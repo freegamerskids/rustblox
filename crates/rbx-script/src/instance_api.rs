@@ -85,9 +85,9 @@ pub(crate) fn instance_value(
         instance: instance.clone(),
         host: Rc::clone(host),
     })?;
-    host.borrow_mut()
-        .instance_objects
-        .insert(referent, value.clone());
+    if let Ok(mut state) = host.try_borrow_mut() {
+        state.instance_objects.insert(referent, value.clone());
+    }
     Ok(value)
 }
 
