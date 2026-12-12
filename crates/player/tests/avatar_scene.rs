@@ -303,7 +303,20 @@ fn special_mesh_types_replace_and_scale_the_part_geometry() {
         .unwrap();
     // `Head` (0) is the canonical rounded block scaled only by `Scale`, so
     // the 2×1×1 parent part must not stretch it to 2.5 studs.
-    add_special_mesh(&fixture.dom, &workspace, "HeadProbe", 0, 1.25, None, None);
+    let head_probe = add_special_mesh(&fixture.dom, &workspace, "HeadProbe", 0, 1.25, None, None);
+    // A classic head's decals are forced onto the front face and drawn at the
+    // reference face fraction, whatever their `Face` property says.
+    let face = fixture.dom.create_for_load("Decal").unwrap();
+    set(&face, "Name", Variant::String("face".to_owned()));
+    set(&face, "Face", Variant::Enum(EnumValue(1)));
+    set(
+        &face,
+        "Texture",
+        Variant::ContentId(rbx_variant::ContentId(
+            "rbxasset://textures/avatar-probe.png".to_owned(),
+        )),
+    );
+    face.set_parent(Some(&head_probe)).unwrap();
     // The deprecated `Torso` (1) scales the same way.
     add_special_mesh(&fixture.dom, &workspace, "TorsoProbe", 1, 1.0, None, None);
     // `Cylinder` (4) keeps its cross-section circular.
@@ -350,6 +363,23 @@ fn special_mesh_types_replace_and_scale_the_part_geometry() {
         Bounds::from_center_size(rbx_math::Vector3::ZERO, rbx_math::Vector3::ONE)
     );
     assert!(mesh.triangle_count() > 300);
+    let head = part("HeadProbe");
+    let face_decal = head
+        .decals
+        .iter()
+        .find(|decal| decal.path.ends_with("HeadProbe.face"))
+        .expect("the head face decal reaches the scene");
+    assert_eq!(face_decal.face, rbx_math::NormalId::Front);
+    assert_eq!(face_decal.face_scale, rbx_render::HEAD_FACE_SCALE);
+    assert_eq!(
+        face_decal.corner_uvs(size),
+        [
+            rbx_math::Vector2::new(0.0, 0.0),
+            rbx_math::Vector2::new(1.0, 0.0),
+            rbx_math::Vector2::new(1.0, 1.0),
+            rbx_math::Vector2::new(0.0, 1.0),
+        ]
+    );
     let Geometry::Mesh { size, .. } = part("TorsoProbe").geometry.clone() else {
         panic!("the torso is a generated mesh");
     };

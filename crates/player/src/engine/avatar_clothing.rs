@@ -587,6 +587,7 @@ pub fn r6_overlays(
             path: format!("{}#clothing{layer}", part.get_full_name()),
             creation_order: part.referent().get().wrapping_add(layer as u64 + 1),
             face,
+            face_scale: Vector2::ONE,
             placement: OverlayPlacement::Decal(DecalUv {
                 rotation: 0.0,
                 uv_scale: Vector2::new(rect.u1 - rect.u0, rect.v1 - rect.v0),
@@ -619,6 +620,7 @@ pub fn r6_tshirt_overlay(
         path: format!("{}#tshirt", part.get_full_name()),
         creation_order: part.referent().get().wrapping_add(100),
         face: NormalId::Front,
+        face_scale: Vector2::ONE,
         placement: OverlayPlacement::Decal(DecalUv {
             rotation: 0.0,
             uv_scale: Vector2::ONE,

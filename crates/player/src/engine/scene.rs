@@ -989,13 +989,29 @@ fn decals_for(
                 .as_mut()
                 .and_then(|content| content.ensure_texture(&asset))
         });
+        // A decal on a classic `Head` `SpecialMesh` is forced onto the front
+        // face and drawn at the reference head's face fraction, matching the
+        // client's head-overlay rule (`docs/spec/rendering.md` 3.7.1).
+        let on_head = part.children().into_iter().any(|candidate| {
+            candidate.class_name() == "SpecialMesh"
+                && enum_property(&candidate, "MeshType").unwrap_or(0) == 0
+        });
+        let (face, face_scale) = if on_head {
+            (NormalId::Front, rbx_render::HEAD_FACE_SCALE)
+        } else {
+            (
+                enum_property(&child, "Face")
+                    .and_then(normal_id_from_enum)
+                    .unwrap_or(NormalId::Front),
+                Vector2::ONE,
+            )
+        };
         decals.push(DecalPlacement {
             id: RenderId(child.referent().get()),
             path: child.get_full_name(),
             creation_order: child.referent().get(),
-            face: enum_property(&child, "Face")
-                .and_then(normal_id_from_enum)
-                .unwrap_or(NormalId::Front),
+            face,
+            face_scale,
             placement,
             color: color3_property(&child, "Color3").unwrap_or(Color3::new(1.0, 1.0, 1.0)),
             transparency: f32_property(&child, "Transparency").unwrap_or(0.0),
