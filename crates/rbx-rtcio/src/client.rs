@@ -128,6 +128,8 @@ pub enum RtcioEvent {
     },
     /// The QUIC connection is gone; no further events will arrive.
     ConnectionClosed {
+        /// Peer application error code; absent for transport and local errors.
+        application_code: Option<u64>,
         /// Quinn's description of the close or transport error.
         reason: String,
     },
@@ -142,19 +144,25 @@ pub enum RtcioEvent {
 #[derive(Debug)]
 pub struct ReliableChannel {
     tx: tokio_mpsc::Sender<StreamMsg>,
+    control: bool,
 }
 
 impl ReliableChannel {
     /// Frame `payload` with the stream size prefix and queue it.
     ///
-    /// The smallest 1/2/4/8-byte prefix is used (rtcio-app §4). This never
+    /// Control streams use a four-byte length for short messages; data
+    /// streams use the smallest 1/2/4/8-byte prefix (rtcio-app §4). This never
     /// blocks: the framed message is copied into a bounded queue of 1024
     /// messages and written by the transport thread. It returns
     /// [`RtcioError::Backpressure`] when that queue is full and
     /// [`RtcioError::ConnectionClosed`] once the stream is gone.
     pub fn send(&self, payload: &[u8]) -> Result<(), RtcioError> {
         let mut message = Vec::with_capacity(payload.len() + 8);
-        write_message(payload, &mut message);
+        if self.control {
+            crate::channel::write_control_message(payload, &mut message);
+        } else {
+            write_message(payload, &mut message);
+        }
         self.tx
             .try_send(StreamMsg::Data(message))
             .map_err(send_error)
@@ -293,7 +301,10 @@ impl RtcioConnection {
                 RtcioError::ConnectionClosed("the transport thread is not running".to_owned())
             })?;
         match answer.recv_timeout(OPEN_STREAM_TIMEOUT) {
-            Ok(Ok(tx)) => Ok(ReliableChannel { tx }),
+            Ok(Ok(tx)) => Ok(ReliableChannel {
+                tx,
+                control: crate::channel::normalize_channel(channel) == crate::CONTROL_CHANNEL_SLOT,
+            }),
             Ok(Err(error)) => Err(error),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(RtcioError::Timeout),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(RtcioError::ConnectionClosed(
@@ -787,6 +798,10 @@ fn hex(bytes: &[u8]) -> String {
 async fn watch_closed(connection: quinn::Connection, events: Sender<RtcioEvent>) {
     let error = connection.closed().await;
     let _ = events.send(RtcioEvent::ConnectionClosed {
+        application_code: match &error {
+            quinn::ConnectionError::ApplicationClosed(close) => Some(close.error_code.into_inner()),
+            _ => None,
+        },
         reason: error.to_string(),
     });
 }

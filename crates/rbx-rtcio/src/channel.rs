@@ -9,10 +9,10 @@
 //! - §4: every message on a reliable channel is a big-endian size prefix
 //!   (1, 2, 4 or 8 bytes, selected by the top two bits of the first byte)
 //!   followed by the payload;
-//! - §5: the control channel carries channel-open messages and an
-//!   `01 08 <u32> <u32>` message whose semantics are still open.
+//! - §5: control streams carry application startup, close and unreliable
+//!   channel announcements. Reliable channels open with their own headers.
 
-use crate::channel::ControlMessage::{AppControl, OpenReliable, OpenUnreliable};
+use crate::channel::ControlMessage::{Close, OpenUnreliable, Startup};
 
 /// Channel-header magic byte (rtcio-app.md §3).
 pub const CHANNEL_HEADER_MAGIC: u8 = 0x06;
@@ -211,6 +211,16 @@ pub fn write_message(payload: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(payload);
 }
 
+/// Native control messages use a four-byte size prefix even for `00 00`.
+pub(crate) fn write_control_message(payload: &[u8], out: &mut Vec<u8>) {
+    if payload.len() < 1 << 30 {
+        out.extend_from_slice(&(0x8000_0000 | payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+    } else {
+        write_message(payload, out);
+    }
+}
+
 /// Read one complete length-prefixed message from the front of `bytes`.
 ///
 /// Returns the payload (without the prefix) and the number of bytes consumed,
@@ -330,13 +340,8 @@ impl Default for MessageFramer {
 /// the stream size prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlMessage {
-    /// `01 <app u8> <channelId u32be>`: open a reliable channel.
-    OpenReliable {
-        /// Application that will own the channel.
-        app: u8,
-        /// Channel id requested by the opener.
-        channel: u32,
-    },
+    /// `00 00`: the first message from each endpoint on its control stream.
+    Startup,
     /// `02 <app u8> <channelId u32be> <wireId u32be>`: open an unreliable
     /// channel and register its datagram id.
     OpenUnreliable {
@@ -347,26 +352,24 @@ pub enum ControlMessage {
         /// Datagram wire id, unique per application.
         wire_id: u32,
     },
-    /// `01 08 <u32> <u32>`: an acknowledgement/control message whose exact
-    /// semantics are OPEN (rtcio-app.md §5, §15).
-    AppControl {
-        /// First big-endian `u32`.
-        first: u32,
-        /// Second big-endian `u32`.
-        second: u32,
+    /// `01 08 <domain u32be> <reason u32be>`: application disconnect.
+    Close {
+        /// Status domain; `0x100..=0x13f` names a disconnect reason.
+        domain: u32,
+        /// Reason code in that domain.
+        reason: u32,
     },
 }
 
 impl ControlMessage {
+    /// Startup payload, without its four-byte message length.
+    pub const STARTUP: [u8; 2] = [0, 0];
+
     /// Encode the control payload (without the stream size prefix).
     pub fn encode(self) -> Vec<u8> {
         let mut out = Vec::with_capacity(10);
         match self {
-            OpenReliable { app, channel } => {
-                out.push(0x01);
-                out.push(app);
-                out.extend_from_slice(&channel.to_be_bytes());
-            }
+            Startup => out.extend_from_slice(&Self::STARTUP),
             OpenUnreliable {
                 app,
                 channel,
@@ -377,10 +380,10 @@ impl ControlMessage {
                 out.extend_from_slice(&channel.to_be_bytes());
                 out.extend_from_slice(&wire_id.to_be_bytes());
             }
-            AppControl { first, second } => {
+            Close { domain, reason } => {
                 out.extend_from_slice(&[0x01, 0x08]);
-                out.extend_from_slice(&first.to_be_bytes());
-                out.extend_from_slice(&second.to_be_bytes());
+                out.extend_from_slice(&domain.to_be_bytes());
+                out.extend_from_slice(&reason.to_be_bytes());
             }
         }
         out
@@ -391,11 +394,8 @@ impl ControlMessage {
     /// Returns [`None`] for an unknown tag, a wrong length or an open message
     /// naming an application above [`APP_MAX`].
     pub fn decode(payload: &[u8]) -> Option<Self> {
-        if payload.len() == 6 && payload[0] == 0x01 && payload[1] <= APP_MAX {
-            return Some(OpenReliable {
-                app: payload[1],
-                channel: u32::from_be_bytes([payload[2], payload[3], payload[4], payload[5]]),
-            });
+        if payload == Self::STARTUP {
+            return Some(Startup);
         }
         if payload.len() == 10 && payload[0] == 0x02 && payload[1] <= APP_MAX {
             return Some(OpenUnreliable {
@@ -405,9 +405,9 @@ impl ControlMessage {
             });
         }
         if payload.len() == 10 && payload[0] == 0x01 && payload[1] == 0x08 {
-            return Some(AppControl {
-                first: u32::from_be_bytes([payload[2], payload[3], payload[4], payload[5]]),
-                second: u32::from_be_bytes([payload[6], payload[7], payload[8], payload[9]]),
+            return Some(Close {
+                domain: u32::from_be_bytes([payload[2], payload[3], payload[4], payload[5]]),
+                reason: u32::from_be_bytes([payload[6], payload[7], payload[8], payload[9]]),
             });
         }
         None
@@ -552,39 +552,31 @@ mod tests {
     #[test]
     fn control_messages_round_trip() {
         let messages = [
-            ControlMessage::OpenReliable {
-                app: APP_REPLICATION,
-                channel: 0,
-            },
+            ControlMessage::Startup,
             ControlMessage::OpenUnreliable {
                 app: APP_REPLICATION,
                 channel: 7,
                 wire_id: 0xdead_beef,
             },
-            ControlMessage::AppControl {
-                first: 1,
-                second: 2,
+            ControlMessage::Close {
+                domain: 0x100,
+                reason: 0x101,
             },
         ];
         for message in messages {
             assert_eq!(ControlMessage::decode(&message.encode()), Some(message));
         }
 
-        // Worked example in rtcio-app.md §11: size prefix 06 then 01 04 00000000.
         let mut framed = Vec::new();
-        write_message(
-            &ControlMessage::OpenReliable {
-                app: APP_REPLICATION,
-                channel: 0,
-            }
-            .encode(),
-            &mut framed,
-        );
-        assert_eq!(framed, [0x06, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00]);
-
+        super::write_control_message(&ControlMessage::STARTUP, &mut framed);
+        assert_eq!(framed, [0x80, 0, 0, 2, 0, 0]);
+        assert_eq!(ControlMessage::decode(&[1, 4, 0, 0, 0, 0]), None);
         assert_eq!(
-            ControlMessage::decode(&[0x01, 0x02, 0, 0, 0, 1]),
-            Some(ControlMessage::OpenReliable { app: 2, channel: 1 })
+            ControlMessage::decode(&[1, 8, 0, 0, 1, 0, 0, 0, 1, 1]),
+            Some(ControlMessage::Close {
+                domain: 0x100,
+                reason: 0x101
+            })
         );
         assert_eq!(
             ControlMessage::decode(&[0x02, 0x09, 0, 0, 0, 1, 0, 0, 0, 2]),

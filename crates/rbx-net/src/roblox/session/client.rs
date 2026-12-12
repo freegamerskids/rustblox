@@ -649,6 +649,20 @@ impl ClientSession {
         };
         let messages = request.messages(&self.config.limits)?;
         for mut message in messages {
+            #[cfg(debug_assertions)]
+            if message.first() == Some(&ID_SUBMIT_TICKET) {
+                // Check the actual varstring before sealing. Neither side of
+                // this comparison may appear in a panic or a diagnostic.
+                let mut reader = rbx_raknet::wire::Reader::new(&message[1..]);
+                reader.var_int()?;
+                let encoded = reader.var_string(self.config.limits.max_ticket_bytes)?;
+                debug_assert!(
+                    encoded == self.config.ticket,
+                    "hashed ticket ({} bytes) differs from encoded ticket ({} bytes)",
+                    self.config.ticket.len(),
+                    encoded.len()
+                );
+            }
             if message.first() == Some(&ID_SUBMIT_TICKET)
                 && let Some(sealer) = self.ticket_sealer.as_mut()
             {

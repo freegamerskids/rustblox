@@ -85,8 +85,8 @@ pub use remote::{
     RemoteValue, RemoteWarning, remote_schema, with_remote_events,
 };
 pub use rtcio::{
-    APP_CONTROL, APP_REPLICATION, CONTROL_CHANNEL_ID, DEFAULT_SETTLE_MS, GAME_CHANNEL, ItemWrapper,
-    QDMUX_SUFFIX, REPLICATION_MAX_CHANNEL, RTCIO_ALPN, RUPP_HEADER_BYTES, RbxTransportJoin,
+    APP_CONTROL, APP_REPLICATION, CONTROL_CHANNEL_ID, GAME_CHANNEL, ItemWrapper, QDMUX_SUFFIX,
+    REPLICATION_MAX_CHANNEL, RTCIO_ALPN, RUPP_HEADER_BYTES, RbxTransportJoin,
     RbxTransportJoinError, RtcioClientWire, RtcioHandshakeConfig, RtcioHandshakeStage, RtcioLink,
     RtcioSender, RtcioTransport, RuppEnvelope, TokenAdoption,
 };

@@ -160,8 +160,7 @@ impl std::error::Error for TransportError {}
 ///
 /// The transport spec names the wire paths (section 8.10) but leaves most
 /// reason codes server-defined. Rustblox uses the codes below for the paths it
-/// distinguishes; `257` is the only publicly sourced authentication code and
-/// maps to [`JoinRejection::InvalidTicket`].
+/// distinguishes; `257` is the peer's `DisconnectBadhash` (rtcio-app §8.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JoinRejection {
@@ -169,6 +168,8 @@ pub enum JoinRejection {
     ExpiredTicket,
     /// The supplied ticket is invalid or was not issued to the claimed player.
     InvalidTicket,
+    /// The peer reported a hash mismatch without identifying the failed field.
+    BadHash,
     /// The peer's application protocol version does not match.
     VersionMismatch,
     /// The server has no free connection slot.
@@ -191,11 +192,12 @@ impl JoinRejection {
     /// The reason code carried in the `0x15` disconnect.
     ///
     /// These codes are rustblox-local policy (`[INFERENCE]`) except for
-    /// [`JoinRejection::InvalidTicket`]'s fallback reading of `257`.
+    /// [`JoinRejection::BadHash`] (`257`).
     pub const fn reason_code(self) -> i32 {
         match self {
             Self::ExpiredTicket => 0x0201,
             Self::InvalidTicket => 0x0202,
+            Self::BadHash => 257,
             Self::VersionMismatch => 0x0203,
             Self::ServerFull => 0x0204,
             Self::Banned => 0x0205,
@@ -212,6 +214,7 @@ impl JoinRejection {
         match self {
             Self::ExpiredTicket => "join ticket expired",
             Self::InvalidTicket => "join ticket is invalid",
+            Self::BadHash => "server rejected a join hash",
             Self::VersionMismatch => "protocol version mismatch",
             Self::ServerFull => "server is full",
             Self::Banned => "banned from this server",
@@ -240,8 +243,7 @@ impl JoinRejection {
             0x0207 => Some(Self::ChallengeFailed),
             0x0208 => Some(Self::Timeout),
             0x0209 => Some(Self::ProtocolViolation),
-            // The single publicly sourced authentication failure code.
-            257 => Some(Self::InvalidTicket),
+            257 => Some(Self::BadHash),
             other => Some(Self::Other(other)),
         }
     }
@@ -416,10 +418,9 @@ mod tests {
             JoinRejection::from_reason_code(0x0201),
             Some(JoinRejection::ExpiredTicket)
         );
-        // The only publicly sourced authentication failure code.
         assert_eq!(
             JoinRejection::from_reason_code(257),
-            Some(JoinRejection::InvalidTicket)
+            Some(JoinRejection::BadHash)
         );
         assert_eq!(
             JoinRejection::from_reason_code(0x0123),

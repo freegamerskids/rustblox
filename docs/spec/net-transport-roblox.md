@@ -3005,7 +3005,7 @@ while the session is still joining.
 | `0x9B` trailing signature | `Challenge::signature` | optional on decode (32 bytes when present), absent in the shorter transport form; absent in the encoder if `None` |
 | `0xA7` body | `EarlyData` | `u16LE` count + 16-byte hashes (LOW observation); optional and never required before a join |
 | `0x16` trailer | `encode_batch_item` | encoded as zero, carried through and ignored on decode (open question 17) |
-| Rejection reason codes | `JoinRejection::reason_code` | rustblox-local `0x0201`-`0x0209`; wire code `257` reads as `InvalidTicket`; every other non-zero code is `Other(code)` (spec 8.10 leaves these server-defined) |
+| Rejection reason codes | `JoinRejection::reason_code` | rustblox-local `0x0201`-`0x0209`; wire code `257` reads as `BadHash` (`rtcio-app.md` §8.7), not proof of an invalid ticket; every other non-zero code is `Other(code)` (spec 8.10 leaves these server-defined) |
 | Compression encoders | `encode_batch_item` | `ruzstd` for Zstd (`0x00`), `lz4_flex` block for LZ4 (`0x01`), raw for stored (`0x02`); `rbx-raknet` remains decode-only |
 
 The join also treats the `0x0BADF00D` relation and `0xC001CAFE` trailer as

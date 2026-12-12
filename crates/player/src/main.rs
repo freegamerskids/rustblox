@@ -114,8 +114,6 @@ Auth-ticket and join options:
   --teleport         Mark the join as a teleport
   --transport <MODE> auto, raknet or rtcio (default auto: RbxTransport, the
                      client flag default; rtcio probes and reports handshake stages)
-  --rtcio-settle-ms <MS>  Gap between the RtcIo open message and the data
-                     channel (default 150; RUSTBLOX_RTCIO_SETTLE_MS)
                      RtcIo knobs (environment): RUSTBLOX_RTCIO_ITEM_WRAPPER=1
                      (<type>:<seq>), RUSTBLOX_RTCIO_LOG_BYTES=1
   --join <ID>        Join this live place and run its client replica
@@ -338,9 +336,6 @@ struct TicketOptions {
     teleport: bool,
     frames: u64,
     transport: TransportChoice,
-    /// `--rtcio-settle-ms`: the gap between the RtcIo open message and the
-    /// data channel. `None` keeps the environment default.
-    rtcio_settle_ms: Option<u64>,
 }
 
 impl TicketOptions {
@@ -558,13 +553,11 @@ fn execute_auth_ticket(
 /// exporter, a reliable channel and the first application bytes.
 fn execute_rtcio_probe(
     ticket: &auth::PlaceTicket,
-    settle_ms: Option<u64>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<ExitCode, CliError> {
-    let report =
-        engine::live::probe_rtcio_with(ticket, std::time::Duration::from_secs(3), settle_ms)
-            .map_err(CliError::Live)?;
+    let report = engine::live::probe_rtcio(ticket, std::time::Duration::from_secs(3))
+        .map_err(CliError::Live)?;
     write_rtcio_probe(&report, stdout, stderr)?;
     if report.reached(engine::live::RtcioProbeStage::TlsEstablished) {
         Ok(ExitCode::SUCCESS)
@@ -614,7 +607,7 @@ fn execute_join(
         .place_ticket(&credential, &options.target())
         .map_err(CliError::Auth)?;
     if options.transport == TransportChoice::Rtcio {
-        return execute_rtcio_probe(&ticket, options.rtcio_settle_ms, stdout, stderr);
+        return execute_rtcio_probe(&ticket, stdout, stderr);
     }
     let content = live_content_host(
         None,
@@ -624,12 +617,7 @@ fn execute_join(
     )
     .map_err(EngineError::from)
     .map_err(CliError::Engine)?;
-    let boot = engine::live::LiveBootConfig {
-        rtcio: options
-            .rtcio_settle_ms
-            .map(|ms| engine::live::rtcio_handshake_config(Some(ms))),
-        ..engine::live::LiveBootConfig::default()
-    };
+    let boot = engine::live::LiveBootConfig::default();
     let mut client = engine::live::LiveClient::connect_with_content_and_boot_config_and_transport(
         &ticket,
         content,
@@ -683,7 +671,7 @@ fn execute_join_headless(
         .place_ticket(&credential, &options.ticket.target())
         .map_err(CliError::Auth)?;
     if options.ticket.transport == TransportChoice::Rtcio {
-        return execute_rtcio_probe(&ticket, options.ticket.rtcio_settle_ms, stdout, stderr);
+        return execute_rtcio_probe(&ticket, stdout, stderr);
     }
     let version = options
         .play
@@ -736,10 +724,6 @@ fn execute_join_headless(
         scripted_player_module: true,
         player_scripts_source,
         character_scripts,
-        rtcio: options
-            .ticket
-            .rtcio_settle_ms
-            .map(|ms| engine::live::rtcio_handshake_config(Some(ms))),
     };
     let mut client = engine::live::LiveClient::connect_with_content_and_boot_config_and_transport(
         &ticket,
@@ -1260,10 +1244,6 @@ fn execute_play_join(
     .map_err(CliError::Play)?;
     let boot = engine::live::LiveBootConfig {
         scripted_player_module: true,
-        rtcio: options
-            .ticket
-            .rtcio_settle_ms
-            .map(|ms| engine::live::rtcio_handshake_config(Some(ms))),
         ..engine::live::LiveBootConfig::default()
     };
     let client = engine::live::LiveClient::connect_with_content_and_boot_config_and_transport(
@@ -1412,7 +1392,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut job_id = None;
     let mut teleport = false;
     let mut transport = None;
-    let mut rtcio_settle_ms = None;
     let mut join_place = None;
     let mut positional_only = false;
 
@@ -1444,7 +1423,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                                 | "job"
                                 | "teleport"
                                 | "transport"
-                                | "rtcio-settle-ms"
                                 | "frames"
                                 | "headless"
                                 | "size"
@@ -1512,21 +1490,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         let value = option_value(&mut args, inline, "--transport")?;
                         transport = Some(TransportChoice::parse(&value).ok_or_else(|| {
                             format!("--transport expects auto, raknet or rtcio, got `{value}`")
-                        })?);
-                    }
-                    "rtcio-settle-ms" => {
-                        if !matches!(command, Command::Join | Command::Play) {
-                            return Err(
-                                "--rtcio-settle-ms is only valid for `join` and `play --join`"
-                                    .to_owned(),
-                            );
-                        }
-                        let value = option_value(&mut args, inline, "--rtcio-settle-ms")?;
-                        rtcio_settle_ms = Some(value.parse::<u64>().map_err(|_| {
-                            format!(
-                                "--rtcio-settle-ms expects a non-negative integer of milliseconds, \
-                                 got `{value}`"
-                            )
                         })?);
                     }
                     "join" => {
@@ -2049,7 +2012,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             teleport,
             frames: frames.unwrap_or(DEFAULT_FRAMES),
             transport: transport.unwrap_or_default(),
-            rtcio_settle_ms,
         };
         if command == Command::Play {
             if headless {
@@ -2123,7 +2085,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             teleport,
             frames: frames.unwrap_or(DEFAULT_FRAMES),
             transport: transport.unwrap_or_default(),
-            rtcio_settle_ms,
         };
         if command == Command::Join {
             let headless_only = size.is_some()
@@ -2238,9 +2199,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     }
     if transport.is_some() {
         return Err("--transport requires `join` or `play --join`".to_owned());
-    }
-    if rtcio_settle_ms.is_some() {
-        return Err("--rtcio-settle-ms requires `join` or `play --join`".to_owned());
     }
     if place_id.is_some() {
         return Err("--place is only valid for `auth-ticket` and `join`".to_owned());
@@ -3363,29 +3321,6 @@ mod tests {
         let error = parse_args(&["auth-ticket", "--place", "1", "--transport", "rtcio"])
             .expect_err("not a join command");
         assert!(error.contains("--transport"), "{error}");
-    }
-
-    #[test]
-    fn rtcio_settle_option_selects_the_handshake_gap() {
-        let Invocation::Join(options) =
-            parse_args(&["join", "123", "--rtcio-settle-ms", "250"]).expect("parse")
-        else {
-            panic!("expected a join");
-        };
-        assert_eq!(options.rtcio_settle_ms, Some(250));
-        let Invocation::PlayJoin(options) =
-            parse_args(&["play", "--join", "123", "--rtcio-settle-ms=0"]).expect("parse")
-        else {
-            panic!("expected play --join");
-        };
-        assert_eq!(options.ticket.rtcio_settle_ms, Some(0));
-
-        let error =
-            parse_args(&["play", "place.rbxlx", "--rtcio-settle-ms", "1"]).expect_err("not a join");
-        assert!(error.contains("requires"), "{error}");
-        let error = parse_args(&["join", "123", "--rtcio-settle-ms", "late"]).expect_err("bad");
-        assert!(error.contains("non-negative integer"), "{error}");
-        assert!(HELP.contains("--rtcio-settle-ms"));
     }
 
     #[test]

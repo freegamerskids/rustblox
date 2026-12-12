@@ -38,9 +38,9 @@ use rbx_formats::dom::ImportReport;
 use rbx_net::roblox::join::NetValueLimits;
 use rbx_net::roblox::{
     ApplicationMessage, ClientEvent, ClientSession, JoinError, JoinRejection, JoinSchema,
-    RTCIO_ALPN, RbxTransportJoin, RbxTransportJoinError, Referent, RtcioHandshakeConfig,
-    RtcioTransport, RuppEnvelope, RuppHeader, RuppTransport, SecureTransport, SecurityError,
-    TokenAdoption, Transport, UdpTransport, with_remote_events,
+    RTCIO_ALPN, RbxTransportJoin, RbxTransportJoinError, Referent, RtcioTransport, RuppEnvelope,
+    RuppHeader, RuppTransport, SecureTransport, SecurityError, TokenAdoption, Transport,
+    UdpTransport, with_remote_events,
 };
 use rbx_raknet::{Address, DisconnectReason};
 use rbx_rtcio::client::{ExporterKeys, RtcioClient};
@@ -291,9 +291,6 @@ pub struct LiveBootConfig {
     pub player_scripts_source: Option<rbx_coregui::player_scripts::PlayerScriptsSource>,
     /// Default `Animate`/`Health` models, when a live host resolved them.
     pub character_scripts: Option<super::CharacterScriptsSource>,
-    /// RtcIo handshake knobs. `None` reads the environment defaults; `Some`
-    /// carries the command line's `--rtcio-settle-ms` override.
-    pub rtcio: Option<RtcioHandshakeConfig>,
 }
 
 /// A client session that has been created but has not finished joining.
@@ -363,18 +360,6 @@ impl PendingJoin {
         ticket: &PlaceTicket,
         choice: TransportChoice,
     ) -> Result<Self, LiveError> {
-        Self::connect_with_transport_with(ticket, choice, None)
-    }
-
-    /// Opens the transport with explicit RtcIo handshake knobs.
-    ///
-    /// `handshake` carries the command line's settle override; `None` leaves
-    /// the environment defaults in place.
-    pub fn connect_with_transport_with(
-        ticket: &PlaceTicket,
-        choice: TransportChoice,
-        handshake: Option<RtcioHandshakeConfig>,
-    ) -> Result<Self, LiveError> {
         let join = ticket.join();
         if ticket.is_empty()
             || ticket
@@ -392,7 +377,7 @@ impl PendingJoin {
         let session_config = live.into_client_config();
         let mut session = match select_rbx_transport(join, choice)? {
             Some(rtcio) => {
-                let transport = rtcio_transport_with(rtcio, join, handshake)?;
+                let transport = rtcio_transport(rtcio, join)?;
                 ClientSession::new_rtcio(transport, session_config)
             }
             None => {
@@ -842,7 +827,7 @@ impl LiveClient {
         boot: LiveBootConfig,
         choice: TransportChoice,
     ) -> Result<Self, LiveError> {
-        let mut pending = PendingJoin::connect_with_transport_with(ticket, choice, boot.rtcio)?;
+        let mut pending = PendingJoin::connect_with_transport(ticket, choice)?;
         let start = Instant::now();
         let join_timeout_ms = std::env::var("RUSTBLOX_LIVE_JOIN_TIMEOUT_MS")
             .ok()
@@ -1418,13 +1403,9 @@ fn select_rbx_transport(
 }
 
 /// Opens the QUIC/RtcIo edge and wraps it as the session's datagram transport.
-///
-/// `handshake` carries the command line's settle override; `None` reads the
-/// environment defaults.
-fn rtcio_transport_with(
+fn rtcio_transport(
     rtcio: &RbxTransportJoin,
     join: &PlaceJoin,
-    handshake: Option<RtcioHandshakeConfig>,
 ) -> Result<RtcioTransport, LiveError> {
     if quinn_log_enabled() {
         install_quinn_logger();
@@ -1453,19 +1434,8 @@ fn rtcio_transport_with(
         address: rtcio.edge_address(),
         port: rtcio.edge_port(),
     };
-    let handshake = handshake.unwrap_or_else(RtcioHandshakeConfig::from_env);
-    RtcioTransport::from_connection_with(connection, edge, handshake)
+    RtcioTransport::from_connection(connection, edge)
         .map_err(|error| LiveError::Rtcio(redact_rtcio_error(&error.to_string(), join)))
-}
-
-/// Resolves the RtcIo handshake knobs from the environment plus the command
-/// line's settle override.
-pub fn rtcio_handshake_config(settle_ms: Option<u64>) -> RtcioHandshakeConfig {
-    let mut config = RtcioHandshakeConfig::from_env();
-    if let Some(ms) = settle_ms {
-        config.settle = Duration::from_millis(ms);
-    }
-    config
 }
 
 /// Opens the UDP RakNet edge with its RUPP and sealed-OCR2 layers.
@@ -1768,19 +1738,6 @@ impl RtcioProbeReport {
 /// [`RtcioProbeAttempt::error`] instead, because partial progress is the
 /// result.
 pub fn probe_rtcio(ticket: &PlaceTicket, wait: Duration) -> Result<RtcioProbeReport, LiveError> {
-    probe_rtcio_with(ticket, wait, None)
-}
-
-/// Probes the live RbxTransport edge with an explicit settle override.
-///
-/// `settle_ms` is the command line's `--rtcio-settle-ms`; `None` keeps the
-/// environment/default settle. Everything else matches [`probe_rtcio`].
-pub fn probe_rtcio_with(
-    ticket: &PlaceTicket,
-    wait: Duration,
-    settle_ms: Option<u64>,
-) -> Result<RtcioProbeReport, LiveError> {
-    let handshake = rtcio_handshake_config(settle_ms);
     if quinn_log_enabled() {
         install_quinn_logger();
     }
@@ -1806,7 +1763,7 @@ pub fn probe_rtcio_with(
                 token.as_str()
             );
             let before = rbx_rtcio::receive_segment_counters();
-            let attempt = probe_attempt(ticket, join, rtcio, sni, token, &label, wait, handshake);
+            let attempt = probe_attempt(ticket, join, rtcio, sni, token, &label, wait);
             let after = rbx_rtcio::receive_segment_counters();
             let queued = after.0.saturating_sub(before.0);
             let dropped = after.1.saturating_sub(before.1);
@@ -1828,7 +1785,6 @@ pub fn probe_rtcio_with(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn probe_attempt(
     ticket: &PlaceTicket,
     join: &PlaceJoin,
@@ -1837,7 +1793,6 @@ fn probe_attempt(
     token: TokenAdoption,
     label: &str,
     wait: Duration,
-    handshake: RtcioHandshakeConfig,
 ) -> RtcioProbeAttempt {
     let mut attempt = RtcioProbeAttempt {
         sni,
@@ -1892,7 +1847,7 @@ fn probe_attempt(
         address: rtcio.edge_address(),
         port: rtcio.edge_port(),
     };
-    let transport = match RtcioTransport::from_connection_with(connection, peer, handshake) {
+    let transport = match RtcioTransport::from_connection(connection, peer) {
         Ok(transport) => transport,
         Err(error) => {
             attempt.error = Some(redact_rtcio_error(&error.to_string(), join));

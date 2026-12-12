@@ -20,6 +20,13 @@ connection; **LOW/OPEN** = inferred or unresolved.
 
 ## 1. Verdict
 
+**Corrections to the original interpretation (§§5, 8.7).** The reliable
+open is the seven-byte stream header itself, not another message on `ctrl`.
+Both endpoints announce startup with `00 00`; this is not a data-channel
+acknowledgement. `01 08` on `ctrl` is a disconnect, not a set/ack or an
+alternate open. Channel 1 elicited a reproducible rejection, not a successful
+join. The earlier channel-0 experiments below are historical.
+
 There is **no RtcIo application handshake message**. The event named
 `RbxTransport/RtcIo/Remote/Handshake` is a local event fired when the QUIC/TLS
 handshake completes; it carries connection identifiers for diagnostics and is
@@ -32,7 +39,9 @@ above QUIC are:
    selected by the top two bits of the first byte) followed by the payload.
 
 The control channel (channel id `0x6374726c`, ASCII "ctrl") carries
-channel-open control messages. Game traffic runs in application 4
+application startup, close and **unreliable** channel announcements.
+A reliable channel opens with its own stream header, not a second message
+on `ctrl`. Game traffic runs in application 4
 (`Replication`) on data channels `0x00..0x1f`; the classic RakNet packets,
 including `0x8A`, are the payload of those channel messages and are not
 re-framed or re-labelled by the transport (with one exception: packet id
@@ -87,7 +96,8 @@ After byte 6 the stream payload is a sequence of size-prefixed messages (§4).
 **Directionality (live, 2026-12-12, HIGH after the capture refresh).** A live
 edge answered a client-opened app-4 control/data pair on **server-initiated
 unidirectional streams**: one app-0 and one app-4 stream, each beginning with
-the same 7-byte header (magic 6, version 1, app, channel slot `0x20`) followed
+the same 7-byte header (magic 6, version 1, app, wire id `ctrl`, normalized
+slot `0x20`) followed
 by `80 00 00 02 00 00` — a 4-byte size prefix (length 2) and the 2-byte
 control payload `00 00`. The client-initiated bidirectional streams carried
 only the client's direction. A Rust client must accept `accept_uni` streams
@@ -121,66 +131,48 @@ big-endian.
 | `10` | 4 bytes | `((b0 & 0x3f) << 24) \| b1<<16 \| b2<<8 \| b3` | 2^30−1 |
 | `11` | 8 bytes | `((b0 & 0x3f) << 56) \| b1<<48 \| … \| b7` | 2^62−1 |
 
-The payload follows immediately. The sender uses the smallest form (the
-control-message writer emits a single `0x06`/`0x0a` byte). The reader
+The payload follows immediately. In the native send path with reserved
+headroom the sender writes the **four-byte** form, even for short messages
+(0x3283d60–0x3283d89). The reader
 (0x32987e2) accumulates the prefix across QUIC stream reads and then reads the
 declared number of payload bytes. An oversized declared length is handled by
 the connection's receive limits (`RbxTransportRtcioLimitRecvChannels`,
 `RtcIoRecvChannelLimitExceeded`, receive-overflow abort).
 
-This framing is confirmed independently for the control stream: the writer at
-0x329812c writes a 1-byte length (`0x06`) and then the 6-byte payload; the
-control reader at 0x3285976 parses the same prefix through 0x329870c.
+The initial `06` has a different role: the six-byte reliable open descriptor
+has a one-byte length and forms the seven-byte stream header (§5). It is
+not an example of ordinary post-header message framing.
 
 ## 5. Control channel messages
 
-The control stream (channel id `0x6374726c` / slot `0x20`) carries
-`RBX::RbxTransport::System::{OpenReliableChannelControl,
-OpenUnreliableChannelControl}` objects (RTTI names at 0x6ed9ff, 0x6eda37,
-0x6eda65). The payloads are produced by the class serialisers and consumed by
-the parsers in the same namespace.
+**Android open path (HIGH, static).** The reliable open is the first
+seven bytes of **the stream being opened**. The descriptor at 0x3298d60
+is `01 <app u8> <channelId u32be>` (length 6, fields at 0x3298d93,
+0x3298dae and 0x3298dc5–0x3298dd9). At 0x3298169–0x3298187 the header
+writer selects this descriptor, then puts its length in one byte
+(0x32981af) before the six bytes (0x32981ea). Its caller at
+0x3282f57–0x3283010 supplies the new stream's app and channel and a
+seven-byte header buffer. The matching decoder is 0x3298224. Thus
+`06 01 04 00 00 00 00` opens channel 0 on its own stream; sending the same
+bytes **again on app-4 `ctrl`** confuses stream headers with application
+control messages.
 
-| Msg | Serializer | Wire payload (after the size prefix) |
+| Payload on `ctrl` | Meaning | Evidence |
 |---|---|---|
-| Open reliable channel | 0x3298d60 | `<0x01> <app u8> <channelId u32be>` — 6 bytes |
-| Open unreliable channel | 0x3298e14 | `<0x02> <app u8> <channelId u32be> <wireId u32be>` — 10 bytes |
-| Control ACK / app control (name not resolved) | 0x329830a, sent by `RtcAppConnection::sendControlMessage` (0x32c4448 → 0x32836dc) | `<0x01> <0x08> <a u32be> <b u32be>` — 10 bytes |
+| `00 00` | Application startup, no parameters | 0x32c7b34–0x32c7b9f opens `ctrl` and sends the two bytes produced at 0x3298524. With eight bytes of headroom (0x3298542–0x329854c), framing is `80 00 00 02 00 00` (§4). |
+| `01 08 <domain u32be> <reason u32be>` | Application close, eight bytes of status | 0x53b846c–0x53b84a8 supplies `0x100` for the replication close domain and the caller's disconnect reason, via app vtable `+0xa8` (0x6b7b778 → 0x32c4448). The close path sends the pair at 0x32c44f0–0x32c4546. The serializer 0x329830a writes tag 1, length 8 (byte at 0x6ed9be), then the two words in network order. These are **not** opening arguments, sequence numbers or an acknowledgement. |
+| `02 <app u8> <channelId u32be> <wireId u32be>` | Unreliable channel announcement | 0x32c4be4 → 0x32c4c00; serialization 0x32c4c55 → 0x3298e14, sent on `ctrl` at 0x32c4ca3–0x32c4cab. |
 
-The first byte of the open messages is a message-type tag. The control reader
-dispatches on it: a message whose leading byte is `0x02` is parsed as
-`OpenUnreliableChannelControl` by 0x3298ee8; a separate reliable parser was
-not isolated (the reliable payload layout is known from its serialiser and is
-the same prefix plus app and channel id). The parser at 0x3298ee8 validates, in this
-order: payload size (error `Invalid OpenUnreliableChannelControl size`), the
-presence of an application byte (`… size, missing application`), the
-application value (`… application value: {}`, must be ≤ 8), the channel id
-(`… channelId`) and the wire id (`… wireId`). The reliable serializer's
-`<0x01>` is the message tag, `<app>` the application.
-
-`RbxTransportRtcIoClientForceReliableChannels` /
-`…ServerForceReliableChannels` exist as flags, which is why the reliable and
-unreliable open messages are separate classes: the transport can force all
-channels onto reliable streams.
-
-A third serializer (0x329830a) writes `01 08 <u32> <u32>`. It is used from
-`RtcAppConnection::sendControlMessage` (0x32c4448) together with the
-`RtcAppConnection` vtable method at index 20 (`set/ack`). The exact semantics
-of the two u32s (channel id / wire id pair versus sequence numbers) is
-**OPEN**; it is sent on the control channel like the open messages.
-
-**Live 2026-12-12 (GRO fix).** After the client opens the app-0 and app-4
-control streams, the edge sends `80 00 00 02 00 00` on each: the 4-byte size
-prefix declares the 2-byte payload `00 00`. This is not the 10-byte
-`01 08 …` form above. It behaves as a channel-ready/ack: the client can gate
-application data on receiving one on each control stream. The `00 00`
-message's semantics remain OPEN.
-
-**Live 2026-12-12 (deferred handshake).** The gate is both events, not the
-ack alone: the edge first opens its own app-0 and app-4 unidirectional
-control streams (streams 0 and 1), each beginning with the 7-byte header and
-then `80 00 00 02 00 00`. Waiting for both headers **and** both `00 00` acks
-before sending `OpenReliableChannelControl` is what removes the immediate
-close; see §8.6.
+The receiving dispatch at 0x32c94bd–0x32c957b independently distinguishes
+tags 0 (0x32985ae), 1 (0x32983ea, event 7 at 0x32c9500), and 2
+(0x3298ee8). In particular the `01` on a **stream header** names a
+reliable channel; the `01` on an **already open control stream** means
+close. No `01 08` pair exists for successful open. The actual peer messages
+in §8.7 confirm both **client → server** (bi streams, startup call
+0x32c7b63 → 0x3298524) and **server → client** (uni streams) use
+`80 00 00 02 00 00`. The close construction above is **client → server**;
+the live **server → client** close used domain `0x101` rather than `0x100`.
+References to “acks” in historical tests mean only the observed startup bytes.
 
 ## 6. Applications
 
@@ -222,6 +214,15 @@ the replication application over channel ids `0..13`.
 
 Evidence:
 
+* Startup at 0x53b8df4 calls the channel opener (0x53b86fa). It requests
+  **all 14** channels in ascending order, starting at **0** (0x53b8771–
+  0x53b87ad). The settings lookup at 0x53b8150 and app-open call at
+  0x53b8799 (vtable `+0x88`, 0x6b7b758 → 0x32c4a38) select reliable
+  transport for 0 and 1. Only 3, 5, 6 and 11 request unreliable transport,
+  subject to the force-reliable setting (0x32c4ab0–0x32c4ac5). Only the
+  unreliable branch at 0x32c4ae2–0x32c4ae6 leads to the separate
+  announcement in §5. Request order does not prove first packet routing or
+  inter-stream delivery order.
 * Its receive loop (0x53b855e) iterates `r12 = 0..0xe` and calls
   `RtcAppConnection::receivePopMaxBytes(channelId = r12, 0x7fffffff)`.
 * Before the two "connection ready" channels are established it polls the
@@ -240,12 +241,9 @@ Evidence:
 The transport therefore does not have a semantic "data/physics/replication"
 channel enum of its own: the RtcIo channel id is the RakNet-style reliability
 channel number chosen by the network layer, and the packet id inside the
-payload identifies the content. A Rust client can send the join on the same
-channel the official client uses for its first reliable packets (channel 0 or
-1; the pre-ready poll set is the observable hint) and must accept packets on
-all of `0..13`. Which exact channel the client's *first* join packet uses is
-not resolved statically (MED); both 0 and 1 are open channels before
-`connectionReady`.
+payload identifies the content. Accept all 14 data channels (`0..=13`).
+The first join channel is unresolved statically: opening channel 0 first
+does not imply sending the join there. Use channel 1 based on §8.7.
 
 ## 8. How the classic join message (`0x8A`) travels
 
@@ -317,13 +315,6 @@ the server is not merely checking presence or length. Whether the merged
 server-field value remains OPEN. Session-id content is **not** the close
 trigger (§8.2): the same close arrives with no join payload sent at all.
 
-`0x8A` field order in our encoder matches
-`docs/spec/join-ticket-encryption.md` §6.1 exactly: `8A`, `UserId`, ticket,
-protocol version, 58-byte `security_key`, platform, product, ticket hash,
-ticket hash xor `0xF4520FF3`, empty `crypto_hash`, `SessionId`,
-`0xC001CAFE`. The build constants from that spec are already wired in; they
-are not the cause.
-
 ### 8.2 Close-trigger experiments (2026-12-12)
 
 All rows are fresh joins, keep-token, drained receive, with a 3–9 s
@@ -345,18 +336,9 @@ observation window. “Close” means the edge sent
 | open message delayed 200–1000 ms | control streams opened, `OpenReliable` sent after the server’s streams/acks had arrived | **no close** for 4–9 s; the full `0x90/0x92/0x8A/0x8F` join was sent, but the server sent no schema packet, no join data and no reply |
 | delayed open + data after acks | control handshake delayed, data channel opened only after acks | same: no close, join sent, no server reply |
 
-Conclusion: the immediate close is triggered by sending
-`OpenReliableChannelControl` **before the server’s own control streams/acks
-have been observed**, not by the join content, the ticket, the security key or
-the 0x8A body. With the open message delayed, the connection stays open, but
-the edge still does not answer the join: the control handshake/schema stage is
-incomplete. The earlier content matrix (§8.1) is therefore downstream of this
-control-ordering bug.
-
-§8.6 supersedes the timing part of this section: with both the peer stream
-headers and both acks required, the 2–8 ms close disappears at every settle
-interval tested, and the edge instead closes at ≈10.0 s with application
-close code 0 after sending no further application bytes.
+The immediate close correlated with the extra write to `ctrl`. These
+experiments predate the correction in §5. Delaying the write avoided the
+immediate close but did not make it a valid reliable-channel open.
 
 ### 8.3 Message shape sent for `0x90`
 
@@ -410,71 +392,124 @@ So the Player image contains the local-testing vocabulary, including the
 local RtcIo mode; `RbxTransportServerPortOverride` itself is absent. Presence
 is **not** proof of parsing; no local-listener run has been done. MED.
 
-`0x8A` field order in our encoder matches
-`docs/spec/join-ticket-encryption.md` §6.1 exactly: `8A`, `UserId`, ticket,
-protocol version, 58-byte `security_key`, platform, product, ticket hash,
-ticket hash xor `0xF4520FF3`, empty `crypto_hash`, `SessionId`,
-`0xC001CAFE`. The build constants from that spec are already wired in; they
-are not the cause.
+### 8.6 Historical deferred control and item-wrapper tests (2026-12-12)
 
-### 8.6 Deferred control handshake and the item-wrapper test (2026-12-12)
+The old implementation waited for both peer control headers and startup
+messages, then sent the redundant reliable descriptor on app-4 `ctrl`,
+delayed and opened channel 0. No other peer bytes followed the two startup
+messages. The application close was code 0 at 10,048 ms with a 150 ms
+delay, 10,046 ms without a delay and 10,049 ms with a 150 ms delay and
+`00 00 00 08 00 00 00 00` prepended to `0x90`. A 400 ms delay was observed
+for only 3 s. Neither the extra write nor the delay is part of §5.
 
-The live join now runs one explicit state machine, in `rbx-net`'s
-`RtcioTransport` (`RtcioHandshakeStage`):
+### 8.7 Corrected startup, reliable open and rejection
 
-| Stage | Action / gate |
-|---|---|
-| `await-peer-control` | Open the app-0 and app-4 control streams. Send nothing. Wait until **both** edge uni control stream headers **and** both `00 00` acks have arrived. |
-| `settle` | Send `OpenReliableChannelControl` (`01 04 00 00 00 00`) on the app-4 control stream, then wait the settle interval (default 150 ms; `--rtcio-settle-ms`, `RUSTBLOX_RTCIO_SETTLE_MS` or `RtcioHandshakeConfig::settle`, `0` allowed). |
-| `open-data` | Open the app-4 data channel (bidirectional stream, header `06 01 04 00 00 00 00`). |
-| `ready` | Flush the queued session packets (`0x90`, `0x92`, `0x8A`, `0x8F`) as channel messages. |
-
-Live run (fresh Game Join, place 920587237, keep-join-token, drain receive,
-12 s observation):
-
-| Time (from control-stream open) | Event |
-|---:|---|
-| 0 ms | client opens bi stream 0 (app 0 `ctrl`) and 1 (app 4 `ctrl`); no control message |
-| 31 ms | edge's uni streams 0 (app 0) and 1 (app 4) deliver their headers and `00 00` acks; gate opens |
-| 31 ms | client sends `OpenReliableChannelControl` for (app 4, channel 0) |
-| 182–185 ms | settle elapsed; client opens bi stream 2 (app 4, channel 0) and writes the join |
-| 10,046–10,049 ms | edge closes: `closed by peer: 0` (`APPLICATION_CLOSE`, error code 0, empty reason) |
-
-Server bytes after the handshake, every path: exactly two new streams, the
-uni control streams 0 and 1, whose complete first messages (header + size
-prefix + payload) are
+Each row used a fresh Game Join for place 920587237, edge-address SNI,
+the original RUPP join token, drained receives and a 12 s observation
+window. Times below are milliseconds from opening the controls. Both
+directions exchanged these startup bytes, normally client on
+bi streams 0 and 1, server on its own uni streams 0 and 1:
 
 ```
-app 0: 06 01 00 63 74 72 6c 80 00 00 02 00 00
-app 4: 06 01 04 63 74 72 6c 80 00 00 02 00 00
+app 0  06 01 00 63 74 72 6c 80 00 00 02 00 00
+app 4  06 01 04 63 74 72 6c 80 00 00 02 00 00
 ```
 
-i.e. payload `00 00` under a 4-byte size prefix. No third server stream, no
-DATAGRAM, no schema packet and no join-data item arrived on any run.
+Send the client startup immediately, wait for both peer headers and
+startups, then open client bi stream 2 with `06 01 04 00 00 00 01` and
+write `90`, `92`, `8a`, `8f` as separate shortest-prefix messages. No
+delay, item wrapper or additional `ctrl` open. In one 91 ms run the
+framed prefixes and payload sizes were `68 17 90 00 93 50 …` (10,263),
+`06 92 …` (6), `46 b5 8a …` (1,717), `02 8f 00` (2). Omitted bytes
+include credentials. No schema, join data, DATAGRAM or positive
+channel acknowledgement arrived in any row.
 
-Rows (12 s window each):
+**Rejection.** At 71 and 91 ms the server returned application error
+`0x10100000101`. On server uni stream 1, after the startup, the extra
+14 bytes in the captured repeat were:
 
-| Row | Change | Server bytes after acks | Close |
-|---|---|---|---|
-| deferred, settle 150 ms | default | the two `00 00` acks only | 10,048 ms, code 0 |
-| deferred, settle 0 ms | no settle gap | the two `00 00` acks only | 10,046 ms, code 0 |
-| deferred, settle 400 ms (`--rtcio-settle-ms 400`) | CLI override, 3 s probe | the two `00 00` acks only | probe ends first |
-| deferred, settle 150 ms, item wrapper | `00 00 00 08 00 00 00 00` before `0x90` | the two `00 00` acks only | 10,049 ms, code 0 |
+```
+80 00 00 0a 01 08 00 00 01 01 00 00 01 01
+```
 
-The item-wrapper row puts an eight-byte big-endian `<item type u32 = 8>
-<sequence u32 = 0>` prefix in front of the classic `0x90` packet only
-(`RUSTBLOX_RTCIO_ITEM_WRAPPER=1`; off by default). On the wire the app-4 data
-stream then carries the 7-byte header, the size prefix (message length +8) and
-`00 00 00 08 00 00 00 00 90 …`. **Result: identical to the unwrapped row.**
-The wrapper hypothesis is not confirmed; an eight-byte 8/0 header around
-`0x90` draws no more response than the bare packet. This does not rule out a
-full-item protocol that wraps every packet or a different envelope shape.
+The decrypted QUIC frame was `1d c0 00 01 01 00 00 01 01 00`: application
+CONNECTION_CLOSE (`1d`, not transport `1c`), eight-byte QUIC varint
+`(0x101 << 32) | 0x101`, empty reason. This repeats the same domain and
+reason, not a second failure. A QUIC close can arrive without delivery of
+the final stream message. Three unchanged channel-1 repeats opened data
+at 30 ms and closed at **51, 61, 61 ms**, all with that code, the latter
+two also with those 14 bytes. Queued receive segments were 6, 7, 7 with
+none dropped; those are not QUIC packet counts. A further repeat took
+61 ms. Sending channel 1 before peer startup also rejected at 151 ms;
+the gate is a client scheduling choice, not a proven peer requirement.
 
-The ≈10 s close is independent of the join content and of the wrapper: it
-arrives at the same time in every row (and just after the 4–9 s observation
-windows of §8.2, which is why the earlier runs reported "no close"). What the
-edge waits for before that close, and before it would send schema/join data,
-remains OPEN (§15).
+Android 0x32622e8 and 0x326231c interpret domains `0x100..=0x13f` as
+disconnects with the second word naming `ConnectionError`. These are
+client-side status conversions, not evidence of the server's validation
+predicate. Name dispatch 0x32623d9 (table 0x6ec864), reflection
+0x1e09471/0x1e094ab, cross-checked against the pinned 0.750.0.7502041
+[Full-API-Dump.json](https://github.com/MaximumADHD/Roblox-Client-Tracker/blob/4b5c98b994505976bace94f57b458306d223e7f2/Full-API-Dump.json)
+and [DeepStrings.txt](https://github.com/MaximumADHD/Roblox-Client-Tracker/blob/4b5c98b994505976bace94f57b458306d223e7f2/DeepStrings.txt):
+
+| Reason | Name | Case |
+|---:|---|---|
+| 256 | DisconnectErrors | 0x32623fc |
+| 257 | DisconnectBadhash | 0x326272b |
+| 258 | DisconnectSecurityKeyMismatch | 0x32626d7 |
+| 259 | DisconnectProtocolMismatch | 0x326274d |
+| 260 | DisconnectReceivePacketError | 0x3262759 |
+
+**Other rows.** Every entry below received only the two startup messages
+and application close code 0, empty reason. The data stream header was
+`06 01 04 00 00 00 <channel>`. Early means before peer startup, late
+means after; deferred client startup sent the join late in both cases.
+
+| Client startup / data | Close ms |
+|---|---:|
+| immediate / early channel 0 | 10046 |
+| immediate / late channel 0 | 10068 |
+| deferred / early channel 0 header | 10052 |
+| deferred / late channel 0 | 10055 |
+| immediate / early channel 0, four-byte data prefixes | 10051 |
+| same with client uni streams | 10053 |
+| open 1,2,4,8,9,10,12,13 early; join late on each in turn, fresh run per channel | 10048, 10045, 10042, 10042, 10051, 10050, 10047, 10050 |
+| same set, no join | 10052 |
+
+With additional instrumentation **inside the writer**, both control
+headers (7 bytes each) and startups (6 each) were written, then channel
+1's header (7) before any data. Each listed framed write completed locally.
+This does not prove receipt. Even the full channel-1 control for this
+experiment timed out, so the ladder does **not** isolate a failing packet.
+
+| Prefix sent on channel 1 | Stream 2 write lengths | Close ms |
+|---|---|---:|
+| `90` | 10254 | 10052 |
+| `90 92` | 10244, 7 | 10037 |
+| `90 92 8a` | 10246, 7, 1719 | 10050 |
+| `90 92 8a 8f` | 10250, 7, 1720, 3 | 10048 |
+| full, all eight headers | 10261, 7, 1718, 3 | 10057 |
+| idle, all eight headers | none | 10053 |
+
+A paired repeat had the same control bytes, no deliberate delay and a
+data-open timestamp 30 ms from control setup in both builds. The instrumented writer
+reported app-4 then app-0 startup write completions, 10253, 7, 1719, 3
+data bytes and 25 queued receive segments before close at 10111 ms.
+The capture build logged startup enqueue order, not actual transmission
+order, and got the 61 ms rejection with 7 segments. Wire scheduling
+and exact QUIC packet counts were not measured. The timeout therefore
+does not establish that the edge never read the data or why it closed.
+
+**Limits of the result.** Changing the channel-0 framing width, adding
+the tested wrapper, and opening the poll set did not produce application
+data. None of these rows establishes a requirement for channel 1 beyond
+the observed rejection. A separate offline check using a 510-byte
+ticket matched the desktop image's two hash stages and the encoded
+ticket bytes and self-check (`join-ticket-encryption.md` §6.5). The
+`0x90` document's `__joinTicket` object is not the raw ticket string.
+The desktop key builder used image globals and a constant tail, not
+per-join inputs (§6.4; 0x105aa1439, 0x105aa1499–0x105aa14ac,
+0x1057c4007–0x1057c4017). This neither verifies the entire `0x8A`
+against a native session nor identifies the rejected hash.
 
 ## 9. Keys: exporter labels, install and use
 
@@ -595,31 +630,15 @@ Control stream header:
 | 2 | `04` | `Application::Replication` (enum table §6) |
 | 3..6 | `63 74 72 6c` | control channel id `0x6374726c` ("ctrl") big-endian |
 
-Then, on the same stream, the open-channel control message:
+The first framed message on that stream is `80 00 00 02 00 00`. App 0
+has the corresponding startup with `00` replacing `04` in its header.
 
-| Byte(s) | Value | Source |
-|---|---|---|
-| 0 | `06` | size prefix: tag `00`, length 6 |
-| 1 | `01` | `OpenReliableChannelControl` message tag |
-| 2 | `04` | application (Replication) |
-| 3..6 | `00 00 00 00` | channel id 0 (first replication data channel) |
-
-For an unreliable channel the second message is:
-
-| Byte(s) | Value | Source |
-|---|---|---|
-| 0 | `0a` | size prefix: tag `00`, length 10 |
-| 1 | `02` | `OpenUnreliableChannelControl` message tag |
-| 2 | `04` | application |
-| 3..6 | `<channelId u32be>` | channel id chosen by the transport |
-| 7..10 | `<wireId u32be>` | wire id chosen by the opener (must be unique per app) |
-
-Once the peer acknowledges the channel (the `01 08 …` control message, §5),
-the network layer sends packets on the data stream for that channel: a stream
-whose header is `06 01 04 <channelId be32>`, where each message is a size
-prefix followed by the complete RakNet packet (first byte = packet id, e.g.
-`8a` for the join). The receiver polls channel ids `0..13` and delivers the
-payload to the network layer, which parses the packet id as usual.
+The first reliable channel requested is channel 0. Its **new stream** starts
+with `06 01 04 00 00 00 00`: size 6, reliable descriptor tag 1, app 4,
+channel 0 (big-endian). There is no additional opening write to `ctrl`
+and no `01 08` acknowledgement to await. Messages on the new stream carry
+a size prefix and the complete packet. A separate unreliable announcement
+would be `80 00 00 0a 02 04 <channelId u32be> <wireId u32be>` on `ctrl`.
 
 ## 12. Cross-check against the live-proven transport
 
@@ -652,27 +671,15 @@ A Rust client that wants to join over native `rbx-rtcio`:
       bidirectional stream whose first 7 bytes are
       `06 01 <app> <channelId u32be>`; use channelId `0x6374726c` for the
       control channel (receivers also accept `0x00000020`).
-- [ ] Defer `OpenReliableChannelControl` until the edge's own uni control
-      streams **and** their `00 00` acks have both arrived; sending it earlier
-      closes the connection in 2–8 ms (§8.2, §8.6). Open the data channel and
-      send the join only after that, optionally with a settle gap.
-- [ ] Frame every stream message with the size prefix of §4 (smallest form;
-      must tolerate all four widths on receive) and read the declared payload.
-- [ ] On the control stream send `OpenReliableChannelControl`
-      (`01 <app> <channelId>`) and/or `OpenUnreliableChannelControl`
-      (`02 <app> <channelId> <wireId>`); accept `01 08 <u32> <u32>` as an
-      acknowledgement/other control message and log it until its semantics are
-      pinned down.
-- [ ] Do not add a `MegaReplicator`/item prefix to `0x90` unless a capture
-      shows one: the eight-byte `<type 8><seq 0>` experiment drew no response
-      (§8.6). Expect the edge to close ≈10 s after the join while it sends no
-      reply.
-- [ ] Use application 4 (`Replication`) for the game: header app byte 4, data
-      channels `0x00..0x13` (send on 0 or 1 first; accept all 14 on receive).
-- [ ] Send the existing `0x8A` join as the payload of a channel message on a
-      Replication channel: size prefix, then the complete `0x8A` packet. Try
-      the sealed body first; if rejected, try the unsealed body. Do not add an
-      extra RtcIo encryption layer for the first attempt.
+- [ ] Write `80 00 00 02 00 00` immediately on each client control stream.
+      After both peer headers and startups open app 4 channel 1 with
+      `06 01 04 00 00 00 01` on its own bi stream. Do not send the
+      descriptor again on `ctrl`. Accept all 14 channels (`0..=13`).
+- [ ] Use §4 framing; accept all four widths. The §8.7 join used shortest
+      data prefixes and no item wrapper. `0x8A` travels inside TLS without
+      the RakNet body seal (`join-ticket-encryption.md` §6.2).
+- [ ] Interpret `01 08` on control as close, not acknowledgement. Only
+      unreliable channels have a separate announcement (§5).
 - [ ] Route packet id `0x8D` to channel 13 (official-client rule); route
       everything else by the channel chosen by the network layer.
 - [ ] Do not rely on `SSLKEYLOGFILE` for the QUIC session; if offline
@@ -692,11 +699,13 @@ A Rust client that wants to join over native `rbx-rtcio`:
 | 0x32826b8 | receive-side channel lookup; `0x6374726c` → slot 0x20 |
 | 0x32836dc | send-side stream lookup by (app, channelId); `ctrl` → slot 0x20; opens/queues the stream |
 | 0x3289498 | `openSendChannel`; accepts channel id `0x6374726c` or `< 0x21` |
-| 0x329812c | control-message writer: 1-byte size prefix + `OpenReliableChannelControl` |
+| 0x329812c | reliable stream header writer: 1-byte size prefix + `OpenReliableChannelControl` |
 | 0x3298d60 | `OpenReliableChannelControl` serialiser (`01 app cid`) |
 | 0x3298e14 | `OpenUnreliableChannelControl` serialiser (`02 app cid wid`) |
 | 0x3298ee8 | `OpenUnreliableChannelControl` parser and validators |
-| 0x329830a | control message serialiser `01 08 <u32> <u32>` |
+| 0x329830a | application close serializer `01 08 <domain> <reason>` |
+| 0x3298524 | startup serializer `00 00` |
+| 0x3283d76 | four-byte stream message length marker |
 | 0x3285976 | control-stream receive loop; dispatches on message tag |
 | 0x329870c / 0x32987e2 | size-prefix reader (1/2/4/8-byte, big-endian, 2-bit tag) |
 | 0x3263e4e | size-prefix decoder |
@@ -724,22 +733,16 @@ A Rust client that wants to join over native `rbx-rtcio`:
 
 1. The exact channel number the official client's first join packet uses
    (0 or 1) — both are open before `connectionReady`.
-2. Whether the `0x8A` body is still protected by the RakNet session seal when
-   carried over RtcIo. The transport is seal-transparent.
-3. The `01 08 <u32> <u32>` control message semantics.
+2. Which validation causes the server's `DisconnectBadhash` (§8.7).
+3. Which disconnect reason values are used for each application close
+   condition (the encoding itself is resolved in §5).
 4. The consumer, if any, of `QuicSessionCrypto` on the native `rbx-rtcio`
    path: the class is installed with AES-256-GCM but no seal/open call site
    was found in the stream framing code.
 5. Unreliable-channel DATAGRAM prefix and how `wireId` is encoded on the
    datagram (see `quic-transport.md` §6.3).
-6. What the edge is waiting for before it sends a schema packet, a join-data
-   item or any other app-4 message. With the deferred handshake the
-   connection survives the join but the edge answers nothing (§8.6).
-7. The cause of the ≈10.0 s application close (code 0) that follows a
-   deferred-handshake join with no server reply; it is independent of join
-   content, the `0x90` item wrapper and the settle interval (§8.6).
-8. Whether 0.750 wraps app-4 items in a `MegaReplicator` envelope at all.
-   The eight-byte `<type 8><seq 0>` prefix before `0x90` changed nothing;
-   a full item protocol over every packet, or another shape, is not tested.
-9. Whether the app-4 data channel needs an additional control message
-   (beyond `OpenReliableChannelControl`) before the edge reads its messages.
+6. Why some rows close at ≈10 s with code 0 while others receive an
+   explicit rejection. The idle control alone cannot distinguish a join
+   deadline from other causes.
+7. Whether 0.750 wraps app-4 items in a `MegaReplicator` envelope.
+   The channel-0 prefix test in §8.6 is not decisive.

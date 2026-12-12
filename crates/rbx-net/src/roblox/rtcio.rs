@@ -12,9 +12,8 @@
 //! - [`RuppEnvelope`] adapts [`crate::roblox::rupp`] to the
 //!   [`EdgeEnvelope`] contract `rbx-rtcio` applies to every datagram.
 //! - [`RtcioTransport`] implements [`Transport`] as one RtcIo channel message
-//!   per session datagram: it opens the app-4 (`Replication`) control stream,
-//!   sends `OpenReliableChannelControl`, opens data channel 0 and sends every
-//!   payload as one size-prefixed RtcIo stream message.
+//!   per session datagram. After exchanging startup messages on the app-0
+//!   and app-4 control streams it opens replication channel 1 by its header.
 //! - [`RtcioClientWire`] is the session driver that turns the transport into
 //!   the `rbx-raknet` event shape the join state machine consumes.
 //!
@@ -33,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use rbx_raknet::{Address, DisconnectReason, Event as RakNetEvent, Reliability, State};
+use rbx_rtcio::channel::ControlMessage;
 use rbx_rtcio::client::{RtcioConnection, RtcioEvent};
 use rbx_rtcio::envelope::EdgeEnvelope;
 use rbx_rtcio::error::RtcioError;
@@ -49,9 +49,8 @@ pub const RTCIO_ALPN: &[u8] = b"rbx-rtcio";
 
 pub use rbx_rtcio::channel::{APP_CONTROL, APP_REPLICATION, CONTROL_CHANNEL_ID};
 
-/// The first replication data channel. Both 0 and 1 are open before the
-/// connection is ready (`rtcio-app.md` §7, §15 Q1); the session uses 0.
-pub const GAME_CHANNEL: u32 = 0;
+/// Replication join channel. The edge answered on 1, but not 0 (§8.7).
+pub const GAME_CHANNEL: u32 = 1;
 
 /// The highest replication data channel (`rtcio-app.md` §7).
 pub const REPLICATION_MAX_CHANNEL: u32 = 13;
@@ -622,29 +621,11 @@ impl RtcioSender for rbx_rtcio::client::ReliableChannel {
     }
 }
 
-/// The default gap between `OpenReliableChannelControl` and the data channel.
-///
-/// `rtcio-app.md` §8.2 measured the edge closing 2–8 ms after an open
-/// message that overtook its `00 00` acks; the live runs that survived sent
-/// the open message after the acks. The interval gives the edge the same
-/// processing window before the data channel joins it. `0` disables it.
-pub const DEFAULT_SETTLE_MS: u64 = 150;
-
-/// One step of the deferred RtcIo control handshake (`rtcio-app.md` §5, §8.2).
-///
-/// The live edge closes the connection when `OpenReliableChannelControl`
-/// overtakes its own control streams and `00 00` acks, so the join opens the
-/// control streams first and then walks these stages in order.
+/// State of the RtcIo startup exchange (`rtcio-app.md` §5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RtcioHandshakeStage {
-    /// The app-0 and app-4 control streams are open; waiting for the edge's
-    /// own uni control streams **and** both `00 00` acks.
+    /// Waiting for the peer's app-0 and app-4 control streams and startup messages.
     AwaitPeerControl,
-    /// `OpenReliableChannelControl` was sent; waiting out the settle
-    /// interval before the data channel joins it.
-    Settle,
-    /// The settle interval elapsed; opening the data channel.
-    OpenData,
     /// The data channel is open; queued session payloads may be sent.
     Ready,
 }
@@ -654,8 +635,6 @@ impl RtcioHandshakeStage {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::AwaitPeerControl => "await-peer-control",
-            Self::Settle => "settle",
-            Self::OpenData => "open-data",
             Self::Ready => "ready",
         }
     }
@@ -693,41 +672,17 @@ impl ItemWrapper {
     }
 }
 
-/// Live-experiment knobs for the RtcIo handshake.
-///
-/// The defaults are the production live path. Both knobs also read from the
-/// environment, so a probe can test a variant without a rebuild:
-///
-/// - `RUSTBLOX_RTCIO_SETTLE_MS` overrides [`Self::settle`] in milliseconds;
-/// - `RUSTBLOX_RTCIO_ITEM_WRAPPER=1` (or `<type>:<sequence>`) enables the
-///   [`ItemWrapper`] around `0x90`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Optional diagnostic envelope for the RtcIo join.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RtcioHandshakeConfig {
-    /// Time between `OpenReliableChannelControl` and opening the data channel.
-    pub settle: Duration,
     /// Wrap `0x90` in a MegaReplicator item envelope. `None` is the default.
     pub item_wrapper: Option<ItemWrapper>,
 }
 
-impl Default for RtcioHandshakeConfig {
-    fn default() -> Self {
-        Self {
-            settle: Duration::from_millis(DEFAULT_SETTLE_MS),
-            item_wrapper: None,
-        }
-    }
-}
-
 impl RtcioHandshakeConfig {
-    /// Reads the diagnostic overrides from the environment.
+    /// Reads `RUSTBLOX_RTCIO_ITEM_WRAPPER=1` or `<type>:<sequence>`.
     pub fn from_env() -> Self {
         let mut config = Self::default();
-        if let Some(ms) = std::env::var("RUSTBLOX_RTCIO_SETTLE_MS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-        {
-            config.settle = Duration::from_millis(ms);
-        }
         match std::env::var("RUSTBLOX_RTCIO_ITEM_WRAPPER").ok().as_deref() {
             None | Some("" | "0" | "off" | "false") => {}
             Some("1" | "true" | "on" | "90") => {
@@ -755,23 +710,18 @@ impl RtcioHandshakeConfig {
 
 /// A [`Transport`] over one RtcIo connection using reliable channel messages.
 ///
-/// Construction opens the app-0 and app-4 control streams and starts the
-/// deferred handshake ([`RtcioHandshakeStage`]): the data channel opens only
-/// after the edge's own control streams and `00 00` acks arrive and the
-/// settle interval elapses (`rtcio-app.md` §5, §8.2). Every
+/// Construction sends startup on the app-0 and app-4 control streams.
+/// Once both peer streams and startup messages arrive, the data stream's
+/// own header opens the reliable channel (`rtcio-app.md` §5). Every
 /// [`Transport::send`] becomes one size-prefixed message on the data channel;
 /// every complete inbound message becomes one [`ReceivedDatagram`]. Inbound
 /// data channels `0..=13` of the same application are accepted
 /// (`rtcio-app.md` §7).
 pub struct RtcioTransport {
     link: Box<dyn RtcioLink>,
-    /// App-0 (`RbxTransport_Control`) control stream. The live edge opens its
-    /// own app-0 and app-4 control streams and signals `connectionReady` once
-    /// both directions are present (`RbxTransportClientLog`).
     global_control: Box<dyn RtcioSender>,
     control: Box<dyn RtcioSender>,
-    /// The data channel; `None` until the handshake reaches
-    /// [`RtcioHandshakeStage::OpenData`].
+    /// Present once both applications have exchanged startup.
     data: Option<Box<dyn RtcioSender>>,
     peer: Address,
     app: u8,
@@ -781,14 +731,10 @@ pub struct RtcioTransport {
     pending_sends: VecDeque<Vec<u8>>,
     /// Bit set of applications whose control stream the edge opened.
     peer_streams: u32,
-    /// Bit set of applications whose `00 00` control ack arrived.
-    peer_acks: u32,
-    /// The current handshake step.
-    stage: RtcioHandshakeStage,
-    /// When `OpenReliableChannelControl` was sent (the settle origin).
-    open_sent_at: Instant,
-    /// The configured settle interval.
-    settle: Duration,
+    /// Bit set of applications whose `00 00` startup arrived.
+    peer_startups: u32,
+    /// Application disconnect code, when supplied by the peer.
+    remote_reason: Option<i32>,
     /// The optional `0x90` item envelope.
     item_wrapper: Option<ItemWrapper>,
     /// When the control streams were opened, for probe timing logs.
@@ -803,7 +749,7 @@ impl fmt::Debug for RtcioTransport {
             .field("app", &self.app)
             .field("channel", &self.channel)
             .field("closed", &self.closed)
-            .field("stage", &self.stage)
+            .field("stage", &self.handshake_stage())
             .field("queued", &self.pending_sends.len())
             .finish_non_exhaustive()
     }
@@ -843,11 +789,8 @@ impl RtcioTransport {
     ) -> Result<Self, RtcioError> {
         let global_control = link.open_reliable(APP_CONTROL, CONTROL_CHANNEL_ID)?;
         let control = link.open_reliable(app, CONTROL_CHANNEL_ID)?;
-        log::debug!(
-            "rbx-net: rtcio control streams open app={app} settle={} ms wrapper={:?}",
-            config.settle.as_millis(),
-            config.item_wrapper
-        );
+        global_control.send(&ControlMessage::STARTUP)?;
+        control.send(&ControlMessage::STARTUP)?;
         Ok(Self {
             link,
             global_control,
@@ -859,10 +802,8 @@ impl RtcioTransport {
             closed: false,
             pending_sends: VecDeque::new(),
             peer_streams: 0,
-            peer_acks: 0,
-            stage: RtcioHandshakeStage::AwaitPeerControl,
-            open_sent_at: Instant::now(),
-            settle: config.settle,
+            peer_startups: 0,
+            remote_reason: None,
             item_wrapper: config.item_wrapper,
             opened_at: Instant::now(),
         })
@@ -873,22 +814,7 @@ impl RtcioTransport {
     /// The data channel is [`GAME_CHANNEL`]; the join packet `0x8A` and every
     /// later session message travel on it (`rtcio-app.md` §8).
     pub fn from_connection(connection: RtcioConnection, peer: Address) -> Result<Self, RtcioError> {
-        Self::from_connection_with(connection, peer, RtcioHandshakeConfig::from_env())
-    }
-
-    /// Opens the replication channels with explicit handshake knobs.
-    pub fn from_connection_with(
-        connection: RtcioConnection,
-        peer: Address,
-        config: RtcioHandshakeConfig,
-    ) -> Result<Self, RtcioError> {
-        Self::open_with(
-            Box::new(connection),
-            peer,
-            APP_REPLICATION,
-            GAME_CHANNEL,
-            config,
-        )
+        Self::open(Box::new(connection), peer, APP_REPLICATION, GAME_CHANNEL)
     }
 
     /// The application id this transport writes.
@@ -903,12 +829,16 @@ impl RtcioTransport {
 
     /// The current handshake step.
     pub fn handshake_stage(&self) -> RtcioHandshakeStage {
-        self.stage
+        if self.data.is_some() {
+            RtcioHandshakeStage::Ready
+        } else {
+            RtcioHandshakeStage::AwaitPeerControl
+        }
     }
 
     /// Whether the data channel is open and queued session payloads may go.
     pub fn is_ready(&self) -> bool {
-        self.stage == RtcioHandshakeStage::Ready
+        self.data.is_some() && !self.closed
     }
 
     /// Queues one session message on the data channel.
@@ -919,81 +849,34 @@ impl RtcioTransport {
         if self.closed {
             return Err(TransportError::Closed);
         }
-        if self.stage != RtcioHandshakeStage::Ready {
+        if self.data.is_none() {
             self.pending_sends.push_back(payload.to_vec());
             return Ok(());
         }
         self.send_on(payload)
     }
 
-    /// The applications whose control stream and ack gate the handshake.
-    const fn control_apps(&self) -> u32 {
-        (1u32 << APP_CONTROL) | (1u32 << self.app)
-    }
-
-    /// Walks the deferred handshake as far as the observed events and the
-    /// clock allow.
-    ///
-    /// Each arm is one [`RtcioHandshakeStage`]; no sleep or polling loop is
-    /// involved, so the ordering cannot drift from the stage order.
+    /// Open once, after a header and a startup message from each application.
     fn advance_handshake(&mut self) -> Result<(), TransportError> {
-        loop {
-            match self.stage {
-                RtcioHandshakeStage::AwaitPeerControl => {
-                    let needed = self.control_apps();
-                    let seen = self.peer_streams & needed;
-                    let acked = self.peer_acks & needed;
-                    if seen != needed || acked != needed {
-                        return Ok(());
-                    }
-                    let open = rbx_rtcio::channel::ControlMessage::OpenReliable {
-                        app: self.app,
-                        channel: self.channel,
-                    };
-                    self.control
-                        .send(&open.encode())
-                        .map_err(|error| TransportError::Rtcio(error.to_string()))?;
-                    self.open_sent_at = Instant::now();
-                    self.stage = RtcioHandshakeStage::Settle;
-                    log::debug!(
-                        "rbx-net: rtcio handshake open-reliable sent app={} channel={} after {} ms",
-                        self.app,
-                        self.channel,
-                        self.opened_at.elapsed().as_millis()
-                    );
-                }
-                RtcioHandshakeStage::Settle => {
-                    if self.open_sent_at.elapsed() < self.settle {
-                        return Ok(());
-                    }
-                    self.stage = RtcioHandshakeStage::OpenData;
-                }
-                RtcioHandshakeStage::OpenData => {
-                    let data = self
-                        .link
-                        .open_reliable(self.app, self.channel)
-                        .map_err(|error| TransportError::Rtcio(error.to_string()))?;
-                    self.data = Some(data);
-                    self.stage = RtcioHandshakeStage::Ready;
-                    log::debug!(
-                        "rbx-net: rtcio handshake data channel opened app={} channel={} after {} ms",
-                        self.app,
-                        self.channel,
-                        self.opened_at.elapsed().as_millis()
-                    );
-                }
-                RtcioHandshakeStage::Ready => {
-                    self.flush_pending()?;
-                    return Ok(());
-                }
-            }
+        let needed = (1u32 << APP_CONTROL) | (1u32 << self.app);
+        if self.data.is_none() && self.peer_streams & self.peer_startups & needed == needed {
+            let data = self
+                .link
+                .open_reliable(self.app, self.channel)
+                .map_err(|error| TransportError::Rtcio(error.to_string()))?;
+            self.data = Some(data);
+            log::debug!(
+                "rbx-net: rtcio data channel opened app={} channel={} after {} ms",
+                self.app,
+                self.channel,
+                self.opened_at.elapsed().as_millis()
+            );
+            self.flush_pending()?;
         }
+        Ok(())
     }
 
-    /// Sends one payload on the data channel.
-    ///
-    /// `0x90` carries the optional [`ItemWrapper`] experiment header; every
-    /// other payload goes out as the classic packet bytes.
+    /// Sends one payload, optionally wrapping the join-info packet.
     fn send_on(&mut self, payload: &[u8]) -> Result<(), TransportError> {
         let Some(data) = self.data.as_ref() else {
             return Err(TransportError::Rtcio(
@@ -1028,7 +911,7 @@ impl RtcioTransport {
                 log::debug!(
                     "rbx-net: rtcio first data sent after {} ms stage={}",
                     self.opened_at.elapsed().as_millis(),
-                    self.stage.as_str()
+                    self.handshake_stage().as_str()
                 );
                 first = false;
             }
@@ -1038,14 +921,11 @@ impl RtcioTransport {
 
     /// Returns the next complete inbound message, or `None`.
     ///
-    /// The deferred handshake advances on every peer control event and on
-    /// every call while it waits out the settle interval, so a caller that
-    /// polls the transport also drives the stage machine.
+    /// Both peer control headers and startup messages gate the data channel.
     pub fn receive_message(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
         if self.closed {
             return Ok(None);
         }
-        self.advance_handshake()?;
         loop {
             match self.link.recv(Duration::ZERO) {
                 Ok(Some(RtcioEvent::ChannelOpened {
@@ -1091,33 +971,21 @@ impl RtcioTransport {
                     if channel == rbx_rtcio::channel::CONTROL_CHANNEL_SLOT
                         && (app == APP_CONTROL || app == self.app)
                     {
-                        log::debug!("rbx-net: rtcio control app={app} data={:02x?}", data);
-                        self.peer_acks |= 1u32 << app;
-                        log::debug!(
-                            "rbx-net: rtcio control ack app={app} after {} ms",
-                            self.opened_at.elapsed().as_millis()
-                        );
-                        match rbx_rtcio::channel::ControlMessage::decode(&data) {
-                            Some(rbx_rtcio::channel::ControlMessage::AppControl {
-                                first,
-                                second,
-                            }) => {
-                                log::debug!(
-                                    "rbx-net: rtcio control ack first={first} second={second}"
-                                );
+                        match ControlMessage::decode(&data) {
+                            Some(ControlMessage::Startup) => {
+                                self.peer_startups |= 1u32 << app;
+                                self.advance_handshake()?;
                             }
-                            Some(rbx_rtcio::channel::ControlMessage::OpenReliable {
-                                app: open_app,
-                                channel: open_channel,
-                            }) => {
+                            Some(ControlMessage::Close { domain, reason }) => {
                                 log::debug!(
-                                    "rbx-net: rtcio peer opened channel app={open_app} \
-                                     channel={open_channel}"
+                                    "rbx-net: rtcio app={app} close domain={domain} reason={reason}"
                                 );
+                                self.record_close(domain, reason);
+                                self.close();
+                                return Err(TransportError::Closed);
                             }
                             _ => {}
                         }
-                        self.advance_handshake()?;
                     }
                 }
                 Ok(Some(RtcioEvent::Datagram { .. })) => {}
@@ -1132,12 +1000,19 @@ impl RtcioTransport {
                         self.opened_at.elapsed().as_millis()
                     );
                 }
-                Ok(Some(RtcioEvent::ConnectionClosed { reason })) => {
+                Ok(Some(RtcioEvent::ConnectionClosed {
+                    application_code,
+                    reason,
+                })) => {
+                    // QUIC close can overtake the matching control-stream payload.
+                    if let Some(code) = application_code {
+                        self.record_close((code >> 32) as u32, code as u32);
+                    }
                     log::debug!(
                         "rbx-net: rtcio connection closed reason={reason} after {} ms \
                          stage={}",
                         self.opened_at.elapsed().as_millis(),
-                        self.stage.as_str()
+                        self.handshake_stage().as_str()
                     );
                     self.closed = true;
                     return Err(TransportError::Closed);
@@ -1145,6 +1020,12 @@ impl RtcioTransport {
                 Ok(None) => return Ok(None),
                 Err(error) => return Err(TransportError::Rtcio(error.to_string())),
             }
+        }
+    }
+
+    fn record_close(&mut self, domain: u32, reason: u32) {
+        if (0x100..=0x13f).contains(&domain) {
+            self.remote_reason = Some(reason as i32);
         }
     }
 }
@@ -1270,7 +1151,7 @@ impl RtcioClientWire {
                     self.closing = true;
                     self.pending
                         .push_back(RakNetEvent::Disconnected(DisconnectReason::Remote {
-                            reason: None,
+                            reason: self.transport.remote_reason,
                         }));
                     return Ok(());
                 }
@@ -1712,7 +1593,7 @@ mod tests {
     #[derive(Default)]
     struct FakeState {
         opened: RefCell<Vec<(u8, u32)>>,
-        sent: RefCell<Vec<(u32, Vec<u8>)>>,
+        sent: RefCell<Vec<(u8, u32, Vec<u8>)>>,
         events: RefCell<VecDeque<RtcioEvent>>,
     }
 
@@ -1723,6 +1604,7 @@ mod tests {
 
     struct FakeSender {
         state: Rc<FakeState>,
+        app: u8,
         channel: u32,
     }
 
@@ -1731,7 +1613,7 @@ mod tests {
             self.state
                 .sent
                 .borrow_mut()
-                .push((self.channel, payload.to_vec()));
+                .push((self.app, self.channel, payload.to_vec()));
             Ok(())
         }
 
@@ -1745,6 +1627,7 @@ mod tests {
             self.state.opened.borrow_mut().push((app, channel));
             Ok(Box::new(FakeSender {
                 state: Rc::clone(&self.state),
+                app,
                 channel,
             }))
         }
@@ -1761,21 +1644,13 @@ mod tests {
         }
     }
 
-    /// The deterministic test configuration: no settle interval, no wrapper.
-    fn test_config() -> RtcioHandshakeConfig {
-        RtcioHandshakeConfig {
-            settle: Duration::ZERO,
-            item_wrapper: None,
-        }
-    }
-
     fn open_test(link: FakeLink) -> RtcioTransport {
         RtcioTransport::open_with(
             Box::new(link),
             peer(),
             APP_REPLICATION,
             GAME_CHANNEL,
-            test_config(),
+            RtcioHandshakeConfig::default(),
         )
         .expect("open")
     }
@@ -1812,9 +1687,12 @@ mod tests {
             ],
             "the data channel must wait for the control handshake"
         );
-        assert!(
-            state.sent.borrow().is_empty(),
-            "OpenReliableChannelControl must not overtake the edge's control streams"
+        assert_eq!(
+            state.sent.borrow().as_slice(),
+            &[
+                (APP_CONTROL, CONTROL_CHANNEL_ID, vec![0, 0]),
+                (APP_REPLICATION, CONTROL_CHANNEL_ID, vec![0, 0])
+            ]
         );
         assert_eq!(
             transport.handshake_stage(),
@@ -1825,7 +1703,7 @@ mod tests {
     }
 
     #[test]
-    fn the_open_message_waits_for_both_peer_streams_and_both_acks() {
+    fn data_waits_for_both_peer_streams_and_both_startups() {
         let link = FakeLink::default();
         let state = Rc::clone(&link.state);
         let mut transport = open_test(link);
@@ -1856,7 +1734,7 @@ mod tests {
             transport.handshake_stage(),
             RtcioHandshakeStage::AwaitPeerControl
         );
-        assert!(state.sent.borrow().is_empty());
+        assert_eq!(state.sent.borrow().len(), 2);
         assert_eq!(state.opened.borrow().len(), 2);
 
         // The app-4 ack completes the gate.
@@ -1880,59 +1758,38 @@ mod tests {
             ]
         );
         let sent = state.sent.borrow();
-        assert_eq!(sent.len(), 2, "open message then the queued join");
-        assert_eq!(sent[0].0, CONTROL_CHANNEL_ID);
-        assert_eq!(
-            sent[0].1,
-            vec![0x01, APP_REPLICATION, 0x00, 0x00, 0x00, 0x00]
-        );
-        assert_eq!(sent[1].0, GAME_CHANNEL);
-        assert_eq!(sent[1].1, vec![0x8a, 1, 2]);
+        assert_eq!(sent.len(), 3, "two startups and the queued join only");
+        assert_eq!(sent[2], (APP_REPLICATION, 1, vec![0x8a, 1, 2]));
     }
 
     #[test]
-    fn the_settle_interval_holds_the_data_channel_after_the_open_message() {
+    fn a_control_close_cannot_release_the_join_and_reports_the_disconnect_reason() {
         let link = FakeLink::default();
         let state = Rc::clone(&link.state);
-        let mut transport = RtcioTransport::open_with(
-            Box::new(link),
-            peer(),
-            APP_REPLICATION,
-            GAME_CHANNEL,
-            RtcioHandshakeConfig {
-                settle: Duration::from_secs(3600),
-                item_wrapper: None,
-            },
-        )
-        .expect("open");
-        transport.send_message(&[0x8a]).expect("queue");
+        let mut wire = RtcioClientWire::new(open_test(link));
+        wire.start();
+        wire.send(&[0x90]).expect("queue");
         push_peer_controls(&state);
-        assert_eq!(transport.receive_message().expect("settle"), None);
-        assert_eq!(transport.handshake_stage(), RtcioHandshakeStage::Settle);
+        state.events.borrow_mut().pop_back();
+        state
+            .events
+            .borrow_mut()
+            .push_back(RtcioEvent::ReliableData {
+                app: APP_REPLICATION,
+                channel: rbx_rtcio::channel::CONTROL_CHANNEL_SLOT,
+                stream: 6,
+                data: vec![1, 8, 0, 0, 1, 1, 0, 0, 1, 1],
+            });
+        wire.receive().expect("receive");
+        assert_eq!(state.opened.borrow().len(), 2);
+        assert_eq!(state.sent.borrow().len(), 2);
         assert_eq!(
-            state.opened.borrow().len(),
-            2,
-            "the data channel opens only after the settle interval"
+            wire.take_events(),
+            vec![
+                RakNetEvent::Connected,
+                RakNetEvent::Disconnected(DisconnectReason::Remote { reason: Some(257) })
+            ]
         );
-        assert_eq!(state.sent.borrow().len(), 1, "the open message is sent");
-    }
-
-    #[test]
-    fn a_sent_message_reaches_the_data_channel() {
-        let link = FakeLink::default();
-        let state = Rc::clone(&link.state);
-        let mut transport = open_test(link);
-        transport.send_message(&[0x8a, 1, 2]).expect("queue");
-        assert!(
-            state.sent.borrow().is_empty(),
-            "data must wait for the control handshake"
-        );
-        push_peer_controls(&state);
-        assert_eq!(transport.receive_message().expect("handshake"), None);
-        let sent = state.sent.borrow();
-        assert_eq!(sent.len(), 2);
-        assert_eq!(sent[1].0, GAME_CHANNEL);
-        assert_eq!(sent[1].1, vec![0x8a, 1, 2]);
     }
 
     #[test]
@@ -1944,7 +1801,7 @@ mod tests {
         transport.receive_message().expect("handshake");
         transport.send_message(&[0x90, 0x01]).expect("send");
         let sent = state.sent.borrow();
-        assert_eq!(sent[1].1, vec![0x90, 0x01]);
+        assert_eq!(sent[2].2, vec![0x90, 0x01]);
     }
 
     #[test]
@@ -1957,7 +1814,6 @@ mod tests {
             APP_REPLICATION,
             GAME_CHANNEL,
             RtcioHandshakeConfig {
-                settle: Duration::ZERO,
                 item_wrapper: Some(ItemWrapper::JOIN_INFO),
             },
         )
@@ -1968,10 +1824,10 @@ mod tests {
         transport.send_message(&[0x8a, 0xbb]).expect("0x8a");
         let sent = state.sent.borrow();
         assert_eq!(
-            sent[1].1,
+            sent[2].2,
             vec![0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x90, 0xaa]
         );
-        assert_eq!(sent[2].1, vec![0x8a, 0xbb]);
+        assert_eq!(sent[3].2, vec![0x8a, 0xbb]);
     }
 
     #[test]
@@ -1998,7 +1854,7 @@ mod tests {
                 app: APP_REPLICATION,
                 channel: rbx_rtcio::channel::CONTROL_CHANNEL_SLOT,
                 stream: 6,
-                data: vec![0x01, 0x08, 0, 0, 0, 0, 0, 0, 0, 0],
+                data: vec![0, 0],
             });
         }
         assert_eq!(
@@ -2013,6 +1869,29 @@ mod tests {
     }
 
     #[test]
+    fn a_quic_application_close_alone_preserves_the_remote_reason() {
+        let link = FakeLink::default();
+        let state = Rc::clone(&link.state);
+        let mut wire = RtcioClientWire::new(open_test(link));
+        wire.start();
+        state
+            .events
+            .borrow_mut()
+            .push_back(RtcioEvent::ConnectionClosed {
+                application_code: Some(0x101_0000_0101),
+                reason: String::new(),
+            });
+        wire.receive().expect("receive");
+        assert_eq!(
+            wire.take_events(),
+            vec![
+                RakNetEvent::Connected,
+                RakNetEvent::Disconnected(DisconnectReason::Remote { reason: Some(257) })
+            ]
+        );
+    }
+
+    #[test]
     fn a_closed_connection_is_a_closed_transport() {
         let link = FakeLink::default();
         let state = Rc::clone(&link.state);
@@ -2021,6 +1900,7 @@ mod tests {
             .events
             .borrow_mut()
             .push_back(RtcioEvent::ConnectionClosed {
+                application_code: None,
                 reason: "closed".to_owned(),
             });
         assert_eq!(transport.receive_message(), Err(TransportError::Closed));
@@ -2040,17 +1920,12 @@ mod tests {
         let mut session = crate::roblox::ClientSession::new_rtcio(transport, config);
         let events = session.poll(0).expect("poll");
         assert!(events.contains(&crate::roblox::ClientEvent::Connected));
-        assert!(
-            state.sent.borrow().is_empty(),
-            "the join waits for the control handshake"
-        );
+        assert_eq!(state.sent.borrow().len(), 2, "only control startup");
         push_peer_controls(&state);
         session.poll(1).expect("poll after handshake");
         let sent = state.sent.borrow();
-        // Entry 0 is the control open. The join messages follow on the data
-        // channel; the submit-ticket packet is 0x8A (rtcio-app §8).
         assert!(
-            sent.iter().skip(1).any(|(channel, payload)| {
+            sent.iter().skip(2).any(|(_, channel, payload)| {
                 *channel == GAME_CHANNEL && payload.first() == Some(&0x8a)
             }),
             "no 0x8A join message on the data channel: {sent:?}"
