@@ -1341,9 +1341,19 @@ fn make_create_humanoid_model(
                     )));
                 }
             };
-            service
+            let fetched = service
                 .borrow_mut()
-                .players_create_humanoid_model_from_user_id(user_id)
+                .players_create_humanoid_model_from_user_id(user_id);
+            // The offline host may not have an avatar fetcher. The description
+            // path builds the same default rig from local data, so the inspect
+            // preview still opens instead of surfacing a fetch failure.
+            match fetched {
+                Err(_) => service.borrow_mut().players_create_humanoid_model(
+                    &crate::character::DescriptionFields::default(),
+                    1,
+                ),
+                other => other,
+            }
         };
         let referent = match created {
             Ok(Some(referent)) => referent,
