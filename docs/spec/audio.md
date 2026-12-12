@@ -2089,7 +2089,17 @@ record the choices the numeric sections leave open.
   parent is anything else is global and has rolloff gain 1. The legacy
   listener follows `SoundService.ListenerType`; a tree without a
   `SoundService` uses the `Camera` default. Positional sounds with no valid
-  listener get gain 0, and global sounds ignore the listener.
+  listener get gain 0, and global sounds ignore the listener. Emitter and
+  listener velocities for Doppler are the per-frame world-position deltas of
+  the emitter and the listener, divided by the scheduler delta; the
+  `DistanceFactor`/`DopplerScale` values come from `SoundService` and default
+  to 3.33 and 1. The gains are refreshed every frame, so a moving part or
+  camera updates rolloff, panning and pitch without an audio property write.
+- **Deprecated aliases.** `Sound.EmitterSize`/`MinDistance` read and write
+  `RollOffMinDistance`, `MaxDistance` reads and writes `RollOffMaxDistance`,
+  `Pitch` reads and writes `PlaybackSpeed`, and `isPlaying` reads and writes
+  `Playing`, all through the canonical host-owned path so their clamps match
+  the canonical property.
 - **Advanced mirroring.** The graph is synchronised in two passes (all nodes,
   then parents and node data, then wires), followed by removal of detached
   nodes and wires. Emitter and listener frames come from `PositionType`:
@@ -2110,6 +2120,23 @@ record the choices the numeric sections leave open.
   first. A successful resolution calls the state machine's load entry point
   and queues `Loaded`; a miss leaves the instance unloaded without an event.
   Without a resolver the state stays loading and playback is silent.
+- **Decode worker.** The player's content phase calls
+  `ContentProvider::step_background`. The first such call starts one persistent
+  decode thread with a 64-task bounded queue. Bytes are still read on the frame
+  thread, so a local package read and its failure stay in request order, but
+  every audio decode runs on the worker; image, mesh and container decodes
+  keep running in the content phase so their readiness timing is unchanged.
+  Completed
+  jobs are applied on the frame thread strictly from the front of an in-flight
+  queue: a slow first decode delays every later terminal transition, so
+  `Loading`, `Success`, `Failure`, `AssetFetchFailed` and consumer events keep
+  request order. The call never blocks; an unfinished job stays in flight for a
+  later phase. `ContentProvider::step` stays synchronous for tests and for
+  callers that need the result immediately. A content phase that resumes a
+  parked `PreloadAsync` or `InsertService:LoadAsset` uses the blocking step,
+  so those calls observe their snapshot's terminal status in that phase rather
+  than depending on thread scheduling. Dropping the provider closes the task
+  channel and joins the worker.
 - **`PlayLocalSound`.** The copy is a new mixer voice holding the source's
   asset, volume, speed, rolloff and group chain, positioned at the source's
   current `TimePosition`. It is not looped, has no observable events, and the
@@ -2190,3 +2217,37 @@ stays device-independent.
   absent; the host always uses the default output device. The mixer clock and
   script-observable playback state are unaffected by how much audio the ring
   holds.
+- **Master volume.** `UserGameSettings.MasterVolume` reaches the mixer through
+  `AudioHost::set_master_volume`. The host settings code calls it when the
+  setting changes; the mixer multiplies the finished legacy and advanced sum by
+  the clamped `[0, 1]` value before the device clamp, so a master volume of 0
+  is silent and 1 is unity. Server contexts leave it at 1.
+
+### 12.4 Null backend, capture and frame budget
+
+`player play --audio null` and every `--audio-capture` run use the null
+backend. It never opens a device. The output advances by the same `delta` the
+scheduler used, accumulates `delta * 48_000` mixer frames, renders them in
+blocks of at most 1,024 frames (21.3 ms) and discards or records them. A
+recording is interleaved stereo signed 16-bit PCM at 48 kHz with a patched WAV
+header. Because the frame loop is the clock, a fixed `--dt` produces exactly
+the same number of frames and samples for the same run.
+
+Threading and latency:
+
+- the mixer and all rendering run on the frame thread; only the optional cpal
+  consumer and the content decode worker have threads;
+- device mode targets 60 ms of buffered device audio, holds at most 500 ms and
+  lets the device callback convert one callback-sized block at a time;
+- null and capture mode have no device queue beyond the in-flight block, so the
+  added latency is one 1,024-frame block (21.3 ms) while a block is rendered;
+- the content worker's queue holds 64 tasks; extra requests wait in the
+  provider's request queue for a later frame.
+
+**Measured cost.** On the reference workstation (release build, 48 kHz stereo,
+800-frame frames), rendering the engine mix plus the per-frame sound
+synchronisation took about **0.4 ms per frame for 17 simultaneous voices**,
+including one positional voice; a debug build measured about **1.4 ms per
+frame** for the same place. Both leave the 16.7 ms frame budget intact for a
+60 fps client. These are measurements of the null backend, not a guarantee for
+much larger voice counts.

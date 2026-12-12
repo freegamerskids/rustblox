@@ -73,6 +73,7 @@ behaviour. The decision is the canonical rustblox behaviour.
 ```
 player play <place> [--width W] [--height H] [--fps-cap N]
                     [--session-clients N] [--mute]
+                    [--audio auto|null] [--audio-capture FILE.wav]
 ```
 
 - `<place>` is one positional path accepted by the loader in R2. The container
@@ -88,6 +89,14 @@ player play <place> [--width W] [--height H] [--fps-cap N]
   but are not displayed. Zero is a usage error.
 - `--mute` takes no value and disables the system audio output. It accepts
   only `--mute`, not `--mute=value`, and is rejected by `run` and `session`.
+- `--audio <auto|null>` selects the output backend. `auto` (the default) opens
+  the default system device; `null` renders the mix on the frame clock without
+  opening a device. One value may also be written as `--audio=null`.
+- `--audio-capture <FILE.wav>` records the mixed stereo 48 kHz output as
+  signed 16-bit PCM. A recording always runs on the null backend and never
+  opens a device, so the recorder writes exactly the frames the scheduler
+  advanced. The parent directory is created. Both options are rejected by
+  `run` and `session`.
 - `-h` and `--help` print the help text to stdout and exit with status 0. They
   are accepted after `play` as well as before it.
 - Options accept `--name value` and `--name=value`. `--` ends option parsing.
@@ -529,7 +538,18 @@ device may run at another rate.
   unavailable (<error>); playback is muted` and runs silently. This is not a
   `PlayError`; the window, scripts and exit status are unaffected.
 - **`--mute`.** Skips device discovery entirely and prints no warning. Window,
-  session, input and rendering are unchanged.
+  session, input and rendering are unchanged. The scheduler still advances the
+  mixer, so scripts observe playing sounds even though nothing is rendered.
+- **`--audio null`.** No device is opened. After each scheduler frame the host
+  renders the same stereo mix on the frame clock, in blocks of at most 1,024
+  frames (21.3 ms at 48 kHz), and discards it unless a recording is open. This
+  is the deterministic path for tests and headless runs; the mixer's block size
+  and latency budget are in `docs/spec/audio.md` 12.4.
+- **`--audio-capture`.** Opens a WAV writer on the null backend and appends
+  every rendered block. The header sizes are patched at shutdown, so a long
+  run never buffers the recording in memory. A file that cannot be created is
+  a `run_play` configuration error; a write failure is reported as
+  `audio capture failed: <message>` and leaves the session otherwise intact.
 
 **Decision:** sound is paced by the frame loop's wall-clock frames rather than
 by a second mixer clock. The ring can therefore hold several frames of the same

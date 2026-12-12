@@ -254,7 +254,9 @@ player play <place> --headless [--size 1280x720] [--touch] \
   instead, so the touch layouts of the core scripts can be exercised headless
   (see `docs/spec/input.md` section 3.12.1).
 - **Audio output** is not opened in this path; the engine still advances its
-  audio state.
+  audio state. `--audio null` additionally renders the mix on the fixed frame
+  clock, and `--audio-capture FILE.wav` records it as stereo 48 kHz PCM for
+  deterministic assertions (`docs/spec/audio.md` 12.4).
 - **Live joins** are not supported headless; `--join` still opens the window
   described in `docs/spec/player-play.md`.
 
