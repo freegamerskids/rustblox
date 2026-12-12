@@ -845,7 +845,7 @@ mod tests {
             | BindingKind::TextureArray
             | BindingKind::Texture3d
             | BindingKind::CubeTexture => 2,
-            BindingKind::DepthTexture => 3,
+            BindingKind::DepthTexture | BindingKind::DepthArray => 3,
             BindingKind::FilteringSampler | BindingKind::NonFilteringSampler => 4,
         }
     }

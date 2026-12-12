@@ -56,6 +56,14 @@ struct DrawUniforms {
     texture_params: vec4<f32>,  // x material tile, y studs per tile, z uv mode, w unused
 };
 
+// The local shadow slots: six view-projection matrices per slot (one per
+// point-light cube face; a spot light uses the first) and one parameter row
+// per slot. `params.x` is the face count (0 for an unused slot).
+struct LocalShadowUniforms {
+    transform: array<mat4x4<f32>, 12>,
+    params: array<vec4<f32>, 2>,
+};
+
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var<storage, read> lights: array<LocalLight>;
 @group(0) @binding(2) var shadow_map: texture_depth_2d;
@@ -73,6 +81,9 @@ struct DrawUniforms {
 @group(0) @binding(14) var ambient_occlusion: texture_2d<f32>;
 @group(0) @binding(15) var ambient_occlusion_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: DrawUniforms;
+@group(0) @binding(16) var<uniform> local_shadows: LocalShadowUniforms;
+@group(0) @binding(17) var local_shadow_moments: texture_2d_array<f32>;
+@group(0) @binding(18) var local_shadow_sampler: sampler;
 @group(2) @binding(0) var albedo_texture: texture_2d<f32>;
 @group(2) @binding(1) var albedo_sampler: sampler;
 @group(2) @binding(2) var normal_texture: texture_2d<f32>;
@@ -247,6 +258,47 @@ fn shadow_factor(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
     let squared_mean = squared_moment_sum / 12.0;
     let visibility = evsm_visibility(mean, squared_mean, evsm_moment(reference));
     return visibility * clamp(transmitted_sum / 12.0, 0.0, 1.0);
+}
+
+// Local-light visibility at one receiver, reconstructed from the blurred
+// positive EVSM moments of the light's shadow map. The normal and depth
+// biases match `LOCAL_SHADOW_NORMAL_BIAS` and `LOCAL_SHADOW_DEPTH_BIAS` in
+// rbx-render's local_shadow module; they keep a contact shadow attached
+// (peter-panning under a tenth of a stud) without receiver acne.
+fn local_shadow_factor(
+    slot: u32,
+    world_position: vec3<f32>,
+    normal: vec3<f32>,
+    light_position: vec3<f32>,
+) -> f32 {
+    let face_count = u32(local_shadows.params[slot].x + 0.5);
+    if face_count == 0u {
+        return 1.0;
+    }
+    let biased = world_position + normal * 0.02;
+    var face = 0u;
+    if face_count > 1u {
+        face = local_shadow_face(biased - light_position);
+    }
+    let matrix = local_shadows.transform[slot * 6u + face];
+    let clip = matrix * vec4<f32>(biased, 1.0);
+    if clip.w <= 0.0 {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
+        return 1.0;
+    }
+    let moments = textureSampleLevel(
+        local_shadow_moments,
+        local_shadow_sampler,
+        uv,
+        i32(slot * 6u + face),
+        0.0,
+    );
+    let receiver = local_evsm_moment(ndc.z - 0.0015);
+    return local_evsm_visibility(moments.x, moments.y, receiver);
 }
 
 fn ambient_irradiance(normal: vec3<f32>, ao: f32) -> vec3<f32> {
@@ -482,17 +534,33 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
             if radiance <= 0.0 {
                 continue;
             }
-            let direction = local_light_direction(light, input.world_position);
+            // `local_light_direction` points from the emitter to the
+            // receiver; the surface term needs the direction towards the
+            // light, as the sun and moon terms use.
+            let direction = -local_light_direction(light, input.world_position);
             let n_dot_l = max(dot(n, direction), 0.0);
             if n_dot_l <= 0.0 {
                 continue;
             }
-            diffuse_energy = diffuse_energy + light.color.rgb * radiance * n_dot_l;
+            // A light with a local shadow slot attenuates its own diffuse and
+            // specular terms by the map's visibility. Lights without a slot
+            // multiply by exactly 1.0, so a frame with local shadows off is
+            // bit-identical to the sun-only path.
+            var local_visibility = 1.0;
+            if light.padding.x >= 0.0 {
+                local_visibility = local_shadow_factor(
+                    u32(light.padding.x + 0.5),
+                    input.world_position,
+                    n,
+                    light.position.xyz,
+                );
+            }
+            diffuse_energy = diffuse_energy + light.color.rgb * radiance * n_dot_l * local_visibility;
             let local_specular = technology == 4 || technology == 5;
             if local_specular && specular_enabled {
                 specular_energy = specular_energy
                     + reference_specular(n, v, direction, f0, roughness, n_dot_l)
-                        * light.color.rgb * radiance;
+                        * light.color.rgb * radiance * local_visibility;
             }
         }
         specular_energy = specular_energy * specular_balance;

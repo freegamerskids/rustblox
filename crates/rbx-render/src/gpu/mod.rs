@@ -16,6 +16,7 @@
 //! need one.
 
 mod clouds;
+mod local_shadow;
 mod math;
 mod mesh_cache;
 mod overlay;

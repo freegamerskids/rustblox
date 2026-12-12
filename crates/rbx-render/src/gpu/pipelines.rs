@@ -83,6 +83,8 @@ pub(crate) struct PassLayouts {
     pub highlight_dilate: BindGroupLayout,
     pub highlight_composite: BindGroupLayout,
     pub shadow: BindGroupLayout,
+    /// The local shadow EVSM blur group.
+    pub local_shadow_blur: BindGroupLayout,
     pub blur: BindGroupLayout,
     pub bloom: BindGroupLayout,
     pub fullscreen: BindGroupLayout,
@@ -113,6 +115,10 @@ impl PassLayouts {
             .into_iter()
             .nth(2)
             .expect("terrain shader has a detail group");
+        let local_shadow_blur = only_layout(shaders::create_bind_group_layouts(
+            device,
+            shaders::shader("local_shadow_blur"),
+        ));
         let shadow = only_layout(shaders::create_bind_group_layouts(
             device,
             shaders::shader("shadow"),
@@ -195,6 +201,7 @@ impl PassLayouts {
             highlight_dilate,
             highlight_composite,
             shadow,
+            local_shadow_blur,
             blur,
             bloom,
             fullscreen,
@@ -391,6 +398,15 @@ pub(crate) struct Pipelines {
     pub shadow_terrain: RenderPipeline,
     pub shadow_transmit: RenderPipeline,
     pub shadow_transmit_terrain: RenderPipeline,
+    /// The local shadow depth pass. Unlike the sun pass it keeps both faces:
+    /// a point light above an upright box sees the box's top face as its
+    /// silhouette, and that face is front-facing to the light.
+    pub local_shadow_depth: RenderPipeline,
+    /// The local shadow depth pass for terrain geometry.
+    pub local_shadow_depth_terrain: RenderPipeline,
+    /// The local shadow EVSM moment pass (horizontal from depth, vertical
+    /// from the intermediate moments).
+    pub local_shadow_blur: RenderPipeline,
     pub highlight_mask_ontop: RenderPipeline,
     pub highlight_mask_occluded: RenderPipeline,
     pub highlight_dilate: RenderPipeline,
@@ -563,6 +579,8 @@ impl Pipelines {
         let grass_shadow_module = shaders::create_module(device, shaders::shader("grass_shadow"));
         let shadow_transmit_module =
             shaders::create_module(device, shaders::shader("shadow_transmit"));
+        let local_shadow_blur_module =
+            shaders::create_module(device, shaders::shader("local_shadow_blur"));
         let highlight_mask_module =
             shaders::create_module(device, shaders::shader("highlight_mask"));
         let highlight_dilate_module =
@@ -720,6 +738,8 @@ impl Pipelines {
                 None,
             ),
         };
+        // The terrain shader keeps the shared group indices: group 2 carries
+        // the terrain detail resources.
         let terrain_layout = pipeline_layout(
             device,
             "rbx-render terrain",
@@ -728,6 +748,25 @@ impl Pipelines {
                 layouts.draw.clone(),
                 layouts.terrain_detail.clone(),
             ],
+        );
+        let local_shadow_blur_layout = pipeline_layout(
+            device,
+            "rbx-render local shadow blur",
+            std::slice::from_ref(&layouts.local_shadow_blur),
+        );
+        let local_shadow_blur = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render local shadow blur",
+                layout: &local_shadow_blur_layout,
+                vertex: &local_shadow_blur_module,
+                fragment: Some(&local_shadow_blur_module),
+                buffers: &[],
+                depth: None,
+                blend: None,
+                format: wgpu::TextureFormat::Rg16Float,
+                cull: None,
+            },
         );
         let terrain_solid = create_pipeline(
             device,
@@ -838,6 +877,50 @@ impl Pipelines {
                 vertex: &grass_shadow_module,
                 fragment: None,
                 buffers: &grass_buffers,
+                depth: Some(depth_state(
+                    true,
+                    CompareFunction::Less,
+                    DepthBiasState {
+                        constant: 2,
+                        slope_scale: 2.0,
+                        clamp: 0.0,
+                    },
+                )),
+                blend: None,
+                format: HDR_FORMAT,
+                cull: None,
+            },
+        );
+        let local_shadow_depth = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render local shadow depth",
+                layout: &shadow_layout,
+                vertex: &shadow_module,
+                fragment: None,
+                buffers: &shadow_buffers,
+                depth: Some(depth_state(
+                    true,
+                    CompareFunction::Less,
+                    DepthBiasState {
+                        constant: 2,
+                        slope_scale: 2.0,
+                        clamp: 0.0,
+                    },
+                )),
+                blend: None,
+                format: HDR_FORMAT,
+                cull: None,
+            },
+        );
+        let local_shadow_depth_terrain = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render local shadow depth terrain",
+                layout: &shadow_layout,
+                vertex: &shadow_module,
+                fragment: None,
+                buffers: &shadow_terrain_buffers,
                 depth: Some(depth_state(
                     true,
                     CompareFunction::Less,
@@ -1067,6 +1150,9 @@ impl Pipelines {
             shadow_terrain,
             shadow_transmit,
             shadow_transmit_terrain,
+            local_shadow_depth,
+            local_shadow_depth_terrain,
+            local_shadow_blur,
             highlight_mask_ontop,
             highlight_mask_occluded,
             highlight_dilate,

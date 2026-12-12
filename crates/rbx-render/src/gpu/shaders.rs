@@ -33,6 +33,8 @@ pub(crate) enum BindingKind {
     CubeTexture,
     /// A depth texture.
     DepthTexture,
+    /// A sampled depth texture array (the local-light shadow depth maps).
+    DepthArray,
     /// A filtering sampler for colour textures.
     FilteringSampler,
     /// A non-filtering sampler for depth textures.
@@ -107,6 +109,9 @@ const SCENE_BINDINGS: &[BindingSpec] = &[
     binding(2, 4, BindingKind::Texture, ShaderStages::FRAGMENT),
     binding(2, 5, BindingKind::Texture, ShaderStages::FRAGMENT),
     binding(2, 6, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+    binding(0, 16, BindingKind::Uniform, ShaderStages::FRAGMENT),
+    binding(0, 17, BindingKind::TextureArray, ShaderStages::FRAGMENT),
+    binding(0, 18, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
 ];
 
 const TERRAIN_BINDINGS: &[BindingSpec] = &[
@@ -132,6 +137,9 @@ const TERRAIN_BINDINGS: &[BindingSpec] = &[
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
     binding(2, 0, BindingKind::TextureArray, ShaderStages::FRAGMENT),
     binding(2, 1, BindingKind::TextureArray, ShaderStages::FRAGMENT),
+    binding(0, 16, BindingKind::Uniform, ShaderStages::FRAGMENT),
+    binding(0, 17, BindingKind::TextureArray, ShaderStages::FRAGMENT),
+    binding(0, 18, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
 ];
 
 const GRASS_BINDINGS: &[BindingSpec] = &[
@@ -252,6 +260,12 @@ const SHADOW_BINDINGS: &[BindingSpec] = &[
 const SHADOW_TRANSMIT_BINDINGS: &[BindingSpec] = &[
     binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX),
+];
+
+const LOCAL_SHADOW_BLUR_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::FRAGMENT),
+    binding(0, 1, BindingKind::DepthArray, ShaderStages::FRAGMENT),
+    binding(0, 2, BindingKind::TextureArray, ShaderStages::FRAGMENT),
 ];
 
 const HIGHLIGHT_MASK_BINDINGS: &[BindingSpec] = &[
@@ -413,6 +427,11 @@ pub(crate) const SHADERS: &[ShaderDef] = &[
         bindings: SHADOW_TRANSMIT_BINDINGS,
     },
     ShaderDef {
+        name: "local_shadow_blur",
+        body: include_str!("../../shaders/local_shadow_blur.wgsl"),
+        bindings: LOCAL_SHADOW_BLUR_BINDINGS,
+    },
+    ShaderDef {
         name: "highlight_mask",
         body: include_str!("../../shaders/highlight_mask.wgsl"),
         bindings: HIGHLIGHT_MASK_BINDINGS,
@@ -537,6 +556,11 @@ fn binding_type(kind: BindingKind) -> wgpu::BindingType {
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         },
+        BindingKind::DepthArray => wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Depth,
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
         BindingKind::FilteringSampler => {
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
         }
@@ -583,7 +607,8 @@ mod tests {
     use crate::gpu::uniforms::{
         BloomUniforms, BlurUniforms, CloudUniforms, DrawUniforms, EffectUniforms, FrameUniforms,
         FullscreenUniforms, GrassUniforms, HighlightCompositeUniforms, HighlightDilateUniforms,
-        LightUniform, ShadowUniforms, SunRaysUniforms, TonemapUniforms,
+        LightUniform, LocalShadowBlurUniforms, LocalShadowUniforms, ShadowUniforms,
+        SunRaysUniforms, TonemapUniforms,
     };
 
     fn validate(def: &ShaderDef) {
@@ -643,7 +668,7 @@ mod tests {
             | BindingKind::TextureArray
             | BindingKind::Texture3d
             | BindingKind::CubeTexture => StructuralKind::Texture,
-            BindingKind::DepthTexture => StructuralKind::DepthTexture,
+            BindingKind::DepthTexture | BindingKind::DepthArray => StructuralKind::DepthTexture,
             BindingKind::FilteringSampler | BindingKind::NonFilteringSampler => {
                 StructuralKind::Sampler
             }
@@ -711,6 +736,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<SunRaysUniforms>(), 48);
         assert_eq!(std::mem::size_of::<HighlightDilateUniforms>(), 32);
         assert_eq!(std::mem::size_of::<HighlightCompositeUniforms>(), 48);
+        assert_eq!(std::mem::size_of::<LocalShadowUniforms>(), 800);
+        assert_eq!(std::mem::size_of::<LocalShadowBlurUniforms>(), 48);
         assert_eq!(std::mem::size_of::<TonemapUniforms>(), 64);
     }
 }

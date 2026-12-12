@@ -18,6 +18,7 @@ use crate::scene::{Appearance, DecalDraw, DrawItem, Geometry, RenderSnapshot, Te
 
 use super::GpuError;
 use super::clouds::CloudNoise;
+use super::local_shadow::LocalShadowPass;
 use super::math::Mat4;
 use super::mesh_cache::{GpuEffectVertex, GpuGrassMesh, GpuMesh, MeshCache, upload_grass};
 use super::overlay::{ImageHandle, OverlayPass, OverlaySubmission, OverlayTextures};
@@ -141,12 +142,13 @@ pub struct GpuRenderer {
     cloud_bind_group: wgpu::BindGroup,
     materials: MaterialImages,
     default_materials: Option<Arc<MaterialTextures>>,
-    frame_key: (u32, u64, usize, u64),
+    frame_key: (u32, u64, usize, u64, u64),
     frame_buffer: wgpu::Buffer,
     light_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
     shadow: ShadowTargets,
     shadow_size: u32,
+    local_shadow: LocalShadowPass,
     elapsed_time: f32,
     grass: Option<GrassCache>,
     targets: Option<Targets>,
@@ -175,6 +177,7 @@ impl GpuRenderer {
         });
         let shadow = placeholder_shadow(&device);
         let ssao = SsaoChain::new(&device, &queue);
+        let local_shadow = LocalShadowPass::new(&device, &layouts);
         let overlay = OverlayPass::new(&device, &queue);
         let world_gui = WorldGuiPass::new(&device);
         let mut textures = TextureCache::default();
@@ -231,6 +234,8 @@ impl GpuRenderer {
             &materials,
             &samplers.color,
             ssao.output_view(),
+            local_shadow.uniform_buffer(),
+            local_shadow.texture_view(),
         );
         Self {
             device,
@@ -245,12 +250,13 @@ impl GpuRenderer {
             cloud_bind_group,
             materials,
             default_materials: None,
-            frame_key: (0, 0, 0, 0),
+            frame_key: (0, 0, 0, 0, 0),
             frame_buffer,
             light_buffer,
             frame_bind_group,
             shadow,
             shadow_size: 0,
+            local_shadow,
             elapsed_time: 0.0,
             grass: None,
             targets: None,
@@ -520,16 +526,31 @@ impl GpuRenderer {
         }
         self.ensure_content(snapshot);
         self.ssao.prepare(&self.device, snapshot, width, height);
+        self.local_shadow
+            .prepare(&self.device, &self.queue, snapshot, &self.layouts);
         self.refresh_frame_bind_group();
         let shadow = uniforms::shadow_state(snapshot, shadow_size);
         let frame = uniforms::frame_uniforms(snapshot, shadow, self.elapsed_time);
         self.queue
             .write_buffer(&self.frame_buffer, 0, bytes_of(&frame));
+        let mut shadow_slots = vec![-1_i32; snapshot.lights.len()];
+        for (slot, &light_index) in self.local_shadow.plan().slots.iter().enumerate() {
+            if let Some(assigned) = shadow_slots.get_mut(light_index) {
+                *assigned = slot as i32;
+            }
+        }
         let lights: Vec<LightUniform> = snapshot
             .lights
             .iter()
             .take(MAX_LIGHTS)
-            .map(|light| uniforms::light_uniform(light, snapshot.quality.quality_level))
+            .enumerate()
+            .map(|(index, light)| {
+                uniforms::light_uniform(
+                    light,
+                    snapshot.quality.quality_level,
+                    shadow_slots.get(index).copied().unwrap_or(-1),
+                )
+            })
             .collect();
         if !lights.is_empty() {
             self.queue
@@ -607,6 +628,15 @@ impl GpuRenderer {
         } else {
             None
         };
+        if self.local_shadow.plan().active {
+            self.encode_local_shadows(
+                &mut encoder,
+                &opaque,
+                &transparent,
+                &terrain,
+                grass.as_ref(),
+            );
+        }
         self.encode_scene(
             &mut encoder,
             targets,
@@ -762,6 +792,7 @@ impl GpuRenderer {
             self.sky.generation(),
             self.materials.key,
             self.ssao.generation(),
+            self.local_shadow.generation(),
         );
         if key == self.frame_key {
             return;
@@ -780,6 +811,8 @@ impl GpuRenderer {
             &self.materials,
             &self.samplers.color,
             self.ssao.output_view(),
+            self.local_shadow.uniform_buffer(),
+            self.local_shadow.texture_view(),
         );
     }
 
@@ -1274,6 +1307,115 @@ impl GpuRenderer {
         pass.set_bind_group(1, &self.cloud_bind_group, &[]);
         pass.draw(0..3, 0..1);
         composite
+    }
+
+    /// Renders every selected local light's shadow faces, then the horizontal
+    /// and vertical EVSM moment passes for each face.
+    fn encode_local_shadows(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        opaque: &[PreparedDraw],
+        transparent: &[PreparedDraw],
+        terrain: &[PreparedTerrain],
+        grass: Option<&PreparedGrass>,
+    ) {
+        let plan = self.local_shadow.plan();
+        for (face_index, face) in plan.faces.iter().enumerate() {
+            let (Some(depth_view), Some(matrix)) = (
+                self.local_shadow.depth_layer(face.layer),
+                self.local_shadow.matrix_bind_group(face_index),
+            ) else {
+                continue;
+            };
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("rbx-render local shadow"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.pipelines.local_shadow_depth);
+                pass.set_bind_group(0, matrix, &[]);
+                for draw in opaque.iter().chain(transparent).filter(|draw| draw.casts) {
+                    pass.set_bind_group(1, &draw.bind_group, &[]);
+                    pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
+                    pass.set_index_buffer(
+                        draw.mesh.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
+                }
+                if !terrain.is_empty() {
+                    pass.set_pipeline(&self.pipelines.local_shadow_depth_terrain);
+                    for draw in terrain.iter().filter(|draw| draw.casts) {
+                        pass.set_bind_group(1, &draw.bind_group, &[]);
+                        set_terrain_mesh(&mut pass, draw);
+                    }
+                }
+                if let Some(grass) = grass.filter(|grass| grass.casts) {
+                    pass.set_pipeline(&self.pipelines.grass_shadow);
+                    pass.set_bind_group(1, &grass.bind_group, &[]);
+                    set_grass_mesh(&mut pass, grass);
+                }
+            }
+            let (Some(intermediate), Some(horizontal)) = (
+                self.local_shadow.intermediate_layer(face.layer),
+                self.local_shadow.blur_bind_group(face_index, false),
+            ) else {
+                continue;
+            };
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("rbx-render local shadow blur horizontal"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: intermediate,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.pipelines.local_shadow_blur);
+                pass.set_bind_group(0, horizontal, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let (Some(blurred), Some(vertical)) = (
+                self.local_shadow.blurred_layer(face.layer),
+                self.local_shadow.blur_bind_group(face_index, true),
+            ) else {
+                continue;
+            };
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("rbx-render local shadow blur vertical"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: blurred,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.pipelines.local_shadow_blur);
+                pass.set_bind_group(0, vertical, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
     }
 
     fn encode_scene(
@@ -1824,6 +1966,8 @@ fn create_frame_bind_group(
     materials: &MaterialImages,
     material_sampler: &wgpu::Sampler,
     ambient_occlusion: &wgpu::TextureView,
+    local_shadow_uniforms: &wgpu::Buffer,
+    local_shadow_moments: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("rbx-render frame"),
@@ -1891,6 +2035,18 @@ fn create_frame_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 15,
+                resource: wgpu::BindingResource::Sampler(color_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 16,
+                resource: local_shadow_uniforms.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 17,
+                resource: wgpu::BindingResource::TextureView(local_shadow_moments),
+            },
+            wgpu::BindGroupEntry {
+                binding: 18,
                 resource: wgpu::BindingResource::Sampler(color_sampler),
             },
         ],

@@ -271,6 +271,66 @@ pub(crate) fn look_at(eye: Vector3, target: Vector3) -> Option<Mat4> {
     Some(Mat4::FLIP_Z.mul(view))
 }
 
+/// A perspective projection with NDC depth in `[0, 1]` and positive-forward
+/// view space, matching [`look_at`]'s `FLIP_Z` view.
+pub(crate) fn perspective(tan_v: f32, tan_h: f32, near: f32, far: f32) -> Mat4 {
+    let near = near.max(1.0e-4);
+    let far = far.max(near + 1.0e-3);
+    let depth = far - near;
+    Mat4 {
+        columns: [
+            [1.0 / tan_h.max(1.0e-6), 0.0, 0.0, 0.0],
+            [0.0, 1.0 / tan_v.max(1.0e-6), 0.0, 0.0],
+            [0.0, 0.0, far / depth, 1.0],
+            [0.0, 0.0, -near * far / depth, 0.0],
+        ],
+    }
+}
+
+/// A local light's perspective view-projection looking along `direction`.
+///
+/// `up` is only used to build the view basis; the returned matrix maps the
+/// light position to `(0, 0, 0)` and `position + direction * far` to depth 1.
+pub(crate) fn light_view_projection(
+    position: Vector3,
+    direction: Vector3,
+    up: Vector3,
+    tan_half: f32,
+    near: f32,
+    far: f32,
+) -> Option<Mat4> {
+    if direction.magnitude() <= 1.0e-6 {
+        return None;
+    }
+    let target = position + direction.unit();
+    let view = look_at_with_up(position, target, up)?;
+    Some(perspective(tan_half, tan_half, near, far).mul(view))
+}
+
+/// A look-at view with an explicit up vector.
+fn look_at_with_up(eye: Vector3, target: Vector3, up: Vector3) -> Option<Mat4> {
+    let offset = target - eye;
+    if offset.magnitude() <= 1.0e-6 {
+        return None;
+    }
+    let direction = offset.unit();
+    let right = direction.cross(up);
+    if right.magnitude() <= 1.0e-6 {
+        return None;
+    }
+    let right = right.unit();
+    let true_up = right.cross(direction).unit();
+    let back = -direction;
+    Some(Mat4::FLIP_Z.mul(Mat4 {
+        columns: [
+            [right.x, true_up.x, back.x, 0.0],
+            [right.y, true_up.y, back.y, 0.0],
+            [right.z, true_up.z, back.z, 0.0],
+            [-right.dot(eye), -true_up.dot(eye), -back.dot(eye), 1.0],
+        ],
+    }))
+}
+
 /// An orthographic projection covering `[-half_w, half_w]` and
 /// `[-half_h, half_h]`, with NDC depth in `[0, 1]`.
 pub(crate) fn orthographic(half_w: f32, half_h: f32, near: f32, far: f32) -> Mat4 {

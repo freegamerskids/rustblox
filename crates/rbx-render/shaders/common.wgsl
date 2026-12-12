@@ -128,6 +128,56 @@ fn evsm_visibility(mean: f32, squared_mean: f32, depth: f32) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
+// Local-light shadow moments
+// ---------------------------------------------------------------------------
+
+// A local shadow map stores the positive EVSM moments of the light-space NDC
+// depth, like the reference's `ShadowEvsmHBlurDFS_*` / `ShadowEvsmVBlurLFS_*`
+// chain. The depth is remapped to [-1, 1] before the warp, and the exponent
+// matches `LOCAL_EVSM_POSITIVE_EXPONENT` in rbx-render's local_shadow module.
+// The moment and its square stay inside the Rg16Float range.
+const LOCAL_EVSM_WARP: f32 = 7.0;
+
+// The reference resets the Chebyshev bound with `(p - 0.2) * 1.25`, which
+// removes most light bleeding through the blurred moments.
+const LOCAL_SHADOW_REMAP_BIAS: f32 = 0.2;
+const LOCAL_SHADOW_REMAP_SCALE: f32 = 1.25;
+// Receiver-relative variance floor, `(warp * bias * moment)^2`.
+const LOCAL_SHADOW_VARIANCE_BIAS: f32 = 0.006;
+
+fn local_evsm_moment(depth: f32) -> f32 {
+    return exp2(LOCAL_EVSM_WARP * (2.0 * clamp(depth, 0.0, 1.0) - 1.0));
+}
+
+// The face order shared with the CPU: +X, -X, +Y, -Y, +Z, -Z.
+fn local_shadow_face(direction: vec3<f32>) -> u32 {
+    let absolute = abs(direction);
+    if absolute.x >= absolute.y && absolute.x >= absolute.z {
+        return select(1u, 0u, direction.x >= 0.0);
+    }
+    if absolute.y >= absolute.z {
+        return select(3u, 2u, direction.y >= 0.0);
+    }
+    return select(5u, 4u, direction.z >= 0.0);
+}
+
+fn local_evsm_visibility(mean: f32, squared_mean: f32, receiver: f32) -> f32 {
+    if receiver <= mean {
+        return 1.0;
+    }
+    let variance = max(squared_mean - mean * mean, 0.0);
+    let floor = LOCAL_EVSM_WARP * LOCAL_SHADOW_VARIANCE_BIAS * receiver;
+    let bounded = max(variance, floor * floor);
+    let delta = receiver - mean;
+    let probability = bounded / (bounded + delta * delta);
+    return clamp(
+        (probability - LOCAL_SHADOW_REMAP_BIAS) * LOCAL_SHADOW_REMAP_SCALE,
+        0.0,
+        1.0,
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Surface lighting
 // ---------------------------------------------------------------------------
 

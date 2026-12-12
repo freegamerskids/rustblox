@@ -1316,6 +1316,62 @@ uses the same falloff and cone. The contribution is divided by the number of
 samples. **rustblox choice:** this gives a smooth area-light look without
 requiring a full light tree.
 
+#### 3.9.6 Local-light shadows
+
+A `PointLight` or `SpotLight` casts a shadow map when `Shadows = true` and the
+resolved tier is `Future` (quality level 14 or above) [S23]. `SurfaceLight`
+has no shadow map. The map attenuates only that light's diffuse and specular
+terms; the sun/moon shadow and every other light are independent.
+
+**rustblox choice:** the frame gives a shadow map to the nearest
+`MAX_LOCAL_SHADOW_LIGHTS = 2` eligible lights, ordered by distance from
+`Focus.Position`, with the snapshot order as the tie-break. The rest keep
+their unshadowed contribution. A shadow map is 256×256 texels below quality
+level 18 and 512×512 at 18 and above. The slot count is the cost bound: the
+measured pass cost (§4.2 of `render.md`) scales with it, and two slots cover a
+shadow-casting point and spot light together.
+
+A spot light renders one perspective map along its face axis. The half-angle
+is `clamp(Angle / 2, 0.5°, 70°)`; receivers outside the cone already receive
+no light. A point light renders six 90° perspective cube faces in the order
+`+X, -X, +Y, -Y, +Z, -Z`, and the shader selects the face whose axis is
+dominant in the direction from the light to the receiver. The faces occupy six
+consecutive texture-array layers per slot; a spot light uses the first.
+
+The map stores the positive EVSM moments of the light-space NDC depth:
+
+```text
+warped(d)  = 2d - 1
+m(d)       = exp2(7 * warped(d))
+moments    = (blur(m), blur(m²))
+```
+
+The separable Gaussian blur radius is
+`clamp(round(1 + 7 * ShadowSoftness), 1, 4)` texels with
+`sigma = max(radius / 2, 0.75)`. Visibility is the Chebyshev bound with the
+same variance floor and remap as the reference surface shaders:
+
+```text
+variance = max(mean(m²) - mean(m)², (7 * 0.006 * m_receiver)²)
+p        = variance / (variance + (m_receiver - mean(m))²)   -- receiver behind the mean
+visibility = clamp((p - 0.2) * 1.25, 0, 1)
+receiver at or in front of mean(m) -> visibility = 1
+```
+
+The receiver is offset `0.02` studs along its normal and its NDC depth is
+biased by `0.0015` before the moment is evaluated. The normal offset is small
+enough that a contact shadow stays attached (peter-panning stays below a
+tenth of a stud), while the depth bias removes the acne a curved or
+normal-mapped receiver would otherwise show. Casters write nearest depth only;
+transparent casters cast an opaque shadow (rustblox has no per-light
+transmittance map yet). With `Shadows = false`, an ineligible tier or no
+eligible light, no map is allocated or rendered and the frame matches the
+unshadowed path exactly.
+
+The surface term uses the direction from the fragment towards the light for
+`n·L` and the specular half-vector; the contribution direction recorded in
+`LocalLight::contribution` points the other way (emitter to receiver).
+
 ### 3.10 Surface shading model
 
 The model's structure follows the reference shader pack's unified material

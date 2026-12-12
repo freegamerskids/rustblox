@@ -36,9 +36,9 @@ file maps it to the reference and lists the remaining gaps.
 | `DefaultUnifiedSurfaceAppearanceFS`/`VS`, `DefaultUnifiedSurfaceAppearanceEditableImageFS` | `shaders/scene.wgsl` `SurfaceAppearance` path | Matched model | Same map roles; no editable-image or resample-mode permutation. |
 | `DefaultUnifiedNeonFS`/`VS`, `DefaultUnifiedNeonInGuiFS`, `DefaultUnifiedNeonFFlagRenderMobileNeonHighlightFixFS` | `shaders/scene.wgsl` unlit emission path | Matched model | The reference blends the fog/environment colour by distance; we blend to `FogColor` by the same visibility and keep the emission unlit. The mobile highlight-fix permutation is not modelled. |
 | `DefaultUnifiedGlassFS`, `DefaultUnifiedGlassTintFS`, `DefaultUnifiedGlassTransparentFS`, `DefaultUnifiedForcefieldFS` | `shaders/scene.wgsl` transparent and additive paths | Partial | Glass refraction and tint layers and the animated ForceField pattern are not implemented; both draw as blended surfaces. |
-| `DefaultShadowFS`, `DefaultNewShadowFS_`, `DefaultShadowGeomVS_`, `DefaultShadowGeomWithUvOffsetVS_`, `ShadowEvsmClearFS`, `ShadowEvsmRemapFS`, `ShadowEvsmHBlurDFS_*`, `ShadowEvsmVBlurLFS_*`, `ShadowBlurFS`, `ShadowBlurMarkFS` | `shaders/shadow.wgsl`, `shaders/shadow_transmit.wgsl`, EVSM sampling in `scene.wgsl` and `terrain.wgsl` | Matched model | The reference stores and blurs four EVSM moments in separate passes; we accumulate positive moments over the 12-tap footprint in the shading pass. Transparent casters keep their separate transmittance target. Local-light shadow maps are not implemented. |
+| `DefaultShadowFS`, `DefaultNewShadowFS_`, `DefaultShadowGeomVS_`, `DefaultShadowGeomWithUvOffsetVS_`, `ShadowEvsmClearFS`, `ShadowEvsmRemapFS`, `ShadowEvsmHBlurDFS_*`, `ShadowEvsmVBlurLFS_*`, `ShadowEvsmCopyFS`, `ShadowEvsmPassThrough*VS`, `ShadowBlurFS`, `ShadowBlurMark*` | `shaders/shadow.wgsl`, `shaders/shadow_transmit.wgsl`, `shaders/local_shadow_blur.wgsl`, `gpu/local_shadow.rs`, EVSM sampling in `scene.wgsl` and `terrain.wgsl` | Matched model | The reference stores and blurs four EVSM moments in an atlas; the sun keeps our in-shader 12-tap positive moments and the local lights use a dedicated two-pass `Rg16Float` moment pair. Transparent casters keep their separate sun transmittance target. Local shadow maps cover the nearest two shadow-casting point/spot lights. |
 | `SmoothClusterFSUnified`/`VSUnified`, `SmoothClusterFS_TextureArrays`, `SmoothClusterShadowFS_` | `shaders/terrain.wgsl` solid terrain | Partial | Each terrain vertex carries its dominant material; the shader projects the material's top/side/bottom maps by the surface normal and multiplies the palette colour. No 3D lightmap, texture arrays or Wang detiling. The lighting, shadow and fog model match. |
-| `GrassVSUnified`, `GrassFSUnified`, `GrassHQVSWindDepth`, `GrassVSDepth`, `GrassShadowVS_`, `GrassShadowPS_` | `grass.rs`, `shaders/grass.wgsl`, `shaders/grass_shadow.wgsl` | Partial | Blades are generated over the existing solid terrain mesh in a bounded radius, sway with the reference wind model and cast into the sun shadow map. No per-cluster grass streaming, occlusion-cull test or frame-rate density scaling. See section 2.15. |
+| `GrassVSUnified`, `GrassFSUnified`, `GrassHQVSWindDepth`, `GrassVSDepth`, `GrassShadowVS_`, `GrassShadowPS_` | `grass.rs`, `shaders/grass.wgsl`, `shaders/grass_shadow.wgsl` | Partial | Blades are generated over the existing solid terrain mesh in a bounded radius, sway with the reference wind model and cast into the sun and local shadow maps. No per-cluster grass streaming, occlusion-cull test or frame-rate density scaling. See section 2.15. |
 | `SmoothWaterFSUnified`/`VSUnified`, `SmoothWaterFSClippedUnifiedFlow` | `shaders/terrain.wgsl` water path | Partial | Water samples two scrolling copies of the official water normal map, combines them with the analytic wave normal, and reflects the real skybox through the reference Fresnel response. Refraction and the flow-map permutation are still absent. |
 | `SkyFS`/`VS`, `SkyLinearFS`, `SkyRGBEFS`, `AdvSkyFS`/`VS`, `AdvSkyLinearFS`, `AdvSkyEnvFS`, `AdvSkyRGBEFS` | `shaders/sky.wgsl`, `gpu/sky.rs`, `gpu/uniforms.rs`, `sky_tint.rs` | Matched model | The six `Sky` faces become a `Rgba8Unorm` cubemap in WebGPU face order, are multiplied by the reference's top/bottom tint gradient, then gamma-2 decoded per the reference's `(2 * colour)^2` decode. `SkyboxOrientation` rotates both the sampled direction and the tint's height gradient; the atmosphere adds a horizon veil and sun glare. The procedural gradient remains the fallback when faces are missing. |
 | `AdvSunFS`/`VS`, `AdvStarsFS`/`VS`, `StarsFS`/`VS` | `shaders/sky.wgsl` camera-facing sprites and procedural star field | Matched model | `SunTextureId`/`MoonTextureId` sprites are camera-facing tangent-plane quads at `SunAngularSize`/`MoonAngularSize` (procedural discs when no image is loaded). `StarCount` sets the expected density of a deterministic 2-pixel star field; `CelestialBodiesShown` hides all three. |
@@ -201,23 +201,87 @@ The reference remaps the roughness map's green channel with
 
 ### 2.7 Shadows — `DefaultNewShadowFS_`, `ShadowEvsm*`, `ShadowBlurFS`
 
-The reference stores exponential moments of the light-space depth, blurs them
-horizontally and vertically, and reconstructs visibility with a Chebyshev
-bound. rustblox's `scene.wgsl`/`terrain.wgsl` `shadow_factor` accumulates
-`m = exp2(8 * depth)` and `m²` over the 12-tap footprint centred on the
-fragment's shadow coordinate, then evaluates
+The reference family has three stages. A depth pass (`DefaultNewShadowFS_`,
+`DefaultNewShadowVS_`, `DefaultShadowGeomVS_`) writes light-space depth.
+`ShadowEvsmClearFS` clears a four-channel moment target to the warp endpoints
+`(exp(p), exp(2p), -exp(-n), -exp(-2n))` for the `evsmPosExp`/`evsmNegExp`
+runtime globals. `ShadowEvsmHBlurDFS_*` and `ShadowEvsmVBlurLFS_*` are
+separable blur variants with 1, 3, ..., 17 taps (`_1` to `_17`); the
+horizontal source is the depth map and the vertical source is the moments. A
+depth tap is remapped to `[-1, 1]` and warped to
+`(exp(e * d), exp(e * d)^2, -exp(-e' * d), -exp(-e' * d)^2)`, weighted by the
+variant's Gaussian coefficients. `ShadowEvsmRemapFS` clamps the four moments
+into the range the blur accepts. `ShadowEvsmCopyFS`, the
+`ShadowEvsmPassThrough*VS` pair, `ShadowBlurMarkVS/FS` and `ShadowBlurFS` pack,
+copy and mark the atlas; `SmoothClusterFS_TextureArrays_HQ` reconstructs
+visibility from the first two channels with a receiver-relative variance
+floor and the `(p - 0.2) * 1.25` Chebyshev remap.
+
+**Sun/moon (unchanged).** `scene.wgsl`/`terrain.wgsl` `shadow_factor`
+accumulates `m = exp2(8 * depth)` and `m²` over the 12-tap footprint centred
+on the fragment's shadow coordinate, then evaluates
 `variance / (variance + (depth - mean)^2)` for receivers behind the mean
 blocker, scaled by the transparent caster's transmittance. The exponent stands
 in for the reference's `evsmPosExp` runtime global; the footprint width comes
 from `ShadowSoftness` (`radius = 1 + 7*s` texels).
 
-Evidence: `renders_a_terrain_shadow` renders a terrain plane with and without
-a caster and requires the shadowed frame's total luminance to drop; the
-`DefaultShadowFS`-style depth writer and the moment reconstruction are
-exercised there. The demo place uses the default `Compatibility` tier, which
-has no shadow maps, so its screenshots do not show shadows.
+**Local lights.** `gpu/local_shadow.rs` allocates one texture array for up to
+`MAX_LOCAL_SHADOW_LIGHTS = 2` slots, six layers per point light and one per
+spot light, plus two ping-pong `Rg16Float` moment arrays. The depth pass reuses
+`shadow.wgsl` with a two-sided pipeline (`local_shadow_depth`,
+`local_shadow_depth_terrain`): a closed mesh's silhouette seen from an overhead
+local light is a front face, so the sun pass's front-face culling would lose
+the caster. `local_shadow_blur.wgsl` performs the reference chain's two
+functional steps in one module: the horizontal pass reads a depth layer and
+writes `(m, m²)` with `m = exp2(7 * (2d - 1))`, and the vertical pass
+separates a Gaussian over the moment pair. The Gaussian radius is
+`clamp(round(1 + 7 * ShadowSoftness), 1, 4)` texels. `scene.wgsl` and
+`terrain.wgsl` sample the pair with `textureSampleLevel`, apply the variance
+floor `(7 * 0.006 * m_receiver)^2`, the `(p - 0.2) * 1.25` remap and a
+`0.02`-stud normal offset plus `0.0015` NDC depth bias, and multiply only that
+light's diffuse and specular terms. Spot lights use the first layer of their
+slot; point lights use all six, selected by the dominant receiver axis in the
+order `+X, -X, +Y, -Y, +Z, -Z`. The reference exposes one 2D light-space
+matrix per shadow pass and reconstructs one 2D projection per slot, which is
+the spot layout; a point light needs all six axis directions, so each face is
+an instance of that same single-matrix pass.
 
-Differs by: no separate blur passes or negative moments; the reference's
+The local-light surface term now uses the direction from the fragment towards
+the light for `n·L` and for the specular half-vector. `local_light_direction`
+returns the emitter-to-receiver direction, which is what the spot cone needs;
+the lighting loop negates it (and `terrain.wgsl` subtracts in the other order).
+The previous shader used the emitter-to-receiver vector for `n·L`, which left
+upward-facing receivers dark under an overhead light.
+
+The SSAO openness factor scales only the flat ambient term (section 2.17);
+the local and sun shadow factors scale only their own direct light. A frame
+with zero ambient therefore renders identically with SSAO on or off even when
+a local light casts a shadow; see
+`ambient_occlusion_composes_without_touching_direct_light`.
+
+The frame's light list carries each light's slot in `LocalLight.padding.x`;
+`-1` means no slot. A light without a slot multiplies by `1.0` exactly, so a
+frame with `Shadows = false`, an ineligible tier or no eligible light is
+bit-identical to the pre-feature path (`local_shadows_off_is_bit_identical`,
+`spot_light_without_shadows_is_bit_identical`). With local shadows on, the
+sun shadow is an independent pass and still applies
+(`sun_shadow_still_works_with_local_shadows_on`).
+
+Evidence: `point_light_above_a_pole_casts_a_soft_shadow` renders a floor with
+and without a shadow-casting point light above a pole and requires darkened
+pixels, a strong maximum drop and partial (soft-edge) pixels;
+`local_shadow_screenshots` writes `target/headless/local-shadows/point-lit.png`
+and `point-shadowed.png`; `renders_a_terrain_shadow` keeps the sun path green. The
+reference example reconstructs only the positive pair (`x`, `y`), which is why
+the local targets are `Rg16Float`; the negative moments remain a documented
+reference feature we do not need.
+
+Differs by: no moment atlas, and therefore none of the `ShadowEvsmClearFS`,
+`ShadowEvsmRemapFS`, `ShadowEvsmCopyFS` or `ShadowBlurMark*` helpers; the
+horizontal blur generates moments directly from a dedicated depth layer
+instead of sampling an atlas; the sun keeps its single in-shader 12-tap
+approximation with no negative moments. Transparent local casters contribute an
+opaque depth and there is no local transmittance target. The reference's
 per-depth bias term is simplified to a constant bias plus the normal offset.
 
 ### 2.8 Colour encoding — `DefaultUnified*FS`
@@ -544,8 +608,8 @@ vector V11 (`spec_vectors::v11_bloom_threshold`), and the GPU tests
 
 The reference builds a grass blade mesh per smooth-cluster chunk (the client's
 `SmoothClusterGrassEntity`/`SmoothClusterGrassTask` and its `SC Grass Geometry`/
-`SC Grass Indices` buffers) and draws it in the scene, depth and sun-shadow
-passes. The shaders and the client strings give these observable rules:
+`SC Grass Indices` buffers) and draws it in the scene, depth, sun-shadow and
+local-light shadow passes. The shaders and the client strings give these observable rules:
 
 * **Blade geometry.** The mesh is a list of blade cards, one triangle per
   blade (`gl_VertexID / 3` is the blade index in every grass vertex shader).
@@ -872,6 +936,12 @@ shadows, so the layer does not darken the world below it.
 | Roughness map remap | `0.089 + 0.911 * g` | `scene.wgsl` |
 | Authored colour decode | `albedo = colour^2` (gamma-2 encoded) | `scene.wgsl`, `terrain.wgsl`, `effects.wgsl` |
 | EVSM moment exponent | `8.0` | `common.wgsl` |
+| Local EVSM warp | `exp2(7 * (2d - 1))` | `common.wgsl`, `local_shadow_blur.wgsl` |
+| Local shadow slot bound | `2` | `local_shadow.rs` `MAX_LOCAL_SHADOW_LIGHTS` |
+| Local shadow map size | `256` (levels 14–17), `512` (18+) | `local_shadow.rs` |
+| Local shadow blur radius | `clamp(round(1 + 7*ShadowSoftness), 1, 4)` texels | `local_shadow.rs` |
+| Local EVSM variance bias | `0.006`, floor `(7*0.006*m)^2` | `common.wgsl` |
+| Local shadow receiver bias | `0.02` stud normal offset, `0.0015` NDC depth | `scene.wgsl`, `terrain.wgsl` |
 | Water Fresnel | `0.78 - 2.5*|n_dot_v| + 0.3`, scaled by reflectance | `terrain.wgsl` |
 | Material atlas | 128-pixel tiles, 8×8 grid, half-texel inset; ORM channels | `material_texture.rs`, `common.wgsl` |
 | Star sheet density | 45000 cells; threshold `1 - StarCount/45000` | `common.wgsl` |
@@ -978,6 +1048,29 @@ full-resolution taps. HDR target memory falls from 22.1 MB (three
 full-resolution `Rgba16Float` targets) to 6.1 MB (two half-resolution scratch
 targets plus the four mip levels), a 16.0 MB reduction.
 
+### 4.2 Local shadow cost
+
+Measured with `GpuRenderer::render_to_rgba` at 1280×720 in a release build,
+512×512 maps, `ShadowSoftness = 0.2`, on an RTX 3080 shared with other work.
+The figures are paired medians of 60 alternating off/on frames, which cancels
+most machine drift; absolute frame times still moved by a factor of two
+between runs, so the delta is the useful number.
+
+| Scene | Off | On | Delta |
+|:--|--:|--:|--:|
+| Floor + pole, one shadow-casting point light (the capture scene) | 2.96 ms | 4.16 ms | **+1.05 ms** |
+| 242 casters, one shadow-casting point light | 9.10 ms | 12.96 ms | **+3.9 ms** |
+| 242 casters, two shadow-casting point lights | 6.44 ms | 15.01 ms | **+8.5 ms** |
+| 242 casters, two point lights, quality 17 (256×256 maps) | 4.62 ms | 8.75 ms | **+4.05 ms** |
+
+The acceptance scene therefore costs about 1 ms above the sun-only frame; a
+populated place pays the per-face caster draws and scales with the map size.
+The bound is exposed as `MAX_LOCAL_SHADOW_LIGHTS` (2) and the quality table's
+map size; a host that needs the headroom runs the `Future` tier at quality 17
+(256×256 maps), which roughly halves the delta, or lowers
+`Lighting.ShadowSoftness` to reduce the blur taps. The 2-slot bound covers a
+point and a spot light together while keeping the worst case to twelve faces.
+
 ## 5. Gaps and open questions
 
 1. **Clouds.** The sky tint gradient, procedural star field and
@@ -1002,8 +1095,15 @@ targets plus the four mip levels), a 16.0 MB reduction.
    documented choices because the reference uploads them as uniforms;
    `DownSample4x4*`, `FastConvolution*`, temporal glow accumulation and
    detiling are not modelled.
-4. **Local-light shadows.** `ShadowEvsm*` is used for sun/moon only; local
-   light shadow maps remain unimplemented.
+4. **Local-light shadows.** Implemented for `Future` at quality 14 and above:
+   the nearest two `PointLight`/`SpotLight` instances with `Shadows = true`
+   render six cube faces or one spot map into an `Rg16Float` EVSM array
+   (`gpu/local_shadow.rs`, `local_shadow_blur.wgsl`), blurred separably and
+   sampled beside the sun shadow. Remaining gaps: no local moment atlas, so
+   no `ShadowEvsmClearFS`/`RemapFS`/copy stages; no negative moments; no
+   per-light transmittance for transparent casters; the slot bound, map size
+   and blur radius are the quality knobs that bound its cost (§3.9.6 of
+   `rendering.md` and the measurements in §4.2).
 5. **Light grid.** The reference's 3D lightmap, skylight volume, ambient cube
    and froxel/cluster culling have no counterpart yet; our ambient is a flat
    colour plus the procedural sky, and local lights are a capped list.

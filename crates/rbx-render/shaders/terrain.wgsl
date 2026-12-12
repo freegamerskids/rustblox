@@ -77,6 +77,16 @@ struct DrawUniforms {
 @group(2) @binding(0) var terrain_side: texture_2d_array<f32>;
 @group(2) @binding(1) var terrain_bottom: texture_2d_array<f32>;
 
+// The local shadow slots, laid out exactly as in `scene.wgsl`.
+struct LocalShadowUniforms {
+    transform: array<mat4x4<f32>, 12>,
+    params: array<vec4<f32>, 2>,
+};
+
+@group(0) @binding(16) var<uniform> local_shadows: LocalShadowUniforms;
+@group(0) @binding(17) var local_shadow_moments: texture_2d_array<f32>;
+@group(0) @binding(18) var local_shadow_sampler: sampler;
+
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -167,6 +177,45 @@ fn shadow_factor(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
     let squared_mean = squared_moment_sum / 12.0;
     let visibility = evsm_visibility(mean, squared_mean, evsm_moment(reference));
     return visibility * clamp(transmitted_sum / 12.0, 0.0, 1.0);
+}
+
+// Local-light visibility, shared with `scene.wgsl` and reconstructed from the
+// blurred positive EVSM moments. The biases match rbx-render's local_shadow
+// module constants.
+fn local_shadow_factor(
+    slot: u32,
+    world_position: vec3<f32>,
+    normal: vec3<f32>,
+    light_position: vec3<f32>,
+) -> f32 {
+    let face_count = u32(local_shadows.params[slot].x + 0.5);
+    if face_count == 0u {
+        return 1.0;
+    }
+    let biased = world_position + normal * 0.02;
+    var face = 0u;
+    if face_count > 1u {
+        face = local_shadow_face(biased - light_position);
+    }
+    let matrix = local_shadows.transform[slot * 6u + face];
+    let clip = matrix * vec4<f32>(biased, 1.0);
+    if clip.w <= 0.0 {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
+        return 1.0;
+    }
+    let moments = textureSampleLevel(
+        local_shadow_moments,
+        local_shadow_sampler,
+        uv,
+        i32(slot * 6u + face),
+        0.0,
+    );
+    let receiver = local_evsm_moment(ndc.z - 0.0015);
+    return local_evsm_visibility(moments.x, moments.y, receiver);
 }
 
 fn ambient_irradiance(normal: vec3<f32>, ao: f32) -> vec3<f32> {
@@ -379,8 +428,19 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         if radiance <= 0.0 {
             continue;
         }
-        let direction = normalize(input.world_position - light.position.xyz + vec3<f32>(0.0, 0.0, 1.0e-6));
-        diffuse_energy = diffuse_energy + light.color.rgb * radiance * max(dot(n, direction), 0.0);
+        // The surface term needs the direction towards the light.
+        let direction = normalize(light.position.xyz - input.world_position + vec3<f32>(0.0, 0.0, 1.0e-6));
+        var local_visibility = 1.0;
+        if light.padding.x >= 0.0 {
+            local_visibility = local_shadow_factor(
+                u32(light.padding.x + 0.5),
+                input.world_position,
+                n,
+                light.position.xyz,
+            );
+        }
+        diffuse_energy = diffuse_energy
+            + light.color.rgb * radiance * max(dot(n, direction), 0.0) * local_visibility;
     }
     let diffuse = albedo * (1.0 - metalness) * diffuse_energy;
     // Water is not in the depth prepass (and is transparent), so it keeps

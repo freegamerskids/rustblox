@@ -19,6 +19,7 @@ mod effects;
 mod grass;
 mod lighting;
 mod local_light;
+mod local_shadow;
 mod material;
 mod material_texture;
 mod mesh;
@@ -62,6 +63,13 @@ pub use lighting::{
 pub use local_light::{
     LightContribution, LocalLight, LocalLightKind, clamp_light_angle, clamp_light_range,
     face_direction, falloff, spot_cone, surface_light_sample_count,
+};
+pub use local_shadow::{
+    LOCAL_EVSM_POSITIVE_EXPONENT, LOCAL_SHADOW_DEPTH_BIAS, LOCAL_SHADOW_FACES, LOCAL_SHADOW_LAYERS,
+    LOCAL_SHADOW_LAYERS_PER_SLOT, LOCAL_SHADOW_MAP_SIZE_HIGH, LOCAL_SHADOW_MAP_SIZE_LOW,
+    LOCAL_SHADOW_MAX_BLUR_RADIUS, LOCAL_SHADOW_NORMAL_BIAS, LOCAL_SHADOW_VARIANCE_BIAS,
+    LocalShadowBudget, MAX_LOCAL_SHADOW_LIGHTS, casts_local_shadow,
+    face_count as local_shadow_face_count, select_lights as select_shadow_lights,
 };
 pub use material::{Material, MaterialCategory, MaterialProperties};
 pub use material_texture::{

@@ -183,6 +183,40 @@ pub(crate) struct ShadowUniforms {
     pub light_view_proj: [[f32; 4]; 4],
 }
 
+/// The number of local shadow slots in one frame.
+pub(crate) const LOCAL_SHADOW_SLOTS: usize = crate::local_shadow::MAX_LOCAL_SHADOW_LIGHTS;
+
+/// The number of local shadow cube-face matrices, six per slot.
+pub(crate) const LOCAL_SHADOW_TRANSFORMS: usize = crate::local_shadow::LOCAL_SHADOW_LAYERS;
+
+/// The texture-array layer stride between two local shadow slots.
+pub(crate) const LOCAL_SHADOW_LAYERS_PER_SLOT: usize =
+    crate::local_shadow::LOCAL_SHADOW_LAYERS_PER_SLOT;
+
+/// Local-light shadow uniforms, mirroring `LocalShadowUniforms` in
+/// `scene.wgsl` and `terrain.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct LocalShadowUniforms {
+    /// Six view-projection matrices per slot; a spot light uses the first.
+    pub transform: [[[f32; 4]; 4]; LOCAL_SHADOW_TRANSFORMS],
+    /// One row per slot: `x` is the face count and the rest is reserved.
+    pub params: [[f32; 4]; LOCAL_SHADOW_SLOTS],
+}
+
+/// Local shadow blur uniforms, mirroring `BlurUniforms` in
+/// `local_shadow_blur.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct LocalShadowBlurUniforms {
+    /// Direction in texels, radius in texels, source mode.
+    pub params: [f32; 4],
+    /// `1/w`, `1/h`, `w`, `h`.
+    pub texel: [f32; 4],
+    /// Texture-array layer.
+    pub layer: [u32; 4],
+}
+
 /// Blur uniforms, mirroring `BlurUniforms` in `blur.wgsl`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -674,7 +708,11 @@ fn light_kind(kind: LocalLightKind) -> f32 {
 }
 
 /// Packs one local light for the shader's capped light list.
-pub(crate) fn light_uniform(light: &LocalLight, quality_level: u8) -> LightUniform {
+pub(crate) fn light_uniform(
+    light: &LocalLight,
+    quality_level: u8,
+    shadow_slot: i32,
+) -> LightUniform {
     let brightness = light.brightness_value();
     let color = Color3::new(
         light.color.r * brightness,
@@ -690,7 +728,7 @@ pub(crate) fn light_uniform(light: &LocalLight, quality_level: u8) -> LightUnifo
         corner: [0.0; 4],
         u_axis: [0.0; 4],
         v_axis: [0.0; 4],
-        padding: [0.0; 4],
+        padding: [shadow_slot as f32, 0.0, 0.0, 0.0],
     };
     if light.kind == LocalLightKind::SurfacePart {
         let basis = face_basis(light.face, light.parent_size);
