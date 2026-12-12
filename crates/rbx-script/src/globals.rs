@@ -751,7 +751,7 @@ fn fill_game_settings(
         enum_default(lua, host, "SavedQualitySetting", 0),
     )?;
     service.set("PerformanceStatsVisible", Value::Boolean(false))?;
-    service.set("PreferredTransparency", Value::Number(0.5))?;
+    service.set("PreferredTransparency", Value::Number(1.0))?;
     service.set(
         "PreferredTextSize",
         enum_default(lua, host, "PreferredTextSize", 1),

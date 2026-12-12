@@ -420,7 +420,19 @@ pub(crate) fn special_property(
     instance: &rbx_dom::Instance,
     key: &str,
 ) -> Result<Option<Value>, ScriptError> {
-    if key != "SelectedObject" || instance.class_name() != "GuiService" {
+    if instance.class_name() != "GuiService" {
+        return Ok(None);
+    }
+    match key {
+        "PreferredTransparency" => return Ok(Some(Value::Number(1.0))),
+        "PreferredTextSize" => {
+            let value = crate::enum_api::item_value(lua, host, "PreferredTextSize", "Medium")?;
+            return Ok(Some(Value::UserData(value)));
+        }
+        "ReducedMotionEnabled" => return Ok(Some(Value::Boolean(false))),
+        _ => {}
+    }
+    if key != "SelectedObject" {
         return Ok(None);
     }
     let selected = host.borrow().selected_object;
