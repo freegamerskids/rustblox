@@ -114,6 +114,8 @@ Auth-ticket and join options:
   --teleport         Mark the join as a teleport
   --transport <MODE> auto, raknet or rtcio (default auto: RbxTransport, the
                      client flag default; rtcio probes and reports handshake stages)
+                     RtcIo knobs (environment): RUSTBLOX_RTCIO_SETTLE_MS,
+                     RUSTBLOX_RTCIO_ITEM_WRAPPER=1 (<type>:<seq>), RUSTBLOX_RTCIO_LOG_BYTES=1
   --join <ID>        Join this live place and run its client replica
   --frames <N>       Frames to advance after the live join (default 60)
   --headless         Render the live replica offscreen (join only)
