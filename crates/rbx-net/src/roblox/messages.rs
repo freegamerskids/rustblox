@@ -332,6 +332,11 @@ impl ClientInfo {
         }
     }
 
+    /// Length of the opaque JSON document, in bytes.
+    pub fn document_len(&self) -> usize {
+        self.json.len()
+    }
+
     /// Encodes the full message.
     pub fn encode(&self, limits: &JoinLimits) -> Result<Vec<u8>, Error> {
         if self.flags.len() != CLIENT_INFO_FLAGS {
@@ -1319,6 +1324,8 @@ pub struct JoinRequest<'a> {
     pub ticket: &'a SubmitTicket,
     /// The `0x8F` spawn name.
     pub spawn_name: &'a [u8],
+    /// Send the spawn name before the `0x8A` ticket.
+    pub spawn_before_ticket: bool,
 }
 
 impl JoinRequest<'_> {
@@ -1333,13 +1340,17 @@ impl JoinRequest<'_> {
         if let Some(place_nonce) = self.place_nonce {
             messages.push(place_nonce.encode());
         }
-        messages.push(self.ticket.encode(limits)?);
-        messages.push(
-            SpawnName {
-                name: self.spawn_name.to_vec(),
-            }
-            .encode(limits)?,
-        );
+        let spawn = SpawnName {
+            name: self.spawn_name.to_vec(),
+        }
+        .encode(limits)?;
+        if self.spawn_before_ticket {
+            messages.push(spawn);
+            messages.push(self.ticket.encode(limits)?);
+        } else {
+            messages.push(self.ticket.encode(limits)?);
+            messages.push(spawn);
+        }
         Ok(messages)
     }
 }
@@ -1432,6 +1443,7 @@ mod tests {
             place_nonce: Some(PlaceNonce { value: 42 }),
             ticket: &ticket,
             spawn_name: b"Spawn",
+            spawn_before_ticket: false,
         };
         let messages = request.messages(&LIMITS).unwrap();
         assert_eq!(messages.len(), 4);
@@ -1594,6 +1606,7 @@ mod tests {
             place_nonce: None,
             ticket: &ticket,
             spawn_name: b"",
+            spawn_before_ticket: false,
         };
         let messages = request.messages(&LIMITS).unwrap();
         assert_eq!(messages.len(), 4);

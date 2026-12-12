@@ -53,6 +53,8 @@ pub struct ClientConfig {
     pub place_nonce: Option<PlaceNonce>,
     /// `0x8F` spawn name; empty is legal.
     pub spawn_name: Vec<u8>,
+    /// Send the `0x8F` spawn name before the `0x8A` ticket.
+    pub spawn_before_ticket: bool,
     /// Optional `0xA7` early data.
     pub early_data: Option<EarlyData>,
     /// Answer to a `0x9B` challenge, when one is expected.
@@ -81,6 +83,7 @@ impl Default for ClientConfig {
             client_info: ClientInfo::new(b"{}"),
             place_nonce: None,
             spawn_name: Vec::new(),
+            spawn_before_ticket: false,
             early_data: None,
             challenge_answer: None,
             join_timeout_ms: 30_000,
@@ -642,6 +645,7 @@ impl ClientSession {
             place_nonce: self.config.place_nonce,
             ticket: &ticket,
             spawn_name: &self.config.spawn_name,
+            spawn_before_ticket: self.config.spawn_before_ticket,
         };
         let messages = request.messages(&self.config.limits)?;
         for mut message in messages {

@@ -650,6 +650,8 @@ pub struct RtcioTransport {
     ready: bool,
     /// When the channels were opened, for probe timing logs.
     opened_at: Instant,
+    /// Matrix-only extra data channels (1 and 13) for split join probes.
+    split_data: Vec<(u32, Box<dyn RtcioSender>)>,
 }
 
 impl fmt::Debug for RtcioTransport {
@@ -686,6 +688,14 @@ impl RtcioTransport {
         control
             .send(&rbx_rtcio::channel::ControlMessage::OpenReliable { app, channel }.encode())?;
         let data = link.open_reliable(app, channel)?;
+        let mut split_data = Vec::new();
+        if std::env::var("RUSTBLOX_MATRIX_CHANNELS").as_deref() == Ok("split")
+            && channel == GAME_CHANNEL
+        {
+            for extra in [1_u32, 13_u32] {
+                split_data.push((extra, link.open_reliable(app, extra)?));
+            }
+        }
         Ok(Self {
             link,
             global_control,
@@ -699,6 +709,7 @@ impl RtcioTransport {
             server_controls: 0,
             ready: false,
             opened_at: Instant::now(),
+            split_data,
         })
     }
 
@@ -707,7 +718,13 @@ impl RtcioTransport {
     /// The data channel is [`GAME_CHANNEL`]; the join packet `0x8A` and every
     /// later session message travel on it (`rtcio-app.md` §8).
     pub fn from_connection(connection: RtcioConnection, peer: Address) -> Result<Self, RtcioError> {
-        Self::open(Box::new(connection), peer, APP_REPLICATION, GAME_CHANNEL)
+        // Candidate-matrix override: send the whole join on another data
+        // channel id. Unset in production, where the join uses channel 0.
+        let channel = std::env::var("RUSTBLOX_MATRIX_CHANNEL")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(GAME_CHANNEL);
+        Self::open(Box::new(connection), peer, APP_REPLICATION, channel)
     }
 
     /// The application id this transport writes.
@@ -729,9 +746,37 @@ impl RtcioTransport {
             self.pending_sends.push_back(payload.to_vec());
             return Ok(());
         }
-        self.data
-            .send(payload)
-            .map_err(|error| TransportError::Rtcio(error.to_string()))
+        self.send_on(payload)
+    }
+
+    /// Sends one payload on the data channel chosen for it.
+    ///
+    /// The default is the single join channel. In the matrix split mode the
+    /// classic join packets use channels 0, 1 and 13.
+    fn send_on(&mut self, payload: &[u8]) -> Result<(), TransportError> {
+        let channel = if self.split_data.is_empty() {
+            self.channel
+        } else {
+            match payload.first() {
+                Some(0x90) => 0,
+                Some(0x92) => 1,
+                Some(0x8a) => 13,
+                _ => self.channel,
+            }
+        };
+        if channel == self.channel {
+            self.data
+                .send(payload)
+                .map_err(|error| TransportError::Rtcio(error.to_string()))
+        } else if let Some((_, sender)) = self.split_data.iter().find(|(id, _)| *id == channel) {
+            sender
+                .send(payload)
+                .map_err(|error| TransportError::Rtcio(error.to_string()))
+        } else {
+            self.data
+                .send(payload)
+                .map_err(|error| TransportError::Rtcio(error.to_string()))
+        }
     }
 
     /// Sends every queued session payload once both peer control channels
@@ -739,9 +784,7 @@ impl RtcioTransport {
     fn flush_pending(&mut self) -> Result<(), TransportError> {
         let mut first = true;
         while let Some(payload) = self.pending_sends.pop_front() {
-            self.data
-                .send(&payload)
-                .map_err(|error| TransportError::Rtcio(error.to_string()))?;
+            self.send_on(&payload)?;
             if first {
                 log::debug!(
                     "rbx-net: rtcio first data sent after {} ms",
@@ -844,6 +887,9 @@ impl Transport for RtcioTransport {
         self.closed = true;
         self.pending_sends.clear();
         let _ = self.data.finish();
+        for (_, sender) in &self.split_data {
+            let _ = sender.finish();
+        }
         let _ = self.control.finish();
         let _ = self.global_control.finish();
     }
