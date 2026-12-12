@@ -17,6 +17,7 @@ rbx-math.workspace = true
 rbx-variant.workspace = true
 rbx-raknet.workspace = true
 rbx-rtcio.workspace = true
+log.workspace = true
 rbx-formats.workspace = true
 base64.workspace = true
 serde_json.workspace = true

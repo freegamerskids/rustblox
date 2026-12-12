@@ -376,6 +376,14 @@ impl ClientSession {
         self.wire.mtu()
     }
 
+    /// Application packets the RtcIo wire has delivered to this session.
+    ///
+    /// Zero on the RakNet path; the live probe uses it to distinguish real
+    /// application bytes from local session events.
+    pub fn app_packets_received(&self) -> u64 {
+        self.wire.received_messages()
+    }
+
     /// The server-assigned peer id after `0x81`.
     pub fn peer_id(&self) -> Option<u32> {
         self.globals.as_ref().map(|globals| globals.peer_id)

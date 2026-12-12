@@ -243,6 +243,14 @@ impl ClientWire {
         }
     }
 
+    /// Application packets the RtcIo wire delivered; zero on the RakNet path.
+    pub(crate) fn received_messages(&self) -> u64 {
+        match self {
+            Self::RakNet(_) => 0,
+            Self::Rtcio(wire) => wire.received_messages(),
+        }
+    }
+
     pub(crate) fn start(&mut self, now_ms: u64) -> Result<(), Error> {
         match self {
             Self::RakNet(wire) => wire.start(now_ms),

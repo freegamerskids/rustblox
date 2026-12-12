@@ -717,14 +717,36 @@ impl RtcioTransport {
         }
         loop {
             match self.link.recv(Duration::ZERO) {
-                Ok(Some(RtcioEvent::ReliableData { app, channel, data }))
-                    if app == self.app && channel <= REPLICATION_MAX_CHANNEL =>
-                {
-                    return Ok(Some(data));
+                Ok(Some(RtcioEvent::ReliableData { app, channel, data })) => {
+                    log::debug!(
+                        "rbx-net: rtcio rx-channel app={app} channel=0x{channel:08x} len={}",
+                        data.len()
+                    );
+                    if app == self.app && channel <= REPLICATION_MAX_CHANNEL {
+                        return Ok(Some(data));
+                    }
+                    if app == self.app && channel == rbx_rtcio::channel::CONTROL_CHANNEL_SLOT {
+                        match rbx_rtcio::channel::ControlMessage::decode(&data) {
+                            Some(rbx_rtcio::channel::ControlMessage::AppControl {
+                                first,
+                                second,
+                            }) => {
+                                log::debug!(
+                                    "rbx-net: rtcio control ack first={first} second={second}"
+                                );
+                            }
+                            Some(rbx_rtcio::channel::ControlMessage::OpenReliable {
+                                app: open_app,
+                                channel: open_channel,
+                            }) => {
+                                log::debug!(
+                                    "rbx-net: rtcio peer opened channel app={open_app} channel={open_channel}"
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-                // The control stream carries open acknowledgements and
-                // channel metadata; the session does not consume them.
-                Ok(Some(RtcioEvent::ReliableData { .. })) => {}
                 Ok(Some(RtcioEvent::Datagram { .. })) => {}
                 Ok(Some(RtcioEvent::ReliableClosed { .. })) => {}
                 Ok(Some(RtcioEvent::ConnectionClosed { .. })) => {
@@ -757,6 +779,16 @@ impl Transport for RtcioTransport {
     }
 }
 
+/// Logs one application packet's id and length, never its payload.
+fn log_packet(direction: &str, payload: &[u8]) {
+    if let Some((&id, _)) = payload.split_first() {
+        log::debug!(
+            "rbx-net: rtcio {direction} id=0x{id:02x} len={}",
+            payload.len()
+        );
+    }
+}
+
 /// The session driver that presents [`RtcioTransport`] as `rbx-raknet` events.
 ///
 /// The client join state machine consumes `RakNetEvent`s: `Connected` starts
@@ -769,6 +801,7 @@ pub struct RtcioClientWire {
     pending: VecDeque<RakNetEvent>,
     started: bool,
     closing: bool,
+    received: u64,
 }
 
 impl fmt::Debug for RtcioClientWire {
@@ -778,6 +811,7 @@ impl fmt::Debug for RtcioClientWire {
             .field("transport", &self.transport)
             .field("started", &self.started)
             .field("closing", &self.closing)
+            .field("received", &self.received)
             .finish()
     }
 }
@@ -790,6 +824,7 @@ impl RtcioClientWire {
             pending: VecDeque::new(),
             started: false,
             closing: false,
+            received: 0,
         }
     }
 
@@ -810,6 +845,8 @@ impl RtcioClientWire {
         loop {
             match self.transport.receive_message() {
                 Ok(Some(payload)) => {
+                    log_packet("rx", &payload);
+                    self.received = self.received.saturating_add(1);
                     self.pending.push_back(RakNetEvent::Message {
                         reliability: Reliability::ReliableOrdered,
                         channel: 0,
@@ -838,6 +875,7 @@ impl RtcioClientWire {
         if !self.started {
             return Err(TransportError::Closed);
         }
+        log_packet("tx", payload);
         self.transport.send_message(payload)
     }
 
@@ -880,6 +918,11 @@ impl RtcioClientWire {
     /// Drains the events produced by the transport.
     pub fn take_events(&mut self) -> Vec<RakNetEvent> {
         self.pending.drain(..).collect()
+    }
+
+    /// Application packets this wire has delivered to the session.
+    pub fn received_messages(&self) -> u64 {
+        self.received
     }
 }
 
