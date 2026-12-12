@@ -810,6 +810,9 @@ impl Engine {
             context.dom(),
             Rc::clone(&metadata),
         )));
+        audio
+            .borrow_mut()
+            .set_server(kind != ScriptContextKind::Client);
         let service: Rc<RefCell<dyn AudioService>> = audio.clone();
         context.set_audio_service(service);
         let context_content = content.as_ref().map(ContextContentService::install);

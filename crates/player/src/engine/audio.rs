@@ -25,13 +25,14 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
-use rbx_audio::graph::{CompressorNode, LimiterNode};
+use rbx_audio::graph::{CompressorNode, FilterNode, LimiterNode};
 use rbx_audio::{
-    AudioPlayer as EnginePlayer, ChannelLayout, CompressorParams, DistanceAttenuationMode,
-    EqualizerParams, Gate, GateParams, Graph, GraphNode, LegacyEffect, LegacyEffectClass,
-    LegacyEffectKind, LegacyVoice, LegacyVoiceOptions, LimiterParams, NodeData,
-    PlayerEvent as EnginePlayerEvent, SampleBuffer, SampleSource, Sound as EngineSound,
-    SoundEvent as EngineSoundEvent, SoundGroup, SoundGroups, WirableClass, Wire,
+    AudioPlayer as EnginePlayer, AudioWindowSize, ChannelLayout, CompressorParams,
+    DistanceAttenuationMode, EqualizerParams, FilterKind, FilterParams, Gate, GateParams, Graph,
+    GraphNode, GraphTap, LegacyEffect, LegacyEffectClass, LegacyEffectKind, LegacyVoice,
+    LegacyVoiceOptions, LimiterParams, NodeData, PlayerEvent as EnginePlayerEvent, SampleBuffer,
+    SampleSource, Sound as EngineSound, SoundEvent as EngineSoundEvent, SoundGroup, SoundGroups,
+    SpectrumAnalyzer, StreamRing, WirableClass, Wire,
 };
 use rbx_dom::{Dom, Instance};
 use rbx_math::{CFrame, NumberRange, Vector3};
@@ -152,6 +153,51 @@ pub struct AudioHost {
     events: Vec<AudioEvent>,
     /// Tree revision the mirror was last reconciled with.
     synced_revision: Option<u64>,
+    /// Whether this host runs a server context, where metering is zero.
+    server: bool,
+    /// One buffer per `AudioStreamReader` and `AudioStreamWriter`.
+    streams: BTreeMap<Ref, StreamInstance>,
+    /// One rolling spectrum and meter per `AudioAnalyzer`.
+    analyzers: BTreeMap<Ref, AnalyzerState>,
+    /// One recording per `AudioRecorder`.
+    recorders: BTreeMap<Ref, RecorderState>,
+    /// The user ids allowed or denied by each `AudioDeviceInput`.
+    access_lists: BTreeMap<Ref, Vec<i64>>,
+}
+
+/// One script stream node's buffer and decoded configuration.
+struct StreamInstance {
+    ring: StreamRing,
+    layout: ChannelLayout,
+    window: AudioWindowSize,
+}
+
+/// One `AudioAnalyzer`'s window and metering state.
+struct AnalyzerState {
+    spectrum: SpectrumAnalyzer,
+    window: AudioWindowSize,
+    enabled: bool,
+}
+
+/// One `AudioRecorder`'s in-progress recording.
+struct RecorderState {
+    layout: ChannelLayout,
+    /// Interleaved samples recorded so far.
+    samples: Vec<f32>,
+    recording: bool,
+}
+
+/// The documented `AudioRecorder` recording limit in seconds.
+const RECORDER_LIMIT_SECONDS: f64 = 60.0;
+
+/// The content prefix of a recorder's in-session recording.
+const RECORDER_CONTENT_PREFIX: &str = "rbxtemp://recorder/";
+
+/// One block of samples the frame tap produced for a script stream object.
+enum TapUpdate {
+    Analyzer(Ref, Vec<f32>),
+    Reader(Ref, Vec<f32>),
+    Recorder(Ref, Vec<f32>),
 }
 
 impl fmt::Debug for AudioHost {
@@ -163,6 +209,9 @@ impl fmt::Debug for AudioHost {
             .field("local_sounds", &self.local_sounds.len())
             .field("graph_nodes", &self.graph.node_ids().count())
             .field("graph_wires", &self.graph.wire_ids().count())
+            .field("streams", &self.streams.len())
+            .field("analyzers", &self.analyzers.len())
+            .field("recorders", &self.recorders.len())
             .finish_non_exhaustive()
     }
 }
@@ -193,7 +242,21 @@ impl AudioHost {
             listener_velocity: Vector3::ZERO,
             events: Vec::new(),
             synced_revision: None,
+            server: false,
+            streams: BTreeMap::new(),
+            analyzers: BTreeMap::new(),
+            recorders: BTreeMap::new(),
+            access_lists: BTreeMap::new(),
         }
+    }
+
+    /// Marks this host as running a server context.
+    ///
+    /// Server contexts still model the graph, but `AudioAnalyzer` metering is
+    /// zero and spectrum reads are empty, as `docs/spec/audio.md` §8.10
+    /// records.
+    pub fn set_server(&mut self, server: bool) {
+        self.server = server;
     }
 
     /// Installs or replaces the content provider used for new asset
@@ -405,6 +468,7 @@ impl AudioHost {
             }
         }
         self.mix_graph(&mut output, frames);
+        self.mix_writer_streams(&mut output, frames, CHANNELS);
         apply_output_volume(&mut output, self.master_volume);
         output
     }
@@ -465,8 +529,100 @@ impl AudioHost {
             }
         }
         self.mix_graph_channels(&mut output, frames, STEREO_CHANNELS);
+        self.mix_writer_streams(&mut output, frames, STEREO_CHANNELS);
         apply_output_volume(&mut output, self.master_volume);
         output
+    }
+
+    /// Drains every in-model `AudioStreamWriter` at the device rate.
+    ///
+    /// A writer whose `Output` reaches an `AudioDeviceOutput` is mixed into
+    /// the device output; an unrouted writer's frames are still consumed, so
+    /// `Space()` and the write return values keep the same cadence as the
+    /// reference. Intermediate processors between a writer and a device are
+    /// not applied (the stream path is drained, not rendered through the
+    /// graph); `docs/spec/audio.md` §8.14 records that limitation.
+    fn mix_writer_streams(&mut self, output: &mut [f32], frames: usize, out_channels: usize) {
+        if frames == 0 {
+            return;
+        }
+        let writers: Vec<(Ref, bool)> = self
+            .streams
+            .keys()
+            .filter_map(|referent| {
+                let instance = self.dom.instance(*referent)?;
+                (instance.class_name() == "AudioStreamWriter"
+                    && instance.is_descendant_of(&self.dom.root()))
+                .then(|| (*referent, self.reaches_device_output(referent.get())))
+            })
+            .collect();
+        for (referent, routed) in writers {
+            let Some(state) = self.streams.get_mut(&referent) else {
+                continue;
+            };
+            let channels = state.ring.channels();
+            let mut buffer = vec![0.0f32; frames * channels];
+            let read = state.ring.read(&mut buffer);
+            if !routed || read == 0 {
+                continue;
+            }
+            for frame in 0..read {
+                for channel in 0..out_channels {
+                    let source = if channels == 1 {
+                        buffer[frame]
+                    } else {
+                        buffer[frame * channels + channel % channels]
+                    };
+                    if let Some(target) = output.get_mut(frame * out_channels + channel) {
+                        *target += source;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether `node` reaches an `AudioDeviceOutput` through connected wires.
+    fn reaches_device_output(&self, node: u64) -> bool {
+        self.graph_reaches(node, WirableClass::AudioDeviceOutput, false)
+    }
+
+    /// Whether any upstream connected source of `node` is of `class`.
+    fn upstream_reaches(&self, node: u64, class: WirableClass) -> bool {
+        self.graph_reaches(node, class, true)
+    }
+
+    /// Walks the connected bindings from `node`, upstream or downstream.
+    fn graph_reaches(&self, node: u64, class: WirableClass, upstream: bool) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            if current != node
+                && self
+                    .graph
+                    .node(current)
+                    .is_some_and(|candidate| candidate.class == class)
+            {
+                return true;
+            }
+            let bindings = self.graph.connected_bindings();
+            if upstream {
+                for binding in bindings.values() {
+                    if binding.target == current {
+                        stack.push(binding.source);
+                    }
+                }
+            } else {
+                for binding in bindings.values() {
+                    if binding.source == current {
+                        stack.push(binding.target);
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn mix_graph(&self, output: &mut [f32], frames: usize) {
@@ -793,6 +949,17 @@ impl AudioHost {
             self.graph.destroy_node(id);
         }
         self.drain_wiring_changes();
+
+        // Script stream state follows the instance, not the tree: a detached
+        // recorder keeps its recording until the instance is destroyed.
+        self.streams
+            .retain(|referent, _| self.dom.instance(*referent).is_some());
+        self.analyzers
+            .retain(|referent, _| self.dom.instance(*referent).is_some());
+        self.recorders
+            .retain(|referent, _| self.dom.instance(*referent).is_some());
+        self.access_lists
+            .retain(|referent, _| self.dom.instance(*referent).is_some());
 
         self.sounds.retain(|referent, _| {
             present.contains(referent) || self.detached_audio.contains(referent)
@@ -1421,8 +1588,159 @@ impl AudioHost {
                     }
                 }
             }
+            WirableClass::AudioFilter => {
+                let params = self.filter_params(instance);
+                let bypass = self.read_bool(instance, "Bypass", false);
+                if let Some(node) = self.graph.node_mut(id) {
+                    if !matches!(node.data, NodeData::Filter(_)) {
+                        node.data = NodeData::Filter(FilterNode::default());
+                    }
+                    if let NodeData::Filter(filter) = &mut node.data {
+                        filter.params = params;
+                        filter.bypass = bypass;
+                    }
+                }
+            }
+            WirableClass::AudioStreamReader | WirableClass::AudioStreamWriter => {
+                self.sync_stream(instance);
+            }
+            WirableClass::AudioAnalyzer => self.sync_analyzer(instance),
+            WirableClass::AudioRecorder => self.sync_recorder(instance),
             _ => {}
         }
+    }
+
+    /// Mirrors one stream node's layout and window into its ring buffer.
+    fn sync_stream(&mut self, instance: &Instance) {
+        let referent = instance.referent();
+        let layout = self.channel_layout(instance);
+        let window = self.window_size(instance);
+        let channels = layout.channel_count();
+        let frames = window.frames();
+        match self.streams.get_mut(&referent) {
+            Some(state) => {
+                if state.layout != layout || state.window != window {
+                    state.ring.reconfigure(channels, frames);
+                    state.layout = layout;
+                    state.window = window;
+                }
+            }
+            None => {
+                self.streams.insert(
+                    referent,
+                    StreamInstance {
+                        ring: StreamRing::new(channels, frames),
+                        layout,
+                        window,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Mirrors one analyzer's window and `SpectrumEnabled` flag.
+    fn sync_analyzer(&mut self, instance: &Instance) {
+        let referent = instance.referent();
+        let window = self.window_size(instance);
+        let enabled = self.read_bool(instance, "SpectrumEnabled", true);
+        match self.analyzers.get_mut(&referent) {
+            Some(state) => {
+                if state.window != window {
+                    state.window = window;
+                    state.spectrum.set_window_size(window);
+                }
+                if state.enabled != enabled {
+                    state.enabled = enabled;
+                    state.spectrum.set_enabled(enabled);
+                }
+            }
+            None => {
+                let mut spectrum = SpectrumAnalyzer::new(window);
+                spectrum.set_enabled(enabled);
+                self.analyzers.insert(
+                    referent,
+                    AnalyzerState {
+                        spectrum,
+                        window,
+                        enabled,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Mirrors one recorder's layout; a layout change clears the recording.
+    fn sync_recorder(&mut self, instance: &Instance) {
+        let referent = instance.referent();
+        let layout = self.channel_layout(instance);
+        match self.recorders.get_mut(&referent) {
+            Some(state) => {
+                if state.layout != layout {
+                    state.layout = layout;
+                    state.samples.clear();
+                    state.recording = false;
+                }
+            }
+            None => {
+                self.recorders.insert(
+                    referent,
+                    RecorderState {
+                        layout,
+                        samples: Vec::new(),
+                        recording: false,
+                    },
+                );
+            }
+        }
+    }
+
+    /// The `Enum.AudioWindowSize` of one stream or analyzer node.
+    fn window_size(&self, instance: &Instance) -> AudioWindowSize {
+        let raw = self.read_enum(instance, "WindowSize").unwrap_or(1);
+        match self
+            .enum_item_name("AudioWindowSize", raw)
+            .as_deref()
+            .unwrap_or("Medium")
+        {
+            "Small" => AudioWindowSize::Small,
+            "Large" => AudioWindowSize::Large,
+            _ => AudioWindowSize::Medium,
+        }
+    }
+
+    /// The `Enum.AudioFilterType` of one `AudioFilter`.
+    fn filter_kind(&self, instance: &Instance) -> FilterKind {
+        let raw = self.read_enum(instance, "FilterType").unwrap_or(0);
+        match self
+            .enum_item_name("AudioFilterType", raw)
+            .as_deref()
+            .unwrap_or("Peak")
+        {
+            "LowShelf" => FilterKind::LowShelf,
+            "HighShelf" => FilterKind::HighShelf,
+            "Lowpass6dB" => FilterKind::Lowpass6,
+            "Lowpass12dB" => FilterKind::Lowpass12,
+            "Lowpass24dB" => FilterKind::Lowpass24,
+            "Lowpass48dB" => FilterKind::Lowpass48,
+            "Highpass12dB" => FilterKind::Highpass12,
+            "Highpass24dB" => FilterKind::Highpass24,
+            "Highpass48dB" => FilterKind::Highpass48,
+            "Bandpass" => FilterKind::Bandpass,
+            "Notch" => FilterKind::Notch,
+            _ => FilterKind::Peak,
+        }
+    }
+
+    /// One `AudioFilter`'s parameters with the reference defaults.
+    fn filter_params(&self, instance: &Instance) -> FilterParams {
+        let kind = self.filter_kind(instance);
+        let frequency = self.read_f32(instance, "Frequency", 1_000.0);
+        let q = self.read_f32(instance, "Q", std::f32::consts::FRAC_1_SQRT_2);
+        let gain = self.read_f32(instance, "Gain", 0.0);
+        FilterParams::new(kind, frequency, q, gain).unwrap_or(FilterParams {
+            kind,
+            ..FilterParams::default()
+        })
     }
 
     fn channel_layout(&self, instance: &Instance) -> ChannelLayout {
@@ -1513,6 +1831,31 @@ impl AudioHost {
     }
 
     fn try_load_player(&mut self, referent: Ref, id: u64, asset: &str) {
+        // `AudioRecorder:GetTemporaryContent` names a recording held in this
+        // session. The buffer is already decoded, so no resolver is involved.
+        if let Some(raw) = asset.strip_prefix(RECORDER_CONTENT_PREFIX) {
+            self.player_attempts.insert(referent, asset.to_owned());
+            let recorder = raw.parse::<u64>().ok().and_then(Ref::new);
+            let Some(recorder) = recorder else {
+                return;
+            };
+            let Some(state) = self.recorders.get(&recorder) else {
+                return;
+            };
+            let channels = state.layout.channel_count();
+            if state.samples.is_empty() {
+                return;
+            }
+            let Ok(buffer) = SampleBuffer::new(SAMPLE_RATE, channels, state.samples.clone()) else {
+                return;
+            };
+            let duration = buffer.duration();
+            self.assets.insert(referent, Rc::new(buffer));
+            if let Some(player) = self.graph.node_mut(id).and_then(GraphNode::player_mut) {
+                player.on_loaded(duration);
+            }
+            return;
+        }
         let Some(resolver) = self.resolver.clone() else {
             return;
         };
@@ -2121,6 +2464,599 @@ impl AudioHost {
     }
 }
 
+impl AudioHost {
+    /// Probes the graph once per frame for the script stream objects.
+    ///
+    /// Analyzers meter the signal arriving at their `Input` pin, readers copy
+    /// it into their ring buffer, and a recording recorder appends it to its
+    /// recording. The tap starts at each player's current playhead and does
+    /// not move it, so the block covers the frame about to be advanced.
+    fn advance_taps(&mut self, frames: usize) {
+        if frames == 0 {
+            return;
+        }
+        let updates: Vec<TapUpdate> = {
+            let mut tap = GraphTap::new(&self.graph, SAMPLE_RATE as f32);
+            for (referent, buffer) in &self.assets {
+                tap.add_source(referent.get(), buffer.as_ref());
+            }
+            for (referent, stream) in &self.streams {
+                if self.is_class(*referent, "AudioStreamWriter") {
+                    tap.add_source(referent.get(), &stream.ring);
+                }
+            }
+            let mut updates = Vec::new();
+            if !self.server {
+                for referent in self.analyzers.keys() {
+                    if !self.in_model(*referent) {
+                        continue;
+                    }
+                    tap.set_channels(1);
+                    updates.push(TapUpdate::Analyzer(
+                        *referent,
+                        tap.probe_input_mono(referent.get(), "Input", frames),
+                    ));
+                }
+                for (referent, recorder) in &self.recorders {
+                    if !recorder.recording || !self.in_model(*referent) {
+                        continue;
+                    }
+                    tap.set_channels(recorder.layout.channel_count());
+                    updates.push(TapUpdate::Recorder(
+                        *referent,
+                        tap.probe_input(referent.get(), "Input", frames),
+                    ));
+                }
+            }
+            for (referent, stream) in &self.streams {
+                if !self.is_class(*referent, "AudioStreamReader") || !self.in_model(*referent) {
+                    continue;
+                }
+                tap.set_channels(stream.layout.channel_count());
+                updates.push(TapUpdate::Reader(
+                    *referent,
+                    tap.probe_input(referent.get(), "Input", frames),
+                ));
+            }
+            updates
+        };
+        for update in updates {
+            match update {
+                TapUpdate::Analyzer(referent, samples) => {
+                    if let Some(state) = self.analyzers.get_mut(&referent) {
+                        state.spectrum.push(&samples);
+                    }
+                }
+                TapUpdate::Reader(referent, samples) => {
+                    if let Some(state) = self.streams.get_mut(&referent) {
+                        state.ring.write(&samples);
+                    }
+                }
+                TapUpdate::Recorder(referent, samples) => {
+                    if let Some(state) = self.recorders.get_mut(&referent) {
+                        let channels = state.layout.channel_count();
+                        let limit =
+                            (RECORDER_LIMIT_SECONDS * f64::from(SAMPLE_RATE)) as usize * channels;
+                        let room = limit.saturating_sub(state.samples.len());
+                        let take = room.min(samples.len());
+                        state.samples.extend_from_slice(&samples[..take]);
+                        if state.samples.len() >= limit {
+                            state.recording = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether `referent` names an instance of `class`.
+    fn is_class(&self, referent: Ref, class: &str) -> bool {
+        self.dom
+            .instance(referent)
+            .is_some_and(|instance| instance.class_name() == class)
+    }
+
+    /// Whether `referent` is a descendant of the `DataModel`.
+    fn in_model(&self, referent: Ref) -> bool {
+        self.dom
+            .instance(referent)
+            .is_some_and(|instance| instance.is_descendant_of(&self.dom.root()))
+    }
+
+    // -- Script stream, metering and media methods ------------------------
+
+    /// `AudioAnalyzer:GetSpectrum`.
+    fn analyzer_method(
+        &mut self,
+        instance: &Instance,
+        method: &str,
+        _args: &[AudioArgument],
+    ) -> Result<Option<AudioResultValue>, AudioServiceError> {
+        if method != "GetSpectrum" {
+            return Ok(None);
+        }
+        let referent = instance.referent();
+        self.sync_analyzer(instance);
+        let enabled = self.read_bool(instance, "SpectrumEnabled", true);
+        let refused = self.server
+            || !enabled
+            || self.upstream_reaches(referent.get(), WirableClass::AudioDeviceInput);
+        if refused {
+            return Ok(Some(AudioResultValue::Array(Vec::new())));
+        }
+        let bins = self
+            .analyzers
+            .get(&referent)
+            .map(|state| state.spectrum.spectrum().to_vec())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|value| AudioValue::Variant(Variant::Float32(value)))
+            .collect();
+        Ok(Some(AudioResultValue::Array(bins)))
+    }
+
+    /// `AudioDeviceInput:GetUserIdAccessList` and
+    /// `AudioDeviceInput:SetUserIdAccessList`.
+    fn device_input_method(
+        &mut self,
+        instance: &Instance,
+        method: &str,
+        args: &[AudioArgument],
+    ) -> Result<Option<AudioResultValue>, AudioServiceError> {
+        let referent = instance.referent();
+        match method {
+            "GetUserIdAccessList" => {
+                let list = self
+                    .access_lists
+                    .get(&referent)
+                    .map(|list| {
+                        list.iter()
+                            .map(|id| AudioValue::Variant(Variant::Int64(*id)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(Some(AudioResultValue::Array(list)))
+            }
+            "SetUserIdAccessList" => {
+                let Some(AudioArgument::Array(values)) = args.first() else {
+                    return Err(AudioServiceError::InvalidArgument(
+                        "SetUserIdAccessList expects an array of user ids".to_owned(),
+                    ));
+                };
+                let mut list = Vec::with_capacity(values.len());
+                for value in values {
+                    let id = match value {
+                        Variant::Int64(value) => *value,
+                        Variant::Int32(value) => i64::from(*value),
+                        Variant::Float64(value)
+                            if value.is_finite()
+                                && value.fract() == 0.0
+                                && *value >= 0.0
+                                && *value <= i64::MAX as f64 =>
+                        {
+                            *value as i64
+                        }
+                        _ => {
+                            return Err(AudioServiceError::InvalidArgument(
+                                "SetUserIdAccessList expects whole non-negative user ids"
+                                    .to_owned(),
+                            ));
+                        }
+                    };
+                    if !list.contains(&id) {
+                        list.push(id);
+                    }
+                }
+                self.access_lists.insert(referent, list);
+                Ok(Some(nil_result()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `AudioFilter:GetGainAt`.
+    fn filter_method(
+        &mut self,
+        instance: &Instance,
+        method: &str,
+        args: &[AudioArgument],
+    ) -> Result<Option<AudioResultValue>, AudioServiceError> {
+        if method != "GetGainAt" {
+            return Ok(None);
+        }
+        let frequency = number(args, 0)?;
+        if !frequency.is_finite() || frequency < 0.0 {
+            return Err(AudioServiceError::InvalidArgument(
+                "GetGainAt expects a frequency of at least 0 Hz".to_owned(),
+            ));
+        }
+        self.sync_node(instance);
+        let params = self.filter_params(instance);
+        let gain = params.gain_at_db(frequency as f32, SAMPLE_RATE as f32);
+        Ok(Some(values(vec![AudioValue::Variant(Variant::Float32(
+            gain,
+        ))])))
+    }
+
+    /// `AudioRecorder` recording control.
+    fn recorder_method(
+        &mut self,
+        instance: &Instance,
+        method: &str,
+        _args: &[AudioArgument],
+    ) -> Result<Option<AudioResultValue>, AudioServiceError> {
+        let referent = instance.referent();
+        self.sync_recorder(instance);
+        let limit_samples = || (RECORDER_LIMIT_SECONDS * f64::from(SAMPLE_RATE)) as usize;
+        match method {
+            "CanRecordAsync" => {
+                let can = match self.recorders.get(&referent) {
+                    Some(state) => {
+                        state.samples.len() / state.layout.channel_count() < limit_samples()
+                    }
+                    None => true,
+                };
+                Ok(Some(values(vec![AudioValue::Variant(Variant::Bool(can))])))
+            }
+            "Clear" => {
+                if let Some(state) = self.recorders.get_mut(&referent) {
+                    state.samples.clear();
+                    state.recording = false;
+                }
+                Ok(Some(nil_result()))
+            }
+            "Stop" => {
+                if let Some(state) = self.recorders.get_mut(&referent) {
+                    state.recording = false;
+                }
+                Ok(Some(nil_result()))
+            }
+            "RecordAsync" => {
+                let Some(state) = self.recorders.get_mut(&referent) else {
+                    return Err(AudioServiceError::MissingInstance);
+                };
+                if state.recording {
+                    return Err(AudioServiceError::InvalidArgument(
+                        "AudioRecorder:RecordAsync is already recording".to_owned(),
+                    ));
+                }
+                if state.samples.len() / state.layout.channel_count() >= limit_samples() {
+                    return Err(AudioServiceError::InvalidArgument(
+                        "AudioRecorder:RecordAsync cannot start: the recording reached its \
+                         60 second limit; call Clear first"
+                            .to_owned(),
+                    ));
+                }
+                state.recording = true;
+                Ok(Some(nil_result()))
+            }
+            "GetTemporaryContent" => {
+                let uri = format!("{RECORDER_CONTENT_PREFIX}{}", referent.get());
+                Ok(Some(values(vec![AudioValue::Variant(Variant::Content(
+                    rbx_variant::Content::Uri(uri),
+                ))])))
+            }
+            "GetUnrecordableInstancesAsync" => {
+                self.sync_node(instance);
+                let unrecordable = self
+                    .unrecordable_instances(referent.get())
+                    .into_iter()
+                    .map(|id| AudioValue::Variant(Variant::Ref(Ref::new(id))))
+                    .collect();
+                Ok(Some(AudioResultValue::Array(unrecordable)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The `AudioDeviceInput` nodes upstream of a recorder's `Input` pin.
+    fn unrecordable_instances(&self, recorder: u64) -> Vec<u64> {
+        let mut found = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![recorder];
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            for binding in self.graph.connected_bindings().values() {
+                if binding.target != current {
+                    continue;
+                }
+                if self
+                    .graph
+                    .node(binding.source)
+                    .is_some_and(|node| node.class == WirableClass::AudioDeviceInput)
+                {
+                    found.push(binding.source);
+                }
+                stack.push(binding.source);
+            }
+        }
+        found
+    }
+
+    /// `AudioStreamReader:Read`/`Peek` and `AudioStreamWriter:Write`/`Space`.
+    fn stream_method(
+        &mut self,
+        instance: &Instance,
+        method: &str,
+        args: &[AudioArgument],
+        reader: bool,
+    ) -> Result<Option<AudioResultValue>, AudioServiceError> {
+        let referent = instance.referent();
+        self.sync_stream(instance);
+        let Some(state) = self.streams.get_mut(&referent) else {
+            return Err(AudioServiceError::MissingInstance);
+        };
+        let layout = state.layout;
+        let channels = layout.channel_count();
+        match (method, reader) {
+            ("Space", false) => Ok(Some(values(vec![AudioValue::Variant(Variant::Int64(
+                state.ring.space() as i64,
+            ))]))),
+            ("Read", true) | ("Peek", true) => {
+                let Some(AudioArgument::Buffers(columns)) = args.first() else {
+                    return Err(AudioServiceError::InvalidArgument(
+                        "Read and Peek expect an array of buffers".to_owned(),
+                    ));
+                };
+                if columns.len() != channels {
+                    return Err(AudioServiceError::InvalidArgument(format!(
+                        "AudioStreamReader:{method} expects {channels} buffers for its \
+                         {layout:?} layout, got {}",
+                        columns.len()
+                    )));
+                }
+                let frames = columns.iter().map(Vec::len).min().unwrap_or(0);
+                let mut interleaved = vec![0.0f32; frames * channels];
+                let moved = if method == "Read" {
+                    state.ring.read(&mut interleaved)
+                } else {
+                    state.ring.peek(&mut interleaved)
+                };
+                let mut output = Vec::with_capacity(channels);
+                for channel in 0..channels {
+                    output.push(
+                        (0..moved)
+                            .map(|frame| interleaved[frame * channels + channel])
+                            .collect(),
+                    );
+                }
+                Ok(Some(AudioResultValue::Buffers {
+                    frames: moved,
+                    channels: output,
+                }))
+            }
+            ("Write", false) => {
+                let Some(AudioArgument::Buffers(columns)) = args.first() else {
+                    return Err(AudioServiceError::InvalidArgument(
+                        "Write expects an array of buffers".to_owned(),
+                    ));
+                };
+                if columns.len() != channels {
+                    return Err(AudioServiceError::InvalidArgument(format!(
+                        "AudioStreamWriter:Write expects {channels} buffers for its {layout:?} \
+                         layout, got {}",
+                        columns.len()
+                    )));
+                }
+                let frames = columns.iter().map(Vec::len).min().unwrap_or(0);
+                let mut interleaved = Vec::with_capacity(frames * channels);
+                for frame in 0..frames {
+                    for column in columns {
+                        let sample = column[frame];
+                        if !sample.is_finite() {
+                            return Err(AudioServiceError::InvalidArgument(
+                                "stream samples must be finite".to_owned(),
+                            ));
+                        }
+                        interleaved.push(sample);
+                    }
+                }
+                let written = state.ring.write(&interleaved);
+                Ok(Some(AudioResultValue::Buffers {
+                    frames: written,
+                    channels: Vec::new(),
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `AudioTextToSpeech`: the player surface plus the speech-only members.
+    fn text_to_speech_method(
+        &mut self,
+        instance: &Instance,
+        method: &str,
+        args: &[AudioArgument],
+    ) -> Result<Option<AudioResultValue>, AudioServiceError> {
+        let player = self.player_method(instance, method, args)?;
+        if player.is_some() {
+            return Ok(player);
+        }
+        match method {
+            "Pause" => {
+                self.sync_node(instance);
+                if let Some(player) = self
+                    .graph
+                    .node_mut(instance.referent().get())
+                    .and_then(GraphNode::player_mut)
+                {
+                    // `Pause` keeps `TimePosition` and stops the playhead.
+                    player.stop(None);
+                }
+                Ok(Some(nil_result()))
+            }
+            "Unload" => {
+                self.sync_node(instance);
+                if let Some(player) = self
+                    .graph
+                    .node_mut(instance.referent().get())
+                    .and_then(GraphNode::player_mut)
+                {
+                    player.unload();
+                }
+                self.store(instance, "TimePosition", Variant::Float64(0.0))?;
+                Ok(Some(nil_result()))
+            }
+            "LoadAsync" => Err(unavailable(
+                "AudioTextToSpeech",
+                "LoadAsync",
+                "this host has no text-to-speech synthesiser; speech audio is generated by \
+                 Roblox's speech service",
+            )),
+            "GetWaveformAsync" => {
+                match args.first() {
+                    Some(AudioArgument::Value(Variant::NumberRange(_))) => {}
+                    _ => {
+                        return Err(AudioServiceError::InvalidArgument(
+                            "GetWaveformAsync expects a NumberRange time range".to_owned(),
+                        ));
+                    }
+                }
+                if number(args, 1)? < 1.0 {
+                    return Err(AudioServiceError::InvalidArgument(
+                        "GetWaveformAsync expects at least one sample".to_owned(),
+                    ));
+                }
+                Err(unavailable(
+                    "AudioTextToSpeech",
+                    "GetWaveformAsync",
+                    "this host has no text-to-speech synthesiser; there is no generated \
+                     waveform to sample",
+                ))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `RealtimeMedia`: connection control, with the transport unavailable.
+    fn realtime_media_method(
+        &mut self,
+        instance: &Instance,
+        method: &str,
+        args: &[AudioArgument],
+    ) -> Result<Option<AudioResultValue>, AudioServiceError> {
+        match method {
+            "ConnectAsync" => {
+                let _ = string(args, 0)?;
+                if !matches!(args.get(1), Some(AudioArgument::Array(_))) {
+                    return Err(AudioServiceError::InvalidArgument(
+                        "ConnectAsync expects a connection-parameters table".to_owned(),
+                    ));
+                }
+                let _ = instance;
+                Err(unavailable(
+                    "RealtimeMedia",
+                    "ConnectAsync",
+                    "this host has no realtime media transport",
+                ))
+            }
+            "SendMessage" => {
+                let _ = string(args, 0)?;
+                let binary = match args.get(1) {
+                    Some(AudioArgument::Value(Variant::Bool(value))) => *value,
+                    _ => {
+                        return Err(AudioServiceError::InvalidArgument(
+                            "SendMessage expects a binary flag".to_owned(),
+                        ));
+                    }
+                };
+                let _ = binary;
+                Err(unavailable(
+                    "RealtimeMedia",
+                    "SendMessage",
+                    "this host has no realtime media transport",
+                ))
+            }
+            // A client that never connected has nothing to disconnect; the
+            // documented `Disconnected(expected, reason)` event only follows a
+            // real connection.
+            "Disconnect" => Ok(Some(nil_result())),
+            _ => Ok(None),
+        }
+    }
+
+    /// `VideoPlayer`: state and validation, with decoding unavailable.
+    fn video_player_method(
+        &mut self,
+        instance: &Instance,
+        method: &str,
+        _args: &[AudioArgument],
+    ) -> Result<Option<AudioResultValue>, AudioServiceError> {
+        match method {
+            "Play" => Err(unavailable(
+                "VideoPlayer",
+                "Play",
+                "this host has no video decoder; VideoContent cannot be decoded or rendered",
+            )),
+            "LoadAsync" => Err(unavailable(
+                "VideoPlayer",
+                "LoadAsync",
+                "this host has no video decoder; VideoContent cannot be decoded or rendered",
+            )),
+            // Nothing is decoding, so pausing keeps the stored position and
+            // `IsPlaying` stays false.
+            "Pause" => {
+                self.sync_node(instance);
+                Ok(Some(nil_result()))
+            }
+            "Unload" => {
+                self.store(instance, "TimePosition", Variant::Float64(0.0))?;
+                Ok(Some(nil_result()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `VideoFrame:Play`/`Pause`: sets `Playing`, the documented effect.
+    fn video_frame_method(
+        &mut self,
+        instance: &Instance,
+        method: &str,
+        _args: &[AudioArgument],
+    ) -> Result<Option<AudioResultValue>, AudioServiceError> {
+        let playing = match method {
+            "Play" => true,
+            "Pause" => false,
+            _ => return Ok(None),
+        };
+        self.store(instance, "Playing", Variant::Bool(playing))?;
+        Ok(Some(nil_result()))
+    }
+
+    /// `VideoSampler:GetSamplesAtTimesAsync`.
+    fn video_sampler_method(
+        &mut self,
+        instance: &Instance,
+        method: &str,
+        args: &[AudioArgument],
+    ) -> Result<Option<AudioResultValue>, AudioServiceError> {
+        if method != "GetSamplesAtTimesAsync" {
+            return Ok(None);
+        }
+        let Some(AudioArgument::Array(times)) = args.first() else {
+            return Err(AudioServiceError::InvalidArgument(
+                "GetSamplesAtTimesAsync expects an array of timestamps".to_owned(),
+            ));
+        };
+        for time in times {
+            let time = f64_value(time)?;
+            if !time.is_finite() || time < 0.0 {
+                return Err(AudioServiceError::InvalidArgument(
+                    "GetSamplesAtTimesAsync timestamps must be finite and at least 0".to_owned(),
+                ));
+            }
+        }
+        let _ = instance;
+        Err(unavailable(
+            "VideoSampler",
+            "GetSamplesAtTimesAsync",
+            "this host has no video decoder; frames cannot be sampled",
+        ))
+    }
+}
+
 impl AudioService for AudioHost {
     fn advance(&mut self, seconds: f64) {
         let delta = if seconds.is_finite() && seconds > 0.0 {
@@ -2148,10 +3084,17 @@ impl AudioService for AudioHost {
             local.sound.advance(delta);
             local.sound.take_events();
         }
+        let frames = (delta * f64::from(SAMPLE_RATE)).round() as usize;
+        self.advance_taps(frames);
         let player_ids: Vec<u64> = self
             .graph
             .nodes()
-            .filter(|node| node.class == WirableClass::AudioPlayer)
+            .filter(|node| {
+                matches!(
+                    node.class,
+                    WirableClass::AudioPlayer | WirableClass::AudioTextToSpeech
+                )
+            })
             .map(|node| node.id)
             .collect();
         for id in player_ids {
@@ -2195,7 +3138,7 @@ impl AudioService for AudioHost {
                     | "GetListenerWorldCFrame"
                     | "GetMixerTime"
             ),
-            "AudioPlayer" | "AudioTextToSpeech" => matches!(
+            "AudioPlayer" => matches!(
                 method,
                 "Play"
                     | "Stop"
@@ -2205,6 +3148,77 @@ impl AudioService for AudioHost {
                     | "GetInputPins"
                     | "GetOutputPins"
             ),
+            "AudioTextToSpeech" => matches!(
+                method,
+                "Play"
+                    | "Stop"
+                    | "Cancel"
+                    | "Pause"
+                    | "Unload"
+                    | "LoadAsync"
+                    | "GetWaveformAsync"
+                    | "GetPlaybackState"
+                    | "GetConnectedWires"
+                    | "GetInputPins"
+                    | "GetOutputPins"
+            ),
+            "AudioAnalyzer" => matches!(
+                method,
+                "GetSpectrum" | "GetConnectedWires" | "GetInputPins" | "GetOutputPins"
+            ),
+            "AudioDeviceInput" => matches!(
+                method,
+                "GetUserIdAccessList"
+                    | "SetUserIdAccessList"
+                    | "GetConnectedWires"
+                    | "GetInputPins"
+                    | "GetOutputPins"
+            ),
+            "AudioFilter" => matches!(
+                method,
+                "GetGainAt" | "GetConnectedWires" | "GetInputPins" | "GetOutputPins"
+            ),
+            "AudioRecorder" => matches!(
+                method,
+                "CanRecordAsync"
+                    | "Clear"
+                    | "GetTemporaryContent"
+                    | "GetUnrecordableInstancesAsync"
+                    | "RecordAsync"
+                    | "Stop"
+                    | "GetConnectedWires"
+                    | "GetInputPins"
+                    | "GetOutputPins"
+            ),
+            "AudioStreamReader" => matches!(
+                method,
+                "Peek" | "Read" | "GetConnectedWires" | "GetInputPins" | "GetOutputPins"
+            ),
+            "AudioStreamWriter" => matches!(
+                method,
+                "Space" | "Write" | "GetConnectedWires" | "GetInputPins" | "GetOutputPins"
+            ),
+            "RealtimeMedia" => matches!(
+                method,
+                "ConnectAsync"
+                    | "Disconnect"
+                    | "SendMessage"
+                    | "GetConnectedWires"
+                    | "GetInputPins"
+                    | "GetOutputPins"
+            ),
+            "VideoPlayer" => matches!(
+                method,
+                "LoadAsync"
+                    | "Pause"
+                    | "Play"
+                    | "Unload"
+                    | "GetConnectedWires"
+                    | "GetInputPins"
+                    | "GetOutputPins"
+            ),
+            "VideoFrame" => matches!(method, "Play" | "Pause"),
+            "VideoSampler" => method == "GetSamplesAtTimesAsync",
             "AudioEmitter" => matches!(
                 method,
                 "GetAudibilityFor"
@@ -2226,6 +3240,7 @@ impl AudioService for AudioHost {
                     | "SetDistanceAttenuation"
                     | "GetAngleAttenuation"
                     | "SetAngleAttenuation"
+                    | "GetAudibilityFor"
                     | "GetConnectedWires"
                     | "GetInputPins"
                     | "GetOutputPins"
@@ -2244,9 +3259,63 @@ impl AudioService for AudioHost {
 
     fn property(&mut self, instance: Ref, property: &str) -> Option<Variant> {
         let instance = self.dom.instance(instance)?;
+        let referent = instance.referent();
         match instance.class_name() {
             "Sound" => self.sound_property(&instance, property),
             "AudioPlayer" | "AudioTextToSpeech" => self.player_property(&instance, property),
+            "AudioAnalyzer" => {
+                if !matches!(property, "PeakLevel" | "RmsLevel") {
+                    return None;
+                }
+                self.sync_analyzer(&instance);
+                let (peak, rms) = match self.analyzers.get(&referent) {
+                    Some(state) if !self.server => (state.spectrum.peak(), state.spectrum.rms()),
+                    _ => (0.0, 0.0),
+                };
+                Some(Variant::Float32(if property == "PeakLevel" {
+                    peak
+                } else {
+                    rms
+                }))
+            }
+            "AudioStreamReader" | "AudioStreamWriter" => match property {
+                "SampleRate" => Some(Variant::Int32(SAMPLE_RATE as i32)),
+                // `Enum.AudioSampleFormat.Float32`.
+                "SampleFormat" => Some(Variant::Enum(EnumValue(1))),
+                _ => None,
+            },
+            "AudioRecorder" => {
+                self.sync_recorder(&instance);
+                let state = self.recorders.get(&referent);
+                match property {
+                    "IsRecording" => {
+                        Some(Variant::Bool(state.is_some_and(|state| state.recording)))
+                    }
+                    "TimeLength" => {
+                        let frames = state.map_or(0, |state| {
+                            state.samples.len() / state.layout.channel_count()
+                        });
+                        Some(Variant::Float64(frames as f64 / f64::from(SAMPLE_RATE)))
+                    }
+                    _ => None,
+                }
+            }
+            "VideoPlayer" | "VideoFrame" => match property {
+                "IsLoaded" | "IsPlaying" => Some(Variant::Bool(false)),
+                "TimeLength" => Some(Variant::Float64(0.0)),
+                "Resolution" => Some(Variant::Vector2(rbx_math::Vector2::new(0.0, 0.0))),
+                _ => None,
+            },
+            "VideoSampler" => match property {
+                "TimeLength" => Some(Variant::Float64(0.0)),
+                _ => None,
+            },
+            "RealtimeMedia" => match property {
+                "IsConnected" | "AudioInputActive" | "IsConnectionWeak" => {
+                    Some(Variant::Bool(false))
+                }
+                _ => None,
+            },
             "Wire" => {
                 if property != "Connected" {
                     return None;
@@ -2284,6 +3353,68 @@ impl AudioService for AudioHost {
             self.detached_audio.insert(instance.referent());
         }
         match (class, property) {
+            // `AudioTextToSpeech` narrows the player ranges: `Volume` is
+            // 0..3, `Speed` 0.5..2, `Pitch` -12..12 semitones and
+            // `PlaybackSpeed` 0..20. `Text` is limited to 300 characters.
+            ("AudioTextToSpeech", "Volume") => {
+                let volume = f32_value(value)?.clamp(0.0, 3.0);
+                self.store(&instance, property, Variant::Float32(volume))?;
+                Ok(true)
+            }
+            ("AudioTextToSpeech", "Speed") => {
+                let speed = f32_value(value)?.clamp(0.5, 2.0);
+                self.store(&instance, property, Variant::Float32(speed))?;
+                Ok(true)
+            }
+            ("AudioTextToSpeech", "Pitch") => {
+                let pitch = f32_value(value)?.clamp(-12.0, 12.0);
+                self.store(&instance, property, Variant::Float32(pitch))?;
+                Ok(true)
+            }
+            ("AudioTextToSpeech", "PlaybackSpeed") => {
+                let speed = f64_value(value)?;
+                if speed.is_nan() {
+                    return Err(AudioServiceError::NotANumber);
+                }
+                self.store(
+                    &instance,
+                    property,
+                    Variant::Float64(speed.clamp(0.0, 20.0)),
+                )?;
+                Ok(true)
+            }
+            ("AudioTextToSpeech", "Text") => {
+                let Variant::String(text) = value else {
+                    return Err(AudioServiceError::InvalidArgument(
+                        "Text must be a string".to_owned(),
+                    ));
+                };
+                if text.chars().count() > 300 {
+                    return Err(AudioServiceError::InvalidArgument(
+                        "AudioTextToSpeech.Text is limited to 300 characters".to_owned(),
+                    ));
+                }
+                self.store(&instance, property, Variant::String(text.clone()))?;
+                Ok(true)
+            }
+            ("VideoFrame", "Volume") => {
+                let volume = f32_value(value)?.clamp(0.0, 100.0);
+                self.store(&instance, property, Variant::Float32(volume))?;
+                Ok(true)
+            }
+            ("VideoPlayer", "Volume") => {
+                let volume = f32_value(value)?.clamp(0.0, 3.0);
+                self.store(&instance, property, Variant::Float32(volume))?;
+                Ok(true)
+            }
+            ("VideoPlayer" | "VideoFrame", "TimePosition") => {
+                let position = f64_value(value)?;
+                if position.is_nan() {
+                    return Err(AudioServiceError::NotANumber);
+                }
+                self.store(&instance, property, Variant::Float64(position.max(0.0)))?;
+                Ok(true)
+            }
             ("Sound", "Playing") => {
                 let playing = bool_value(value)?;
                 self.ensure_sound(&instance);
@@ -2343,12 +3474,12 @@ impl AudioService for AudioHost {
                 }
                 Ok(true)
             }
-            ("AudioPlayer" | "AudioTextToSpeech", "Volume") => {
+            ("AudioPlayer", "Volume") => {
                 let volume = f32_value(value)?.clamp(0.0, 10.0);
                 self.store(&instance, property, Variant::Float32(volume))?;
                 Ok(true)
             }
-            ("AudioPlayer" | "AudioTextToSpeech", "PlaybackSpeed") => {
+            ("AudioPlayer", "PlaybackSpeed") => {
                 let speed = f64_value(value)?.clamp(0.0, 20.0);
                 self.store(&instance, property, Variant::Float64(speed))?;
                 Ok(true)
@@ -2384,10 +3515,30 @@ impl AudioService for AudioHost {
         let Some(instance) = self.dom.instance(instance) else {
             return Err(AudioServiceError::MissingInstance);
         };
+        // Every wirable class shares the pin queries, whichever class-specific
+        // dispatch the member name would otherwise take.
+        if matches!(
+            method,
+            "GetConnectedWires" | "GetInputPins" | "GetOutputPins"
+        ) && wirable_class(instance.class_name()).is_some()
+        {
+            return self.endpoint_method(&instance, method, args);
+        }
         match instance.class_name() {
             "Sound" => Ok(self.sound_method(&instance, method)),
             "SoundService" => self.sound_service_method(&instance, method, args),
-            "AudioPlayer" | "AudioTextToSpeech" => self.player_method(&instance, method, args),
+            "AudioPlayer" => self.player_method(&instance, method, args),
+            "AudioTextToSpeech" => self.text_to_speech_method(&instance, method, args),
+            "AudioAnalyzer" => self.analyzer_method(&instance, method, args),
+            "AudioDeviceInput" => self.device_input_method(&instance, method, args),
+            "AudioFilter" => self.filter_method(&instance, method, args),
+            "AudioRecorder" => self.recorder_method(&instance, method, args),
+            "AudioStreamReader" => self.stream_method(&instance, method, args, true),
+            "AudioStreamWriter" => self.stream_method(&instance, method, args, false),
+            "RealtimeMedia" => self.realtime_media_method(&instance, method, args),
+            "VideoPlayer" => self.video_player_method(&instance, method, args),
+            "VideoFrame" => self.video_frame_method(&instance, method, args),
+            "VideoSampler" => self.video_sampler_method(&instance, method, args),
             "Wire" => {
                 if method != "RenameToDefault" {
                     return Ok(None);
@@ -2612,6 +3763,10 @@ const AUDIO_CLASSES: &[&str] = &[
     "AudioGate",
     "AudioChannelMixer",
     "AudioChannelSplitter",
+    "AudioStreamReader",
+    "AudioStreamWriter",
+    "AudioWindSynthesizer",
+    "RealtimeMedia",
     "VideoPlayer",
     "VideoDisplay",
     "ChorusSoundEffect",
@@ -2651,6 +3806,10 @@ fn wirable_class(class: &str) -> Option<WirableClass> {
         "AudioGate" => WirableClass::AudioGate,
         "AudioChannelMixer" => WirableClass::AudioChannelMixer,
         "AudioChannelSplitter" => WirableClass::AudioChannelSplitter,
+        "AudioStreamReader" => WirableClass::AudioStreamReader,
+        "AudioStreamWriter" => WirableClass::AudioStreamWriter,
+        "AudioWindSynthesizer" => WirableClass::AudioWindSynthesizer,
+        "RealtimeMedia" => WirableClass::RealtimeMedia,
         "VideoPlayer" => WirableClass::VideoPlayer,
         "VideoDisplay" => WirableClass::VideoDisplay,
         _ => return None,
@@ -2689,6 +3848,14 @@ fn map_sound_event(event: EngineSoundEvent) -> HostSoundEvent {
 
 fn nil_result() -> AudioResultValue {
     AudioResultValue::Values(Vec::new())
+}
+
+/// A typed failure naming the script member and the backend it needs.
+fn unavailable(class: &str, member: &str, reason: &str) -> AudioServiceError {
+    AudioServiceError::Unavailable {
+        member: format!("{class}:{member}"),
+        reason: reason.to_owned(),
+    }
 }
 
 fn values(values: Vec<AudioValue>) -> AudioResultValue {

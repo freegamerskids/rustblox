@@ -547,9 +547,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | Callbacks | 21 |
 | Events | 11133 |
 | Reflected function/callback members | 44573 |
-| Members with dedicated behaviour | 44256 |
-| Members with the not-implemented placeholder | 317 |
-| Distinct implemented member names | 3191 |
+| Members with dedicated behaviour | 44300 |
+| Members with the not-implemented placeholder | 273 |
+| Distinct implemented member names | 3208 |
 
 
 | Class | Properties | Readable | Gated | Refused | Functions | Callbacks | Events | Implemented |
@@ -611,36 +611,36 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `Atmosphere` | 30 | 15 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `AtmosphereSensor` | 26 | 11 | 15 | 0 | 43 | 0 | 11 | 42 |
 | `Attachment` | 36 | 21 | 15 | 0 | 47 | 0 | 10 | 42 |
-| `AudioAnalyzer` | 27 | 12 | 15 | 0 | 46 | 0 | 11 | 45 |
+| `AudioAnalyzer` | 27 | 12 | 15 | 0 | 46 | 0 | 11 | 46 |
 | `AudioChannelMixer` | 24 | 9 | 15 | 0 | 45 | 0 | 11 | 45 |
 | `AudioChannelSplitter` | 24 | 9 | 15 | 0 | 45 | 0 | 11 | 45 |
 | `AudioChorus` | 27 | 12 | 15 | 0 | 45 | 0 | 11 | 45 |
 | `AudioCompressor` | 30 | 14 | 16 | 0 | 45 | 0 | 11 | 45 |
-| `AudioDeviceInput` | 36 | 13 | 23 | 0 | 47 | 0 | 11 | 45 |
+| `AudioDeviceInput` | 36 | 13 | 23 | 0 | 47 | 0 | 11 | 47 |
 | `AudioDeviceOutput` | 24 | 9 | 15 | 0 | 45 | 0 | 11 | 45 |
 | `AudioDistortion` | 25 | 10 | 15 | 0 | 45 | 0 | 11 | 45 |
 | `AudioEcho` | 29 | 14 | 15 | 0 | 46 | 0 | 11 | 46 |
 | `AudioEmitter` | 35 | 18 | 17 | 0 | 52 | 0 | 11 | 52 |
 | `AudioEqualizer` | 29 | 13 | 16 | 0 | 45 | 0 | 11 | 45 |
 | `AudioFader` | 25 | 10 | 15 | 0 | 45 | 0 | 11 | 45 |
-| `AudioFilter` | 29 | 13 | 16 | 0 | 46 | 0 | 11 | 45 |
+| `AudioFilter` | 29 | 13 | 16 | 0 | 46 | 0 | 11 | 46 |
 | `AudioFlanger` | 27 | 12 | 15 | 0 | 45 | 0 | 11 | 45 |
 | `AudioFocusService` | 23 | 8 | 15 | 0 | 47 | 0 | 14 | 47 |
 | `AudioGate` | 27 | 12 | 15 | 0 | 46 | 0 | 11 | 46 |
 | `AudioLimiter` | 27 | 11 | 16 | 0 | 45 | 0 | 11 | 45 |
-| `AudioListener` | 33 | 16 | 17 | 0 | 53 | 0 | 11 | 52 |
+| `AudioListener` | 33 | 16 | 17 | 0 | 53 | 0 | 11 | 53 |
 | `AudioPages` | 24 | 9 | 15 | 0 | 44 | 0 | 10 | 42 |
 | `AudioPitchShifter` | 26 | 11 | 15 | 0 | 45 | 0 | 11 | 45 |
 | `AudioPlayer` | 38 | 22 | 16 | 0 | 50 | 0 | 13 | 49 |
-| `AudioRecorder` | 26 | 11 | 15 | 0 | 51 | 0 | 11 | 45 |
+| `AudioRecorder` | 26 | 11 | 15 | 0 | 51 | 0 | 11 | 51 |
 | `AudioReverb` | 36 | 21 | 15 | 0 | 46 | 0 | 11 | 46 |
 | `AudioSearchParams` | 34 | 19 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `AudioSpeechToText` | 33 | 11 | 22 | 0 | 45 | 0 | 12 | 45 |
-| `AudioStreamReader` | 27 | 12 | 15 | 0 | 47 | 0 | 11 | 42 |
-| `AudioStreamWriter` | 27 | 12 | 15 | 0 | 47 | 0 | 11 | 42 |
-| `AudioTextToSpeech` | 35 | 20 | 15 | 0 | 51 | 0 | 13 | 47 |
+| `AudioStreamReader` | 27 | 12 | 15 | 0 | 47 | 0 | 11 | 47 |
+| `AudioStreamWriter` | 27 | 12 | 15 | 0 | 47 | 0 | 11 | 47 |
+| `AudioTextToSpeech` | 35 | 20 | 15 | 0 | 51 | 0 | 13 | 51 |
 | `AudioTremolo` | 30 | 15 | 15 | 0 | 45 | 0 | 11 | 45 |
-| `AudioWindSynthesizer` | 28 | 13 | 15 | 0 | 45 | 0 | 11 | 42 |
+| `AudioWindSynthesizer` | 28 | 13 | 15 | 0 | 45 | 0 | 11 | 45 |
 | `AuroraScript` | 36 | 12 | 23 | 1 | 47 | 0 | 12 | 43 |
 | `AuroraScriptObject` | 29 | 11 | 18 | 0 | 44 | 0 | 10 | 44 |
 | `AuroraScriptService` | 23 | 8 | 15 | 0 | 51 | 0 | 10 | 51 |
@@ -1187,7 +1187,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `RTAnimationTracker` | 28 | 13 | 15 | 0 | 43 | 0 | 12 | 43 |
 | `RayValue` | 24 | 9 | 15 | 0 | 42 | 0 | 11 | 42 |
 | `RbxAnalyticsService` | 23 | 8 | 15 | 0 | 63 | 0 | 10 | 63 |
-| `RealtimeMedia` | 27 | 11 | 16 | 0 | 48 | 0 | 14 | 42 |
+| `RealtimeMedia` | 27 | 11 | 16 | 0 | 48 | 0 | 14 | 48 |
 | `RecommendationPages` | 24 | 9 | 15 | 0 | 44 | 0 | 10 | 42 |
 | `RecommendationService` | 23 | 8 | 15 | 0 | 50 | 0 | 10 | 50 |
 | `ReflectionMetadata` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
@@ -1411,7 +1411,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `TextDocument` | 24 | 9 | 15 | 0 | 43 | 0 | 10 | 42 |
 | `TextFilterResult` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 42 |
 | `TextFilterTranslatedResult` | 25 | 10 | 15 | 0 | 44 | 0 | 10 | 42 |
-| `TextGenerator` | 27 | 12 | 15 | 0 | 43 | 0 | 10 | 42 |
+| `TextGenerator` | 27 | 12 | 15 | 0 | 43 | 0 | 10 | 43 |
 | `TextLabel` | 108 | 75 | 33 | 0 | 49 | 0 | 29 | 49 |
 | `TextService` | 23 | 8 | 15 | 0 | 50 | 0 | 10 | 50 |
 | `TextSource` | 28 | 10 | 18 | 0 | 42 | 0 | 10 | 42 |
@@ -1491,9 +1491,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `VideoCaptureService` | 25 | 8 | 17 | 0 | 45 | 0 | 14 | 45 |
 | `VideoDeviceInput` | 27 | 12 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `VideoDisplay` | 86 | 56 | 30 | 0 | 51 | 0 | 30 | 51 |
-| `VideoFrame` | 96 | 64 | 32 | 0 | 51 | 0 | 37 | 49 |
-| `VideoPlayer` | 38 | 20 | 18 | 0 | 50 | 0 | 14 | 46 |
-| `VideoSampler` | 4 | 4 | 0 | 0 | 4 | 0 | 1 | 3 |
+| `VideoFrame` | 96 | 64 | 32 | 0 | 51 | 0 | 37 | 51 |
+| `VideoPlayer` | 38 | 20 | 18 | 0 | 50 | 0 | 14 | 50 |
+| `VideoSampler` | 4 | 4 | 0 | 0 | 4 | 0 | 1 | 4 |
 | `VideoScreenCaptureService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `VideoService` | 23 | 8 | 15 | 0 | 44 | 0 | 12 | 44 |
 | `ViewportCamera` | 44 | 27 | 17 | 0 | 62 | 0 | 12 | 62 |
@@ -1512,7 +1512,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `VoxelBuffer` | 2 | 2 | 0 | 0 | 11 | 0 | 1 | 11 |
 | `WebSocketClient` | 24 | 9 | 15 | 0 | 44 | 0 | 13 | 42 |
 | `WebSocketService` | 23 | 8 | 15 | 0 | 43 | 0 | 10 | 43 |
-| `WebStreamClient` | 3 | 3 | 0 | 0 | 5 | 0 | 5 | 3 |
+| `WebStreamClient` | 3 | 3 | 0 | 0 | 5 | 0 | 5 | 5 |
 | `WebViewService` | 23 | 8 | 15 | 0 | 47 | 0 | 12 | 47 |
 | `WedgePart` | 106 | 79 | 27 | 0 | 77 | 0 | 16 | 77 |
 | `Weld` | 31 | 15 | 16 | 0 | 42 | 0 | 10 | 42 |

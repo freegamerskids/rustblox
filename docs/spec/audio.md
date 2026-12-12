@@ -1393,7 +1393,8 @@ them (open question 21).
   24,000 Hz; it returns an empty array when `SpectrumEnabled` is false, when
   any input comes from an `AudioDeviceInput`, or on the server [S12];
 - `WindowSize` (`Small`, `Medium`, `Large`) trades resolution against update
-  frequency. The exact bin counts per size are not published (open question 38).
+  frequency. The exact bin counts per size are not published; the chosen sizes
+  and transform parameters are in §8.14.
 
 `AudioChannelMixer` and `AudioChannelSplitter` route channel layouts
 (`Mono`, `Stereo`, `Quad`, `Surround_5`, `Surround_5_1`, `Surround_7_1`,
@@ -1404,7 +1405,8 @@ streams may be up-mixed to the new channel count [S12]. Up-mix and down-mix
 coefficients are not public (open question 39).
 
 `AudioRecorder` has one `Input` pin, `IsRecording`, `TimeLength` and `Layout`;
-recording is out of scope beyond its pins [S12].
+the recording behaviour, the 60 second limit and the temporary content are in
+§8.14.
 
 ### 8.11 Speech nodes
 
@@ -1416,8 +1418,9 @@ speed, `PlaybackSpeed` is 0..20, and `Looping`/`TimePosition`/`TimeLength`/
 `Ended`/`Looped` events follow `AudioPlayer`'s shape [S12].
 
 `AudioSpeechToText` is a consumer with one `Input` pin; it produces `Text`,
-`VoiceDetected` and `Enabled`. Synthesis, recognition and language handling are
-out of scope.
+`VoiceDetected` and `Enabled`. Speech synthesis, recognition and language
+handling are out of scope; `AudioTextToSpeech` refuses generation with the
+typed failures in §8.15.
 
 ### 8.12 Gain composition and mixing
 
@@ -1472,6 +1475,157 @@ documented (open question 41).
 The two systems do not share attenuation, effects, volume chains or listeners.
 A `SoundGroup` has no effect on an advanced node, and an `AudioEmitter` is not
 heard by the legacy listener.
+
+### 8.14 Script streams: readers, writers, analysis, recording and filters
+
+This section records the behaviour of the script-facing stream objects. The
+public reference names the members and the shapes but not the buffer sizes, the
+transform or the hop, so the choices below are ours; `rbx-audio` implements
+them with plain frame counts and no clock.
+
+**Buffers.** `AudioStreamReader`, `AudioStreamWriter` and `AudioRecorder` each
+hold one interleaved `f32` ring buffer. `Layout` selects the channel count and
+`WindowSize` the capacity:
+
+| `WindowSize` | Frames | Duration at 48 kHz |
+|---|---:|---:|
+| `Small` | 1024 | 21.3 ms |
+| `Medium` | 4096 | 85.3 ms |
+| `Large` | 16384 | 341.3 ms |
+
+The reference does not publish these counts (open question 38); the values above
+are the decision. Changing `Layout` or `WindowSize` drops the buffered frames
+and keeps the diagnostic counters. `SampleRate` reads 48000 and `SampleFormat`
+reads `Float32`, both read-only.
+
+**`AudioStreamWriter`.** `Write(audioBuffer)` takes one Luau `buffer` per
+channel, little-endian `f32` samples, and copies whole frames into the ring.
+It returns the frames copied; a frame that does not fit is dropped and counted
+as an overrun. `Space()` returns the frames that can still be written. The
+engine drains each writer in the `DataModel` at the device rate: a writer whose
+`Output` reaches an `AudioDeviceOutput` is mixed into the device output, and an
+unrouted writer's frames are still consumed. Intermediate processors between a
+writer and a device are not applied (the drained path is not re-rendered
+through the graph).
+
+**`AudioStreamReader`.** `Read(into)` consumes and `Peek(into)` copies without
+consuming. Both take one `buffer` per channel and return the frames actually
+written; a short read is an underrun, counted but not an error. The number of
+buffers must match the layout, and a buffer length must be a multiple of four
+bytes. Each scheduler frame the host copies the signal arriving at the reader's
+`Input` pin into its ring, so a reader wired to a playing `AudioPlayer` receives
+that player's samples at the mixer step.
+
+**`AudioAnalyzer`.** `PeakLevel` and `RmsLevel` are the peak and root-mean-square
+amplitude of the most recently metered block, both zero on a server. The host
+meters the signal at the analyzer's `Input` pin once per scheduler frame with a
+read-only graph tap. `GetSpectrum()` returns a real discrete Fourier transform
+of the last window:
+
+- periodic (DFT-even) Hann window;
+- transform length equal to the window size (1024, 4096 or 16384);
+- hop of half a window, so consecutive spectra overlap by 50 %;
+- `window / 2 + 1` bins covering 0 Hz to 24 kHz, spaced `48000 / window` Hz;
+- each bin is an RMS amplitude: a full-scale sine centred on a bin reads
+  `1 / sqrt(2)` at that bin and half that at each neighbour, and a constant
+  `1.0` reads `1.0` at DC and `1 / sqrt(2)` at the first bin.
+
+`GetSpectrum()` returns an empty array when `SpectrumEnabled` is false, on a
+server, and when any upstream source is an `AudioDeviceInput`, exactly as the
+public reference states. The tap is stateless: stateful processors upstream
+(the equalizer, compressor, limiter, gate, `AudioFilter` and the DSP effects)
+pass through unchanged, so a spectrum measured through a filter describes the
+pre-filter stream.
+
+**`AudioFilter`.** `FilterType` selects an RBJ-cookbook biquad (peak, low
+shelf, high shelf, bandpass, notch, lowpass/highpass 12 dB) or a cascade of
+identical sections for the 24 dB and 48 dB types, with a one-pole section for
+`Lowpass6dB`. `Frequency` is clamped to 20..=20 000 Hz, `Q` to 0.1..=10 and
+`Gain` to -60..=60 dB; `Bypass` passes the input through. The mixer runs the
+same coefficients the response query uses, and `GetGainAt(frequency)` returns
+`20 * log10(|H|)` in dB at that frequency (-120 dB below the float floor), with
+non-negative finite frequencies only. The cascade choice is ours because the
+public reference does not fix the per-section Qs.
+
+**`AudioRecorder`.** `RecordAsync()` starts recording the signal at its `Input`
+pin; it fails when already recording or when the recording has reached the 60
+second limit, and `CanRecordAsync()` reports whether a recording can start.
+`Stop()` ends it, `Clear()` drops it, and a `Layout` change clears it. The
+recording advances with the mixer step while `IsRecording` is true, and
+`TimeLength` follows. `GetTemporaryContent()` returns a session-scoped
+`rbxtemp://recorder/<id>` content that an `AudioPlayer.AudioContent` can load
+directly from the recorder's buffer. `GetUnrecordableInstancesAsync()` walks the
+graph upstream of the recorder and returns every reachable `AudioDeviceInput`,
+which is the documented unrecordable class.
+
+**`AudioDeviceInput` access list.** `SetUserIdAccessList(userIds)` validates
+whole, non-negative user ids, drops duplicates and stores the list in engine
+state; `GetUserIdAccessList()` returns it. `AccessType` selects allow or deny.
+The list has no audible effect in this host because there is no capture source
+or network peer model (a headless device input is silent).
+
+**`AudioWindSynthesizer`.** The class participates in wiring with one `Output`
+pin and its `Enabled`, `Volume`, `Profile`, `PositionType` and
+`PositionInstance` properties are mirrored. Wind synthesis itself is not
+implemented: the node's output carries silence, and a wind generator (a
+seeded noise source filtered per profile) is the missing piece.
+
+**Studio-only restriction.** The public reference says `AudioStreamReader` and
+`AudioStreamWriter` work only in Studio. rustblox exposes them in play sessions
+too, because the deterministic ring buffer is useful for tests and the host has
+no separate Studio mode. This is a deliberate deviation.
+
+### 8.15 Video, speech generation, text generation and realtime media
+
+These objects exist so places that reference them load and run. Their state
+machines, property validation and wiring are local; the backends they need are
+absent, and every member that cannot work raises a message a script author can
+search for. The exact messages are asserted by
+`crates/player/tests/audio_media_api.rs`.
+
+| Member | Message and missing backend |
+|---|---|
+| `AudioTextToSpeech:LoadAsync` | `AudioTextToSpeech:LoadAsync is unavailable: this host has no text-to-speech synthesiser; speech audio is generated by Roblox's speech service`. Needs a speech-synthesis backend. |
+| `AudioTextToSpeech:GetWaveformAsync` | `AudioTextToSpeech:GetWaveformAsync is unavailable: this host has no text-to-speech synthesiser; there is no generated waveform to sample`. Needs the same backend. |
+| `VideoPlayer:Play` | `VideoPlayer:Play is unavailable: this host has no video decoder; VideoContent cannot be decoded or rendered`. Needs a codec stack. |
+| `VideoPlayer:LoadAsync` | `VideoPlayer:LoadAsync is unavailable: this host has no video decoder; VideoContent cannot be decoded or rendered`. Needs a codec stack. |
+| `VideoSampler:GetSamplesAtTimesAsync` | `VideoSampler:GetSamplesAtTimesAsync is unavailable: this host has no video decoder; frames cannot be sampled`. Needs a codec stack. |
+| `RealtimeMedia:ConnectAsync` | `RealtimeMedia:ConnectAsync is unavailable: this host has no realtime media transport`. Needs the realtime media protocol. |
+| `RealtimeMedia:SendMessage` | `RealtimeMedia:SendMessage is unavailable: this host has no realtime media transport`. Needs the same transport. |
+| `WebStreamClient:Send` | `WebStreamClient:Send is unavailable: the secure web transport is not installed in this host`. `HttpService:CreateWebStreamClient` refuses for the same reason. |
+| `TextGenerator:GenerateTextAsync` | `TextGenerator:GenerateTextAsync is unavailable: this host has no language-model backend`. Needs a model service. |
+
+The local behaviour around those failures:
+
+- **`AudioTextToSpeech`** shares the `AudioPlayer` state machine (the graph
+  gives it player data), so `Play`, `Stop`, `Cancel`, `Pause`, `TimePosition`,
+  `TimeLength` and `IsPlaying` behave as they do for a player with no asset.
+  `Unload` clears the loaded state and resets `TimePosition` to 0. `Text` is
+  limited to 300 characters; `Volume` clamps to 0..3, `Speed` to 0.5..2, `Pitch`
+  to -12..12 and `PlaybackSpeed` to 0..20. `IsLoaded` stays false because
+  nothing can be generated. `Ended`/`Looped` therefore never fire.
+- **`VideoPlayer`** reads `IsLoaded = false`, `IsPlaying = false`,
+  `TimeLength = 0` and `Resolution = (0, 0)`. `TimePosition` accepts any
+  finite non-negative value and is clamped at 0; `Unload` resets it to 0.
+  `Pause` is a no-op because nothing decodes. `DidEnd`, `DidLoop` and
+  `PlayFailed` never fire without a decoder.
+- **`VideoFrame:Play`/`Pause`** set the `Playing` property, which is the
+  documented effect of those methods; with no decoder `IsLoaded` stays false,
+  no frame is drawn, and `Loaded`/`Played`/`Paused`/`Ended`/`DidLoop` never
+  fire. `Volume` clamps to 0..100 and `TimePosition` to non-negative finite
+  values.
+- **`VideoDisplay`** contributes its `Input` wiring pin and its generic
+  `GuiObject` surface; it draws nothing because no video stream can exist.
+- **`RealtimeMedia`** exposes one `Input` pin and reports `IsConnected`,
+  `AudioInputActive` and `IsConnectionWeak` as false. `Disconnect` is a no-op
+  because a connection can never be established.
+- **`WebStreamClient`** keeps a real `ConnectionState`: an instance starts in
+  the declared default `Connecting`, and `Close()` moves it to `Closed` and
+  fires `Closed` once on that transition. `Open`, `MessageReceived` and
+  `Error` never fire.
+- **`TextGenerator`** validates its request document before failing: it must be
+  a table, `UserPrompt`/`ContextToken`/`JsonSchema` must be strings,
+  `MaxTokens` must be a number of at least 1, and unknown keys are rejected.
 
 ## 9. Test vectors
 
@@ -1972,9 +2126,11 @@ Each entry states the canonical rustblox choice made above.
     everyone; a set player is audible only to that player; a client-side
     output for another player is silent.
 38. **`AudioWindowSize` resolution.** The reference says larger windows give
-    more spectrum data but does not publish bin counts. Canonical: use the
-    host's FFT size; tests assert only that `GetSpectrum` returns the same
-    length within one window size.
+    more spectrum data but does not publish bin counts. Decided in §8.14: the
+    window is 1024/4096/16384 frames, the transform length equals the window,
+    the hop is half a window and the spectrum has `window / 2 + 1` bins with a
+    periodic Hann window. Tests assert 513 bins for `Small` and that a 6 kHz
+    tone peaks at bin 128.
 39. **Channel up/down-mix coefficients.** Not public. Canonical: preserve
     matching channels and leave unmatched channels silent; do not invent
     weighting. Tests assert pin routing, not sample values.
@@ -2251,3 +2407,36 @@ including one positional voice; a debug build measured about **1.4 ms per
 frame** for the same place. Both leave the 16.7 ms frame budget intact for a
 60 fps client. These are measurements of the null backend, not a guarantee for
 much larger voice counts.
+
+### 12.5 Script streams, metering and the absent media backends (this revision)
+
+- **Buffers and analysis** live in `rbx-audio`: `stream::StreamRing` is the
+  fixed-capacity interleaved ring with its overrun/underrun counters,
+  `analysis::SpectrumAnalyzer` is the windowed FFT and meter, and
+  `effects::FilterParams`/`FilterProcessor` are the `AudioFilter` response and
+  processor. All three are clock-free and unit-tested.
+- **The frame tap** is `rbx-audio::tap::GraphTap`: a read-only evaluation of
+  the graph upstream of one pin over a fixed frame count. The host calls it
+  once per scheduler frame, before advancing playheads, to meter analyzers,
+  fill readers and append to a recording. The tap is stateless by design; the
+  stateful processors it skips are listed in §8.14.
+- **The host wiring** is `player::engine::audio::AudioHost`: it owns one
+  `StreamRing` per stream node, one `SpectrumAnalyzer` per analyzer and one
+  recording per recorder, mirrors `Layout`/`WindowSize`/`SpectrumEnabled`
+  from the tree on the ordinary sync pass, drains writers at the device rate
+  and resolves `rbxtemp://recorder/<id>` content without a resolver.
+- **Typed failures** use `rbx_script::AudioServiceError::Unavailable`, which
+  renders as `<Class>:<Member> is unavailable: <reason>`. The video, stream and
+  media members are dispatched by `AudioHost`; `TextGenerator` and
+  `WebStreamClient` are in `rbx-script`'s `media_api` because they have no
+  audio graph role. The exact messages in §8.15 are asserted one per member by
+  `crates/player/tests/audio_media_api.rs`.
+- **Server contexts** carry a `server` flag on the audio host: analyzers meter
+  zero and `GetSpectrum` is empty there, while stream buffers and recordings
+  still work because they are script-side state.
+- **What a future revision needs.** Video playback, frame sampling and
+  waveform/spectrum-from-speech need a codec or synthesis backend; text
+  generation needs a language-model service; `RealtimeMedia` and
+  `WebStreamClient` need their transports. None of them can be emulated from
+  local data, which is why the members raise instead of returning silence or
+  empty values.
