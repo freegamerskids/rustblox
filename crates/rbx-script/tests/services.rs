@@ -85,6 +85,26 @@ print(ok, string.find(tostring(err), "Instance was not a player") ~= nil)
 }
 
 #[test]
+fn players_get_user_id_returns_the_nominated_local_user() {
+    let mut context = new_context(ScriptContextKind::Client);
+    context.set_local_user_id(Some(42));
+    let core_gui = service(&mut context, "CoreGui");
+    let script = make_script(
+        &mut context,
+        &core_gui,
+        "LocalUserId",
+        "LocalScript",
+        r#"
+print(game:GetService("Players"):GetUserId())
+"#,
+    );
+    context.mark_core_script(&script);
+    context.boot();
+    assert_eq!(context.printed_lines(), vec!["42"]);
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+}
+
+#[test]
 fn mem_storage_reads_a_missing_item_as_an_empty_string() {
     let mut context = new_context(ScriptContextKind::Client);
     let core_gui = service(&mut context, "CoreGui");
