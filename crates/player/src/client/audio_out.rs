@@ -24,6 +24,9 @@
 //! skips device discovery altogether.
 
 use std::fmt;
+use std::fs::File;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -42,6 +45,161 @@ const MAX_RENDER_FRAMES: usize = 8_192;
 const MAX_PUMP_CHUNKS: usize = 2;
 /// Extra mixer frames rendered to keep the interpolator supplied.
 const RESAMPLER_MARGIN_FRAMES: usize = 2;
+/// Mixer frames rendered per block by the null backend and recorder.
+pub(crate) const NULL_BLOCK_FRAMES: usize = 1_024;
+/// The mixer rate the recorder writes, in hertz.
+const CAPTURE_SAMPLE_RATE: u32 = 48_000;
+/// The recorder's channel count (stereo).
+const CAPTURE_CHANNELS: u16 = 2;
+/// The recorder's bits per sample (signed 16-bit PCM).
+const CAPTURE_BITS: u16 = 16;
+
+/// Which output backend `player play` uses for the mixer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioMode {
+    /// Open the default system output device.
+    #[default]
+    Auto,
+    /// Render the mix without a device; the frame clock drives the mixer and
+    /// `--audio-capture` can record it.
+    Null,
+}
+
+impl AudioMode {
+    /// Parses the `--audio` value.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "auto" | "device" => Some(Self::Auto),
+            "null" | "off" | "none" => Some(Self::Null),
+            _ => None,
+        }
+    }
+
+    /// The name used by the command line.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Null => "null",
+        }
+    }
+}
+
+/// The recorder's file writer and accounting.
+///
+/// The header is written first with placeholder sizes and patched on
+/// [`WavCapture::finish`], so a long run never buffers the whole recording in
+/// memory. Samples are interleaved stereo 48 kHz signed 16-bit PCM.
+#[derive(Debug)]
+struct WavCapture {
+    writer: BufWriter<File>,
+    data_bytes: u32,
+    finished: bool,
+    bytes: Vec<u8>,
+}
+
+impl WavCapture {
+    /// Creates the recording file and writes the header.
+    fn create(path: &Path) -> Result<Self, String> {
+        if path.as_os_str().is_empty() {
+            return Err("the audio capture path cannot be empty".to_owned());
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+        }
+        let file = File::create(path)
+            .map_err(|error| format!("could not create {}: {error}", path.display()))?;
+        let mut capture = Self {
+            writer: BufWriter::new(file),
+            data_bytes: 0,
+            finished: false,
+            bytes: Vec::new(),
+        };
+        capture.write_header()?;
+        Ok(capture)
+    }
+
+    fn write_header(&mut self) -> Result<(), String> {
+        let data_bytes = self.data_bytes;
+        write_wav_header(&mut self.writer, data_bytes)
+            .map_err(|error| format!("could not write the audio capture header: {error}"))
+    }
+
+    /// Appends interleaved stereo frames, truncating a partial frame.
+    fn push(&mut self, samples: &[f32]) {
+        if self.finished {
+            return;
+        }
+        self.bytes.clear();
+        self.bytes.reserve(samples.len() * 2);
+        for frame in samples.as_chunks::<2>().0 {
+            for sample in frame {
+                let value = if sample.is_finite() {
+                    (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16
+                } else {
+                    0
+                };
+                self.bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let written = self.bytes.len() as u32;
+        if u64::from(written) > u64::from(u32::MAX) - u64::from(self.data_bytes) {
+            return;
+        }
+        if self.writer.write_all(&self.bytes).is_ok() {
+            self.data_bytes += written;
+        }
+    }
+
+    /// Flushes the samples and patches the header sizes.
+    fn finish(&mut self) -> Result<(), String> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        self.writer
+            .flush()
+            .map_err(|error| format!("could not flush the audio capture: {error}"))?;
+        self.writer
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| format!("could not rewrite the audio capture header: {error}"))?;
+        self.write_header()?;
+        self.writer
+            .flush()
+            .map_err(|error| format!("could not finish the audio capture: {error}"))
+    }
+}
+
+impl Drop for WavCapture {
+    fn drop(&mut self) {
+        // A run that ends through an error still leaves a well-formed file.
+        let _ = self.finish();
+    }
+}
+
+/// Writes a canonical PCM WAVE header for `data_bytes` of sample data.
+fn write_wav_header(writer: &mut impl Write, data_bytes: u32) -> std::io::Result<()> {
+    let block_align = CAPTURE_CHANNELS * CAPTURE_BITS / 8;
+    let byte_rate = CAPTURE_SAMPLE_RATE * u32::from(block_align);
+    let mut header = Vec::with_capacity(44);
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&(36_u32.saturating_add(data_bytes)).to_le_bytes());
+    header.extend_from_slice(b"WAVEfmt ");
+    header.extend_from_slice(&16_u32.to_le_bytes());
+    header.extend_from_slice(&1_u16.to_le_bytes());
+    header.extend_from_slice(&CAPTURE_CHANNELS.to_le_bytes());
+    header.extend_from_slice(&CAPTURE_SAMPLE_RATE.to_le_bytes());
+    header.extend_from_slice(&byte_rate.to_le_bytes());
+    header.extend_from_slice(&block_align.to_le_bytes());
+    header.extend_from_slice(&CAPTURE_BITS.to_le_bytes());
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&data_bytes.to_le_bytes());
+    writer.write_all(&header)
+}
 
 /// A non-fatal problem with the system audio output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,7 +442,14 @@ pub(crate) struct AudioOutput {
     stream: Option<cpal::Stream>,
     lost: Arc<Mutex<Option<String>>>,
     pending: Option<AudioWarning>,
+    /// A system device stream is open and the ring is being topped up.
     active: bool,
+    /// Render on the frame clock without a device.
+    null: bool,
+    /// Mixer frames the frame clock still owes the null renderer.
+    owed: f64,
+    /// Stereo 48 kHz recording, when `--audio-capture` was supplied.
+    capture: Option<WavCapture>,
     scratch: Vec<f32>,
 }
 
@@ -294,6 +459,8 @@ impl fmt::Debug for AudioOutput {
             .debug_struct("AudioOutput")
             .field("device_rate", &self.device_rate)
             .field("active", &self.active)
+            .field("null", &self.null)
+            .field("capturing", &self.capture.is_some())
             .field("stream_open", &self.stream.is_some())
             .field(
                 "fill_frames",
@@ -304,18 +471,29 @@ impl fmt::Debug for AudioOutput {
 }
 
 impl AudioOutput {
-    /// Opens the default output device, unless `mute` asks for a silent host.
+    /// Opens the output backend named by `mode`, unless `mute` or `capture`
+    /// asks for a silent host.
     ///
-    /// This never fails. A missing device, an unusable configuration or a
-    /// stream that cannot start leaves the output inactive and queues a
-    /// warning for [`AudioOutput::take_warning`].
-    #[must_use]
-    pub(crate) fn new(mute: bool) -> Self {
+    /// A recording always runs on the null backend so its frames are exactly
+    /// the frame clock's, regardless of hardware. Opening a device never
+    /// fails: a missing device, an unusable configuration or a stream that
+    /// cannot start leaves the output inactive and queues a warning for
+    /// [`AudioOutput::take_warning`]. A capture file that cannot be created is
+    /// the only hard error.
+    pub(crate) fn new(
+        mute: bool,
+        mode: AudioMode,
+        capture: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let capture = capture.as_deref().map(WavCapture::create).transpose()?;
+        if mode == AudioMode::Null || capture.is_some() {
+            return Ok(Self::silent(None, true, capture));
+        }
         if mute {
-            return Self::silent(None);
+            return Ok(Self::silent(None, false, None));
         }
         match open_stream() {
-            Ok((stream, ring, lost, device_rate)) => Self {
+            Ok((stream, ring, lost, device_rate)) => Ok(Self {
                 ring: Some(ring),
                 resampler: StereoResampler::new(engine::AUDIO_SAMPLE_RATE, device_rate),
                 device_rate,
@@ -323,13 +501,20 @@ impl AudioOutput {
                 lost,
                 pending: None,
                 active: true,
+                null: false,
+                owed: 0.0,
+                capture,
                 scratch: Vec::new(),
-            },
-            Err(message) => Self::silent(Some(AudioWarning::Unavailable(message))),
+            }),
+            Err(message) => Ok(Self::silent(
+                Some(AudioWarning::Unavailable(message)),
+                false,
+                capture,
+            )),
         }
     }
 
-    fn silent(warning: Option<AudioWarning>) -> Self {
+    fn silent(warning: Option<AudioWarning>, null: bool, capture: Option<WavCapture>) -> Self {
         Self {
             ring: None,
             resampler: StereoResampler::new(engine::AUDIO_SAMPLE_RATE, engine::AUDIO_SAMPLE_RATE),
@@ -338,6 +523,9 @@ impl AudioOutput {
             lost: Arc::new(Mutex::new(None)),
             pending: warning,
             active: false,
+            null,
+            owed: 0.0,
+            capture,
             scratch: Vec::new(),
         }
     }
@@ -351,13 +539,21 @@ impl AudioOutput {
         self.pending.take()
     }
 
-    /// Tops the ring up to [`TARGET_FILL_MILLIS`] with freshly rendered mix.
+    /// Advances the output by one scheduler frame of `delta` seconds.
     ///
-    /// `render` is called with a mixer-frame count and must return that many
-    /// interleaved stereo frames. It runs on the caller's thread; the audio
-    /// callback only ever reads the ring. A full target, a muted host or a
-    /// lost device means `render` is not called.
-    pub(crate) fn pump(&mut self, mut render: impl FnMut(usize) -> Vec<f32>) {
+    /// In device mode the ring is topped up to [`TARGET_FILL_MILLIS`] with
+    /// freshly rendered mix; `render` is called with a mixer-frame count and
+    /// must return that many interleaved stereo frames. In null mode the same
+    /// `delta` that advanced the mixer is converted to exactly
+    /// `delta * 48_000` frames, rendered in blocks of at most
+    /// [`NULL_BLOCK_FRAMES`] and recorded when a capture is open. `render`
+    /// runs on the caller's thread; the device callback only ever reads the
+    /// ring.
+    pub(crate) fn pump(&mut self, delta: f64, mut render: impl FnMut(usize) -> Vec<f32>) {
+        if self.null || self.capture.is_some() {
+            self.pump_clock(delta, &mut render);
+            return;
+        }
         if !self.active {
             return;
         }
@@ -384,6 +580,31 @@ impl AudioOutput {
             if written == 0 {
                 break;
             }
+        }
+    }
+
+    /// Renders the frames the null clock owes for one scheduler step.
+    fn pump_clock(&mut self, delta: f64, render: &mut impl FnMut(usize) -> Vec<f32>) {
+        if delta.is_finite() && delta > 0.0 {
+            self.owed += delta * f64::from(CAPTURE_SAMPLE_RATE);
+        }
+        let mut frames = self.owed.floor() as usize;
+        self.owed -= frames as f64;
+        while frames > 0 {
+            let block = frames.min(NULL_BLOCK_FRAMES);
+            let rendered = render(block);
+            if let Some(capture) = &mut self.capture {
+                capture.push(&rendered);
+            }
+            frames -= block;
+        }
+    }
+
+    /// Flushes a recording, if one is open.
+    pub(crate) fn finish(&mut self) -> Result<(), String> {
+        match &mut self.capture {
+            Some(capture) => capture.finish(),
+            None => Ok(()),
         }
     }
 }
@@ -495,6 +716,9 @@ mod tests {
             lost: Arc::new(Mutex::new(None)),
             pending: None,
             active: true,
+            null: false,
+            owed: 0.0,
+            capture: None,
             scratch: Vec::new(),
         };
         (output, ring)
@@ -583,13 +807,13 @@ mod tests {
         let target = target_fill_frames(rate);
         let (mut output, ring) = output_with_ring(rate, target * 2);
         let mut calls = Vec::new();
-        output.pump(|frames| {
+        output.pump(1.0 / 60.0, |frames| {
             calls.push(frames);
             vec![0.1; frames * 2]
         });
         assert_eq!(calls, [target + RESAMPLER_MARGIN_FRAMES]);
         assert!(ring.readable_frames() >= target);
-        output.pump(|frames| {
+        output.pump(1.0 / 60.0, |frames| {
             calls.push(frames);
             vec![0.1; frames * 2]
         });
@@ -597,7 +821,7 @@ mod tests {
 
         let mut drained = vec![0.0; target * 2];
         assert_eq!(ring.pop_into(&mut drained), target);
-        output.pump(|frames| {
+        output.pump(1.0 / 60.0, |frames| {
             calls.push(frames);
             vec![0.1; frames * 2]
         });
@@ -606,11 +830,12 @@ mod tests {
 
     #[test]
     fn a_muted_output_never_renders() {
-        let mut output = AudioOutput::new(true);
+        let mut output = AudioOutput::new(true, AudioMode::Auto, None).expect("mute output");
         assert!(!output.active);
+        assert!(!output.null);
         assert!(output.take_warning().is_none());
         let mut called = false;
-        output.pump(|frames| {
+        output.pump(1.0 / 60.0, |frames| {
             called = true;
             vec![0.0; frames * 2]
         });
@@ -618,14 +843,125 @@ mod tests {
 
         let (mut output, ring) = output_with_ring(48_000, 128);
         assert!(output.active);
-        output.pump(|frames| vec![0.5; frames * 2]);
+        output.pump(1.0 / 60.0, |frames| vec![0.5; frames * 2]);
         assert!(ring.readable_frames() > 0);
+    }
+
+    #[test]
+    fn the_null_backend_renders_the_frame_clock_exactly() {
+        let mut output = AudioOutput::new(true, AudioMode::Null, None).expect("null output");
+        assert!(output.null);
+        assert!(!output.active);
+        assert!(output.take_warning().is_none());
+        let mut blocks = Vec::new();
+        output.pump(1.0 / 60.0, |frames| {
+            blocks.push(frames);
+            vec![0.25; frames * 2]
+        });
+        assert_eq!(blocks, [800], "1/60 s at 48 kHz is 800 frames");
+        output.pump(1.0 / 60.0, |frames| {
+            blocks.push(frames);
+            vec![0.25; frames * 2]
+        });
+        assert_eq!(blocks, [800, 800]);
+        output.pump(0.0, |frames| {
+            blocks.push(frames);
+            vec![0.0; frames * 2]
+        });
+        assert_eq!(blocks.len(), 2, "a zero delta renders nothing");
+    }
+
+    #[test]
+    fn the_null_backend_keeps_the_fractional_frame_clock() {
+        let mut output = AudioOutput::new(true, AudioMode::Null, None).expect("null output");
+        let mut total = 0usize;
+        for _ in 0..3 {
+            output.pump(1.0 / 44_100.0, |frames| {
+                total += frames;
+                vec![0.0; frames * 2]
+            });
+        }
+        assert_eq!(total, 3, "three 1/44100 s steps are three 48 kHz frames");
+    }
+
+    /// Reads a capture back as interleaved stereo i16 frames.
+    fn read_capture(path: &Path) -> (u32, u32, u16, Vec<[i16; 2]>) {
+        let bytes = std::fs::read(path).expect("read capture");
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        let channels = u16::from_le_bytes([bytes[22], bytes[23]]);
+        let rate = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+        let bits = u16::from_le_bytes([bytes[34], bytes[35]]);
+        assert_eq!(bits, 16);
+        let data_len = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as usize;
+        assert_eq!(data_len, bytes.len() - 44, "the header sizes are patched");
+        let mut frames = Vec::new();
+        for frame in bytes[44..].as_chunks::<4>().0 {
+            frames.push([
+                i16::from_le_bytes([frame[0], frame[1]]),
+                i16::from_le_bytes([frame[2], frame[3]]),
+            ]);
+        }
+        (
+            rate,
+            u32::try_from(data_len).expect("capture fits in u32"),
+            channels,
+            frames,
+        )
+    }
+
+    #[test]
+    fn a_capture_records_the_null_backend_to_a_wav() {
+        let directory =
+            std::env::temp_dir().join(format!("rbx-audio-capture-{}-null", std::process::id()));
+        std::fs::remove_dir_all(&directory).ok();
+        let path = directory.join("nested/mix.wav");
+        let mut output =
+            AudioOutput::new(true, AudioMode::Auto, Some(path.clone())).expect("capture output");
+        assert!(output.null, "a capture forces the null backend");
+        assert!(!output.active, "a capture never opens a device");
+        for _ in 0..4 {
+            output.pump(1.0 / 60.0, |frames| {
+                let mut block = Vec::with_capacity(frames * 2);
+                for frame in 0..frames {
+                    let sample = if frame % 2 == 0 { 0.5 } else { -0.5 };
+                    block.push(sample);
+                    block.push(sample);
+                }
+                block
+            });
+        }
+        output.finish().expect("finish capture");
+        let (rate, _bytes, channels, frames) = read_capture(&path);
+        assert_eq!(rate, 48_000);
+        assert_eq!(channels, 2);
+        assert_eq!(frames.len(), 4 * 800);
+        assert_eq!(frames[0], [16_384, 16_384]);
+        assert_eq!(frames[1], [-16_384, -16_384]);
+        std::fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn a_capture_path_failure_is_reported() {
+        let directory = std::env::temp_dir().join(format!(
+            "rbx-audio-capture-{}-missing-parent",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&directory).ok();
+        std::fs::create_dir_all(&directory).ok();
+        // A file where the parent directory should be makes creation fail.
+        let blocker = directory.join("blocker");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+        let path = blocker.join("mix.wav");
+        let error = AudioOutput::new(true, AudioMode::Null, Some(path)).expect_err("fails");
+        assert!(error.contains("could not create"), "{error}");
+        std::fs::remove_file(&directory).ok();
     }
 
     #[test]
     #[ignore = "requires a system audio output device"]
     fn a_short_synthetic_tone_plays_through_the_device() {
-        let mut output = AudioOutput::new(false);
+        let mut output = AudioOutput::new(false, AudioMode::Auto, None).expect("device output");
         if !output.active {
             let reason = output
                 .take_warning()

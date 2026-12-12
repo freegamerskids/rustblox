@@ -42,7 +42,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::window::{Cursor, CursorGrabMode, CustomCursor, Window, WindowAttributes, WindowId};
 
-use super::audio_out::AudioOutput;
+use super::audio_out::{AudioMode, AudioOutput};
 use super::clipboard::{Clipboard, SystemClipboard};
 use super::frame::FrameDriver;
 use super::host::{PlayHost, SessionClientView};
@@ -212,6 +212,12 @@ pub struct PlayOptions {
     pub client_version: Option<rbx_assets::ClientVersion>,
     /// Mute the system audio output instead of opening a device.
     pub mute: bool,
+    /// Which mixer output backend to use.
+    pub audio: AudioMode,
+    /// Record the mixer's stereo output to this WAV file.
+    ///
+    /// A recording runs on the null backend and never opens a device.
+    pub audio_capture: Option<PathBuf>,
     /// A user-supplied directory that replaces the embedded core scripts.
     ///
     /// `None` uses the original modules in `rbx-corescripts`.
@@ -278,6 +284,8 @@ pub enum PlayError {
     Gpu(GpuError),
     /// The system font set or glyph atlas could not be created.
     Text(TextError),
+    /// The mix could not be recorded to its WAV file.
+    AudioCapture(String),
     /// GUI draw-list conversion or overlay preparation failed.
     Overlay(OverlayError),
     /// Writing the client viewport back to the tree failed.
@@ -310,6 +318,9 @@ impl fmt::Display for PlayError {
             }
             Self::Gpu(error) => write!(formatter, "GPU setup or rendering failed: {error}"),
             Self::Text(error) => write!(formatter, "GUI font setup failed: {error}"),
+            Self::AudioCapture(message) => {
+                write!(formatter, "audio capture failed: {message}")
+            }
             Self::Overlay(error) => write!(formatter, "GUI overlay failed: {error}"),
             Self::Dom(error) => write!(formatter, "instance tree error: {error}"),
             Self::Output(error) => write!(formatter, "writing host output failed: {error}"),
@@ -329,7 +340,8 @@ impl std::error::Error for PlayError {
             | Self::LiveClosed
             | Self::InputScript(_)
             | Self::Credential(_)
-            | Self::Capture(_) => None,
+            | Self::Capture(_)
+            | Self::AudioCapture(_) => None,
             Self::Engine(error) => Some(error),
             Self::Session(error) => Some(error),
             Self::Display(error) => Some(error),
@@ -897,11 +909,12 @@ impl<'a> WindowApp<'a> {
         image_resolver: Option<Box<dyn ImageAssetResolver>>,
         stdout: &'a mut dyn Write,
         stderr: &'a mut dyn Write,
-    ) -> Self {
+    ) -> Result<Self, PlayError> {
         let clock = FrameClock::new(FrameCap::new(options.fps_cap));
-        let audio = AudioOutput::new(options.mute);
+        let audio = AudioOutput::new(options.mute, options.audio, options.audio_capture.clone())
+            .map_err(PlayError::AudioCapture)?;
         let driver = FrameDriver::new(Vector2::new(options.width as f32, options.height as f32));
-        Self {
+        Ok(Self {
             options,
             host,
             driver,
@@ -927,7 +940,7 @@ impl<'a> WindowApp<'a> {
             stdout,
             stderr,
             error: None,
-        }
+        })
     }
 
     /// Records the first fatal error, leaves the server and exits the loop.
@@ -1452,6 +1465,11 @@ impl<'a> WindowApp<'a> {
     /// Leaves cleanly and stops the event loop.
     fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
         self.release_input_presentation();
+        if let Err(message) = self.audio.finish()
+            && self.error.is_none()
+        {
+            self.error = Some(PlayError::AudioCapture(message));
+        }
         if let Err(error) = self.host.shutdown()
             && self.error.is_none()
         {
@@ -1517,7 +1535,7 @@ impl<'a> WindowApp<'a> {
             self.core_muted = simulated.core_muted;
             let muted = self.core_muted;
             let host = self.host.as_mut();
-            self.audio.pump(|frames| {
+            self.audio.pump(delta, |frames| {
                 let mut mix = host.engine_mut().render_audio_stereo(frames);
                 if muted {
                     mix.fill(0.0);
@@ -1571,7 +1589,7 @@ impl<'a> WindowApp<'a> {
         self.core_muted = driven.core_muted;
         let muted = self.core_muted;
         let host = self.host.as_mut();
-        self.audio.pump(|frames| {
+        self.audio.pump(delta, |frames| {
             let mut mix = host.engine_mut().render_audio_stereo(frames);
             if muted {
                 mix.fill(0.0);
@@ -1928,7 +1946,7 @@ pub(crate) fn run_host(
     for warning in host.engine().core_gui_warnings() {
         writeln!(stderr, "warning: {warning}").map_err(PlayError::Output)?;
     }
-    let mut app = WindowApp::new(options, host, image_resolver, stdout, stderr);
+    let mut app = WindowApp::new(options, host, image_resolver, stdout, stderr)?;
     // Boot output predates the first frame; stream it before the window loop
     // so an immediate close or a display failure loses nothing.
     app.drain_output()?;
@@ -1949,7 +1967,7 @@ fn run_host_on(
     for warning in host.engine().core_gui_warnings() {
         writeln!(stderr, "warning: {warning}").map_err(PlayError::Output)?;
     }
-    let mut app = WindowApp::new(options, host, image_resolver, stdout, stderr);
+    let mut app = WindowApp::new(options, host, image_resolver, stdout, stderr)?;
     app.drain_output()?;
     app.flush_audio_warnings()?;
     run_app(event_loop, &mut app)
@@ -1970,7 +1988,7 @@ fn run_app(event_loop: EventLoop<()>, app: &mut WindowApp<'_>) -> Result<(), Pla
 
 #[cfg(test)]
 mod tests {
-    use super::{PlayError, PlayOptions, WindowApp};
+    use super::{AudioMode, PlayError, PlayOptions, WindowApp};
     use crate::client::host::{PlayHost, SessionClientView};
     use crate::engine::{PlaceClasses, Session};
     use rbx_dom::Dom;
@@ -2042,6 +2060,8 @@ mod tests {
             content_cache_dir: "rbx-corescripts-cache".into(),
             client_version: None,
             mute: true,
+            audio: AudioMode::default(),
+            audio_capture: None,
             corescripts_dir: None,
             corescripts_source: None,
             corescripts_origin: rbx_coregui::CoreScriptOrigin::default(),
@@ -2063,7 +2083,8 @@ mod tests {
         let mut stdout = io::sink();
         let mut stderr = io::sink();
         let host: Box<dyn PlayHost> = Box::new(SessionClientView::new(session));
-        let mut app = WindowApp::new(options, host, None, &mut stdout, &mut stderr);
+        let mut app =
+            WindowApp::new(options, host, None, &mut stdout, &mut stderr).expect("window app");
         let run = event_loop.run_app(&mut app);
         if let Some(error) = app.error.take() {
             match error {
@@ -2101,6 +2122,8 @@ mod tests {
             content_cache_dir: "rbx-corescripts-cache".into(),
             client_version: None,
             mute: true,
+            audio: AudioMode::default(),
+            audio_capture: None,
             corescripts_dir: None,
             corescripts_source: None,
             corescripts_origin: rbx_coregui::CoreScriptOrigin::default(),

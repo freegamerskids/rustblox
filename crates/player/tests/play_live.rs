@@ -448,6 +448,8 @@ fn a_windowed_live_play_presents_frames() {
         content_cache_dir: "rbx-corescripts-cache".into(),
         client_version: None,
         mute: true,
+        audio: player::client::AudioMode::default(),
+        audio_capture: None,
         corescripts_dir: None,
         corescripts_source: None,
         corescripts_origin: rbx_coregui::CoreScriptOrigin::default(),

@@ -175,6 +175,8 @@ Play options:
   --session-clients <N>
                      Client contexts to join; at least 1 (default 1)
   --mute             Mute the system audio output
+  --audio <auto|null>  Mixer output: a system device, or no device
+  --audio-capture <FILE.wav>  Record the mixed stereo output (null backend)
   --content-dir <DIR>  Local content directory (default <place-directory>/content)
   --fetch-assets <on|off>  Fetch public assets from Roblox (default on for play, off otherwise)
   --asset-cache-dir <DIR>  Asset cache directory (default ./rbx-assets-cache)
@@ -1274,6 +1276,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut fps_cap = DEFAULT_FPS_CAP;
     let mut session_clients = DEFAULT_SESSION_CLIENTS;
     let mut mute = false;
+    let mut audio = player::client::AudioMode::default();
+    let mut audio_capture: Option<PathBuf> = None;
     let mut headless = false;
     let mut touch = false;
     let mut size: Option<(u32, u32)> = None;
@@ -1351,6 +1355,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                                 | "until-input-done"
                                 | "dt"
                                 | "mute"
+                                | "audio"
+                                | "audio-capture"
                                 | "touch"
                                 | "profile-frames"
                                 | "corescripts"
@@ -1507,6 +1513,27 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                             return Err("--mute does not take a value".to_owned());
                         }
                         mute = true;
+                    }
+                    "audio" => {
+                        if !play_like(command) {
+                            return Err("--audio is only valid for `play` or `join`".to_owned());
+                        }
+                        let value = option_value(&mut args, inline, "--audio")?;
+                        audio = player::client::AudioMode::parse(&value).ok_or_else(|| {
+                            format!("--audio expects auto or null, got `{value}`")
+                        })?;
+                    }
+                    "audio-capture" => {
+                        if !play_like(command) {
+                            return Err(
+                                "--audio-capture is only valid for `play` or `join`".to_owned()
+                            );
+                        }
+                        let value = option_value(&mut args, inline, "--audio-capture")?;
+                        if value.is_empty() {
+                            return Err("--audio-capture needs a file path".to_owned());
+                        }
+                        audio_capture = Some(PathBuf::from(value));
                     }
                     "headless" => {
                         if !play_like(command) {
@@ -1938,6 +1965,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 locale: locale.clone(),
                 client_version: client_version.clone(),
                 mute,
+                audio,
+                audio_capture,
                 corescripts_dir: None,
                 corescripts_source: None,
                 corescripts_origin: CoreScriptOrigin::default(),
@@ -2026,6 +2055,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 capture_dir,
                 capture_on_input_mark,
                 profile_frames,
+                audio,
+                audio_capture: audio_capture.clone(),
             };
             headless_options
                 .validate()
@@ -2055,6 +2086,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 locale,
                 playerscripts,
                 mute,
+                audio: player::client::AudioMode::default(),
+                audio_capture: None,
                 corescripts_dir,
                 corescripts_source,
                 corescripts_origin: corescripts_origin.unwrap_or_default(),
@@ -2116,6 +2149,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             capture_dir,
             capture_on_input_mark,
             profile_frames,
+            audio,
+            audio_capture: audio_capture.clone(),
         };
         headless.validate().map_err(|error| error.to_string())?;
         let place = place.ok_or_else(|| "missing place file".to_owned())?;
@@ -2142,6 +2177,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             client_version,
             locale: locale.clone(),
             mute,
+            audio: player::client::AudioMode::default(),
+            audio_capture: None,
             corescripts_dir,
             corescripts_source,
             corescripts_origin,
@@ -2246,6 +2283,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 content_cache_dir,
                 client_version,
                 mute,
+                audio,
+                audio_capture,
                 corescripts_dir,
                 corescripts_source,
                 corescripts_origin,
@@ -2603,6 +2642,49 @@ mod tests {
         assert_eq!(options.fps_cap, 0);
         assert_eq!(options.session_clients, 2);
         assert!(options.mute);
+        assert_eq!(options.audio, player::client::AudioMode::Auto);
+        assert!(options.audio_capture.is_none());
+    }
+
+    #[test]
+    fn audio_options_parse_and_reject_unknown_modes() {
+        let Invocation::Play(options, _) = parse_args(&[
+            "play",
+            "place.rbxl",
+            "--audio",
+            "null",
+            "--audio-capture",
+            "target/mix.wav",
+        ])
+        .expect("parse") else {
+            panic!("expected a play");
+        };
+        assert_eq!(options.audio, player::client::AudioMode::Null);
+        assert_eq!(options.audio_capture, Some(PathBuf::from("target/mix.wav")));
+        assert!(parse_args(&["play", "a.rbxl", "--audio", "speaker"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--audio"]).is_err());
+        assert!(parse_args(&["run", "a.rbxl", "--audio", "null"]).is_err());
+        assert!(parse_args(&["play", "a.rbxl", "--audio-capture="]).is_err());
+
+        let Invocation::PlayHeadless(play, _, headless) = parse_args(&[
+            "play",
+            "place.rbxl",
+            "--headless",
+            "--audio",
+            "null",
+            "--audio-capture",
+            "target/headless/mix.wav",
+        ])
+        .expect("parse") else {
+            panic!("expected a headless play");
+        };
+        assert_eq!(play.audio, player::client::AudioMode::Auto);
+        assert!(play.audio_capture.is_none());
+        assert_eq!(headless.audio, player::client::AudioMode::Null);
+        assert_eq!(
+            headless.audio_capture,
+            Some(PathBuf::from("target/headless/mix.wav"))
+        );
     }
 
     #[test]

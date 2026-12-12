@@ -2007,6 +2007,8 @@ fn execute_join(
         content_cache_dir: options.content_cache_dir.clone(),
         client_version: client_version(options)?,
         mute: options.mute,
+        audio: crate::client::AudioMode::default(),
+        audio_capture: None,
         corescripts_dir: None,
         corescripts_source: None,
         corescripts_origin: rbx_coregui::CoreScriptOrigin::default(),

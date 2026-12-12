@@ -35,6 +35,7 @@ pub(crate) mod runner;
 pub mod timing;
 pub mod window;
 
+pub use audio_out::AudioMode;
 pub use frame::{DrivenFrame, FrameDriver, GuiFrameDraws, SimulatedFrame};
 pub use headless::{
     HeadlessCapture, HeadlessLimit, HeadlessOptions, HeadlessReport, run_join_headless,

@@ -35,6 +35,7 @@ use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, ElementState, Ime, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::keyboard::PhysicalKey;
 
+use super::audio_out::AudioOutput;
 use super::frame::{FrameDriver, FrameProfile};
 use super::host::{PlayHost, SessionClientView};
 use super::input::{InputTranslator, key_event};
@@ -83,6 +84,10 @@ pub struct HeadlessOptions {
     pub capture_on_input_mark: bool,
     /// Print a per-frame phase timing table.
     pub profile_frames: bool,
+    /// Mixer output backend; `Null` renders the mix without a device.
+    pub audio: super::audio_out::AudioMode,
+    /// Record the mixer's stereo output to this WAV file.
+    pub audio_capture: Option<PathBuf>,
 }
 
 impl HeadlessOptions {
@@ -127,6 +132,15 @@ impl HeadlessOptions {
                     "a capture path cannot be empty".to_owned(),
                 ));
             }
+        }
+        if self
+            .audio_capture
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(PlayError::Config(
+                "--audio-capture needs a file path".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -310,6 +324,8 @@ pub(crate) fn run_headless_host(
         host.as_mut(),
         Vector2::new(options.size.0 as f32, options.size.1 as f32),
     )?;
+    let mut audio = AudioOutput::new(true, options.audio, options.audio_capture.clone())
+        .map_err(PlayError::AudioCapture)?;
 
     let mut translator = InputTranslator::new(1.0);
     let mut cursor = 0usize;
@@ -390,6 +406,9 @@ pub(crate) fn run_headless_host(
             let font = gui.font();
             driver.advance_profiled(host.as_mut(), options.dt, pending, font, profile.as_mut())?
         };
+        audio.pump(options.dt, |frames| {
+            host.engine_mut().render_audio_stereo(frames)
+        });
         host.health()?;
         let overlay_start = profile.as_ref().map(|_| std::time::Instant::now());
         gui.prepare(
@@ -470,6 +489,7 @@ pub(crate) fn run_headless_host(
         }
     }
 
+    audio.finish().map_err(PlayError::AudioCapture)?;
     if options.profile_frames {
         print_profile_table(&profiles, stdout)?;
     }
@@ -736,7 +756,9 @@ mod tests {
     use crate::client::host::SessionClientView;
     use crate::engine::{PlaceClasses, Session};
     use rbx_dom::Dom;
-    use rbx_variant::Variant;
+    use rbx_script::{SoundAsset, SoundAssetResolver};
+    use rbx_variant::{ProtectedString, Variant};
+    use std::rc::Rc;
 
     fn camera_place() -> Dom {
         let dom = Dom::new(PlaceClasses::default());
@@ -753,6 +775,110 @@ mod tests {
             .set_property("CurrentCamera", Variant::Ref(Some(camera.referent())))
             .expect("set the current camera");
         dom
+    }
+
+    /// An in-memory resolver with one full-scale constant sound.
+    struct CaptureResolver;
+
+    impl SoundAssetResolver for CaptureResolver {
+        fn resolve(&self, asset: &str) -> Option<SoundAsset> {
+            if asset == "rbxassetid://constant" {
+                SoundAsset::mono(48_000, vec![1.0; 48_000])
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn the_null_backend_records_the_mixed_output() {
+        let directory = temp_path("audio-capture");
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("mix.wav");
+        let dom = Dom::new(PlaceClasses::default());
+        let root = dom.root();
+        let workspace = root
+            .get_service("Workspace")
+            .expect("workspace lookup")
+            .expect("workspace service");
+        let camera = dom.new_instance("Camera").expect("camera instance");
+        camera
+            .set_parent(Some(&workspace))
+            .expect("parent the camera");
+        workspace
+            .set_property("CurrentCamera", Variant::Ref(Some(camera.referent())))
+            .expect("set the current camera");
+        let starter = root
+            .get_service("StarterPlayer")
+            .expect("StarterPlayer lookup")
+            .expect("StarterPlayer service");
+        let scripts = dom
+            .new_instance_with_parent("StarterPlayerScripts", Some(&starter))
+            .expect("StarterPlayerScripts");
+        let script = dom
+            .new_instance_with_parent("LocalScript", Some(&scripts))
+            .expect("LocalScript");
+        script
+            .load_property(
+                "Source",
+                Variant::ProtectedString(ProtectedString(
+                    r#"
+local sound = Instance.new("Sound")
+sound.SoundId = "rbxassetid://constant"
+sound.Volume = 0.5
+sound.Looped = true
+sound.Parent = workspace
+sound:Play()
+"#
+                    .to_owned(),
+                )),
+            )
+            .expect("script source");
+
+        let session = Session::with_content_and_setups(
+            dom,
+            1,
+            1.0 / 60.0,
+            None,
+            |_| {},
+            |client| client.set_sound_resolver(Rc::new(CaptureResolver)),
+        )
+        .expect("session");
+        let options = HeadlessOptions {
+            size: (32, 32),
+            limit: HeadlessLimit::Frames(8),
+            dt: 1.0 / 60.0,
+            input_script: None,
+            captures: Vec::new(),
+            capture_every: None,
+            capture_dir: None,
+            capture_on_input_mark: false,
+            profile_frames: false,
+            audio: crate::client::AudioMode::Null,
+            audio_capture: Some(path.clone()),
+        };
+        let host: Box<dyn PlayHost> = Box::new(SessionClientView::new(session));
+        let mut stdout = std::io::sink();
+        let mut stderr = std::io::sink();
+        run_headless_host(host, None, options, None, &mut stdout, &mut stderr)
+            .expect("headless loop");
+
+        let bytes = std::fs::read(&path).expect("capture file");
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        let data = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as usize;
+        assert_eq!(data, 8 * 800 * 4, "eight 1/60 s frames at 48 kHz");
+        let mut peak = 0i16;
+        for frame in bytes[44..].as_chunks::<2>().0 {
+            peak = peak.max(i16::from_le_bytes([frame[0], frame[1]]).abs());
+        }
+        // Volume 0.5 of a full-scale constant, allowing for the equalizer-free
+        // path and the f32 to i16 conversion.
+        assert!(
+            (16_000..=16_500).contains(&peak),
+            "the mix is recorded at half scale, peak {peak}"
+        );
+        std::fs::remove_dir_all(directory).ok();
     }
 
     fn temp_path(name: &str) -> std::path::PathBuf {
@@ -789,6 +915,8 @@ mod tests {
             capture_dir: Some(directory.clone()),
             capture_on_input_mark: true,
             profile_frames: false,
+            audio: crate::client::AudioMode::default(),
+            audio_capture: None,
         };
         let session = Session::new(camera_place(), 1, 1.0 / 60.0).expect("session");
         let host: Box<dyn PlayHost> = Box::new(SessionClientView::new(session));
@@ -848,6 +976,8 @@ mod tests {
                 capture_dir: None,
                 capture_on_input_mark: false,
                 profile_frames: false,
+                audio: crate::client::AudioMode::default(),
+                audio_capture: None,
             };
             let session = Session::new(camera_place(), 1, 1.0 / 60.0).expect("session");
             let host: Box<dyn PlayHost> = Box::new(SessionClientView::new(session));
@@ -896,6 +1026,8 @@ mod tests {
             capture_dir: None,
             capture_on_input_mark: false,
             profile_frames: false,
+            audio: crate::client::AudioMode::default(),
+            audio_capture: None,
         };
         assert_eq!(super::plan_end_frame(&options, &[]).expect("end"), 8);
     }
@@ -912,6 +1044,8 @@ mod tests {
             capture_dir: None,
             capture_on_input_mark: false,
             profile_frames: false,
+            audio: crate::client::AudioMode::default(),
+            audio_capture: None,
         };
         assert!(base.validate().is_ok());
         assert!(

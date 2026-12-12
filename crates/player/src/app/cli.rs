@@ -107,6 +107,8 @@ pub fn run(
             capture_dir: options.capture_dir,
             capture_on_input_mark: options.capture_on_input_mark,
             profile_frames: options.profile_frames,
+            audio: crate::client::AudioMode::default(),
+            audio_capture: None,
         };
         // Validation happens before the expensive patch load so a bad
         // invocation never boots the shell.
@@ -130,6 +132,8 @@ pub fn run(
         content_cache_dir: app.content_cache_dir.clone(),
         client_version: options.client_version.clone(),
         mute: options.mute,
+        audio: crate::client::AudioMode::default(),
+        audio_capture: None,
         corescripts_dir: None,
         corescripts_source: None,
         corescripts_origin: CoreScriptOrigin::default(),
