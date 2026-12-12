@@ -45,7 +45,10 @@ described, never copied).
    question** (§5): it is not any of the six KeyRing applications and it is not
    sent in the standard join body. It must reach the join service by a channel
    outside the standard body or be derivable from a shared per-join value; §5.4
-   lists the experiments that decide it.
+   lists the experiments that decide it. The static/emulation result in §5.5
+   rules out derivation from the join response and leaves local key material
+   (per-run keygen or the client KeyRing) plus an out-of-band public-key
+   registration channel as the leading shape.
 5. **On RtcIo the `0x8A` body is plaintext.** The body cipher call is guarded by
    the same "is RbxTransport" predicate as the transport selection, and is
    skipped when the client uses `UseRbxTransportClient`
@@ -292,13 +295,18 @@ With the algorithm of §4, the following 32-byte values from a fresh join were
 tried as the client scalar against the live `EncryptedServerFields`:
 `EphemeralEarlyPubKey`, `NetStackConfig.pubKey`, `ClientPublicKeyData`'s
 `RakNetEarlyPublicKey` value, `TokenValue`, `NetStackTokenValue`, `UdmuxToken`,
-and a sweep of 77 derivations (raw/prefix/`SHA-256`/`SHA-512` halves and byte
-reversal of every string field of the join script and ticket). Every attempt
-fails the GCM tag. The test also confirms the rest of the pipeline: if the
-wrong scalar is used the failure is `InvalidTag`, not a length or point error.
+ and a sweep of 77 derivations (raw/prefix/`SHA-256`/`SHA-512` halves and byte
+ reversal of every string field of the join script and ticket). Every attempt
+ fails the GCM tag. The test also confirms the rest of the pipeline: if the
+ wrong scalar is used the failure is `InvalidTag`, not a length or point error.
 
-Consequently the scalar is not derivable from the returned join material by any
-of those simple functions. It is generated/held outside the standard join body.
+ A later pass added the decoded `RandomSeed1` (64 bytes) and its halves, its
+ `SHA-256`/`SHA-512` outputs, HKDF-SHA256 with zero/seed salts and the infos
+ `""`, `ServerFields`, `Ticket`, `ClientTicket`, `Roblox`, `rbx`,
+ `PlayerTicket`, `Encryption`, and HMAC-SHA256 with those labels. All fail the
+ GCM tag. Consequently the scalar is not derivable from the returned join
+ material by those functions. It is generated/held outside the standard join
+ body.
 
 ### 5.4 Hypotheses and the deciding experiments (OPEN)
 
@@ -334,6 +342,55 @@ Experiments, in cost order:
   whether its `EncryptedServerFields.ephPubKey` changes to a point whose ECDH
   with our private scalar opens the tag. This is the end-to-end acceptance
   test, not a source proof.
+
+ ### 5.5 Static provenance result (HIGH for the negative; MED for the source class)
+
+Static analysis and emulation of the pinned image resolve the *negative* half
+of Q1: the scalar is neither in the join response nor derived from it by the
+join-script parser.
+
+Evidence:
+
+* An exhaustive base64 scan of a fresh `joinScript` and its
+  `SerializedClientFields` finds only these key-sized values: `RandomSeed1`
+  (88 chars, 64 bytes), `ClientPublicKeyData`'s `RakNetEarlyPublicKey` and
+  `NetStackConfig.pubKey` (44 chars, 32 bytes each, public halves), and
+  `EphemeralEarlyPubKey` (the server's per-join X25519 key). No field is a
+  32-byte private scalar or a 64-byte P-256 public key.
+* The join configurer reads `RandomSeed1` only to test presence: JSON getter
+  `0x10475a276` into a local, emptiness test, then free
+  (`0x1058afb2c`–`0x1058afb20`). It performs no KDF over the value, and the
+  three references to the `RandomSeed1` name in the image are all in that
+  validation block.
+* The standard Game Join body builder `0x105568202` and its eleven variants in
+  `GameJoinUtil::joinGame` (`0x10556c800`) write no key material; the field-name
+  set is exactly the one in §5.2.
+* `ClientPublicKeyData` is a **client-generated** document: templates
+  `0x1069a3a92` (RakNet) and `0x1069a3b33` (RbxTransport) format a public key
+  into JSON, and the parser at `0x1058ace40`/`0x102569066` reads the echoed
+  document back into the KeyRing, not a private scalar into the peer settings.
+* The Network::Server object's two ticket Strings at `+0x1090`/`+0x10a8` are
+  written by a two-source String setter at `0x105977704` (a `String::assign` to
+  each field, `0x105f0182a`). The setter has no direct call, jump-thunk, vtable
+  slot or data-pointer reference in the image; the pair is supplied through
+  the object's configuration path, not by a join-script field parser. (The §5.2
+  exclusion of the six RakNet/RbxTransport KeyRing apps therefore does not
+  identify the source; the ticket pair is a separate P-256 pair.)
+* The only P-256 key-generation path in the image is the RtcIo WebTransport
+  certificate keygen (`0x1031a33c6`,
+  `EVP_PKEY_Q_keygen(NULL, NULL, "EC", "prime256v1")`, called from
+  `0x1030f956f`). It produces a local keypair and consumes no join-script
+  value.
+
+Consequence: the official client's `EncryptedServerFields` cannot be decrypted
+from the join response alone. The private scalar is local key material — a
+per-run generated pair or a KeyRing/deployment secret — and the server must
+learn the public half through a channel outside the Game Join body (an HTTP
+header, a pre-join call, or the client key document). H2's simple-KDF form is
+rejected; H1 remains the leading shape, with the KeyRing variant unresolved.
+The exact registration channel and the KeyRing-vs-keygen choice are still OPEN;
+a from-scratch client can proceed only by generating its own pair and finding
+that channel (E1/E4).
 
 ## 6. `0x8A` sealing, `security_key`, `crypto_hash`
 
@@ -650,8 +707,12 @@ Resolved in this revision:
 
 Still open:
 
-1. **Client scalar provenance (Q1).** §5.4 E1–E4. This is the one fact that
-   blocks a from-scratch client from opening a live `EncryptedServerFields`.
+1. **Client scalar provenance (Q1).** §5.4 E1–E4. §5.5 rules out derivation
+   from the join response: the scalar is local key material and the public
+   half must be registered out-of-band. The exact channel (HTTP header,
+   pre-join call, or KeyRing) and the keygen-vs-KeyRing choice remain open and
+   block a from-scratch client from opening a live `EncryptedServerFields`
+   with only the response.
 2. **RtcIo acceptance ordering (Q4).** §7: whether the server's control
    messages, channel ids, or the security-object `+0x40` pre-call are
    prerequisites.
@@ -691,5 +752,6 @@ Still open:
 | Ticket hash pair | XXH32 `0x1031edf13` seed 1; `mix32` `0x1057c4400` (`C1`/`C2`/`r14` above); varuints at `0x1057c40d6`/`0x1057c40e0`; vectors §9.2 |
 | `crypto_hash` | mixer seed `0x105aa1860` (args `esi = h2`, `edx = h1`); in-place keystream `0x102d725cb`; base String `0x107ae6000` empty via `0x105aa2197`; early return `0x102d725ee`; field empty |
 | Mixer verification | `0x105aa0dc9` and `0x1057c4400` executed natively from a relocated image; `mix32` checked on 200 random inputs; XXH32 checked on the §9.2 vectors |
+| Scalar provenance (negative) | §5.5: no key-sized private field in `joinScript`/`SerializedClientFields`; `RandomSeed1` presence-only (`0x1058afb2c`); Game Join body field list (`0x105568202`/`0x10556c800`); `ClientPublicKeyData` template `0x1069a3a92` and parser `0x1058ace40`/`0x102569066`; two-String setter `0x105977704`; WebTransport P-256 keygen `0x1031a33c6`/`0x1030f956f` |
 | Close/fallback strings | `0x106d…` cluster (`ConnectionClosed*`, `rbxTransportReasonCode`, RakNet fallback log) |
 | Android cross-check | same decrypt shape: `0x63336bf` (checks), `0x6333d0a` (HKDF), `0x6333e93` (derive), `0x6333f06` (AES-GCM), `0x6333fed` (plaintext); the 40-byte `security_key` literal is absent from the 2.748.0.1527 image, so only the desktop value is recorded |
