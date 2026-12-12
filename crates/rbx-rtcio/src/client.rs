@@ -89,6 +89,14 @@ pub enum RtcioEvent {
         /// Bytes after the channel header.
         payload: Vec<u8>,
     },
+    /// The peer opened a reliable channel: its seven-byte channel header
+    /// arrived. The stream's messages follow as [`RtcioEvent::ReliableData`].
+    ChannelOpened {
+        /// Application id from the channel header.
+        app: u8,
+        /// Channel id from the channel header.
+        channel: u32,
+    },
     /// One complete message from a reliable bidirectional stream.
     ///
     /// The seven-byte channel header and the message's size prefix have
@@ -666,6 +674,15 @@ async fn accept_streams(connection: quinn::Connection, events: Sender<RtcioEvent
                 log::debug!("rbx-rtcio: peer stream without a valid RtcIo channel header");
                 return;
             };
+            if events
+                .send(RtcioEvent::ChannelOpened {
+                    app: header.app,
+                    channel: header.channel,
+                })
+                .is_err()
+            {
+                return;
+            }
             read_stream(recv, header.app, header.channel, events).await;
             drop(send);
         });
@@ -701,6 +718,15 @@ async fn accept_uni_streams(connection: quinn::Connection, events: Sender<RtcioE
             header.app,
             header.channel
         );
+        if events
+            .send(RtcioEvent::ChannelOpened {
+                app: header.app,
+                channel: header.channel,
+            })
+            .is_err()
+        {
+            return;
+        }
         let events = events.clone();
         tokio::spawn(async move {
             read_stream(recv, header.app, header.channel, events).await;
