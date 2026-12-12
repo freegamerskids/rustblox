@@ -40,6 +40,8 @@
 use crate::roblox::error::TransportError;
 use crate::roblox::transport::{ReceivedDatagram, Transport};
 use rbx_raknet::Address;
+use rbx_raknet::MAGIC;
+use rbx_raknet::offline::ID_OCR1;
 
 /// The header's first two bytes.
 pub const RUPP_MARKER: [u8; 2] = [0x01, 0x00];
@@ -55,6 +57,16 @@ pub const ENDPOINT_VALUE_LEN: u8 = 0x06;
 
 /// The largest header accepted, in bytes including the four-byte prefix.
 pub const MAX_HEADER_BYTES: usize = 512;
+
+/// The RUPP opt-in byte the current client writes as the first `OCR1` padding
+/// byte, directly after the protocol version.
+///
+/// The server's offline handler reads this byte and, when it is `1`, marks the
+/// connection as wanting RUPP headers on its replies; without it the edge
+/// answers with a bare RakNet datagram. The 0.750 client's `OCR1` builder
+/// writes `0x7B ‖ magic ‖ 5 ‖ 1` and logs
+/// `Client opt in to receiving Rupp headers`.
+pub const OCR1_OPT_IN: u8 = 1;
 
 /// A RUPP framing error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,12 +386,36 @@ impl RuppTransport {
     }
 }
 
+/// Returns `OCR1` with the RUPP opt-in byte set, or `None` for any other
+/// datagram.
+///
+/// The byte sits after the message id, the 16-byte offline magic and the
+/// protocol version, i.e. at index 18, and only when the datagram is long
+/// enough to carry it. A datagram that already opts in is returned unchanged
+/// so this stays a normalization rather than a rewrite.
+fn ocr1_with_opt_in(datagram: &[u8]) -> Option<Vec<u8>> {
+    const OPT_IN_INDEX: usize = 1 + MAGIC.len() + 1;
+    if datagram.len() <= OPT_IN_INDEX
+        || datagram[0] != ID_OCR1
+        || datagram[1..1 + MAGIC.len()] != MAGIC
+        || datagram[OPT_IN_INDEX] == OCR1_OPT_IN
+    {
+        return None;
+    }
+    let mut patched = datagram.to_vec();
+    patched[OPT_IN_INDEX] = OCR1_OPT_IN;
+    Some(patched)
+}
+
 impl Transport for RuppTransport {
     fn send(&mut self, now_ms: u64, to: Address, datagram: &[u8]) -> Result<(), TransportError> {
         let header = self.next_header().encode();
         let mut framed = Vec::with_capacity(header.len() + datagram.len());
         framed.extend_from_slice(&header);
-        framed.extend_from_slice(datagram);
+        match ocr1_with_opt_in(datagram) {
+            Some(opted_in) => framed.extend_from_slice(&opted_in),
+            None => framed.extend_from_slice(datagram),
+        }
         self.inner.send(now_ms, to, &framed)
     }
 
@@ -455,6 +491,25 @@ mod tests {
         assert_eq!(decoded.token, TOKEN);
         assert_eq!(decoded.endpoint, None);
         assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn ocr1_gets_the_rupp_opt_in_byte() {
+        let mut ocr1 = vec![0x7B];
+        ocr1.extend_from_slice(&MAGIC);
+        ocr1.push(5);
+        ocr1.extend_from_slice(&[0u8; 8]);
+        let patched = ocr1_with_opt_in(&ocr1).expect("ocr1");
+        assert_eq!(patched[18], OCR1_OPT_IN);
+        assert_eq!(&patched[19..], &[0u8; 7]);
+        assert_eq!(&patched[..18], &ocr1[..18]);
+        // Already opted in, too short, or not an OCR1: untouched.
+        assert!(ocr1_with_opt_in(&patched).is_none());
+        let mut reply = vec![0x7E];
+        reply.extend_from_slice(&MAGIC);
+        reply.extend_from_slice(&[0u8; 9]);
+        assert!(ocr1_with_opt_in(&reply).is_none());
+        assert!(ocr1_with_opt_in(&ocr1[..18]).is_none());
     }
 
     #[test]
