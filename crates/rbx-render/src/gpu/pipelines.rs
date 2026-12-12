@@ -9,7 +9,9 @@ use wgpu::{
     ShaderModule, StencilState, TextureFormat, VertexBufferLayout, VertexState,
 };
 
-use super::mesh_cache::{effect_vertex_layout, terrain_vertex_layout, vertex_layout};
+use super::mesh_cache::{
+    effect_vertex_layout, grass_vertex_layout, terrain_vertex_layout, vertex_layout,
+};
 use super::shaders;
 
 /// The HDR scene and post-effect format.
@@ -87,6 +89,8 @@ pub(crate) struct PassLayouts {
     pub sun_rays: BindGroupLayout,
     pub tonemap: BindGroupLayout,
     pub effects: BindGroupLayout,
+    pub grass: BindGroupLayout,
+    pub terrain_detail: BindGroupLayout,
 }
 
 impl PassLayouts {
@@ -98,6 +102,10 @@ impl PassLayouts {
         let draw = scene.next().expect("scene shader has a draw group");
         let texture = scene.next().expect("scene shader has a texture group");
         let scene_texture = texture;
+        let terrain_detail = shaders::create_bind_group_layouts(device, shaders::shader("terrain"))
+            .into_iter()
+            .nth(2)
+            .expect("terrain shader has a detail group");
         let shadow = only_layout(shaders::create_bind_group_layouts(
             device,
             shaders::shader("shadow"),
@@ -130,6 +138,10 @@ impl PassLayouts {
             device,
             shaders::shader("tonemap"),
         ));
+        let mut grass =
+            shaders::create_bind_group_layouts(device, shaders::shader("grass")).into_iter();
+        let _grass_frame = grass.next().expect("grass shader has a frame group");
+        let grass_params = grass.next().expect("grass shader has a params group");
         let mut effects =
             shaders::create_bind_group_layouts(device, shaders::shader("effects")).into_iter();
         let _effects_frame = effects.next().expect("effects shader has a frame group");
@@ -149,6 +161,8 @@ impl PassLayouts {
             sun_rays,
             tonemap,
             effects: effects_layout,
+            grass: grass_params,
+            terrain_detail,
         }
     }
 }
@@ -196,6 +210,8 @@ pub(crate) struct Pipelines {
     pub sun_rays: RenderPipeline,
     pub tonemap: RenderPipeline,
     pub effects: RenderPipeline,
+    pub grass: RenderPipeline,
+    pub grass_shadow: RenderPipeline,
     fullscreen_layout: PipelineLayout,
     final_pipelines: HashMap<TextureFormat, RenderPipeline>,
 }
@@ -341,6 +357,8 @@ impl Pipelines {
         let sun_rays_module = shaders::create_module(device, shaders::shader("sun_rays"));
         let tonemap_module = shaders::create_module(device, shaders::shader("tonemap"));
         let effects_module = shaders::create_module(device, shaders::shader("effects"));
+        let grass_module = shaders::create_module(device, shaders::shader("grass"));
+        let grass_shadow_module = shaders::create_module(device, shaders::shader("grass_shadow"));
         let shadow_transmit_module =
             shaders::create_module(device, shaders::shader("shadow_transmit"));
         let highlight_mask_module =
@@ -401,6 +419,16 @@ impl Pipelines {
                 layouts.effects.clone(),
                 layouts.effects_texture.clone(),
             ],
+        );
+        let grass_layout = pipeline_layout(
+            device,
+            "rbx-render grass",
+            &[layouts.frame.clone(), layouts.grass.clone()],
+        );
+        let grass_shadow_layout = pipeline_layout(
+            device,
+            "rbx-render grass shadow",
+            &[layouts.shadow.clone(), layouts.grass.clone()],
         );
         let highlight_mask_layout = pipeline_layout(
             device,
@@ -482,7 +510,11 @@ impl Pipelines {
         let terrain_layout = pipeline_layout(
             device,
             "rbx-render terrain",
-            &[layouts.frame.clone(), layouts.draw.clone()],
+            &[
+                layouts.frame.clone(),
+                layouts.draw.clone(),
+                layouts.terrain_detail.clone(),
+            ],
         );
         let terrain_solid = create_pipeline(
             device,
@@ -564,6 +596,47 @@ impl Pipelines {
                 blend: None,
                 format: HDR_FORMAT,
                 cull: Some(wgpu::Face::Front),
+            },
+        );
+        let grass_buffers = [Some(grass_vertex_layout())];
+        let grass = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render grass",
+                layout: &grass_layout,
+                vertex: &grass_module,
+                fragment: Some(&grass_module),
+                buffers: &grass_buffers,
+                depth: Some(depth_state(
+                    true,
+                    CompareFunction::Less,
+                    DepthBiasState::default(),
+                )),
+                blend: None,
+                format: HDR_FORMAT,
+                cull: None,
+            },
+        );
+        let grass_shadow = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render grass shadow",
+                layout: &grass_shadow_layout,
+                vertex: &grass_shadow_module,
+                fragment: None,
+                buffers: &grass_buffers,
+                depth: Some(depth_state(
+                    true,
+                    CompareFunction::Less,
+                    DepthBiasState {
+                        constant: 2,
+                        slope_scale: 2.0,
+                        clamp: 0.0,
+                    },
+                )),
+                blend: None,
+                format: HDR_FORMAT,
+                cull: None,
             },
         );
         let shadow_transmit = create_pipeline(
@@ -762,6 +835,8 @@ impl Pipelines {
             sun_rays,
             tonemap,
             effects,
+            grass,
+            grass_shadow,
             fullscreen_layout,
             final_pipelines,
         }

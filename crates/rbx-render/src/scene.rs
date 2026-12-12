@@ -689,6 +689,49 @@ impl WaterAppearance {
     }
 }
 
+/// Terrain decoration: the animated grass blades on `Grass` and `LeafyGrass`
+/// terrain cells.
+///
+/// `Terrain.Decoration` gates the blades, `Terrain.GrassLength` scales their
+/// height and `Workspace.GlobalWind` supplies the wind direction and speed.
+/// The blade placement, radius and wind model live in the crate's grass
+/// module (`grass.rs`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerrainDecoration {
+    /// Whether grass blades render at all.
+    pub enabled: bool,
+    /// Blade length multiplier in `0.1..=1`.
+    pub grass_length: f32,
+    /// `Workspace.GlobalWind`, in studs per second. Zero keeps the default
+    /// breeze.
+    pub wind: Vector3,
+}
+
+impl Default for TerrainDecoration {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            grass_length: 0.7,
+            wind: Vector3::ZERO,
+        }
+    }
+}
+
+impl TerrainDecoration {
+    /// The values with their documented ranges applied.
+    pub fn clamped(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            grass_length: crate::finite_clamp(self.grass_length, 0.1, 1.0, 0.7),
+            wind: if self.wind.x.is_finite() && self.wind.y.is_finite() && self.wind.z.is_finite() {
+                self.wind
+            } else {
+                Vector3::ZERO
+            },
+        }
+    }
+}
+
 /// The wavelength of the rustblox-only terrain wave model, in studs.
 pub const WATER_WAVELENGTH: f32 = 32.0;
 
@@ -880,6 +923,8 @@ pub struct FrameInput {
     pub scene: Scene,
     /// Terrain water shading and wave values.
     pub water: WaterAppearance,
+    /// Terrain decoration (animated grass) settings.
+    pub decoration: TerrainDecoration,
     /// Lighting state.
     pub lighting: Lighting,
     /// Quality level; `Automatic` resolves to `10`.
@@ -897,6 +942,7 @@ impl Default for FrameInput {
             camera: None,
             scene: Scene::default(),
             water: WaterAppearance::default(),
+            decoration: TerrainDecoration::default(),
             lighting: Lighting::default(),
             quality: QualityLevel::AUTOMATIC,
             post_effects: Vec::new(),
@@ -1097,6 +1143,7 @@ impl FrameInput {
             projection,
             viewport: camera.viewport,
             water: self.water.clamped(),
+            decoration: self.decoration.clamped(),
             lighting,
             quality: resolved,
             opaque,
@@ -1137,6 +1184,8 @@ pub struct RenderSnapshot {
     pub viewport: Viewport,
     /// Terrain water shading and wave values.
     pub water: WaterAppearance,
+    /// Terrain decoration (animated grass) settings.
+    pub decoration: TerrainDecoration,
     /// Lighting values affecting drawing.
     pub lighting: LightingSnapshot,
     /// Resolved lighting tier and quality caps.

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
+use crate::grass::GrassMeshData;
 use crate::mesh::{MeshData, clamp_part_size};
 use crate::scene::{Geometry, TerrainMeshData};
 
@@ -45,6 +46,37 @@ pub(crate) fn terrain_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     ];
     wgpu::VertexBufferLayout {
         array_stride: 40,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &ATTRIBUTES,
+    }
+}
+
+/// The vertex layout consumed by `grass.wgsl` and `grass_shadow.wgsl`.
+pub(crate) fn grass_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 0,
+            shader_location: 0,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x2,
+            offset: 12,
+            shader_location: 1,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 20,
+            shader_location: 2,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 32,
+            shader_location: 3,
+        },
+    ];
+    wgpu::VertexBufferLayout {
+        array_stride: 48,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &ATTRIBUTES,
     }
@@ -353,6 +385,55 @@ fn upload(
     })
 }
 
+/// One uploaded grass blade mesh.
+#[derive(Debug)]
+pub(crate) struct GpuGrassMesh {
+    pub vertex_buffer: wgpu::Buffer,
+    pub index_buffer: wgpu::Buffer,
+    pub index_count: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+struct GrassVertex {
+    position: [f32; 3],
+    lateral: [f32; 2],
+    color: [f32; 3],
+    params: [f32; 4],
+}
+
+/// Uploads a generated grass mesh, or `None` when it has no blades.
+pub(crate) fn upload_grass(device: &wgpu::Device, mesh: &GrassMeshData) -> Option<GpuGrassMesh> {
+    if mesh.is_empty() {
+        return None;
+    }
+    let vertices: Vec<GrassVertex> = mesh
+        .vertices
+        .iter()
+        .map(|vertex| GrassVertex {
+            position: vertex.position,
+            lateral: vertex.lateral,
+            color: vertex.color,
+            params: vertex.params,
+        })
+        .collect();
+    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("rbx-render grass vertex buffer"),
+        contents: bytemuck::cast_slice(&vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("rbx-render grass index buffer"),
+        contents: bytemuck::cast_slice(&mesh.indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    Some(GpuGrassMesh {
+        vertex_buffer,
+        index_buffer,
+        index_count: mesh.indices.len() as u32,
+    })
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct TerrainVertex {
@@ -398,6 +479,19 @@ fn upload_terrain(device: &wgpu::Device, mesh: &Arc<TerrainMeshData>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::{MeshCache, MeshKey, vertex_layout};
+
+    #[test]
+    fn grass_vertex_layout_matches_the_struct() {
+        let layout = super::grass_vertex_layout();
+        assert_eq!(layout.array_stride, 48);
+        assert_eq!(layout.attributes.len(), 4);
+        assert_eq!(layout.attributes[1].offset, 12);
+        assert_eq!(layout.attributes[3].offset, 32);
+        assert_eq!(
+            std::mem::size_of::<crate::grass::GrassVertex>(),
+            layout.array_stride as usize
+        );
+    }
 
     #[test]
     fn terrain_vertex_layout_matches_the_struct() {

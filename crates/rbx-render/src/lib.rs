@@ -16,6 +16,7 @@
 mod camera;
 mod decal;
 mod effects;
+mod grass;
 mod lighting;
 mod local_light;
 mod material;
@@ -24,6 +25,7 @@ mod mesh;
 mod post;
 mod quality;
 mod scene;
+mod terrain_material;
 mod transparency;
 
 pub mod backend;
@@ -45,6 +47,13 @@ pub use decal::{
     face_normal_direction, texture_st, texture_uv, texture_uv_wrapped,
 };
 pub use effects::{EffectDraw, EffectLayers, EffectVertex};
+pub use grass::{
+    DEFAULT_GUST_FREQUENCY, DEFAULT_GUST_GAIN, DEFAULT_WIND_DIRECTION, DEFAULT_WIND_SPEED,
+    GRASS_BLADE_HEIGHT, GRASS_BLADES_PER_CELL, GRASS_CELL_STUDS, GRASS_FADE_STUDS,
+    GRASS_FULL_DENSITY_STUDS, GRASS_GENERATION_MARGIN, GRASS_JITTER_STUDS, GRASS_LEAN,
+    GRASS_MAX_BLADES, GRASS_MIN_DENSITY, GRASS_RADIUS, GRASS_SWAY, GrassMeshData, GrassVertex,
+    GrassWind, build_grass_mesh, is_grass,
+};
 pub use lighting::{
     AMBIENT_MAXIMUM, Atmosphere, Celestial, Fog, LightAttenuationMode, Lighting, LightingSnapshot,
     ambient_colour, ambient_irradiance, colour_shift, moon_direction, sun_direction, sun_moon,
@@ -75,8 +84,12 @@ pub use scene::{
     Appearance, DecalDraw, DecalPlacement, DrawItem, FrameInput, Geometry, Highlight,
     HighlightDepthMode, HighlightTargets, MAX_HIGHLIGHTS, MaterialMaps, OverlayPlacement,
     RenderSnapshot, ResampleMode, Scene, ScenePart, Sky, SkyFace, SurfaceAlphaMode, SurfaceMaps,
-    TerrainDraw, TerrainMeshData, TerrainVertex, TextureData, WATER_WAVELENGTH, WaterAppearance,
-    water_wave_height,
+    TerrainDecoration, TerrainDraw, TerrainMeshData, TerrainVertex, TextureData, WATER_WAVELENGTH,
+    WaterAppearance, water_wave_height,
+};
+pub use terrain_material::{
+    TERRAIN_BOTTOM_TILING_RATIO, TERRAIN_HEIGHT_BLEND, TERRAIN_MATERIALS,
+    TERRAIN_SIDE_TILING_RATIO, TerrainAxis, TerrainDetailMaps, has_terrain_projection,
 };
 pub use transparency::{
     RenderPass, decal_alpha, decal_effective_transparency, effective_transparency,

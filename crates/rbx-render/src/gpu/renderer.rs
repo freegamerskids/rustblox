@@ -10,6 +10,7 @@ use rbx_math::{CFrame, Vector3};
 
 use crate::RenderId;
 use crate::decal::{face_basis, face_corners, face_normal_direction};
+use crate::grass::{GRASS_GENERATION_MARGIN, GrassWind, build_grass_mesh};
 use crate::material::Material;
 use crate::material_texture::MaterialTextures;
 use crate::mesh::MeshData;
@@ -17,7 +18,7 @@ use crate::scene::{Appearance, DecalDraw, DrawItem, Geometry, RenderSnapshot, Te
 
 use super::GpuError;
 use super::math::Mat4;
-use super::mesh_cache::{GpuEffectVertex, GpuMesh, MeshCache};
+use super::mesh_cache::{GpuEffectVertex, GpuGrassMesh, GpuMesh, MeshCache, upload_grass};
 use super::overlay::{ImageHandle, OverlayPass, OverlaySubmission, OverlayTextures};
 use super::pipelines::{FINAL_FORMAT, PassLayouts, Pipelines, ScenePipelines};
 use super::sky::SkyTextures;
@@ -69,6 +70,24 @@ struct PreparedTerrain {
     casts: bool,
 }
 
+/// One frame's animated grass blades ready for the scene and shadow passes.
+struct PreparedGrass {
+    mesh: Arc<GpuGrassMesh>,
+    bind_group: wgpu::BindGroup,
+    _uniform: wgpu::Buffer,
+    casts: bool,
+}
+
+/// The generated blade mesh, kept until the camera, terrain or settings move
+/// far enough to need a new one.
+#[derive(Debug)]
+struct GrassCache {
+    center: Vector3,
+    terrain: Vec<(u64, usize)>,
+    grass_length: u32,
+    mesh: Option<Arc<GpuGrassMesh>>,
+}
+
 /// One effect draw item's geometry and texture binding.
 struct PreparedEffect {
     vertex_buffer: wgpu::Buffer,
@@ -84,6 +103,7 @@ struct MaterialImages {
     diffuse: Arc<super::texture_cache::GpuImage>,
     normal: Arc<super::texture_cache::GpuImage>,
     specular: Arc<super::texture_cache::GpuImage>,
+    terrain: wgpu::BindGroup,
 }
 
 /// The wgpu-backed renderer for an immutable [`RenderSnapshot`].
@@ -111,6 +131,7 @@ pub struct GpuRenderer {
     shadow: ShadowTargets,
     shadow_size: u32,
     elapsed_time: f32,
+    grass: Option<GrassCache>,
     targets: Option<Targets>,
     overlay: OverlayPass,
     world_gui: WorldGuiPass,
@@ -140,11 +161,18 @@ impl GpuRenderer {
         let mut textures = TextureCache::default();
         let sky = SkyTextures::new(&device, &queue, &mut textures);
         let material_white = textures.material_placeholder(&device, &queue, false);
+        let terrain = create_terrain_bind_group(
+            &device,
+            &layouts.terrain_detail,
+            material_white.view(),
+            material_white.view(),
+        );
         let materials = MaterialImages {
             key: 0,
             diffuse: Arc::clone(&material_white),
             normal: Arc::clone(&material_white),
-            specular: material_white,
+            specular: Arc::clone(&material_white),
+            terrain,
         };
         let frame_bind_group = create_frame_bind_group(
             &device,
@@ -177,6 +205,7 @@ impl GpuRenderer {
             shadow,
             shadow_size: 0,
             elapsed_time: 0.0,
+            grass: None,
             targets: None,
             overlay,
             world_gui,
@@ -452,6 +481,7 @@ impl GpuRenderer {
                 .write_buffer(&self.light_buffer, 0, bytemuck::cast_slice(&lights));
         }
         let (opaque, transparent, terrain) = self.prepare_draws(snapshot);
+        let grass = self.prepare_grass(snapshot);
         let (effect_uniforms, effects) = self.prepare_effects(snapshot);
         let final_pipeline =
             target.map(|(_, format)| self.pipelines.final_pipeline(&self.device, format));
@@ -486,9 +516,17 @@ impl GpuRenderer {
                 &opaque,
                 &transparent,
                 &terrain,
+                grass.as_ref(),
             );
         }
-        self.encode_scene(&mut encoder, targets, &opaque, &transparent, &terrain);
+        self.encode_scene(
+            &mut encoder,
+            targets,
+            &opaque,
+            &transparent,
+            &terrain,
+            grass.as_ref(),
+        );
         if let Some(effect_uniforms) = &effect_uniforms {
             self.encode_effects(&mut encoder, targets, effect_uniforms, &effects);
         }
@@ -588,11 +626,33 @@ impl GpuRenderer {
                 Some(materials.specular()),
                 false,
             );
+            let terrain = materials.terrain();
+            let terrain_side = match terrain.map(crate::TerrainAxis::Side) {
+                Some(map) => {
+                    self.textures
+                        .material_array(&self.device, &self.queue, Some(map), false)
+                }
+                None => Arc::clone(&diffuse),
+            };
+            let terrain_bottom = match terrain.map(crate::TerrainAxis::Bottom) {
+                Some(map) => {
+                    self.textures
+                        .material_array(&self.device, &self.queue, Some(map), false)
+                }
+                None => Arc::clone(&diffuse),
+            };
+            let terrain_bind_group = create_terrain_bind_group(
+                &self.device,
+                &self.layouts.terrain_detail,
+                terrain_side.view(),
+                terrain_bottom.view(),
+            );
             self.materials = MaterialImages {
                 key,
                 diffuse,
                 normal,
                 specular,
+                terrain: terrain_bind_group,
             };
         }
         self.sky.update(
@@ -661,6 +721,72 @@ impl GpuRenderer {
             }
         }
         (opaque, transparent, terrain)
+    }
+
+    /// Builds this frame's animated grass blades.
+    ///
+    /// The blade mesh is generated over the terrain the frame already carries
+    /// and cached until the camera moves half the generation margin, the
+    /// terrain changes or `GrassLength` changes. The wind and time uniforms are
+    /// rebuilt every frame, so the blades sway without regenerating geometry.
+    fn prepare_grass(&mut self, snapshot: &RenderSnapshot) -> Option<PreparedGrass> {
+        let decoration = snapshot.decoration;
+        if !decoration.enabled || decoration.grass_length <= 0.0 {
+            return None;
+        }
+        let camera = snapshot.camera_position();
+        let terrain: Vec<(u64, usize)> = snapshot
+            .terrain
+            .iter()
+            .filter(|draw| !draw.water)
+            .map(|draw| (draw.key, Arc::as_ptr(&draw.mesh) as usize))
+            .collect();
+        let grass_length = decoration.grass_length.to_bits();
+        let rebuild_distance = GRASS_GENERATION_MARGIN * 0.5;
+        let stale = self.grass.as_ref().is_none_or(|cache| {
+            let dx = cache.center.x - camera.x;
+            let dz = cache.center.z - camera.z;
+            dx * dx + dz * dz > rebuild_distance * rebuild_distance
+                || cache.grass_length != grass_length
+                || cache.terrain != terrain
+        });
+        if stale {
+            let mesh = build_grass_mesh(&snapshot.terrain, camera, decoration.grass_length);
+            let uploaded = upload_grass(&self.device, &mesh).map(Arc::new);
+            self.grass = Some(GrassCache {
+                center: camera,
+                terrain,
+                grass_length,
+                mesh: uploaded,
+            });
+        }
+        let mesh = Arc::clone(self.grass.as_ref()?.mesh.as_ref()?);
+        let uniforms = uniforms::grass_uniforms(
+            GrassWind::from_global_wind(decoration.wind),
+            self.elapsed_time,
+            camera,
+        );
+        let buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("rbx-render grass uniform"),
+                contents: bytes_of(&uniforms),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rbx-render grass"),
+            layout: &self.layouts.grass,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        Some(PreparedGrass {
+            mesh,
+            bind_group,
+            _uniform: buffer,
+            casts: true,
+        })
     }
 
     /// Uploads every non-empty effect draw item and builds its texture
@@ -929,6 +1055,7 @@ impl GpuRenderer {
         opaque: &[PreparedDraw],
         transparent: &[PreparedDraw],
         terrain: &[PreparedTerrain],
+        grass: Option<&PreparedGrass>,
     ) {
         // Depth pass: every caster writes the nearest light-space depth.
         {
@@ -959,6 +1086,11 @@ impl GpuRenderer {
                     pass.set_bind_group(1, &draw.bind_group, &[]);
                     set_terrain_mesh(&mut pass, draw);
                 }
+            }
+            if let Some(grass) = grass.filter(|grass| grass.casts) {
+                pass.set_pipeline(&self.pipelines.grass_shadow);
+                pass.set_bind_group(1, &grass.bind_group, &[]);
+                set_grass_mesh(&mut pass, grass);
             }
         }
         // Transmittance pass: no depth test, multiply every caster's
@@ -1008,6 +1140,7 @@ impl GpuRenderer {
         opaque: &[PreparedDraw],
         transparent: &[PreparedDraw],
         terrain: &[PreparedTerrain],
+        grass: Option<&PreparedGrass>,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("rbx-render scene"),
@@ -1058,10 +1191,16 @@ impl GpuRenderer {
                 set_mesh(&mut pass, &decal.draw);
             }
         }
+        pass.set_bind_group(2, &self.materials.terrain, &[]);
         for draw in terrain.iter().filter(|draw| !draw.water) {
             pass.set_pipeline(&self.pipelines.terrain_solid);
             pass.set_bind_group(1, &draw.bind_group, &[]);
             set_terrain_mesh(&mut pass, draw);
+        }
+        if let Some(grass) = grass {
+            pass.set_pipeline(&self.pipelines.grass);
+            pass.set_bind_group(1, &grass.bind_group, &[]);
+            set_grass_mesh(&mut pass, grass);
         }
         for draw in transparent {
             pass.set_pipeline(pipeline_for(&self.pipelines.scene, draw, true));
@@ -1593,6 +1732,28 @@ fn create_frame_bind_group(
     })
 }
 
+fn create_terrain_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    side: &wgpu::TextureView,
+    bottom: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("rbx-render terrain detail"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(side),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(bottom),
+            },
+        ],
+    })
+}
+
 fn pipeline_for<'a>(
     scene: &'a ScenePipelines,
     draw: &PreparedDraw,
@@ -1616,6 +1777,12 @@ fn set_mesh(pass: &mut wgpu::RenderPass<'_>, draw: &PreparedDraw) {
     pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
     pass.set_index_buffer(draw.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
     pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
+}
+
+fn set_grass_mesh(pass: &mut wgpu::RenderPass<'_>, grass: &PreparedGrass) {
+    pass.set_vertex_buffer(0, grass.mesh.vertex_buffer.slice(..));
+    pass.set_index_buffer(grass.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+    pass.draw_indexed(0..grass.mesh.index_count, 0, 0..1);
 }
 
 fn set_terrain_mesh(pass: &mut wgpu::RenderPass<'_>, draw: &PreparedTerrain) {

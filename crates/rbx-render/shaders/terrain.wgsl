@@ -70,6 +70,10 @@ struct DrawUniforms {
 @group(0) @binding(12) var material_specular: texture_2d_array<f32>;
 @group(0) @binding(13) var material_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: DrawUniforms;
+// The side and bottom terrain projections. Until an axis map loads, the host
+// binds the diffuse atlas here, so every axis projects the same tile.
+@group(2) @binding(0) var terrain_side: texture_2d_array<f32>;
+@group(2) @binding(1) var terrain_bottom: texture_2d_array<f32>;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -218,6 +222,76 @@ fn environment_radiance(direction: vec3<f32>, sun_direction: vec3<f32>, moon_dir
     );
 }
 
+/// The world-space tiling ratios of the side and bottom terrain projections
+/// relative to the top map. The reference `materials.json` gives every
+/// terrain material a `texture_top`/`texture_side`/`texture_bottom` `tiling`;
+/// 1.25x and 0.556x are the common ratios (docs/spec/render.md 2.15).
+const TERRAIN_SIDE_TILING_RATIO: f32 = 1.25;
+const TERRAIN_BOTTOM_TILING_RATIO: f32 = 0.556;
+/// How strongly a projection's own luminance biases the normal weights.
+const TERRAIN_HEIGHT_BLEND: f32 = 0.35;
+
+/// The side projection: the dominant vertical plane, like the reference's
+/// per-vertex side UV basis.
+fn terrain_side_uv(world: vec3<f32>, normal: vec3<f32>, studs: f32) -> vec2<f32> {
+    let scale = max(studs, 0.05);
+    if abs(normal.x) >= abs(normal.z) {
+        return world.zy / scale;
+    }
+    return world.xy / scale;
+}
+
+/// The top/side/bottom blend: normal weights, biased by each projection's
+/// height (its sampled luminance), then normalised.
+fn terrain_projection_weights(
+    normal: vec3<f32>,
+    top: vec3<f32>,
+    side: vec3<f32>,
+    bottom: vec3<f32>,
+) -> vec3<f32> {
+    let up = max(normal.y, 0.0);
+    let down = max(-normal.y, 0.0);
+    let lateral = 1.0 - abs(normal.y);
+    let heights = vec3<f32>(luminance(top), luminance(side), luminance(bottom));
+    let biased = bias_height(heights);
+    var weights = vec3<f32>(up, lateral, down) * biased;
+    let total = weights.x + weights.y + weights.z;
+    if total <= 1.0e-5 {
+        return vec3<f32>(1.0, 0.0, 0.0);
+    }
+    return weights / total;
+}
+
+fn bias_height(heights: vec3<f32>) -> vec3<f32> {
+    return mix(vec3<f32>(1.0), heights, TERRAIN_HEIGHT_BLEND);
+}
+
+/// Samples the three terrain projections of one material tile.
+fn terrain_project(
+    layer: f32,
+    world: vec3<f32>,
+    normal: vec3<f32>,
+    studs: f32,
+) -> vec3<f32> {
+    let side_studs = studs * TERRAIN_SIDE_TILING_RATIO;
+    let bottom_studs = studs * TERRAIN_BOTTOM_TILING_RATIO;
+    let top = sample_atlas(material_diffuse, material_sampler, layer, world.xz / studs).rgb;
+    let side = sample_atlas(
+        terrain_side,
+        material_sampler,
+        layer,
+        terrain_side_uv(world, normal, side_studs),
+    ).rgb;
+    let bottom = sample_atlas(
+        terrain_bottom,
+        material_sampler,
+        layer,
+        world.xz / bottom_studs,
+    ).rgb;
+    let weights = terrain_projection_weights(normal, top, side, bottom);
+    return top * weights.x + side * weights.y + bottom * weights.z;
+}
+
 /// Two scrolling samples of the water normal tile, combined into a world
 /// tangent-space normal for a horizontal water surface.
 fn water_surface_normal(position: vec3<f32>, layer: f32) -> vec3<f32> {
@@ -268,9 +342,12 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
     var specular_balance = 1.0;
     var metalness = draw.material.y;
     if !water {
-        let diffuse = sample_planar_atlas(
-            material_diffuse,
-            material_sampler,
+        // The reference routes solid terrain through three projections
+        // (`SmoothClusterFSUnified` samples its albedo atlas three times with
+        // the per-vertex top/side/bottom weights). The material's diffuse tile
+        // is the top map; side and bottom come from their own atlases when the
+        // pack provides them.
+        let diffuse = terrain_project(
             input.material,
             input.world_position,
             base_normal,

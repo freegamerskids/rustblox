@@ -1895,6 +1895,256 @@ mod tests {
         );
     }
 
+    /// One grass test world: a 24×24 stud terrain quad of `material` at y=0.
+    fn grass_quad(material: crate::Material) -> TerrainDraw {
+        let corners = [(-12.0, -12.0), (-12.0, 12.0), (12.0, 12.0), (12.0, -12.0)];
+        let green = Color3::new(0.42, 0.5, 0.25);
+        let vertices = corners
+            .map(|(x, z)| TerrainVertex {
+                position: Vector3::new(x, 0.0, z),
+                normal: Vector3::Y_AXIS,
+                color: green,
+                material,
+            })
+            .to_vec();
+        TerrainDraw {
+            key: 1,
+            mesh: Arc::new(TerrainMeshData {
+                vertices,
+                indices: vec![0, 1, 2, 0, 2, 3],
+            }),
+            water: false,
+            opacity: 1.0,
+            bounds: Bounds::new(
+                Vector3::new(-12.0, 0.0, -12.0),
+                Vector3::new(12.0, 0.0, 12.0),
+            ),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; writes target/headless/grass/"]
+    fn grass_blades_sway_with_time_and_stay_off_other_materials() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored grass test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 640_u32;
+        let height = 360_u32;
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 2.2, 9.0), Vector3::new(0.0, 0.6, 0.0)),
+            ..Camera::with_viewport(Vector2::new(width as f32, height as f32))
+        };
+        let mut render = |material: crate::Material, enabled: bool, frame_delta: f32| {
+            let input = FrameInput {
+                camera: Some(camera),
+                frame_delta,
+                scene: Scene {
+                    terrain: vec![grass_quad(material)],
+                    sky: Some(crate::Sky {
+                        faces: std::array::from_fn(|_| Some(sky_face(120, 175, 235))),
+                        ..crate::Sky::new()
+                    }),
+                    materials: Some(Arc::new(crate::MaterialTextures::procedural())),
+                    ..Scene::default()
+                },
+                lighting: Lighting {
+                    technology: Technology::ShadowMap,
+                    ..Lighting::default()
+                },
+                decoration: crate::TerrainDecoration {
+                    enabled,
+                    grass_length: 0.9,
+                    wind: Vector3::new(2.0, 0.0, 0.5),
+                },
+                quality: QualityLevel(21),
+                ..FrameInput::default()
+            };
+            let snapshot = input.build().expect("camera present");
+            renderer
+                .render_to_rgba(&snapshot, width, height)
+                .expect("grass render succeeds")
+        };
+        let first = render(crate::Material::Grass, true, 0.0);
+        let second = render(crate::Material::Grass, true, 0.6);
+        let plain_first = render(crate::Material::Brick, true, 0.0);
+        let plain_second = render(crate::Material::Brick, true, 0.6);
+        let without = render(crate::Material::Grass, false, 0.0);
+
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/headless/grass");
+        std::fs::create_dir_all(&directory).expect("grass directory");
+        for (name, pixels) in [
+            ("blades-a.png", &first),
+            ("blades-b.png", &second),
+            ("blades-off.png", &without),
+        ] {
+            std::fs::write(directory.join(name), encode_png(pixels, width, height))
+                .expect("grass screenshot written");
+        }
+
+        let mut moved = 0usize;
+        let mut visible = 0usize;
+        for (a, b) in first
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(second.as_chunks::<4>().0.iter())
+        {
+            if a[0].abs_diff(b[0]) as u32 + a[1].abs_diff(b[1]) as u32 + a[2].abs_diff(b[2]) as u32
+                > 12
+            {
+                moved += 1;
+            }
+        }
+        for (with, without) in first
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(without.as_chunks::<4>().0.iter())
+        {
+            if with[0].abs_diff(without[0]) as u32
+                + with[1].abs_diff(without[1]) as u32
+                + with[2].abs_diff(without[2]) as u32
+                > 12
+            {
+                visible += 1;
+            }
+        }
+        assert!(
+            visible > 2_000,
+            "the blades are not visible on the grass terrain: {visible} pixels"
+        );
+        assert!(
+            moved > 1_500,
+            "the blades did not move between two frames: {moved} pixels"
+        );
+        for (a, b) in plain_first
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(plain_second.as_chunks::<4>().0.iter())
+        {
+            assert_eq!(a, b, "non-grass terrain changed between frames");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn terrain_side_map_colours_a_slope() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored terrain-detail test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 96_u32;
+        let height = 96_u32;
+        // A 45-degree grass slope facing the camera.
+        // Rising away from the camera, so its normal faces up and towards +Z.
+        let vertices = [
+            (-8.0, 0.0, 8.0),
+            (8.0, 8.0, -8.0),
+            (-8.0, 8.0, -8.0),
+            (8.0, 0.0, 8.0),
+        ]
+        .map(|(x, y, z)| TerrainVertex {
+            position: Vector3::new(x, y, z),
+            normal: Vector3::new(0.0, 0.8944272, 0.4472136),
+            color: Color3::new(0.42, 0.5, 0.25),
+            material: crate::Material::Grass,
+        })
+        .to_vec();
+        let terrain = TerrainDraw {
+            key: 1,
+            mesh: Arc::new(TerrainMeshData {
+                vertices,
+                indices: vec![0, 1, 2, 0, 3, 1],
+            }),
+            water: false,
+            opacity: 1.0,
+            bounds: Bounds::new(Vector3::new(-8.0, 0.0, -8.0), Vector3::new(8.0, 8.0, 8.0)),
+        };
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 12.0, 26.0), Vector3::new(0.0, 4.0, 0.0)),
+            ..Camera::with_viewport(Vector2::new(width as f32, height as f32))
+        };
+        let mut render = |materials: Arc<crate::MaterialTextures>| {
+            let input = FrameInput {
+                camera: Some(camera),
+                scene: Scene {
+                    terrain: vec![terrain.clone()],
+                    materials: Some(materials),
+                    sky: Some(crate::Sky {
+                        faces: std::array::from_fn(|_| Some(sky_face(120, 175, 235))),
+                        ..crate::Sky::new()
+                    }),
+                    ..Scene::default()
+                },
+                ..FrameInput::default()
+            };
+            let snapshot = input.build().expect("camera present");
+            renderer
+                .render_to_rgba(&snapshot, width, height)
+                .expect("terrain detail render succeeds")
+        };
+        // Keep both sets alive: the renderer caches the material arrays by the
+        // set's identity, so a dropped-and-reallocated set could be mistaken
+        // for the previous one.
+        let plain_materials = Arc::new(crate::MaterialTextures::procedural());
+        let mut textures = crate::MaterialTextures::procedural();
+        let red = crate::TextureData::new(8, 8, [255, 40, 20, 255].repeat(64)).expect("side map");
+        textures.set_terrain_tile(crate::Material::Grass, crate::TerrainAxis::Side, &red);
+        let mapped_materials = Arc::new(textures);
+        assert!(
+            mapped_materials
+                .terrain()
+                .map(crate::TerrainAxis::Side)
+                .is_some(),
+            "the test did not install a side map"
+        );
+        let plain = render(Arc::clone(&plain_materials));
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/headless/terrain-detail");
+        std::fs::create_dir_all(&directory).expect("detail directory");
+        std::fs::write(
+            directory.join("plain.png"),
+            encode_png(&plain, width, height),
+        )
+        .expect("plain capture");
+        let mapped = render(Arc::clone(&mapped_materials));
+        std::fs::write(
+            directory.join("side.png"),
+            encode_png(&mapped, width, height),
+        )
+        .expect("side capture");
+        let differing = plain
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(mapped.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        eprintln!("terrain detail differing pixels: {differing}");
+        let centre = |pixels: &[u8]| pixel_rgba(pixels, width as usize, 48, 56);
+        let plain_pixel = centre(&plain);
+        let mapped_pixel = centre(&mapped);
+        assert!(
+            differing > 500,
+            "the side map did not reach the terrain shader: {differing} pixels"
+        );
+        assert!(
+            mapped_pixel[0] > plain_pixel[0] + 5,
+            "the side map did not redden the slope: {plain_pixel:?} vs {mapped_pixel:?}"
+        );
+        assert!(
+            mapped_pixel[1] + 5 < plain_pixel[1],
+            "the side map did not displace the top map: {plain_pixel:?} vs {mapped_pixel:?}"
+        );
+    }
+
     #[test]
     #[ignore = "requires a GPU adapter; writes target/headless/materials/terrain-after.png"]
     fn gpu_screenshots_material_terrain_and_water() {

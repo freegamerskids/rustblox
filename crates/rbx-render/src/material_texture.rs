@@ -38,6 +38,7 @@ pub struct MaterialTextures {
     diffuse: Arc<TextureData>,
     normal: Arc<TextureData>,
     specular: Arc<TextureData>,
+    terrain: crate::terrain_material::TerrainDetailMaps,
 }
 
 impl PartialEq for MaterialTextures {
@@ -122,6 +123,7 @@ impl MaterialTextures {
             specular: Arc::new(
                 TextureData::new(ATLAS_WIDTH, ATLAS_HEIGHT, specular).expect("atlas"),
             ),
+            terrain: crate::terrain_material::TerrainDetailMaps::new(),
         }
     }
 
@@ -193,6 +195,28 @@ impl MaterialTextures {
         }
     }
 
+    /// Replaces one terrain material's map for one projection.
+    ///
+    /// The first map for an axis seeds that axis atlas from the current
+    /// diffuse atlas, so every other material keeps its ordinary tile for that
+    /// projection. Maps for materials outside
+    /// [`crate::terrain_material::TERRAIN_MATERIALS`] are still stored; the
+    /// shader only projects that set.
+    pub fn set_terrain_tile(
+        &mut self,
+        material: Material,
+        axis: crate::terrain_material::TerrainAxis,
+        map: &TextureData,
+    ) {
+        let base = Arc::clone(&self.diffuse);
+        self.terrain.set_tile(material, axis, map, &base);
+    }
+
+    /// The loaded terrain top/side/bottom maps.
+    pub fn terrain(&self) -> &crate::terrain_material::TerrainDetailMaps {
+        &self.terrain
+    }
+
     /// The diffuse atlas.
     pub fn diffuse(&self) -> &Arc<TextureData> {
         &self.diffuse
@@ -223,6 +247,11 @@ fn tile_origin(layer: u32) -> (u32, u32) {
         (layer % MATERIAL_ATLAS_COLUMNS) * MATERIAL_TILE_SIZE,
         (layer / MATERIAL_ATLAS_COLUMNS) * MATERIAL_TILE_SIZE,
     )
+}
+
+/// Resamples an image to one material tile, for the terrain detail maps.
+pub(crate) fn resample_tile(data: &TextureData) -> Vec<u8> {
+    resample(data, MATERIAL_TILE_SIZE, MATERIAL_TILE_SIZE)
 }
 
 /// Bilinear upscale or box-filter downscale to a square tile.

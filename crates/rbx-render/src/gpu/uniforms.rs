@@ -71,6 +71,50 @@ pub(crate) struct FrameUniforms {
     pub sky_celestial: [f32; 4],
 }
 
+/// Per-frame uniforms for the grass pass, mirroring `GrassUniforms` in
+/// `grass.wgsl` and `grass_shadow.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct GrassUniforms {
+    pub camera_position: [f32; 4],
+    pub wind_direction: [f32; 4],
+    pub wind_params: [f32; 4],
+    pub blade_params: [f32; 4],
+}
+
+/// Packs the wind model, the fade parameters and the camera for one frame.
+pub(crate) fn grass_uniforms(
+    wind: crate::grass::GrassWind,
+    time: f32,
+    camera: Vector3,
+) -> GrassUniforms {
+    use crate::grass::{
+        DEFAULT_GUST_FREQUENCY, DEFAULT_GUST_GAIN, DEFAULT_WIND_DIRECTION, DEFAULT_WIND_SPEED,
+        GRASS_FADE_STUDS, GRASS_LEAN, GRASS_RADIUS, GRASS_SWAY,
+    };
+    GrassUniforms {
+        camera_position: [
+            finite_or(camera.x, 0.0),
+            finite_or(camera.y, 0.0),
+            finite_or(camera.z, 0.0),
+            0.0,
+        ],
+        wind_direction: [
+            finite_or(wind.direction.x, DEFAULT_WIND_DIRECTION.x),
+            0.0,
+            finite_or(wind.direction.z, DEFAULT_WIND_DIRECTION.z),
+            GRASS_LEAN,
+        ],
+        wind_params: [
+            finite_or(wind.speed, DEFAULT_WIND_SPEED).max(0.0),
+            finite_or(wind.gust_gain, DEFAULT_GUST_GAIN).max(0.0),
+            finite_or(wind.gust_frequency, DEFAULT_GUST_FREQUENCY).max(0.0),
+            finite_or(time, 0.0).max(0.0),
+        ],
+        blade_params: [GRASS_RADIUS, GRASS_FADE_STUDS, GRASS_SWAY, 0.0],
+    }
+}
+
 /// Per-frame uniforms for the effects pass, mirroring `EffectUniforms` in
 /// `effects.wgsl`.
 #[repr(C)]
