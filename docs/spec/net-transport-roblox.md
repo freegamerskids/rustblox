@@ -470,10 +470,29 @@ The live edge answers `0x7B` Open Connection Request 1 with a bare `0x7E`
 Reply 1 (negotiated MTU 1243 in one sample; 1200 in another) once the RUPP
 header carries the join token. A **plaintext** `0x78` Open Connection
 Request 2 is then silently dropped: no Reply 2 arrives, with the exact
-46-byte field layout in 5.5. The official client's OCR2 in the same session
-is padded to the MTU and its bytes after the magic are high entropy, matching
-the "encrypted tail" note in 5.5. The cipher, key derivation and nonce law
-for that tail are **OPEN**; a plaintext-only client reaches Reply 1 and stops.
+46-byte field layout in 5.5.
+
+The sealed form is specified in `docs/spec/join-security.md` sections 1-2
+and implemented in `rbx-net`; the official-client capture now reconciles:
+
+- the inner OCR2 is 1129 bytes for a 1160-byte RUPP datagram, i.e. the whole
+  UDP payload is padded to `mtu - 40` (MTU 1200), not the inner message;
+- the header after the magic is `03 | aad_len u8 | box_len u16be |
+  kex_version u16be | client_pub[32] | optional blocks`; the capture's
+  `03 5A 00 5D 00 05` reads as aad_len 90, box_len 93, kex 5, and the
+  meaningful extent is 211 bytes;
+- the sealed box starts with two `u64be` words (a capability bitmap and the
+  client GUID), then `u16be` MTU, format, endpoint version 4, the endpoint
+  words and an attested-echo block.
+
+Our client sends that layout with synthetic §1.7 conformance vectors passing.
+The live edge still does not answer it: the official header carries a
+35-byte high-entropy block (aad_len 90 = 55 fixed + 35) and its box is
+93 bytes, 32 more than the fields above plus the echo. Those bytes are the
+unknown preauthentication/attestation material (open question Q4 in
+`join-security.md`); without their producer a live join still stops after
+Reply 1. A plaintext client and an un-attested sealed client both reach
+Reply 1 and no further.
 
 The RbxTransport path is a separate QUIC listener. A probe with a
 standard QUIC v1 Initial (ALPN `h3` and `rbx-rtcio` both tried), the join's
@@ -2972,7 +2991,27 @@ sections 8 and 9.
   version-2 tokens, unknown TLVs, payload preservation, every truncation and
   a memory-pair round trip.
 
-What is deliberately absent: the encrypted OCR2 tail, the AEAD seal over
-application datagrams, the RbxTransport QUIC layer and the 0x9B challenge
-solver. A plaintext client reaches Reply 1 against the live edge and no
-further. See section 5.6a.1 for the observation and the open questions.
+The OCR2 tail, the handshake boxes and the steady AEAD now live in
+`crates/rbx-net/src/roblox/join_security/` (`aead`, `keys`, `session_crypto`,
+`secure_transport`), specified by `docs/spec/join-security.md` sections 1-2:
+
+- `LiveSessionCrypto` generates the X25519 keypair, derives
+  `K_a`/`K_b` from `SHA-512(DH ‖ client_pub ‖ server_pub)`, seals OCR2 and
+  opens Reply 2; the Reply 2 session key re-derives the steady pair with the
+  opposite (`DH ‖ server_session_pub ‖ client_pub`) transcript.
+- `SecureTransport` sits inside the RUPP wrapper: it replaces `rbx-raknet`'s
+  plaintext OCR2 with the sealed message (padded to the RUPP-aware
+  `mtu - 40` budget measured from the capture), synthesizes the plaintext
+  Reply 2 that `rbx-raknet` parses, and seals/opens every later datagram as
+  `ct ‖ u16 counter_hint ‖ tag16` with the ±0x8000 counter reconstruction.
+- The cipher is ChaCha20-Poly1305 with the original 8-byte nonce and 64-bit
+  block counter, built from the audited `chacha20`/`poly1305` primitives;
+  keys are zeroizing and never printed.
+- Synthetic vectors cover the KDF, handshake box, steady framing, a
+  spec-following server opening the OCR2 box, tamper rejection, counter
+  reordering and the RUPP total-length rules.
+
+What remains open is the live preauthentication/attestation payload: the
+official header carries 35 high-entropy bytes and a 93-byte box, and the
+edge drops any message without them. The QUIC path and the `0x9B` solver are
+also still open; see section 5.6a.1 and `join-security.md` Q4/Q6.

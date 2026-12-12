@@ -36,7 +36,8 @@ use rbx_formats::dom::ImportReport;
 use rbx_net::roblox::join::NetValueLimits;
 use rbx_net::roblox::{
     ApplicationMessage, ClientEvent, ClientSession, JoinError, JoinRejection, JoinSchema, Referent,
-    RuppHeader, RuppTransport, SecurityError, Transport, UdpTransport, with_remote_events,
+    RuppHeader, RuppTransport, SecureTransport, SecurityError, Transport, UdpTransport,
+    with_remote_events,
 };
 use rbx_raknet::{Address, DisconnectReason};
 use rbx_script::{ErrorRecord, NetworkError, NetworkService, OutputRecord, ScriptContextKind};
@@ -291,19 +292,44 @@ impl PendingJoin {
         let player_id = live.player_id();
         let config = live.into_client_config();
         let (server, rupp) = live_endpoint(join)?;
+        let (relay, relay_port) = match server {
+            Address::V4 { address, port } => (address, port),
+            Address::V6 { .. } => {
+                return Err(LiveError::Config(
+                    "the live join target has no IPv4 relay address".to_owned(),
+                ));
+            }
+        };
+        let server_public = join.server_early_public_key().ok_or_else(|| {
+            LiveError::Config("the join script carries no RakNet early public key".to_owned())
+        })?;
         let bind = match server {
             Address::V4 { .. } => "0.0.0.0:0",
             Address::V6 { .. } => "[::]:0",
         };
-        let transport: Box<dyn Transport> =
+        let udp: Box<dyn Transport> =
             Box::new(UdpTransport::bind(bind).map_err(|error| match error {
                 rbx_net::roblox::TransportError::Io { kind, .. } => LiveError::Bind(kind),
                 _ => LiveError::Bind(io::ErrorKind::Other),
             })?);
-        let transport: Box<dyn Transport> = match rupp {
-            Some((token, endpoint)) => Box::new(RuppTransport::new(transport, token, endpoint)),
-            None => transport,
+        // RUPP is the outer envelope: it frames the datagram the secure layer
+        // already sealed. Wrapping the other way round puts the RUPP header
+        // inside the AEAD and the edge cannot route it.
+        let framed: Box<dyn Transport> = match rupp {
+            Some((token, endpoint)) => Box::new(RuppTransport::new(udp, token, endpoint)),
+            None => udp,
         };
+        let mut secure = SecureTransport::generate(framed, server_public, relay, relay_port)
+            .map_err(LiveError::Security)?;
+        // The official client's 1160-byte UDP OCR2 is a 1129-byte inner
+        // message plus the 31-byte RUPP header, i.e. the whole datagram is
+        // padded to mtu-40. The sealed layer pads before RUPP, so it reserves
+        // both the native 40 and the RUPP header.
+        secure.set_ocr2_overhead(40 + 31);
+        if let Some(version) = join.client_key_exchange_version() {
+            secure.set_kex_version(version);
+        }
+        let transport: Box<dyn Transport> = Box::new(secure);
         let mut session = ClientSession::new(transport, server, client_guid(), config);
         let payloads = Rc::new(RefCell::new(Vec::new()));
         let queue = Rc::clone(&payloads);

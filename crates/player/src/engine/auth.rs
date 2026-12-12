@@ -558,6 +558,33 @@ impl PlaceJoin {
         self.ephemeral_early_public_key.as_deref()
     }
 
+    /// The server's 32-byte RakNet early public key, decoded per
+    /// `docs/spec/join-security.md` §2.1.
+    ///
+    /// `EphemeralEarlyPubKey` wins when present; otherwise the
+    /// `ClientPublicKeyData` document's `applications.RakNetEarlyPublicKey`
+    /// entry with `id == send` supplies the value. A field that does not
+    /// decode to exactly 32 bytes is treated as absent.
+    pub fn server_early_public_key(&self) -> Option<[u8; 32]> {
+        if let Some(text) = self.ephemeral_early_public_key.as_deref()
+            && let Some(key) = decode_base64(text.trim()).and_then(|bytes| bytes.try_into().ok())
+        {
+            return Some(key);
+        }
+        early_key_from_document(self.client_public_key_data.as_deref()?)
+    }
+
+    /// The key-exchange version the client document advertises (`send`).
+    pub fn client_key_exchange_version(&self) -> Option<u16> {
+        let value: Value = serde_json::from_str(self.client_public_key_data.as_deref()?).ok()?;
+        let send = value
+            .get("applications")?
+            .get("RakNetEarlyPublicKey")?
+            .get("send")?
+            .as_i64()?;
+        u16::try_from(send).ok()
+    }
+
     /// The server-chosen `RandomSeed1` value, if one was returned.
     pub fn random_seed1(&self) -> Option<&str> {
         self.random_seed1.as_deref().map(String::as_str)
@@ -2267,6 +2294,29 @@ fn json_base64(value: &Value, key: &str, length: usize) -> Option<Vec<u8>> {
     let text = value.get(key).and_then(Value::as_str)?;
     let decoded = decode_base64(text)?;
     (decoded.len() == length).then_some(decoded)
+}
+
+/// Extracts the server's early public key from `ClientPublicKeyData`.
+///
+/// The document nests it under `applications.RakNetEarlyPublicKey`; the entry
+/// matching the document's `send` id (and marked allowed, when the flag is
+/// present) carries a base64 value that must decode to 32 bytes.
+fn early_key_from_document(text: &str) -> Option<[u8; 32]> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let application = value.get("applications")?.get("RakNetEarlyPublicKey")?;
+    let send = application.get("send").and_then(Value::as_i64)?;
+    let versions = application.get("versions")?.as_array()?;
+    for entry in versions {
+        if entry.get("id").and_then(Value::as_i64) != Some(send) {
+            continue;
+        }
+        if entry.get("allowed").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let value = entry.get("value").and_then(Value::as_str)?;
+        return decode_base64(value).and_then(|bytes| bytes.try_into().ok());
+    }
+    None
 }
 
 /// Decodes standard base64 (RFC 4648 alphabet, optional `=` padding).

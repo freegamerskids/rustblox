@@ -904,8 +904,10 @@ through `client::run_join_headless`, the same `run_headless_host` loop as
 - The command prints the same `joined: place_id=… player_id=… peer_id=… mtu=…`
   line and tags output `[client1]`.
 
-The live transport's current limit is recorded in
-`net-transport-roblox.md` 5.6a.1: a RUPP-wrapped plaintext RakNet client
-reaches Open Connection Reply 1, and the encrypted OCR2 tail is the wall. The
-headless path is complete and exercised by the local runner; it produces
-captures as soon as a live join completes.
+The live transport now sends the sealed Open Connection Request 2, opens the
+sealed Reply 2 and switches to the steady AEAD (`join-security.md` sections
+1-2; `net-transport-roblox.md` 5.6a.1 records the capture-derived layout).
+The live edge still drops the sealed OCR2 because the official header and box
+carry a preauthentication/attestation payload whose producer is not identified
+yet. The headless path is complete and exercised by the local runner; it
+produces captures as soon as a live join completes.
