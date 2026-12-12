@@ -274,6 +274,7 @@ impl App {
         engine.install_app_core_gui(&patch)?;
         let player = install_local_player(engine.context().dom().as_ref(), &user)?;
         engine.context_mut().set_local_user_id(Some(user.id));
+        seed_app_storage(engine.context_mut(), &user, &options.locale);
         let network: Rc<RefCell<dyn NetworkService>> = Rc::new(RefCell::new(AppNetwork {
             local_player: player.referent(),
             pending_added: true,
@@ -474,6 +475,24 @@ fn install_local_player(dom: &rbx_dom::Dom, user: &LocalUser) -> Result<Instance
         let _ = player_gui.set_parent(Some(&player));
     }
     Ok(player)
+}
+
+/// Restores the signed-in user into the app's persisted store before the
+/// shell starts, as the native client does after login.
+fn seed_app_storage(context: &mut rbx_script::ScriptContext, user: &LocalUser, locale: &str) {
+    for (key, value) in [
+        ("UserId", user.id.to_string()),
+        ("Username", user.name.clone()),
+        ("DisplayName", user.display_name.clone()),
+        ("Membership", "None".to_owned()),
+        ("IsUnder13", "false".to_owned()),
+        ("WebLogin", "true".to_owned()),
+        ("CountryCode", "US".to_owned()),
+        ("RobloxLocaleId", locale.to_owned()),
+        ("SignupActionRequired", "false".to_owned()),
+    ] {
+        context.set_local_storage_item(key, value);
+    }
 }
 
 /// The app DataModel's networking seam: one local player, no transport.
@@ -679,9 +698,11 @@ mod tests {
     #[test]
     fn a_synthetic_app_patch_boots_and_starts_the_starter() {
         let starter = r#"
+            local players = game:GetService("Players")
+            players:SetLocalPlayerInfo(42, "Probe", "Probe Display", 7, true)
             local marker = Instance.new("StringValue")
             marker.Name = "LuaAppStarted"
-            marker.Value = "yes"
+            marker.Value = tostring(players.LocalPlayer.UserId)
             marker.Parent = game:GetService("CoreGui")
         "#;
         let patch = rbx_coregui::app::AppPatch::from_text_entries([(
@@ -706,9 +727,22 @@ mod tests {
                 .any(|node| node.name() == "LuaAppStarted"),
             "the starter script ran"
         );
+        let dom = app.engine().context().dom();
+        let players = dom
+            .root()
+            .get_service("Players")
+            .expect("Players lookup")
+            .expect("the app DataModel has Players");
+        let player = players
+            .find_first_child_which_is_a("Player", false)
+            .expect("the app DataModel has a local player");
+        assert_eq!(player.get_property("UserId"), Some(Variant::Int64(42)));
         assert!(
-            app.engine().context().local_player().is_some(),
-            "the app DataModel has a local player"
+            core.descendants()
+                .iter()
+                .any(|node| node.name() == "LuaAppStarted"
+                    && node.get_property("Value") == Some(Variant::String("42".to_owned()))),
+            "SetLocalPlayerInfo reached the local player"
         );
     }
 

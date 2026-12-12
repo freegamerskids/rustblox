@@ -103,6 +103,81 @@ pub(crate) fn member_function(
 ) -> Option<Function> {
     let class = instance.class_name();
     match (class, key) {
+        ("Players", "SetLocalPlayerInfo") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, args: mlua::Variadic<Value>| -> mlua::Result<()> {
+                require_core(&host, "SetLocalPlayerInfo")?;
+                let mut values = args.into_iter();
+                let Some(Value::UserData(players)) = values.next() else {
+                    return Err(mlua::Error::RuntimeError(
+                        "SetLocalPlayerInfo expects a Players receiver".to_owned(),
+                    ));
+                };
+                let players = players
+                    .borrow::<InstanceData>()
+                    .map_err(|_| {
+                        mlua::Error::RuntimeError(
+                            "SetLocalPlayerInfo expects a Players receiver".to_owned(),
+                        )
+                    })?
+                    .instance
+                    .clone();
+                if players.class_name() != "Players" {
+                    return Err(mlua::Error::RuntimeError(
+                        "SetLocalPlayerInfo is a Players method".to_owned(),
+                    ));
+                }
+                let Some(Value::Integer(user_id)) = values.next() else {
+                    return Err(mlua::Error::RuntimeError(
+                        "SetLocalPlayerInfo expects a user id".to_owned(),
+                    ));
+                };
+                let Some(Value::String(name)) = values.next() else {
+                    return Err(mlua::Error::RuntimeError(
+                        "SetLocalPlayerInfo expects a user name".to_owned(),
+                    ));
+                };
+                let Some(Value::String(display_name)) = values.next() else {
+                    return Err(mlua::Error::RuntimeError(
+                        "SetLocalPlayerInfo expects a display name".to_owned(),
+                    ));
+                };
+                let account_age = match values.next() {
+                    Some(Value::Integer(age)) => i32::try_from(age).unwrap_or(0),
+                    Some(Value::Number(age)) => age as i32,
+                    _ => 0,
+                };
+                let is_under_13 = matches!(values.next(), Some(Value::Boolean(true)));
+                let name = name
+                    .to_str()
+                    .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?
+                    .to_owned();
+                let display_name = display_name
+                    .to_str()
+                    .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?
+                    .to_owned();
+                {
+                    let mut state = host.borrow_mut();
+                    state.set_local_user_identity(Some(user_id));
+                    for (key, value) in [
+                        ("UserId", user_id.to_string()),
+                        ("Username", name.clone()),
+                        ("DisplayName", display_name.clone()),
+                        ("IsUnder13", is_under_13.to_string()),
+                    ] {
+                        state.local_storage.insert(key.to_owned(), value);
+                    }
+                }
+                if let Some(player) = players.find_first_child_which_is_a("Player", false) {
+                    let _ = player.set_property("UserId", Variant::Int64(user_id));
+                    let _ = player.set_property("Name", Variant::String(name));
+                    let _ = player.set_property("DisplayName", Variant::String(display_name));
+                    let _ = player.set_property("AccountAge", Variant::Int32(account_age));
+                }
+                Ok(())
+            })
+            .ok()
+        }
         ("DataModel", "DefineFastFlag") => {
             let host = Rc::clone(host);
             lua.create_function(move |_, (_, name, default): (AnyUserData, String, bool)| {
@@ -776,6 +851,16 @@ pub(crate) fn member_function(
             })
             .ok()
         }
+        ("NotificationService", "ActionEnabled") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
+                require_core(&host, "ActionEnabled")?;
+                // The app shell exposes every notification action it
+                // registers; the host has no platform notification centre.
+                Ok(true)
+            })
+            .ok()
+        }
         ("NotificationService", "SwitchedToAppShellFeature") => {
             let host = Rc::clone(host);
             lua.create_function(move |_, _args: mlua::Variadic<Value>| {
@@ -1143,7 +1228,9 @@ pub(crate) fn member_function(
             lua.create_function(move |lua, _args: mlua::Variadic<Value>| {
                 require_core(&host, &member)?;
                 let connection = lua.create_table()?;
-                connection.set("Disconnect", lua.create_function(|_, _: Value| Ok(()))?)?;
+                let disconnect = lua.create_function(|_, _: Value| Ok(()))?;
+                connection.set("Disconnect", disconnect.clone())?;
+                connection.set("disconnect", disconnect)?;
                 Ok(Value::Table(connection))
             })
             .ok()
@@ -1290,7 +1377,9 @@ pub(crate) fn member_function(
             lua.create_function(move |lua, _args: mlua::Variadic<Value>| {
                 require_core(&host, &member)?;
                 let connection = lua.create_table()?;
-                connection.set("Disconnect", lua.create_function(|_, _: Value| Ok(()))?)?;
+                let disconnect = lua.create_function(|_, _: Value| Ok(()))?;
+                connection.set("Disconnect", disconnect.clone())?;
+                connection.set("disconnect", disconnect)?;
                 Ok(Value::Table(connection))
             })
             .ok()

@@ -436,6 +436,24 @@ pub(crate) struct HostState {
 }
 
 impl HostState {
+    /// Sets the local user id and rebuilds its Level-1 session.
+    pub(crate) fn set_local_user_identity(&mut self, user_id: Option<i64>) {
+        self.local_user_id = user_id;
+        self.sessions.clear();
+        self.session_tag = "L1".to_owned();
+        if let Some(user_id) = user_id {
+            let mut metadata = std::collections::HashMap::new();
+            metadata.insert("userId".to_owned(), user_id.to_string());
+            metadata.insert("userid".to_owned(), user_id.to_string());
+            metadata.insert("level".to_owned(), "1".to_owned());
+            metadata.insert("tagName".to_owned(), "L1".to_owned());
+            metadata.insert("SessionType".to_owned(), "L1".to_owned());
+            metadata.insert("timestamp".to_owned(), "0".to_owned());
+            let root = self.session_root.clone();
+            self.sessions.insert(root, metadata.clone());
+            self.sessions.insert("L1".to_owned(), metadata);
+        }
+    }
     fn new(
         kind: ScriptContextKind,
         dom: Dom,
@@ -1260,22 +1278,16 @@ impl ScriptContext {
     /// starts. An embedding host that creates its own local player uses this
     /// to keep the two identities in sync.
     pub fn set_local_user_id(&mut self, user_id: Option<i64>) {
-        let mut state = self.state.borrow_mut();
-        state.local_user_id = user_id;
-        state.sessions.clear();
-        state.session_tag = "L1".to_owned();
-        if let Some(user_id) = user_id {
-            let mut metadata = std::collections::HashMap::new();
-            metadata.insert("userId".to_owned(), user_id.to_string());
-            metadata.insert("userid".to_owned(), user_id.to_string());
-            metadata.insert("level".to_owned(), "1".to_owned());
-            metadata.insert("tagName".to_owned(), "L1".to_owned());
-            metadata.insert("SessionType".to_owned(), "L1".to_owned());
-            metadata.insert("timestamp".to_owned(), "0".to_owned());
-            let root = state.session_root.clone();
-            state.sessions.insert(root, metadata.clone());
-            state.sessions.insert("L1".to_owned(), metadata);
-        }
+        self.state.borrow_mut().set_local_user_identity(user_id);
+    }
+
+    /// Sets one persisted app item, as the native client does when it
+    /// restores the signed-in user before the shell starts.
+    pub fn set_local_storage_item(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.state
+            .borrow_mut()
+            .local_storage
+            .insert(key.into(), value.into());
     }
 
     /// The host's local user id, when one was nominated.

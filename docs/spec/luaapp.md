@@ -626,8 +626,15 @@ Roblox files.
   `LinkingService`, `ExperienceService`, `EventIngestService`,
   `RbxAnalyticsService` event streams, `SystemThemeService`,
   `StartupMessageService`, `DeviceIdService`, `HttpRbxApiService` and
-  `HttpService:RequestInternal`. `Instance:ResetPropertyToDefault` restores the
-  reflected class default; a declared enum property accepts an item name.
+  `HttpService:RequestInternal`. `Players:SetLocalPlayerInfo` applies the
+  signed-in identity the app recovers from its own store;
+  `NotificationService:ActionEnabled` reports the action registry as enabled.
+  The app's persisted user (`UserId`, `Username`, `DisplayName`, `Membership`,
+  `IsUnder13`, `WebLogin`, `RobloxLocaleId`) is restored into
+  `AppStorageService`/`LocalStorageService` before the starter runs, exactly
+  where the native client restores it. `Instance:ResetPropertyToDefault`
+  restores the reflected class default; a declared enum property accepts an
+  item name.
 - **Web data.** `HttpService:RequestInternal` returns a request object whose
   callback receives `(success, response)`; the response carries `StatusCode`,
   `StatusMessage`, `Body`, `Headers` and the per-phase `Stats` table the app's
