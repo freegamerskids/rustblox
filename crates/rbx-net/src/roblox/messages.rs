@@ -304,12 +304,33 @@ impl EarlyData {
 }
 
 /// `0x90` client information: a flag list followed by an opaque JSON document.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClientInfo {
     /// The flag bytes before the JSON document.
     pub flags: Vec<u8>,
     /// The opaque JSON document.
     pub json: Vec<u8>,
+}
+
+impl Drop for ClientInfo {
+    fn drop(&mut self) {
+        self.json.zeroize();
+    }
+}
+
+impl fmt::Debug for ClientInfo {
+    /// The document carries session material (the join ticket and API token),
+    /// so only its shape is printed.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ClientInfo")
+            .field("flags", &self.flags)
+            .field(
+                "json",
+                &format_args!("<redacted; {} bytes>", self.json.len()),
+            )
+            .finish()
+    }
 }
 
 impl ClientInfo {
