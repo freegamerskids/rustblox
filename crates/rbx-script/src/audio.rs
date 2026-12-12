@@ -26,7 +26,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use mlua::{AnyUserData, Function, Lua, MultiValue, Table, Value};
-use rbx_variant::{Ref, Variant};
+use rbx_variant::{EnumValue, Ref, Variant};
 
 use crate::convert::{lua_to_variant, variant_to_lua};
 use crate::enum_api;
@@ -235,6 +235,17 @@ pub enum AudioResultValue {
     Values(Vec<AudioValue>),
     /// A Lua array table.
     Array(Vec<AudioValue>),
+    /// Frames moved through a stream buffer, with the per-channel samples to
+    /// copy back into the caller's Luau buffers.
+    ///
+    /// `channels` is empty for a write, whose input data is already in the
+    /// stream.
+    Buffers {
+        /// Frames actually read, peeked or written.
+        frames: usize,
+        /// Per-channel samples to write back, one array per channel.
+        channels: Vec<Vec<f32>>,
+    },
 }
 
 /// One argument passed to an audio method.
@@ -244,6 +255,18 @@ pub enum AudioArgument {
     Value(Variant),
     /// A curve argument: `None` for `nil`, `Some(empty)` for an empty table.
     Curve(Option<Vec<(f64, f64)>>),
+    /// An array of per-channel sample arrays, decoded from a Luau `buffer`
+    /// array.
+    ///
+    /// The `Read`, `Peek` and `Write` stream methods take one buffer per
+    /// channel; the host sees the samples and returns how many frames it
+    /// moved.
+    Buffers(Vec<Vec<f32>>),
+    /// A Luau array converted element by element.
+    ///
+    /// The user-id access list, the video sampler's timestamp list and the
+    /// realtime connection parameters all arrive this way.
+    Array(Vec<Variant>),
 }
 
 /// A rejection of an audio operation.
@@ -264,6 +287,17 @@ pub enum AudioServiceError {
     InvalidRange,
     /// The relevant instance no longer exists.
     MissingInstance,
+    /// The operation needs a backend this host does not have.
+    ///
+    /// `member` is the script member (`Class:Member` or `Class.Member`) and
+    /// `reason` names the missing backend, so a script author can search for
+    /// the message in `docs/spec/audio.md` and in the tests.
+    Unavailable {
+        /// The script member, for example `AudioTextToSpeech:LoadAsync`.
+        member: String,
+        /// Why the operation is unavailable.
+        reason: String,
+    },
 }
 
 impl fmt::Display for AudioServiceError {
@@ -276,6 +310,9 @@ impl fmt::Display for AudioServiceError {
             Self::NotANumber => formatter.write_str("value must not be NaN"),
             Self::InvalidRange => formatter.write_str("range minimum must not exceed its maximum"),
             Self::MissingInstance => formatter.write_str("the audio instance no longer exists"),
+            Self::Unavailable { member, reason } => {
+                write!(formatter, "{member} is unavailable: {reason}")
+            }
         }
     }
 }
@@ -387,6 +424,17 @@ pub(crate) fn property(
     let lookup = canonical.unwrap_or(key);
     let value = service.borrow_mut().property(instance.referent(), lookup);
     if let Some(value) = value {
+        // A host-computed enum property must resolve inside its declared
+        // enumeration; the bare numeric value is ambiguous across enums. The
+        // metadata borrow ends before `enum_value` borrows the host again.
+        let enumeration = host
+            .borrow()
+            .metadata
+            .clone()
+            .property_enum(instance.class_name(), lookup);
+        if let (Variant::Enum(EnumValue(raw)), Some(enumeration)) = (&value, enumeration) {
+            return Ok(Some(enum_value(lua, host, &enumeration, *raw)?));
+        }
         return Ok(Some(variant_to_lua(lua, host, &value)?));
     }
     if canonical.is_some() {
@@ -410,7 +458,15 @@ pub(crate) fn write_property(
     value: &Value,
 ) -> Result<bool, ScriptError> {
     let class = instance.class_name();
-    if class != "Sound" && class != "SoundGroup" && class != "Wire" && !class.starts_with("Audio") {
+    if class != "Sound"
+        && class != "SoundGroup"
+        && class != "Wire"
+        && !class.starts_with("Audio")
+        && !matches!(
+            class,
+            "VideoPlayer" | "VideoFrame" | "VideoSampler" | "RealtimeMedia"
+        )
+    {
         return Ok(false);
     }
     let Some(service) = service(host) else {
@@ -463,7 +519,7 @@ fn call_method(
             .map_err(|_| mlua::Error::RuntimeError("expected an Instance".to_owned()))?;
         (data.instance.clone(), data.instance.referent())
     };
-    let args = convert_arguments(lua, host, method, args)?;
+    let (args, buffers) = convert_arguments(lua, host, instance.class_name(), method, args)?;
     let service = service(host).ok_or_else(|| {
         mlua::Error::RuntimeError("this script host has no audio service".to_owned())
     })?;
@@ -477,6 +533,9 @@ fn call_method(
     crate::host::flush(lua, host)?;
     dispatch_events(lua, host)?;
     match result {
+        Some(AudioResultValue::Buffers { frames, channels }) => {
+            write_back_buffers(buffers.as_deref(), frames, &channels)
+        }
         Some(result) => result_to_multi(lua, host, result),
         None => Err(mlua::Error::RuntimeError(format!(
             "{method} is not a valid member of {}",
@@ -485,12 +544,92 @@ fn call_method(
     }
 }
 
+/// Copies samples back into the caller's Luau `buffer`s and returns the frame
+/// count.
+///
+/// A write has no samples to copy back: the data already reached the stream.
+fn write_back_buffers(
+    buffers: Option<&[mlua::Buffer]>,
+    frames: usize,
+    channels: &[Vec<f32>],
+) -> mlua::Result<MultiValue> {
+    if !channels.is_empty() {
+        let Some(buffers) = buffers else {
+            return Err(mlua::Error::RuntimeError(
+                "the audio host returned samples for a call without buffers".to_owned(),
+            ));
+        };
+        for (buffer, samples) in buffers.iter().zip(channels.iter()) {
+            // The host bounds the count by the requested buffer length; clamp
+            // again so a host bug cannot write past the Luau buffer.
+            let frames = frames.min(samples.len()).min(buffer.len() / 4);
+            let mut bytes = Vec::with_capacity(frames * 4);
+            for sample in &samples[..frames] {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            if !bytes.is_empty() {
+                buffer.write_bytes(0, &bytes);
+            }
+        }
+    }
+    let mut multi = MultiValue::new();
+    multi.push_back(Value::Integer(frames as i64));
+    Ok(multi)
+}
+
+/// Decodes a Luau array of `buffer`s into per-channel float samples.
+fn stream_buffers(value: &Value) -> mlua::Result<Vec<(mlua::Buffer, Vec<f32>)>> {
+    let Value::Table(table) = value else {
+        return Err(mlua::Error::RuntimeError(format!(
+            "expected an array of buffers, got {}",
+            value.type_name()
+        )));
+    };
+    let mut columns = Vec::new();
+    for entry in table.sequence_values::<Value>() {
+        let entry = entry?;
+        let Some(buffer) = entry.as_buffer() else {
+            return Err(mlua::Error::RuntimeError(format!(
+                "expected a buffer, got {}",
+                entry.type_name()
+            )));
+        };
+        let bytes = buffer.to_vec();
+        if !bytes.len().is_multiple_of(4) {
+            return Err(mlua::Error::RuntimeError(
+                "a stream buffer's length must be a multiple of 4 bytes".to_owned(),
+            ));
+        }
+        let samples = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect();
+        columns.push((buffer.clone(), samples));
+    }
+    Ok(columns)
+}
+
 fn convert_arguments(
     lua: &Lua,
     host: &Rc<RefCell<HostState>>,
+    class: &str,
     method: &str,
     args: MultiValue,
-) -> mlua::Result<Vec<AudioArgument>> {
+) -> mlua::Result<(Vec<AudioArgument>, Option<Vec<mlua::Buffer>>)> {
+    let buffer_method = matches!(class, "AudioStreamReader" | "AudioStreamWriter")
+        && matches!(method, "Read" | "Peek" | "Write");
+    if buffer_method {
+        let mut args = args.into_iter();
+        let value = args.next().ok_or_else(|| {
+            mlua::Error::RuntimeError(format!("{class}:{method} expects an array of buffers"))
+        })?;
+        let columns = stream_buffers(&value)?;
+        let handles: Vec<mlua::Buffer> = columns.iter().map(|(buffer, _)| buffer.clone()).collect();
+        let samples: Vec<Vec<f32>> = columns.into_iter().map(|(_, samples)| samples).collect();
+        return Ok((vec![AudioArgument::Buffers(samples)], Some(handles)));
+    }
     let curve_method = matches!(method, "SetDistanceAttenuation" | "SetAngleAttenuation");
     let mut converted = Vec::with_capacity(args.len());
     for value in args {
@@ -502,13 +641,22 @@ fn convert_arguments(
             }));
             continue;
         }
+        if let Value::Table(table) = &value {
+            let mut items = Vec::new();
+            for entry in table.sequence_values::<Value>() {
+                let entry = entry?;
+                items.push(lua_to_variant(lua, host, &entry, None)?);
+            }
+            converted.push(AudioArgument::Array(items));
+            continue;
+        }
         let value = match value {
             Value::Nil => AudioArgument::Value(Variant::Ref(None)),
             other => AudioArgument::Value(lua_to_variant(lua, host, &other, None)?),
         };
         converted.push(value);
     }
-    Ok(converted)
+    Ok((converted, None))
 }
 
 /// Reads a Luau curve table: unique numeric keys with numeric values.
@@ -540,6 +688,11 @@ fn result_to_multi(
     result: AudioResultValue,
 ) -> mlua::Result<MultiValue> {
     match result {
+        AudioResultValue::Buffers { frames, .. } => {
+            let mut multi = MultiValue::new();
+            multi.push_back(Value::Integer(frames as i64));
+            Ok(multi)
+        }
         AudioResultValue::Values(values) => {
             let mut multi = MultiValue::new();
             for value in values {

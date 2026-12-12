@@ -47,6 +47,7 @@ mod host;
 mod humanoid_api;
 mod input;
 mod instance_api;
+mod media_api;
 mod metadata;
 mod mouse;
 mod net;
