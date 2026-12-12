@@ -364,9 +364,11 @@ requires one, it is missing; the surface map below does not prove it does.
 ### 8.4 Surface-map cross-check (MED-LOW)
 
 `freegamerskids/rbx-rust` `docs/re/network.md` is an owner-supplied surface map
-of Roblox Studio build `e13de4601948480e`. Its build date is **Aug 14 2026**,
-older than our Player (`0.750.0.7502041`, embedded build stamp 2026-10-16);
-it is a symbol/string map, not a wire spec. Treat its structure as MED-LOW.
+of Roblox Studio build `e13de4601948480e` (2026-08-14). It is roughly four
+months older than our Player: client `0.750.0.7502041`, GitHash `d494cdc4…`,
+artifact mtime 2026-12-07 (the Mach-O has no in-band build date; see
+`join-security.md` S1 note). It is a symbol/string map, not a wire spec. Treat
+its structure as MED-LOW.
 Its §2 ordering (SchemaDefinitionPacket → JoinDataItem → auth →
 time sync) is not supported as authoritative for 0.750 and is contradicted by
 our live observation that the edge sends no schema packet or join data at all
@@ -375,14 +377,33 @@ before closing. The map’s useful structural facts: RtcIo carries a
 named disconnect reason rather than a bare application close. Do not vendor
 the file; cite the repository document.
 
-Player strings for the Studio-only flags exist — `rbxTransportPort` (6),
-`rbxTransportToken` (7), `DebugLocalRccServerConnection` (2) — so the Player
-likely accepts them, but string presence is not proof of parsing. MED.
+### 8.5 Player local-RbxTransport hook strings (presence only)
+
+`strings -a -n 4 RobloxPlayer | grep -cF <name>` on the Player above gives:
+
+| String | Hits |
+|---|---:|
+| `rbxTransportPort` | 6 |
+| `rbxTransportToken` | 7 |
+| `RbxTransportServerPortOverride` | **0** |
+| `RbxTransportDummyServerPortOverride` | 1 |
+| `DebugLocalRccServerConnection` | 2 |
+| `DebugLocalRccTicketTesting` | 1 |
+| `DefaultGameServer` | 1 |
+| `DebugGameServerHeaderBypass` | 1 |
+| `Received RbxTransport port without token` | 1 |
+
+So the Player image contains the local-testing vocabulary, including the
+`DebugLocalRccServerConnection` + dummy-port pair that could select a no-RUPP
+local RtcIo mode; `RbxTransportServerPortOverride` itself is absent. Presence
+is **not** proof of parsing; no local-listener run has been done. MED.
 
 `0x8A` field order in our encoder matches
 `docs/spec/join-ticket-encryption.md` §6.1 exactly: `8A`, `UserId`, ticket,
 protocol version, 58-byte `security_key`, platform, product, ticket hash,
 ticket hash xor `0xF4520FF3`, empty `crypto_hash`, `SessionId`,
+`0xC001CAFE`. The build constants from that spec are already wired in; they
+are not the cause.
 
 ## 9. Keys: exporter labels, install and use
 
