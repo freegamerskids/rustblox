@@ -180,9 +180,9 @@ pub struct ObjectNode {
 }
 
 impl ObjectNode {
-    /// Builds an object with the canonical defaults: visible, size
-    /// `100x100`, no rotation, `ZIndex = 1`, `LayoutOrder = 0`, no automatic
-    /// sizing and no content.
+    /// Builds an object with the canonical defaults: visible, zero size, no
+    /// rotation, `ZIndex = 1`, `LayoutOrder = 0`, no automatic sizing and no
+    /// content.
     pub fn new(id: NodeId, kind: crate::enums::GuiKind) -> Self {
         Self {
             id,
@@ -190,7 +190,7 @@ impl ObjectNode {
             kind,
             visible: true,
             position: UDim2::default(),
-            size: UDim2::from_offset(100.0, 100.0),
+            size: UDim2::default(),
             anchor_point: Vector2::ZERO,
             rotation: 0.0,
             z_index: 1,

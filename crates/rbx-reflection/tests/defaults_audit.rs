@@ -263,7 +263,7 @@ fn curated_area_values_resolve() {
     );
     assert_eq!(
         database.default_value("GuiObject", "Size"),
-        Some(Variant::UDim2(UDim2::from_offset(100.0, 100.0)))
+        Some(Variant::UDim2(UDim2::default()))
     );
     assert_eq!(
         database.default_value("GuiObject", "Interactable"),

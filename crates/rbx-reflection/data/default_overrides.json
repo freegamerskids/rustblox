@@ -196,8 +196,8 @@
     {
       "class": "GuiObject",
       "property": "Size",
-      "value": {"UDim2": {"x_scale": 0.0, "x_offset": 100.0, "y_scale": 0.0, "y_offset": 100.0}},
-      "source": {"CreatorDocs": {"page": "GuiObject#Size", "revision": "8e4567e7c7d1905eb160a7b44ccfbe2fc87526fa"}}
+      "value": {"UDim2": {"x_scale": 0.0, "x_offset": 0.0, "y_scale": 0.0, "y_offset": 0.0}},
+      "source": {"Fixture": {"path": "places/all-instances-415/xml.rbxlx", "revision": "91182f4016e67a8d162fc41176a9ae3275463fd1"}}
     },
     {
       "class": "GuiObject",

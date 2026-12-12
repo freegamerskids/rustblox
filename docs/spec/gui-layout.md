@@ -422,7 +422,7 @@ not pinned by a public default and are the canonical rustblox defaults.
 | `GuiObject` | `ZIndex` | `1` |
 | `GuiObject` | `LayoutOrder` | `0` |
 | `GuiObject` | `AutomaticSize` | `None` |
-| `GuiObject` | `Size` (for a newly created `Frame`/label) | `UDim2.fromOffset(100, 100)` *(Decision)* |
+| `GuiObject` | `Size` | `UDim2.fromOffset(0, 0)` *(Fixture; see `reflection.md` 4.5)* |
 | `ScreenGui` | `Enabled` | `true` |
 | `ScreenGui` | `IgnoreGuiInset` | `false` |
 | `ScreenGui` | `ResetOnSpawn` | `true` |

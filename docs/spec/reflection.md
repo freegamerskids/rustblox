@@ -980,7 +980,7 @@ Coverage now includes:
   `GlobalWind = (0, 0, 0)`, and `FluidForces = Default`. The documented streaming radii
   (`StreamingMinRadius = 64`, `StreamingTargetRadius = 1024`) are also recorded.
 - **GUI.** `LayerCollector.Enabled`/`ResetOnSpawn` true and `ZIndexBehavior = Sibling`;
-  `SurfaceGuiBase.Active` true; `GuiObject.Size = (0, 100, 0, 100)`, `Interactable` true,
+  `SurfaceGuiBase.Active` true; `GuiObject.Size = (0, 0, 0, 0)`, `Interactable` true,
   `InputSink = None`; `GuiButton.InputSink = Activate`, `AutoButtonColor` true and
   `Style = Custom`; plus the earlier visual/layout fields (`Visible`, `ZIndex`,
   `BorderSizePixel`, background and border colours, `Position`, `SizeConstraint`,
@@ -1054,11 +1054,12 @@ physics world reads the already-materialised `Workspace` values.
 
 Decisions and derivations:
 
-- **`GuiObject.Size = (0, 100, 0, 100)`.** The GUI layout spec selects 100×100 as the
-  rustblox constructor default, but the Creator Documentation page for `Size` does not print
-  a default and the all-instances fixture records a Studio-saved `Frame` at `0, 0, 0, 0`.
-  The entry is therefore a project decision with the property page as its citation, not a
-  verbatim documented default.
+- **`GuiObject.Size = (0, 0, 0, 0)`.** The Creator Documentation page for `Size` does not
+  print a default. The all-instances fixture serializes every concrete GUI class at
+  `0, 0, 0, 0`; Studio's inserter sets a convenient 100×100 on insertion, which the fixture
+  does not record. The pinned CoreScripts depend on the zero default: Foundation's
+  `auto-xy` components rely on `Size` being a zero minimum, and the modern topbar builds
+  auto-sized full-width rows without a size tag. The entry cites that fixture.
 - **Lighting values follow the public reference, not the dump/fixture.** `Ambient` defaults
   to black and `ShadowSoftness` to `0.2` in the Creator Documentation, and `GlobalShadows`
   is true in the public lighting guide; the dump and the all-instances fixture record the
@@ -1172,10 +1173,9 @@ database by hand.
   fallbacks; expanding or deliberately accepting that list is ongoing, with the exact scope
   documented in 4.5. The enum audit records 84 remaining script-visible enum declarations
   without a public default; these deliberately return `None` rather than a guessed item.
-  Two entries are project decisions rather than verbatim published defaults:
-  `GuiObject.Size = (0, 100, 0, 100)` and the choice to prefer the Creator Documentation's
-  lighting values over the older dump/fixture values. A service instance name
-  (`RunService` -> `Run Service`) is still not curated.
+  One entry is a project decision rather than a verbatim published default: the choice to
+  prefer the Creator Documentation's lighting values over the older dump/fixture values.
+  A service instance name (`RunService` -> `Run Service`) is still not curated.
 - **D5 - Value representation.** Defaults are typed `DefaultValue` values in
   `rbx-reflection` and convert to `rbx_variant::Variant`; property types use
   `rbx_variant::VariantType` where one exists. Keeping the value layer in `rbx-variant`
