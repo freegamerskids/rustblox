@@ -111,7 +111,7 @@ wrapper, which calls `player launch "$@"`.
 | Scheme matching | ASCII case-insensitive `roblox-player:` and `roblox:` | HIGH |
 | Other schemes | `LaunchError::UnknownScheme` | DECISION |
 | Empty input | `LaunchError::EmptyUri` | DECISION |
-| Output | Exit 0 on a parsed plan or successful run; exit 1 on a typed failure; exit 2 on a malformed command line | DECISION |
+| Output | Exit 0 on a parsed plan or successful run; exit 1 on any launch failure, including invalid options or a URI failure | DECISION |
 
 ### 4.2 `roblox-player:` grammar {#player}
 
@@ -157,6 +157,11 @@ request is validated before any network exchange.
 | `gameLocale` | locale token | In-experience locale; not separately wired by the engine | MED |
 | `channel` | token | Deployment channel; recorded, not used to select a build | LOW |
 | `LaunchExp` | token (`InApp`, `PreferInApp`) | Launch experiment marker; recorded | LOW |
+
+An empty optional value is absent: the website writes `gameinfo:0` or
+`+channel:` for "no ticket" and "default channel", and the parser stores
+`None` rather than rejecting the URI. `launchtime` and `browsertrackerid`
+follow the same rule.
 
 `edit`, `plugin` and `build` are Studio modes. The player reports
 `StudioMode` and exits; it never routes them to the app or to a place.

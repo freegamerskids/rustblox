@@ -505,52 +505,37 @@ fn parse_play(map: &BTreeMap<String, String>) -> Result<LaunchAction, LaunchErro
     let url = decode_outer_value(url)?;
     let launcher = PlaceLauncher::parse(&url)?;
     let game_info = match map.get("gameinfo") {
-        Some(value) if !value.is_empty() && value != "0" => {
-            let decoded = percent_decode(value, false)?;
-            Some(
-                AccountTicket::from_launch_bytes(decoded.into_bytes()).map_err(|error| {
-                    if matches!(error, auth::TicketError::TicketTooLarge { .. }) {
-                        LaunchError::TicketTooLarge
-                    } else {
-                        LaunchError::InvalidTicket
-                    }
-                })?,
-            )
-        }
+        Some(value) if !value.is_empty() && value != "0" => Some(
+            AccountTicket::from_launch_bytes(value.as_bytes().to_vec()).map_err(|error| {
+                if matches!(error, auth::TicketError::TicketTooLarge { .. }) {
+                    LaunchError::TicketTooLarge
+                } else {
+                    LaunchError::InvalidTicket
+                }
+            })?,
+        ),
         _ => None,
     };
-    let launch_time_ms = map
-        .get("launchtime")
-        .map(|value| {
+    let launch_time_ms = match map.get("launchtime").map(String::as_str) {
+        Some("") | None => None,
+        Some(value) => Some(
             value
                 .parse::<u64>()
-                .map_err(|_| LaunchError::InvalidNumber("launchtime"))
-        })
-        .transpose()?;
-    let browser_tracker_id = map
-        .get("browsertrackerid")
-        .map(|value| {
+                .map_err(|_| LaunchError::InvalidNumber("launchtime"))?,
+        ),
+    };
+    let browser_tracker_id = match map.get("browsertrackerid").map(String::as_str) {
+        Some("") | None => None,
+        Some(value) => Some(
             value
                 .parse::<i64>()
-                .map_err(|_| LaunchError::InvalidNumber("browsertrackerid"))
-        })
-        .transpose()?;
-    let locale = map
-        .get("robloxlocale")
-        .map(|value| validate_token(value, "robloxLocale"))
-        .transpose()?;
-    let game_locale = map
-        .get("gamelocale")
-        .map(|value| validate_token(value, "gameLocale"))
-        .transpose()?;
-    let channel = map
-        .get("channel")
-        .map(|value| validate_token(value, "channel"))
-        .transpose()?;
-    let launch_exp = map
-        .get("launchexp")
-        .map(|value| validate_token(value, "LaunchExp"))
-        .transpose()?;
+                .map_err(|_| LaunchError::InvalidNumber("browsertrackerid"))?,
+        ),
+    };
+    let locale = optional_token(map.get("robloxlocale"), "robloxLocale")?;
+    let game_locale = optional_token(map.get("gamelocale"), "gameLocale")?;
+    let channel = optional_token(map.get("channel"), "channel")?;
+    let launch_exp = optional_token(map.get("launchexp"), "LaunchExp")?;
     launcher.into_join(JoinContext {
         browser_tracker_id,
         locale,
@@ -619,14 +604,13 @@ fn plausible_key(key: &str) -> bool {
 }
 
 fn decode_outer_value(value: &str) -> Result<String, LaunchError> {
-    let leaves_url = starts_with_ignore_case(value, "https:");
-    let encoded_url = starts_with_ignore_case(value, "https%3a");
-    if leaves_url {
+    // A raw URL is already in its final form; decoding its `%25` escapes here
+    // would double-decode the query in `parse_query`. An encoded URL
+    // (`https%3A...`) and every non-URL value are decoded exactly once.
+    if starts_with_ignore_case(value, "https:") {
         Ok(value.to_owned())
-    } else if encoded_url || value.contains('%') {
-        percent_decode(value, false)
     } else {
-        Ok(value.to_owned())
+        percent_decode(value, false)
     }
 }
 
@@ -641,14 +625,10 @@ struct PlaceLauncher {
 
 impl PlaceLauncher {
     fn parse(raw: &str) -> Result<Self, LaunchError> {
-        let Some(rest) = raw.strip_prefix("https://") else {
+        if !starts_with_ignore_case(raw, "https://") || raw.len() == 8 {
             return Err(LaunchError::InvalidUrl);
-        };
-        let rest = if rest.is_empty() {
-            return Err(LaunchError::InvalidUrl);
-        } else {
-            rest
-        };
+        }
+        let rest = &raw[8..];
         if rest.contains('#') || rest.contains('@') {
             return Err(LaunchError::InvalidUrl);
         }
@@ -920,7 +900,6 @@ fn validate_positive(value: &str, field: &'static str) -> Result<i64, LaunchErro
 }
 
 fn validate_server_code(value: &str, field: &'static str) -> Result<String, LaunchError> {
-    let value = percent_decode(value, false)?;
     if value.is_empty()
         || value.len() > MAX_SERVER_CODE_BYTES
         || value
@@ -929,11 +908,22 @@ fn validate_server_code(value: &str, field: &'static str) -> Result<String, Laun
     {
         return Err(LaunchError::Malformed(field));
     }
-    Ok(value)
+    Ok(value.to_owned())
+}
+
+/// An optional token: an empty value is absent, as the website writes
+/// `+channel:` for the default channel.
+fn optional_token(
+    value: Option<&String>,
+    field: &'static str,
+) -> Result<Option<String>, LaunchError> {
+    match value.map(String::as_str) {
+        Some("") | None => Ok(None),
+        Some(value) => validate_token(value, field).map(Some),
+    }
 }
 
 fn validate_token(value: &str, field: &'static str) -> Result<String, LaunchError> {
-    let value = percent_decode(value, false)?;
     if value.is_empty()
         || value.len() > MAX_TOKEN_BYTES
         || !value
@@ -942,18 +932,17 @@ fn validate_token(value: &str, field: &'static str) -> Result<String, LaunchErro
     {
         return Err(LaunchError::Malformed(field));
     }
-    Ok(value)
+    Ok(value.to_owned())
 }
 
 fn validate_launch_data(value: &str) -> Result<String, LaunchError> {
-    let value = percent_decode(value, true)?;
     if value.len() > MAX_LAUNCH_DATA_BYTES {
         return Err(LaunchError::LaunchDataTooLong);
     }
     if value.chars().any(|character| character.is_control()) {
         return Err(LaunchError::Malformed("launchData"));
     }
-    Ok(value)
+    Ok(value.to_owned())
 }
 
 fn parse_bool(value: &str) -> Result<bool, LaunchError> {
@@ -1209,6 +1198,7 @@ struct Options {
     locale: Option<String>,
     flags: Vec<(String, String)>,
     size: (u32, u32),
+    size_set: bool,
     captures: Vec<HeadlessCapture>,
     capture_every: Option<u64>,
     capture_dir: Option<PathBuf>,
@@ -1241,6 +1231,7 @@ impl Default for Options {
             locale: None,
             flags: Vec::new(),
             size: (1280, 720),
+            size_set: false,
             captures: Vec::new(),
             capture_every: None,
             capture_dir: None,
@@ -1270,6 +1261,7 @@ pub fn run(
     }
     let options = parse_options(args)?;
     let action = parse(&options.uri).map_err(|error| error.to_string())?;
+    validate_launch_options(&action, &options)?;
     if options.dry_run {
         write_plan(&action, stdout).map_err(|error| error.to_string())?;
         return Ok(ExitCode::SUCCESS);
@@ -1278,6 +1270,26 @@ pub fn run(
         return execute(action, &options, stdout, stderr);
     }
     supervise(action, &options, stdout, stderr)
+}
+
+/// Rejects options only the app headless renderer understands for a live join.
+fn validate_launch_options(action: &LaunchAction, options: &Options) -> Result<(), String> {
+    if matches!(action, LaunchAction::Join(_))
+        && (options.size_set
+            || !options.captures.is_empty()
+            || options.capture_every.is_some()
+            || options.capture_dir.is_some()
+            || options.capture_on_input_mark
+            || options.input_script.is_some()
+            || options.until_input_done
+            || options.profile_frames)
+    {
+        return Err(
+            "frame captures, input scripts and --size are app options; a live launch cannot use them"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn parse_options(args: &[OsString]) -> Result<Options, String> {
@@ -1365,7 +1377,10 @@ fn parse_options(args: &[OsString]) -> Result<Options, String> {
                     .ok_or_else(|| "--fflag expects NAME=VALUE".to_owned())?;
                 options.flags.push((flag.to_owned(), value.to_owned()));
             }
-            "--size" => options.size = size(&value("--size")?)?,
+            "--size" => {
+                options.size = size(&value("--size")?)?;
+                options.size_set = true;
+            }
             "--input-script" => {
                 options.input_script = Some(PathBuf::from(value("--input-script")?))
             }
@@ -1388,7 +1403,8 @@ fn parse_options(args: &[OsString]) -> Result<Options, String> {
         return Err("missing launch URI".to_owned());
     }
     if !options.headless
-        && (options.dt.is_some()
+        && (options.frames.is_some()
+            || options.dt.is_some()
             || !options.captures.is_empty()
             || options.capture_every.is_some()
             || options.capture_dir.is_some()
@@ -1725,6 +1741,14 @@ impl fmt::Debug for RedeemResponse {
     }
 }
 
+impl Drop for RedeemResponse {
+    fn drop(&mut self) {
+        for (_, value) in &mut self.headers {
+            zeroize::Zeroize::zeroize(value);
+        }
+    }
+}
+
 /// The socket boundary of one ticket redemption.
 trait RedeemExchange {
     fn execute(&mut self, request: RedeemRequest) -> Result<RedeemResponse, RedeemError>;
@@ -1805,11 +1829,11 @@ fn redeem_with(
     let body = serde_json::json!({ "authenticationTicket": ticket_text });
     let body = serde_json::to_vec(&body).map_err(|_| RedeemError::MalformedTicket)?;
     let body = Zeroizing::new(body);
-    let mut csrf: Option<String> = None;
+    let mut csrf: Option<Zeroizing<String>> = None;
     loop {
         let mut request = build_redeem_request(&body);
         if let Some(token) = &csrf {
-            request.header("X-CSRF-TOKEN", token);
+            request.header("X-CSRF-TOKEN", token.as_str());
         }
         let response = exchange.execute(request)?;
         match response.status {
@@ -1823,7 +1847,7 @@ fn redeem_with(
                         zeroize::Zeroize::zeroize(&mut token);
                         return Err(RedeemError::CsrfRejected);
                     }
-                    csrf = Some(token);
+                    csrf = Some(Zeroizing::new(token));
                     continue;
                 }
                 if let Some(code) = error_code(&response.body)
@@ -2215,6 +2239,9 @@ fn supervise(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<ExitCode, String> {
+    // The child receives the raw URI; the supervisor never needs the parsed
+    // action and drops its copy of the ticket before the child starts.
+    drop(action);
     let listener = match LaunchListener::acquire() {
         Ok(listener) => listener,
         Err(AcquireError::Running(path)) => {
@@ -2231,7 +2258,6 @@ fn supervise(
             return Err(format!("could not create the launch socket: {error}"));
         }
     };
-    let mut current = action;
     let mut child = spawn_child(&options.uri, options)?;
     loop {
         if let Some(uri) = listener.receive() {
@@ -2241,7 +2267,7 @@ fn supervise(
                     let _ = child.wait();
                     writeln!(stdout, "launch: switching to the forwarded launch")
                         .map_err(|error| error.to_string())?;
-                    current = next;
+                    drop(next);
                     child = spawn_child(&uri, options)?;
                 }
                 Err(error) => {
@@ -2257,11 +2283,10 @@ fn supervise(
                 if let Some(uri) = listener.receive()
                     && let Ok(next) = parse(&uri)
                 {
-                    current = next;
+                    drop(next);
                     child = spawn_child(&uri, options)?;
                     continue;
                 }
-                drop(current);
                 return Ok(ExitCode::from(
                     status.code().unwrap_or(1).clamp(0, 255) as u8
                 ));
@@ -2703,6 +2728,91 @@ mod tests {
     fn launch_data_plus_is_a_space_in_deep_links() {
         let join = parse_join("roblox://experiences/start?placeId=1&launchData=a+b");
         assert_eq!(join.launch_data(), Some("a b"));
+    }
+
+    #[test]
+    fn empty_optional_values_are_absent() {
+        let url = launcher_url("request%3DRequestGame%26placeId%3D1");
+        let raw = player_uri(&format!(
+            "gameinfo:0+launchtime:+placelauncherurl:{url}\
+             +robloxLocale:+gameLocale:+channel:+LaunchExp:"
+        ));
+        let join = parse_join(&raw);
+        assert_eq!(join.place_id(), Some(1));
+        assert_eq!(join.locale(), None);
+        assert_eq!(join.game_locale(), None);
+        assert_eq!(join.channel(), None);
+        assert_eq!(join.launch_exp(), None);
+        assert_eq!(join.launch_time_ms(), None);
+        assert_eq!(join.browser_tracker_id(), None);
+    }
+
+    #[test]
+    fn schemes_are_case_insensitive() {
+        assert!(matches!(
+            parse("ROBLOX-PLAYER:1+launchmode:app").expect("upper player"),
+            LaunchAction::App(_)
+        ));
+        match parse("ROBLOX://navigation/games").expect("upper deep link") {
+            LaunchAction::App(app) => {
+                assert_eq!(app.deep_link.as_deref(), Some("roblox://navigation/games"));
+            }
+            LaunchAction::Join(join) => panic!("expected an app launch, got {join:?}"),
+        }
+    }
+
+    #[test]
+    fn app_only_headless_options_are_rejected_for_a_join() {
+        let join = "roblox://experiences/start?placeId=1";
+        assert!(parse_options(&[OsString::from(join), OsString::from("--headless")]).is_ok());
+        for extra in [
+            vec!["--headless", "--capture", "1:capture.png"],
+            vec!["--headless", "--input-script", "input.txt"],
+            vec!["--headless", "--size", "640x480"],
+            vec!["--headless", "--profile-frames"],
+        ] {
+            let mut args = vec![OsString::from(join)];
+            args.extend(extra.iter().map(OsString::from));
+            let options = parse_options(&args).expect("options");
+            let action = parse(&options.uri).expect("action");
+            assert!(
+                validate_launch_options(&action, &options).is_err(),
+                "{extra:?} should be rejected for a join"
+            );
+        }
+    }
+
+    #[test]
+    fn frames_require_headless() {
+        assert!(
+            parse_options(&[
+                OsString::from("roblox://navigation/games"),
+                OsString::from("--frames"),
+                OsString::from("1"),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn percent_escapes_are_decoded_exactly_once() {
+        let join = parse_join("roblox://experiences/start?placeId=1&launchData=a%2525b");
+        assert_eq!(join.launch_data(), Some("a%25b"));
+        let raw = player_uri(
+            "placelauncherurl:https://www.roblox.com/Game/PlaceLauncher.ashx\
+             ?request=RequestGame&placeId=1&launchData=a%2525b",
+        );
+        let join = parse_join(&raw);
+        assert_eq!(join.launch_data(), Some("a%25b"));
+        let encoded = player_uri(&format!(
+            "placelauncherurl:{}",
+            escape_url(
+                "https://www.roblox.com/Game/PlaceLauncher.ashx\
+                 ?request=RequestGame&placeId=1&launchData=a%2525b"
+            )
+        ));
+        let join = parse_join(&encoded);
+        assert_eq!(join.launch_data(), Some("a%25b"));
     }
 
     type RecordedRedeem = (Vec<(String, String)>, Vec<u8>);

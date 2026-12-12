@@ -200,9 +200,9 @@ pub struct AccountTicket {
 impl AccountTicket {
     /// Wraps a launch URI's `gameinfo` value as an opaque ticket.
     ///
-    /// The value is only validated for size and unsafe control bytes; it is
-    /// never parsed, decoded or redeemed by this crate. The caller owns the
-    /// ticket and it is zeroized on drop.
+    /// The value is only validated for size and unsafe control bytes;
+    /// constructing it never parses or decodes it. The caller owns the ticket
+    /// and it is zeroized on drop.
     pub fn from_launch_bytes(mut bytes: Vec<u8>) -> Result<Self, TicketError> {
         if let Err(error) = validate_ticket_bytes(&bytes, ACCOUNT_TICKET_MAX_BYTES) {
             scrub(&mut bytes);
