@@ -779,5 +779,28 @@ Observed from `player app --headless --frames 300`, the deep-link run with
    on demand, so the host must load it before the auth controller can
    subscribe.
 
+10. **CSRF and the authenticated POST path.** The app's session mutations
+    (heartbeats, account settings, logout) are POSTs. The web transport now
+    caches the `x-csrf-token` returned with a `403`, retries the request once
+    with `X-CSRF-TOKEN`, and replays the token on later mutating requests.
+    The 403/XSRF exchange is therefore no longer a source of unauthenticated
+    app state; the cookie still has to come from the caller's credential.
+
+11. **Auth-entry trigger.** The app's deferred login screens are lazy route
+    components: the deferred chunk is resolved only when a route such as
+    `LoginV2MonoWrapper` mounts, and no `AppStorage`, `MemStorage`, MessageBus,
+    player or flag state in `bundled` selects it at startup. The auth
+    controller `gxs` is loaded by the separate `guq` launcher module, whose
+    exported `LUAUWEAVE_MODULE_GLOBALS_guq_launchApp` entry takes the native
+    nine-argument launch context and calls `initializeForCachedUser` when the
+    provided `userId` is not `-1`. The starter main ignores its varargs and
+    returns nil, so the host cannot derive that context from the starter.
+    `App::boot` already performs the observable native precondition
+    (`Players.LocalPlayer`, the persisted `UserId`/`Username`/`WebLogin`
+    values and the session-check inputs); the remaining piece is the native
+    launcher call itself, not a Lua-visible storage key.
+
 Confidence: High for items 1–5 (captured GUI tree, request log, message-bus
-trace); item 6 is untested on the current shell.
+trace); item 6 is untested on the current shell. Item 11 is inferred from the
+bundled module's exports and the official startup log, not from a captured
+native call.
