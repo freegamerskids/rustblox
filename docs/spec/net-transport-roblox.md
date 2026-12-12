@@ -488,13 +488,15 @@ and implemented in `rbx-net`; the official-client capture now reconciles:
 Our client sends that layout with synthetic §1.7 conformance vectors passing.
 The live edge still does not answer it: the official header's aad_len is 90,
 i.e. 55 fixed bytes plus a preauth block `tag 0x12 | len 0x21 | 33 bytes`,
-and the box is 93 bytes = 26 field bytes + `len 33 | 33` + `len 32 | 32`.
-The 33-byte header value is a chain of two 16-byte Rupp tokens around an
-algorithm byte; the paired 32-byte value goes in the box. A keyed digest
-under the runtime `PreAuthKey` setting validates each token
-(`join-security.md` Q4). Without the token generator and that setting a live
-join still stops after Reply 1: a plaintext client and a sealed client with
-an empty or guessed preauth record both reach Reply 1 and no further.
+and the 0.745 capture's box is 93 bytes = 26 field bytes + `len 33 | 33` +
+`len 32 | 32`. The 0.750 builder echoes only the paired 32-byte record
+(`len 32 | 32`, box 59), so the format changed between the capture and the
+current build. The 33-byte header value is a chain of two 16-byte tokens
+around an algorithm byte; a keyed digest under the runtime `PreAuthKey`
+setting validates each token (`join-security.md` Q4). Without the token
+generator and that setting a live join still stops after Reply 1: a plaintext
+client and a sealed client with an empty or guessed preauth record both reach
+Reply 1 and no further.
 
 The RbxTransport path is a separate QUIC listener. A probe with a
 standard QUIC v1 Initial (ALPN `h3` and `rbx-rtcio` both tried), the join's

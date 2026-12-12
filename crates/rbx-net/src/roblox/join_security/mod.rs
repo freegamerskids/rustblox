@@ -28,10 +28,10 @@
 //!   rustblox-to-rustblox sessions.
 //! - No key, ticket, challenge blob or attestation payload is logged. A
 //!   [`SecurityError`] names a field or step, never its value.
-//! - The protected world ends at [`Ocr2Protector`] for the transport and at the
-//!   session-level sealing hooks for `0x8A`, `0x9B` and the attestation. A
-//!   session with none of them configured behaves exactly as the plaintext
-//!   rustblox profile.
+//! - The transport-level protection ends at [`SecureTransport`]; the
+//!   session-level hooks for `0x8A`, `0x9B` and the attestation are separate
+//!   seams ([`TicketSealer`], [`ChallengeSolver`]). A session with none of them
+//!   configured behaves exactly as the plaintext rustblox profile.
 
 pub mod aead;
 pub mod challenge;

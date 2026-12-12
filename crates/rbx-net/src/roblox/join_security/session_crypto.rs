@@ -24,8 +24,12 @@ use crate::roblox::join_security::{SecurityError, ocr2::Ocr2Fields};
 
 /// The base of the handshake nonce counter, `"UniqueNu"` read little-endian.
 pub const NONCE_BASE: u64 = 0x754E_6575_7169_6E55;
-/// The four ASCII bytes that follow the counter in the 12-byte handshake nonce.
-pub const NONCE_SUFFIX: [u8; 4] = *b"mber";
+/// The four ASCII bytes that follow the counter in the 12-byte handshake
+/// nonce. The 0.750 handshake spells `mber`; the steady buffer uses `mbeR`.
+pub const HANDSHAKE_NONCE_SUFFIX: [u8; 4] = *b"mber";
+/// The steady epoch's suffix. Only the first eight nonce bytes reach ChaCha,
+/// so this is parity, not a cryptographic input.
+pub const STEADY_NONCE_SUFFIX: [u8; 4] = *b"mbeR";
 /// The handshake/box version byte in an OCR2 or Reply 2 header.
 pub const BOX_VERSION: u8 = 3;
 /// The OCR2 box version byte.
@@ -238,14 +242,25 @@ impl LiveSessionCrypto {
         header.extend_from_slice(self.keypair.public());
         match &self.preauth {
             Some(record) => {
+                let length = u8::try_from(record.header.len()).map_err(|_| {
+                    SecurityError::PayloadTooLarge {
+                        what: "OCR2 preauth header",
+                        length: record.header.len(),
+                        limit: usize::from(u8::MAX),
+                    }
+                })?;
                 header.push(record.tag);
-                header.push(record.header.len() as u8);
+                header.push(length);
                 header.extend_from_slice(&record.header);
             }
             None => header.extend_from_slice(&[0, 0]),
         }
         debug_assert!(header.len() >= OCR2_HEADER_LEN);
-        header[18] = u8::try_from(header.len()).expect("header fits one byte");
+        header[18] = u8::try_from(header.len()).map_err(|_| SecurityError::PayloadTooLarge {
+            what: "OCR2 header",
+            length: header.len(),
+            limit: usize::from(u8::MAX),
+        })?;
 
         let mut plaintext = Vec::with_capacity(OCR2_BOX_PLAINTEXT_LEN);
         plaintext.extend_from_slice(&HANDSHAKE_CAPABILITIES.to_be_bytes());
@@ -255,12 +270,19 @@ impl LiveSessionCrypto {
         plaintext.push(OCR2_BOX_VERSION);
         plaintext.extend_from_slice(&self.addr_complement.to_be_bytes());
         plaintext.extend_from_slice(&self.addr_word.to_be_bytes());
-        // The box echoes both records, length-prefixed and without the tag.
+        // The 0.750 box echoes only the paired record, length-prefixed and
+        // without the header tag. (The 0.745 capture echoed both records; the
+        // builder at 0x102bc6429 writes this one in 0.750.)
         match &self.preauth {
             Some(record) => {
-                plaintext.push(record.header.len() as u8);
-                plaintext.extend_from_slice(&record.header);
-                plaintext.push(record.paired.len() as u8);
+                let length = u8::try_from(record.paired.len()).map_err(|_| {
+                    SecurityError::PayloadTooLarge {
+                        what: "OCR2 preauth echo",
+                        length: record.paired.len(),
+                        limit: usize::from(u8::MAX),
+                    }
+                })?;
+                plaintext.push(length);
                 plaintext.extend_from_slice(&record.paired);
             }
             None => plaintext.push(0),
@@ -435,7 +457,7 @@ impl LiveSessionCrypto {
                 .wrapping_add(self.handshake_counter)
                 .to_le_bytes(),
         );
-        nonce[8..].copy_from_slice(&NONCE_SUFFIX);
+        nonce[8..].copy_from_slice(&HANDSHAKE_NONCE_SUFFIX);
         self.handshake_counter = self.handshake_counter.wrapping_add(1);
         nonce
     }
@@ -445,7 +467,7 @@ impl LiveSessionCrypto {
 fn steady_nonce(counter: u64) -> [u8; aead::NONCE_LEN] {
     let mut nonce = [0u8; aead::NONCE_LEN];
     nonce[..8].copy_from_slice(&NONCE_BASE.wrapping_add(counter).to_le_bytes());
-    nonce[8..].copy_from_slice(&NONCE_SUFFIX);
+    nonce[8..].copy_from_slice(&STEADY_NONCE_SUFFIX);
     nonce
 }
 
@@ -613,7 +635,7 @@ mod tests {
         let aad_len = datagram[18] as usize;
         let box_len = usize::from(u16::from_be_bytes([datagram[19], datagram[20]]));
         assert_eq!(aad_len, 90, "header includes the 35-byte preauth block");
-        assert_eq!(box_len, 93, "box echoes both preauth records");
+        assert_eq!(box_len, 59, "box echoes the paired preauth record");
         let true_len = aad_len + box_len + 28;
         assert!(true_len <= datagram.len());
         let nonce: [u8; 12] = datagram[aad_len + box_len..aad_len + box_len + 12]
@@ -630,7 +652,7 @@ mod tests {
             &datagram[aad_len + box_len + 12..true_len],
         )
         .expect("server opens");
-        assert_eq!(plaintext.len(), 93);
+        assert_eq!(plaintext.len(), 59);
         assert_eq!(&plaintext[..8], &HANDSHAKE_CAPABILITIES.to_be_bytes());
         assert_eq!(&plaintext[8..16], &0x1122_3344_5566_7788u64.to_be_bytes());
         assert_eq!(&plaintext[16..18], &1200u16.to_be_bytes());
@@ -638,10 +660,8 @@ mod tests {
         assert_eq!(plaintext[19], OCR2_BOX_VERSION);
         assert_eq!(&plaintext[20..24], &0xFEFDFF3Fu32.to_be_bytes());
         assert_eq!(&plaintext[24..26], &0x88D1u16.to_be_bytes());
-        assert_eq!(plaintext[26], 33);
-        assert_eq!(&plaintext[27..60], &[0xAA; 33]);
-        assert_eq!(plaintext[60], 32);
-        assert_eq!(&plaintext[61..93], &[0xBB; 32]);
+        assert_eq!(plaintext[26], 32);
+        assert_eq!(&plaintext[27..59], &[0xBB; 32]);
     }
 
     #[test]
