@@ -948,9 +948,12 @@ with `gameProcessedEvent = true`. The same ordering applies to the pointer
 input that releases focus before it is processed by the new target.
 
 This ordering is a Decision; see section 5. Clicking outside a focused
-`TextBox` releases focus before the click is processed by the new target. The
-release click is consumed by the old `TextBox`'s focus handling and is not
-available to CAS; a subsequent click is ordinary input.
+`TextBox` releases focus before the click is processed by the new target, but
+the same press still reaches that target: clicking a button (a topbar control,
+a menu row) both releases the input and activates the button on that one
+click. The press is consumed for CAS and world input when the new target
+claims it (an `InputSink` or text box); over an inert area the release click
+is ordinary pointer input.
 
 #### 3.8.4 Display strings
 

@@ -734,6 +734,207 @@ fn chat_joins_closed_and_slash_opens_enter_sends_escape_closes() {
     }
 }
 
+/// A click on the compact input bar's text box focuses the chat and opens
+/// the log (the press goes through the GUI hit tester, including a click a
+/// few pixels inside the box's corner). The topbar chat control then closes
+/// and reopens the log, and a full log scrolls under the wheel.
+#[test]
+#[ignore = "needs Roblox CoreScripts in rbx-corescripts-cache"]
+fn compact_bar_click_opens_the_log_topbar_toggles_it_and_the_log_scrolls() {
+    use player::client::FrameDriver;
+    use player::client::host::{PlayHost, SessionClientView};
+    use player::engine::MonospaceFontMetrics;
+    use rbx_input::HostMouseButton;
+    use rbx_math::Vector2;
+
+    let mut view = SessionClientView::new(desktop_session());
+    let mut driver = FrameDriver::new(Vector2::new(1280.0, 720.0));
+    let font = MonospaceFontMetrics::default();
+    let mut step = |view: &mut SessionClientView, events: Vec<HostEvent>| {
+        driver.advance(view, DT, events, &font).expect("frame");
+    };
+    for _ in 0..200 {
+        step(&mut view, Vec::new());
+    }
+    let core = |view: &SessionClientView| {
+        let dom = view.engine().context().dom();
+        rbx_coregui::core_gui_root(&dom).expect("CoreGui is installed")
+    };
+    let chat = |view: &SessionClientView| {
+        let core = core(view);
+        core.find_first_child("ExperienceChat", false)
+            .expect("ExperienceChat")
+    };
+    let bar = |view: &SessionClientView| find(&chat(view), "chatInputBar").expect("chat input bar");
+    let text_box = |view: &SessionClientView| find(&bar(view), "TextBox").expect("chat text box");
+    let window = |view: &SessionClientView| find(&chat(view), "chatWindow");
+    let placeholder = |view: &SessionClientView| {
+        text_box(view)
+            .get_property("PlaceholderText")
+            .and_then(|value| match value {
+                Variant::String(text) => Some(text),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    let click = |view: &mut SessionClientView,
+                 step: &mut dyn FnMut(&mut SessionClientView, Vec<HostEvent>),
+                 point: Vector2| {
+        step(
+            view,
+            vec![HostEvent::CursorMove {
+                x: point.x,
+                y: point.y,
+                dx: 0.0,
+                dy: 0.0,
+            }],
+        );
+        for state in [HostButtonState::Down, HostButtonState::Up] {
+            step(
+                view,
+                vec![HostEvent::MouseButton {
+                    button: HostMouseButton::Left,
+                    state,
+                }],
+            );
+        }
+    };
+
+    // The join state is the compact bar alone with its placeholder.
+    assert!(
+        bar(&view).get_property("Visible") == Some(Variant::Bool(true)),
+        "the compact bar is visible at join"
+    );
+    assert!(window(&view).is_none(), "the log is closed at join");
+    assert!(
+        placeholder(&view).contains("Slash"),
+        "the compact bar shows its placeholder: {:?}",
+        placeholder(&view)
+    );
+
+    // A click three pixels inside the text box's top-left corner focuses the
+    // input and opens the log. This catches a hit rectangle detached from the
+    // painted content geometry.
+    let position = position_of(&text_box(&view)).expect("text box position");
+    click(&mut view, &mut step, position + Vector2::new(3.0, 3.0));
+    for _ in 0..30 {
+        step(&mut view, Vec::new());
+    }
+    let state = view.engine().window_input_state().expect("client input");
+    assert!(state.text_box.is_some(), "the chat text box took focus");
+    assert!(
+        window(&view)
+            .is_some_and(|window| window.get_property("Visible") == Some(Variant::Bool(true))),
+        "the log is open after the bar click"
+    );
+    assert_eq!(
+        placeholder(&view),
+        String::new(),
+        "the placeholder disappears while the input is focused"
+    );
+
+    // The topbar chat control is a real hit-tested button. Clicking it while
+    // the input is focused releases the input and toggles the chat's
+    // visibility; the next click shows the log again.
+    let topbar = core(&view)
+        .find_first_child("TopBarApp", false)
+        .expect("TopBarApp folder")
+        .find_first_child("TopBarApp", false)
+        .expect("TopBarApp ScreenGui");
+    let icon = find(&topbar, "IconHitArea_chat").expect("topbar chat control");
+    let icon_position = position_of(&icon).expect("icon position");
+    let icon_size = size_of(&icon).expect("icon size");
+    let icon_center = icon_position + icon_size * 0.5;
+    click(&mut view, &mut step, icon_center);
+    for _ in 0..30 {
+        step(&mut view, Vec::new());
+    }
+    assert!(
+        !view
+            .engine()
+            .window_input_state()
+            .is_some_and(|state| state.text_box.is_some()),
+        "the topbar click releases the focused input"
+    );
+    assert!(
+        window(&view).is_none(),
+        "the first topbar click closes the log"
+    );
+    click(&mut view, &mut step, icon_center);
+    for _ in 0..30 {
+        step(&mut view, Vec::new());
+    }
+    assert!(
+        window(&view)
+            .is_some_and(|window| window.get_property("Visible") == Some(Variant::Bool(true))),
+        "the second topbar click reopens the log"
+    );
+
+    // Fill the log past its height, then wheel it: the message rows move.
+    for index in 0..30 {
+        view.engine_mut()
+            .context_mut()
+            .display_system_message("RBXSystem", &format!("scroll message {index}"));
+        step(&mut view, Vec::new());
+    }
+    for _ in 0..30 {
+        step(&mut view, Vec::new());
+    }
+    let log = chat(&view)
+        .descendants()
+        .into_iter()
+        .filter(|candidate| candidate.class_name() == "ScrollingFrame")
+        .find(|candidate| size_of(candidate).is_some_and(|size| size.y > 100.0))
+        .expect("chat log scroll view");
+    let log_size = size_of(&log).expect("log size");
+    let canvas = match log.get_property("AbsoluteCanvasSize") {
+        Some(Variant::Vector2(value)) => value,
+        _ => panic!("log canvas size"),
+    };
+    assert!(
+        canvas.y > log_size.y,
+        "the messages exceed the log height: canvas {} vs window {}",
+        canvas.y,
+        log_size.y
+    );
+    let row_y = |view: &SessionClientView| {
+        chat(view)
+            .descendants()
+            .into_iter()
+            .find(|candidate| {
+                candidate
+                    .get_property("Text")
+                    .is_some_and(|value| match value {
+                        Variant::String(text) => text.contains("scroll message 0"),
+                        _ => false,
+                    })
+            })
+            .and_then(|row| position_of(&row))
+            .map(|position| position.y)
+    };
+    let before = row_y(&view).expect("first message row");
+    let log_position = position_of(&log).expect("log position");
+    let center = log_position + log_size * 0.5;
+    step(
+        &mut view,
+        vec![HostEvent::CursorMove {
+            x: center.x,
+            y: center.y,
+            dx: 0.0,
+            dy: 0.0,
+        }],
+    );
+    step(&mut view, vec![HostEvent::Wheel { notches: 1.0 }]);
+    for _ in 0..10 {
+        step(&mut view, Vec::new());
+    }
+    let after = row_y(&view).expect("first message row after the wheel");
+    assert!(
+        after > before + 5.0,
+        "one wheel notch scrolls the log: row y {before} -> {after}"
+    );
+}
+
 fn position_of(instance: &Instance) -> Option<rbx_math::Vector2> {
     match instance.get_property("AbsolutePosition") {
         Some(Variant::Vector2(value)) => Some(value),

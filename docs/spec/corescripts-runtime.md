@@ -1154,11 +1154,24 @@ the UI replaces rather than appends). Enter releases focus and submits; the
 log stays open for the result. Escape while the input is focused releases it
 and is marked processed. Once the log is open and nothing is typing, the
 engine's chat guard consumes Escape: the log closes, the compact bar remains,
-and `RBXEscapeMainMenu` does not open the escape sheet. The headless flow
-(`target/headless/coreui4/join.png`, `open.png`, `sent.png`, `closed.png`)
-shows the bar-only join, the log with the translation notice and focus after
-`/`, the sent message, and Escape returning to the bar-only state. `session::
+and `RBXEscapeMainMenu` does not open the escape sheet. `session::
 text_chat_defaults_and_client_send_reach_the_server` covers the transport side.
+
+The compact bar is a real mouse target: a press anywhere on the input bar's
+text box (including a few pixels inside its corner) focuses the `TextBox`
+through the ordinary GUI hit tester, the log opens, and the placeholder text
+disappears while the input is focused. The topbar chat control
+(`IconHitArea_chat`) is an ordinary `ImageButton`: clicking it while the input
+is focused releases the focus and toggles the chat on the same press, closing
+the log; the next click reopens it. A log with more messages than its height
+scrolls under the wheel; the rows move while the app keeps its bottom lock.
+The desktop test
+`crates/player/tests/corescripts_source.rs::compact_bar_click_opens_the_log_topbar_toggles_it_and_the_log_scrolls`
+drives all four through `FrameDriver`; the headless flow
+(`target/headless/coreui5/join.png`, `open.png`, `sent.png`, `closed.png`,
+`reopened.png`) shows the bar-only join, the log focused by a bar click with
+the notice, the sent message, the log closed by the topbar control, and the
+log reopened by it.
 Bubble chat's `BillboardGui` is a world-space layer: the player GUI host maps
 `SurfaceGui`/`BillboardGui` layers under `PlayerGui`, `CoreGui` and
 `Workspace`, projects them into the 3D scene and composites them after the

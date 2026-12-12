@@ -2156,14 +2156,11 @@ impl UserInputService {
                     .as_ref()
                     .is_some_and(|focused| hits.iter().any(|hit| hit.id == focused.id))
             {
+                // A press outside the focused box releases it, but the same
+                // press still reaches the object under the pointer: clicking
+                // a topbar button while the chat input is focused both
+                // releases the input and activates the button.
                 self.release_focused_text_box(false, Some(input));
-                if let Some(text_box) = hits.iter().find(|target| target.is_text_box) {
-                    for target in &hits {
-                        self.deliver_gui(GuiDelivery::InputBegan { target, input });
-                    }
-                    self.focus_text_box_with_input(text_box.clone(), Some(input));
-                }
-                return true;
             }
             if let Some(button_target) = hits.iter().find(|target| target.is_button) {
                 self.deliver_gui(GuiDelivery::ButtonDown {
