@@ -123,6 +123,21 @@ pub trait ScriptMetadata: ClassRegistry {
         false
     }
 
+    /// The canonical member a declared legacy spelling names.
+    ///
+    /// The pinned API dump declares deprecated lowercase spellings of its
+    /// PascalCase members (`findFirstChild` beside `FindFirstChild`) and a
+    /// handful of documented legacy aliases (`children`, `move`, `service`).
+    /// Only a name the class actually declares may resolve: an undeclared
+    /// spelling returns `None` here and keeps raising at the call site. The
+    /// implementation precomputes its index when the metadata is built, so a
+    /// lookup neither allocates nor walks the inheritance chain.
+    ///
+    /// The returned name is owned by the metadata and outlives every instance.
+    fn canonical_member(&self, _class: &str, _name: &str) -> Option<&'static str> {
+        None
+    }
+
     /// The read and write security of a property.
     ///
     /// `None` means the class does not declare the property, in which case the

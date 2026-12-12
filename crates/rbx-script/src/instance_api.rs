@@ -194,6 +194,16 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     {
         return Ok(Value::Function(function));
     }
+    // A declared legacy spelling resolves to the canonical member, which owns
+    // the behaviour and the access rules. Re-dispatching keeps one
+    // implementation for both spellings and is what removes the placeholder
+    // from the alias. The exact name keeps precedence: every dedicated case
+    // above answered before this point.
+    if let Some(canonical) = crate::api::canonical_member(&this.host, class, key)
+        && canonical != key
+    {
+        return member_value(lua, this, canonical);
+    }
     if let Some(value) =
         crate::api::generic_member_function(lua, &this.host, &this.instance, class, key)
             .map_err(mlua::Error::from)?
@@ -629,6 +639,14 @@ pub(crate) fn write_property(
     }
     if crate::character_api::write_member(lua, host, instance, name, &value)? {
         return Ok(());
+    }
+    // A declared legacy spelling writes the canonical member and takes its
+    // access rules. Every dedicated handler above keeps precedence, so a
+    // lowercase spelling with its own implementation is untouched.
+    if let Some(canonical) = crate::api::canonical_member(host, class, name)
+        && canonical != name
+    {
+        return write_property(lua, host, instance, canonical, value, from_script);
     }
     if crate::terrain_api::write_property(instance, name) {
         return Err(ScriptError::ReadOnlyProperty(name.to_owned()));
@@ -1347,10 +1365,12 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         String
     )| {
         let (instance, host) = instance_self(&this)?;
+        let class = instance.class_name();
+        let name = crate::api::canonical_member(&host, class, &name).unwrap_or(name.as_str());
         let signal = signal_api::signal_value(
             lua,
             &host,
-            HostSignal::Dom(instance.get_property_changed_signal(&name)),
+            HostSignal::Dom(instance.get_property_changed_signal(name)),
         )?;
         Ok(Value::UserData(signal))
     });
@@ -1378,12 +1398,13 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     )| {
         let (instance, host) = instance_self(&this)?;
         let class = instance.class_name();
-        let default = host.borrow().metadata.default_property(class, &name);
+        let name = crate::api::canonical_member(&host, class, &name).unwrap_or(name.as_str());
+        let default = host.borrow().metadata.default_property(class, name);
         let Some(default) = default else {
             return Ok(Value::Nil);
         };
         let value = variant_to_lua(lua, &host, &default)?;
-        write_property(lua, &host, &instance, &name, value, false)?;
+        write_property(lua, &host, &instance, name, value, false)?;
         Ok(Value::Nil)
     });
     method!(state, "GetService", |lua,

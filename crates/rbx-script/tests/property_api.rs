@@ -97,6 +97,11 @@ impl ScriptMetadata for ApiMetadata {
             ("StringValue", "Value") => Some(spec(true, true, false, VariantType::String)),
             ("Widget", "TagList") => Some(spec(true, false, false, VariantType::Tags)),
             ("Script", "Source") => Some(spec(true, false, false, VariantType::ProtectedString)),
+            ("Widget", "archivable") => Some(spec(true, true, false, VariantType::Bool)),
+            ("Widget", "className") => Some(spec(true, false, false, VariantType::String)),
+            ("Widget", "Archivable") => Some(spec(true, true, false, VariantType::Bool)),
+            ("Widget", "locked") => Some(spec(true, true, false, VariantType::Bool)),
+            ("Widget", "Locked") => Some(spec(false, false, true, VariantType::Bool)),
             _ => None,
         }
     }
@@ -125,7 +130,38 @@ impl ScriptMetadata for ApiMetadata {
     }
 
     fn has_function(&self, class: &str, function: &str) -> bool {
-        class == "Widget" && function == "AbsentMethod"
+        class == "Widget"
+            && matches!(
+                function,
+                "AbsentMethod"
+                    | "FindFirstChild"
+                    | "findFirstChild"
+                    | "GetChildren"
+                    | "getChildren"
+                    | "children"
+                    | "IsA"
+                    | "isA"
+                    | "Clone"
+                    | "clone"
+                    | "Destroy"
+                    | "destroy"
+            )
+    }
+
+    fn canonical_member(&self, class: &str, name: &str) -> Option<&'static str> {
+        (class == "Widget").then_some(match name {
+            "findFirstChild" => "FindFirstChild",
+            "getChildren" | "children" => "GetChildren",
+            "isA" => "IsA",
+            "clone" => "Clone",
+            "destroy" => "Destroy",
+            "archivable" => "Archivable",
+            "className" => "ClassName",
+            "name" => "Name",
+            "parent" => "Parent",
+            "locked" => "Locked",
+            _ => return None,
+        })
     }
 
     fn has_callback(&self, class: &str, callback: &str) -> bool {
@@ -325,6 +361,64 @@ print("property-signal", typeof(w:GetPropertyChangedSignal("Number")) == "RBXScr
             "event true",
             "connect true",
             "property-signal true",
+        ],
+    );
+}
+
+/// The pinned dump declares deprecated lowercase spellings beside their
+/// PascalCase members. A declared spelling resolves to the canonical member,
+/// which owns the behaviour and the access rules; an undeclared name keeps
+/// raising, and a spelling with its own implementation is untouched.
+#[test]
+fn legacy_spellings_resolve_to_canonical_members() {
+    let lines = run(r#"
+local child = Instance.new("Widget")
+child.Name = "Kid"
+child.Parent = w
+print("find", w:findFirstChild("Kid") == child)
+print("find-canonical", w:FindFirstChild("Kid") == child)
+print("children", #w:getChildren() == 1)
+print("children-legacy", #w:children() == 1)
+print("isa", w:isA("Widget"), not w:isA("Part"))
+local copy = w:clone()
+print("clone", copy.ClassName == "Widget", copy ~= w)
+local doomed = Instance.new("Widget")
+doomed.Parent = w
+print("count", #w:GetChildren() == 2)
+doomed:destroy()
+print("destroy", doomed.Parent == nil, #w:GetChildren() == 1)
+print("properties", w.archivable == true, w.className == "Widget",
+    w.name == "Widget", child.parent == w)
+w.archivable = false
+print("property-write", w.Archivable == false, w.archivable == false)
+print("property-signal", typeof(w:GetPropertyChangedSignal("archivable")) == "RBXScriptSignal")
+local ok_unknown, err_unknown = pcall(function() return w.findFirstChilds end)
+print("unknown", not ok_unknown,
+    string.find(tostring(err_unknown), "findFirstChilds is not a valid member of Widget", 1, true) ~= nil)
+local ok_casing, err_casing = pcall(function() return w.Findfirstchild end)
+print("undeclared-casing", not ok_casing,
+    string.find(tostring(err_casing), "Findfirstchild is not a valid member of Widget", 1, true) ~= nil)
+local ok_gated, err_gated = pcall(function() return w.locked end)
+print("canonical-rules", not ok_gated,
+    string.find(tostring(err_gated), "Locked is not a valid member of Widget", 1, true) ~= nil)
+"#);
+    expect(
+        &lines,
+        &[
+            "find true",
+            "find-canonical true",
+            "children true",
+            "children-legacy true",
+            "isa true true",
+            "clone true true",
+            "count true",
+            "destroy true true",
+            "properties true true true true",
+            "property-write true true",
+            "property-signal true",
+            "unknown true true",
+            "undeclared-casing true true",
+            "canonical-rules true true",
         ],
     );
 }

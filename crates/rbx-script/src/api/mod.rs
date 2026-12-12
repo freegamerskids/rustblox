@@ -10,7 +10,10 @@
 //! - a function or callback resolves to a Luau function, and a function with
 //!   no dedicated implementation raises `<Class>.<Name> is not implemented`
 //!   when called;
-//! - an event resolves to an `RBXScriptSignal`.
+//! - an event resolves to an `RBXScriptSignal`;
+//! - a declared legacy spelling (`findFirstChild`, `children`, `archivable`)
+//!   resolves to the canonical member it names, which owns the behaviour and
+//!   the access rules.
 //!
 //! The module also owns the value bridge used by the ordinary property path,
 //! so a declared type without a Luau representation reads as `nil` instead of
@@ -32,6 +35,23 @@ use crate::enum_api;
 use crate::error::ScriptError;
 use crate::host::{self, HostState, flush};
 use crate::metadata::{PropertySpec, ScriptMetadata};
+
+/// The canonical member a declared legacy spelling names.
+///
+/// The pinned API dump declares deprecated lowercase spellings beside their
+/// PascalCase members and a few documented legacy aliases; the metadata
+/// precomputes which declared names fold to a canonical one, so this lookup
+/// allocates nothing and an undeclared spelling keeps raising at the call
+/// site. A name with no canonical sibling returns `None` and is used as
+/// written.
+pub(crate) fn canonical_member(
+    host: &Rc<RefCell<HostState>>,
+    class: &str,
+    name: &str,
+) -> Option<&'static str> {
+    let metadata = host.borrow().metadata.clone();
+    metadata.canonical_member(class, name)
+}
 
 /// The script access rules of a reflected property.
 pub(crate) fn property_access(

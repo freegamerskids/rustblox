@@ -2651,6 +2651,47 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         paginated_memory,
     ));
 
+    // These service members are declared only in their legacy lowercase
+    // spelling, so no capitalisation alias exists. The documented semantics
+    // are part of the engine API:
+    //
+    // - `TestService:isFeatureEnabled(name)` reports whether the engine
+    //   feature named `name` is enabled.
+    //   <https://create.roblox.com/docs/reference/engine/classes/TestService#isFeatureEnabled>
+    // - `TestService:getTestSessionProviderStats(providerName)` returns the
+    //   provider's statistics dictionary. A player session registers no test
+    //   session provider, so the dictionary is empty.
+    // - `AuroraScriptService:getBehaviors`, `getBehaviorsForInstance` and
+    //   `getInstancesForBehavior` return the Aurora behaviour objects. This
+    //   engine implements no Aurora runtime, so each query is empty.
+    //   <https://create.roblox.com/docs/reference/engine/classes/AuroraScriptService>
+    let feature_host = Rc::clone(host);
+    methods.push((
+        ("TestService".to_owned(), "isFeatureEnabled".to_owned()),
+        lua.create_function(move |_, (_this, name): (AnyUserData, String)| {
+            Ok(feature_host.borrow().flags.engine_feature(&name))
+        })?,
+    ));
+    methods.push((
+        (
+            "TestService".to_owned(),
+            "getTestSessionProviderStats".to_owned(),
+        ),
+        lua.create_function(|lua, (_this, _provider): (AnyUserData, String)| lua.create_table())?,
+    ));
+    for name in [
+        "getBehaviors",
+        "getBehaviorsForInstance",
+        "getInstancesForBehavior",
+    ] {
+        methods.push((
+            ("AuroraScriptService".to_owned(), name.to_owned()),
+            lua.create_function(|lua, (_this, _argument): (AnyUserData, Value)| {
+                lua.create_table()
+            })?,
+        ));
+    }
+
     let mut state = host.borrow_mut();
     for (key, function) in methods {
         state.functions.service_methods.insert(key, function);
