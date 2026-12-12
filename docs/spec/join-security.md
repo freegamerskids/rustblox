@@ -802,15 +802,23 @@ The client ships two transports: RakNet over UDP and `RbxTransport`, a
 QUIC + HTTP/3 + WebTransport stack (`N3RBX12RbxTransport...` classes,
 `WebTransport`/`HTTP/3` strings, `RtcIo WebTransport`). Selection is by the
 join script: `NetStackTokenValue` (16 bytes) and `NetStackPort` select
-RbxTransport; `TokenValue` selects RakNet (S1 §5.6a, S2 §2878). The relay
+RbxTransport; `TokenValue` selects RakNet (S1 §5.6a, S2 §2878). Both
+transports then put `TokenValue` in the RUPP envelope; `NetStackTokenValue`
+is the RbxTransport SNI/selection value (`quic-transport.md` §7.3). The relay
 target is `UdmuxEndpoints[0]` with `NetStackPort`; the inner endpoint is
 `MachineAddress:ServerPort` (S1 §5.6a).
 
-The live probe recorded in S1 §5.6a.1 reached a QUIC **Retry** with a standard
-QUIC v1 Initial (ALPN `h3` and `rbx-rtcio` both tried), the join's
-`NetStackTokenValue` in RUPP TLV1, and the qdmux SNI grammar
-`{token-hex}-{rccIp-hex}-{rccPort-hex}.{vip-hex}.qdmux.roblox.com`. After the
-Retry the server ACKed the Initial and sent no ServerHello/Handshake.
+The live probe recorded in S1 §5.6a.1 reached a QUIC **Retry**. Follow-up
+0.750 work (`quic-transport.md`) corrects two details and completes the
+handshake: the RUPP TLV1 token is the join's `TokenValue` (not
+`NetStackTokenValue`), the RCC endpoint is TLV tag `2` length `6`, and a stock
+QUIC v1 client with ALPN `rbx-rtcio` (or `h3` for WebTransport) completes TLS
+1.3 with the qdmux SNI grammar
+`{token-hex}-{rccIp-hex}-{rccPort-hex}.{vip-hex}.qdmux.roblox.com`. The
+earlier "ACK only, no ServerHello" stall was lack of QUIC timer
+retransmission in the probe, not a certificate or fingerprint gate. The live
+leaf is a self-signed X.509 certificate pinned by `NetStackConfig.certHashes`
+(SHA-256 of the DER leaf).
 
 Relevant client flags found in the binary (N1 strings): `DebugRbxTransportClientUseWt`,
 `DebugRbxTransportCertOverride`, `DebugRbxTransportWtCertHash`,
@@ -840,28 +848,30 @@ of §1.
 
 Three layers decide whether a standard-only client can join:
 
-1. **QUIC/TLS.** Standard QUIC v1 with ALPN (the binary contains `h3`;
-   `rbx-rtcio` is the value our probe tried). The official client can use
-   X25519MLKEM768 and custom certificate overrides (`NetStackConfig` provides
-   `certHashes`), and our probe's post-Retry silence is consistent with
-   certificate pinning, TLS fingerprint parity (no GREASE, restricted cipher
-   list) or a required `0xFF00` capability extension (S4). If the edge pins
-   the client certificate, a generic QUIC stack cannot pass.
+1. **QUIC/TLS.** RESOLVED for the live 0.750 edge. A stock QUIC v1 client
+   completes TLS 1.3 with ALPN `rbx-rtcio` or `h3` when it sends the RUPP
+   envelope with the join's `TokenValue` and TLV2 endpoint, and pins the
+   server certificate by SHA-256 against `NetStackConfig.certHashes`. No
+   client certificate is required and no X25519MLKEM768 custom extension was
+   needed. Standard QUIC libraries can pass this layer.
 2. **WebTransport session.** HTTP/3 CONNECT with session metadata and
    "capabilities" in the response (`RbxTransportRnaExpConnection` logs); the
    server's `AcceptWtSession` control message names the same step. A generic
-   WebTransport client could in principle complete this if the authority and
-   metadata are right, but the capability negotiation is not public.
-3. **RtcIo handshake and session crypto.** After the WebTransport session, the
-   client runs `Remote/Handshake` and installs `QuicSessionCrypto`. This is
-   Roblox's own protocol; nothing standard replaces it.
+   WebTransport client may complete this if the path/header/caps encoding is
+   right; our stock CONNECT attempt got no response, so this remains OPEN.
+   The native `rbx-rtcio` mode avoids this layer.
+3. **RtcIo handshake and session crypto.** After QUIC/TLS, the client speaks
+   Roblox's RtcIo multiplexing, runs `Remote/Handshake`, and installs
+   `QuicSessionCrypto` keys exported from TLS. This is Roblox's own protocol;
+   nothing standard replaces it. The transport TLS layer itself does not use
+   the RakNet OCR2 chain or `PreAuthKey`.
 
-Conclusion: there is no evidence of a standard-only path that avoids §1–§3.
-The QUIC transport is standard *up to* HTTP/3 and proprietary above it, and
-the join still authenticates with `NetStackTokenValue` plus join-derived
-material. The practical ordering for our client is: RakNet + OCR2 + steady
-AEAD first (§1–§2), then `0x8A`, then decide about RtcIo. Do not schedule the
-QUIC path as a shortcut.
+Conclusion: the QUIC transport is standard through TLS and proprietary above
+it (RtcIo), but the proprietary layer is an application multiplexing protocol,
+not a transport key gate. A rustblox client can complete the transport
+handshake without the RakNet KeyRing. The practical ordering is now QUIC /
+RtcIo first (send the application join over it), with RakNet + OCR2 kept as
+the fallback that still needs the owner-supplied `PreAuthKey`.
 
 ### 6.3 Confidence summary for this section
 
@@ -869,9 +879,10 @@ QUIC path as a shortcut.
 |-------|------------|
 | `RbxTransport` is QUIC + HTTP/3 + WebTransport | HIGH (N1 classes/strings) |
 | Selection by `NetStackTokenValue`/`NetStackPort` | HIGH (S1 live probe + N1 field names) |
-| qdmux SNI grammar | MED (S1 probe) |
-| Post-Retry silence cause | OPEN |
-| A standard-only path exists | OPEN (no evidence) |
+| qdmux SNI grammar | HIGH (live DNS + SNI handshake) |
+| Post-Retry silence cause | RESOLVED: probe lacked QUIC timers; handshake completes |
+| Standard QUIC/TLS transport path | HIGH (live handshake, certificate pin) |
+| Full join over RtcIo (first app bytes, `0x8A`) | OPEN (not yet captured) |
 
 ## 7. Evidence index
 

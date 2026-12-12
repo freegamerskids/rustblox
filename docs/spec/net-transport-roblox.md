@@ -435,11 +435,11 @@ Observed TLVs:
 | `0x02` | `0x06` | four IPv4 bytes and `u16be` port (the inner RCC endpoint) | client→edge; edge→client in some sessions | MED |
 | other | any | unknown and must be skipped, not interpreted | — | LOW |
 
-- The RakNet token is the join script's `TokenValue` (16-byte standard
-  base64). The RbxTransport token is `NetStackTokenValue`, a different
-  16-byte value from the same response. Using the wrong one leaves the edge
-  silent. HIGH for the mapping (verified by an exchange that only answered
-  after the correct field was used).
+- The RUPP TLV1 token is the join script's `TokenValue` (16-byte standard
+  base64) on **both** transports. `NetStackTokenValue` is a different 16-byte
+  value used as the RbxTransport SNI/selection token, not in TLV1; putting it
+  in TLV1 leaves the edge silent. HIGH for the mapping (verified by an A/B on
+  fresh joins and by the RakNet OCR1 exchange).
 - The endpoint TLV value is `MachineAddress` as four IPv4 bytes followed by
   `ServerPort` as `u16be`, not the relay's own address. HIGH for the live
   RakNet capture.
@@ -457,7 +457,7 @@ The relay dial target differs by transport:
 | Transport | Target | Confidence |
 |:----------|:-------|:-----------|
 | RakNet | `UdmuxEndpoints[0]` address and port | HIGH |
-| RbxTransport (QUIC) | `UdmuxEndpoints[0]` address and `NetStackPort` | MED (public write-up plus live QUIC Retry) |
+| RbxTransport (QUIC) | `UdmuxEndpoints[0]` address and `NetStackPort` | HIGH (live Retry + TLS handshake; quic-transport.md) |
 
 `MachineAddress` is a datacenter-private address; dialling it from a client
 times out even though the join response advertises it. This is why a live
@@ -505,20 +505,19 @@ generator and that setting a live join still stops after Reply 1: a plaintext
 client and a sealed client with an empty or guessed preauth record both reach
 Reply 1 and no further.
 
-The RbxTransport path is a separate QUIC listener. A probe with a
-standard QUIC v1 Initial (ALPN `h3` and `rbx-rtcio` both tried), the join's
-`NetStackTokenValue` in TLV1, the RCC endpoint in TLV2 and the qdmux SNI
-grammar `{token-hex}-{rccIp-hex}-{rccPort-hex}.{vip-hex}.qdmux.roblox.com`
-receives a QUIC **Retry** from the edge; the post-Retry Initial is
-acknowledged and the server then sends no ServerHello or Handshake packet.
-The Retry's RUPP header carries a version-2 token, but keeping the join-time
-token in outbound headers is what produces the acknowledgement. Whether the
-silence after the ACK is a ClientHello-fingerprint gate, a missing
-WebTransport listener behind the edge, or a required custom TLS extension
-(`0xFF00`, eight capability bytes; `NetStackConfig.caps` is such a word) is
-OPEN. [INFERENCE] from a public write-up: the native ClientHello is
-fingerprint-parity (two ciphers, fourteen extensions, no GREASE) and the
-browser path only accepts HTTP/3, so a generic QUIC client is not enough.
+The RbxTransport path is a separate QUIC listener. Follow-up live work with
+the 0.750 join (see `quic-transport.md`) completes a standard QUIC v1 + TLS 1.3
+handshake with ALPN `rbx-rtcio` (native) or `h3` (WebTransport), using the
+qdmux SNI grammar
+`{token-hex}-{rccIp-hex}-{rccPort-hex}.{vip-hex}.qdmux.roblox.com`. Two
+corrections to the earlier probe: the RUPP TLV1 token is the join's
+`TokenValue`, not `NetStackTokenValue` (the latter is the SNI/transport
+selector and is silently dropped in TLV1), and the RCC endpoint TLV is tag
+`0x02`, length `6`. The earlier "ACK only, no ServerHello" stall was a probe
+without QUIC timer-driven retransmission, not a TLS/certificate gate; the
+server certificate is a self-signed X.509 leaf pinned by
+`NetStackConfig.certHashes[0]` (SHA-256 of the DER cert). `NetStackConfig.caps`
+is 12 bytes, not the eight-byte word inferred from the earlier write-up.
 
 The official client's RakNet application handshake (same capture) reaches
 `Connection accepted`, creates a replicator, then receives disconnect reason
