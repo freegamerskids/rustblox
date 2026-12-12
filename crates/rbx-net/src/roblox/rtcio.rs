@@ -29,7 +29,7 @@ use std::fmt;
 use std::net::Ipv4Addr;
 use std::str::FromStr as _;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use rbx_raknet::{Address, DisconnectReason, Event as RakNetEvent, Reliability, State};
@@ -642,6 +642,14 @@ pub struct RtcioTransport {
     app: u8,
     channel: u32,
     closed: bool,
+    /// Session payloads queued until both peer control channels ack.
+    pending_sends: VecDeque<Vec<u8>>,
+    /// Bit set of applications that delivered a control message.
+    server_controls: u32,
+    /// Whether both app-0 and app-4 control acks have arrived.
+    ready: bool,
+    /// When the channels were opened, for probe timing logs.
+    opened_at: Instant,
 }
 
 impl fmt::Debug for RtcioTransport {
@@ -652,6 +660,8 @@ impl fmt::Debug for RtcioTransport {
             .field("app", &self.app)
             .field("channel", &self.channel)
             .field("closed", &self.closed)
+            .field("ready", &self.ready)
+            .field("queued", &self.pending_sends.len())
             .finish_non_exhaustive()
     }
 }
@@ -685,6 +695,10 @@ impl RtcioTransport {
             app,
             channel,
             closed: false,
+            pending_sends: VecDeque::new(),
+            server_controls: 0,
+            ready: false,
+            opened_at: Instant::now(),
         })
     }
 
@@ -711,9 +725,32 @@ impl RtcioTransport {
         if self.closed {
             return Err(TransportError::Closed);
         }
+        if !self.ready {
+            self.pending_sends.push_back(payload.to_vec());
+            return Ok(());
+        }
         self.data
             .send(payload)
             .map_err(|error| TransportError::Rtcio(error.to_string()))
+    }
+
+    /// Sends every queued session payload once both peer control channels
+    /// have acknowledged their opens.
+    fn flush_pending(&mut self) -> Result<(), TransportError> {
+        let mut first = true;
+        while let Some(payload) = self.pending_sends.pop_front() {
+            self.data
+                .send(&payload)
+                .map_err(|error| TransportError::Rtcio(error.to_string()))?;
+            if first {
+                log::debug!(
+                    "rbx-net: rtcio first data sent after {} ms",
+                    self.opened_at.elapsed().as_millis()
+                );
+                first = false;
+            }
+        }
+        Ok(())
     }
 
     /// Returns the next complete inbound message, or `None`.
@@ -738,6 +775,21 @@ impl RtcioTransport {
                         && (app == APP_CONTROL || app == self.app)
                     {
                         log::debug!("rbx-net: rtcio control app={app} data={:02x?}", data);
+                        self.server_controls |= 1u32 << app;
+                        log::debug!(
+                            "rbx-net: rtcio control ack app={app} after {} ms",
+                            self.opened_at.elapsed().as_millis()
+                        );
+                        let needed = (1u32 << APP_CONTROL) | (1u32 << self.app);
+                        if !self.ready && self.server_controls & needed == needed {
+                            self.ready = true;
+                            log::debug!(
+                                "rbx-net: rtcio gate open after {} ms queued={}",
+                                self.opened_at.elapsed().as_millis(),
+                                self.pending_sends.len()
+                            );
+                            self.flush_pending()?;
+                        }
                         match rbx_rtcio::channel::ControlMessage::decode(&data) {
                             Some(rbx_rtcio::channel::ControlMessage::AppControl {
                                 first,
@@ -762,7 +814,10 @@ impl RtcioTransport {
                 Ok(Some(RtcioEvent::Datagram { .. })) => {}
                 Ok(Some(RtcioEvent::ReliableClosed { .. })) => {}
                 Ok(Some(RtcioEvent::ConnectionClosed { reason })) => {
-                    log::debug!("rbx-net: rtcio connection closed reason={reason}");
+                    log::debug!(
+                        "rbx-net: rtcio connection closed reason={reason} after {} ms",
+                        self.opened_at.elapsed().as_millis()
+                    );
                     self.closed = true;
                     return Err(TransportError::Closed);
                 }
@@ -787,6 +842,7 @@ impl Transport for RtcioTransport {
 
     fn close(&mut self) {
         self.closed = true;
+        self.pending_sends.clear();
         let _ = self.data.finish();
         let _ = self.control.finish();
         let _ = self.global_control.finish();
@@ -1363,6 +1419,19 @@ mod tests {
         }
     }
 
+    /// Delivers the two 2-byte control acks the live edge sends on app 0 and
+    /// app 4 (7-byte channel header, `80 00 00 02 00 00` framing).
+    fn push_control_acks(state: &FakeState) {
+        let mut events = state.events.borrow_mut();
+        for app in [APP_CONTROL, APP_REPLICATION] {
+            events.push_back(RtcioEvent::ReliableData {
+                app,
+                channel: rbx_rtcio::channel::CONTROL_CHANNEL_SLOT,
+                data: vec![0x00, 0x00],
+            });
+        }
+    }
+
     #[test]
     fn opening_announces_the_control_channel_then_the_game_channel() {
         let link = FakeLink::default();
@@ -1396,7 +1465,10 @@ mod tests {
         let mut transport =
             RtcioTransport::open(Box::new(link), peer(), APP_REPLICATION, GAME_CHANNEL)
                 .expect("open");
-        transport.send_message(&[0x8a, 1, 2]).expect("send");
+        transport.send_message(&[0x8a, 1, 2]).expect("gate");
+        assert_eq!(state.sent.borrow().len(), 1, "data must wait for the acks");
+        push_control_acks(&state);
+        assert_eq!(transport.receive_message().expect("acks"), None);
         let sent = state.sent.borrow();
         // The first record is the control open; the second is the message.
         assert_eq!(sent.len(), 2);
@@ -1472,6 +1544,13 @@ mod tests {
         let mut session = crate::roblox::ClientSession::new_rtcio(transport, config);
         let events = session.poll(0).expect("poll");
         assert!(events.contains(&crate::roblox::ClientEvent::Connected));
+        assert_eq!(
+            state.sent.borrow().len(),
+            1,
+            "join waits for both control acks"
+        );
+        push_control_acks(&state);
+        session.poll(1).expect("poll after acks");
         let sent = state.sent.borrow();
         // Entry 0 is the control open. The join messages follow on the data
         // channel; the submit-ticket packet is 0x8A (rtcio-app §8).
