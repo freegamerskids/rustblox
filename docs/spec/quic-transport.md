@@ -314,6 +314,43 @@ from this code). HIGH for labels/length; MED for the exact wiring into
 `QuicSessionCrypto` and for how the RtcIo layer applies the keys (per-direction
 AEAD nonce/record format not yet captured).
 
+### 4.6 Client configuration requirements (live, 2026-12-12)
+
+A stock rustls 0.23.48 client must override the ring provider's default key
+exchange order. `rustls::crypto::ring::default_provider()` lists
+`ALL_KX_GROUPS = [SECP384R1, X25519, SECP256R1]`
+(`rustls-0.23.48/src/crypto/ring/mod.rs`), and TLS 1.3 sends a key share only
+for the first group. The edge then answers a TLS 1.3 **HelloRetryRequest**
+selecting x25519; the client sends its second ClientHello (Initial CRYPTO
+offset equal to the first ClientHello length) and the edge ignores it, so the
+handshake stalls after the HRR even though the QUIC Initial keys are correct
+(the server's Initial decrypts with the Retry-SCID seed). HIGH (live trace:
+server Initial plaintext is a 56-byte HRR, rustls logs
+`Got HRR HelloRetryRequest ... key_share: X25519`, the edge retransmits its
+Initial and never answers CH2).
+
+The official client's first ClientHello carries an x25519 key share and no
+HelloRetryRequest is observed (`rtcio-prefix.md` §4). Configure the provider
+explicitly:
+
+```
+kx_groups = [X25519, SECP256R1, SECP384R1]
+```
+
+With that order the first ClientHello carries an x25519 share; the live
+handshake then completes (ServerHello, certificate pinned by `certHashes`,
+TLS exporter, RtcIo channel open, first application bytes) in about 45 ms to
+the server's ServerHello. HIGH.
+
+Roblox's private ClientHello extensions `0xff00` and `0xff02`
+(`rtcio-prefix.md` §4) are **not required** for the handshake: a ClientHello
+without them still completes TLS and reaches the first RtcIo application
+bytes once the x25519 share is present. HIGH for the observed live edge.
+
+The SNI in the successful live ClientHello is the edge address string
+(`rtcio-prefix.md` §4); the qdmux hostname form remains a fallback. The
+successful ClientHello offers TLS 1.3 suites `0x1302`, `0x1301`, `0x1303`.
+
 ## 5. WebTransport mode (`h3`)
 
 The binary also implements WebTransport over HTTP/3 (ALPN `h3`). This is a
@@ -497,6 +534,8 @@ The probe programs are development tools and are not part of this repository.
 | E8 | WebTransport CONNECT (`/wt?...`, `X-Rbx-Capabilities`) | No response; OPEN |
 | E9 | Post-handshake native traffic | In one native run the server sent 1-RTT packets (42-byte payloads) and the client ACKed; no application stream data before the client sent any |
 | E10 | Fresh-join OCR1 on the RakNet port with the same RUPP/TLV2 | Reply 1 (`0x7E`), confirming the envelope/token format independently |
+| E11 | rustls CH1 with only a secp384r1 key share | Edge sends an HRR for x25519; the client's CH2 is ignored; handshake stalls |
+| E12 | Same client with `kx_groups = [X25519, SECP256R1, SECP384R1]` | ServerHello, pinned certificate, exporter, RtcIo channels and first application bytes complete live |
 
 Exact retry datagram shape (token redacted):
 
