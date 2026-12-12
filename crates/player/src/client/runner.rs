@@ -788,6 +788,9 @@ impl<'a> WindowApp<'a> {
             state.scale_factor as f32,
             physical,
         )?;
+        state
+            .gui
+            .prepare_world(&gui.world_layers, state.scale_factor as f32)?;
         state.gui.upload_images(&mut state.renderer)?;
         Ok(())
     }
@@ -851,6 +854,12 @@ impl<'a> WindowApp<'a> {
                         physical,
                     )
                     .map_err(PlayError::Overlay)
+                    .and_then(|()| {
+                        state
+                            .gui
+                            .prepare_world(&driven.gui.world_layers, state.scale_factor as f32)
+                            .map_err(PlayError::Overlay)
+                    })
                     .and_then(|()| {
                         state
                             .gui
@@ -996,11 +1005,13 @@ impl ApplicationHandler for WindowApp<'_> {
 /// surface.
 fn present_scene(state: &mut WindowState, snapshot: &RenderSnapshot) -> Result<(), PlayError> {
     let overlay = state.gui.submission();
-    let first = state.renderer.render_to_surface_with_overlay(
+    let world = state.gui.world_submission();
+    let first = state.renderer.render_to_surface_with_overlay_and_world(
         snapshot,
         &state.surface,
         &state.config,
         Some(overlay),
+        Some(&world),
     );
     match first {
         Ok(()) => Ok(()),
@@ -1018,11 +1029,12 @@ fn present_scene(state: &mut WindowState, snapshot: &RenderSnapshot) -> Result<(
             )?;
             state
                 .renderer
-                .render_to_surface_with_overlay(
+                .render_to_surface_with_overlay_and_world(
                     snapshot,
                     &state.surface,
                     &state.config,
                     Some(overlay),
+                    Some(&world),
                 )
                 .map_err(PlayError::Gpu)
         }

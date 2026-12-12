@@ -17,7 +17,7 @@ use rbx_render::{FrameInput, QualityLevel, Viewport};
 use crate::engine::{EngineFramePhases, GuiSceneCache, SceneSettings};
 
 use super::host::PlayHost;
-use super::overlay::{GuiBuildPhases, GuiFrame};
+use super::overlay::{GuiBuildPhases, GuiFrame, WorldLayerDraws};
 use super::runner::PlayError;
 
 /// Wall-clock cost of one driven frame.
@@ -53,9 +53,11 @@ pub struct FrameProfile {
 /// The GUI output of one driven frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GuiFrameDraws {
-    /// The ordered draw list for the overlay conversion.
+    /// The ordered screen-space draw list for the overlay conversion.
     pub draw_list: DrawList,
-    /// The `Image` content id of each image command, in draw order.
+    /// World-space layers projected for this frame.
+    pub world_layers: Vec<WorldLayerDraws>,
+    /// The `Image` content id of each screen image command, in draw order.
     pub image_owners: Vec<Option<String>>,
 }
 
@@ -193,6 +195,7 @@ impl FrameDriver {
         }
         let GuiFrame {
             draw_list,
+            world_layers,
             hit_test,
             image_owners,
         } = frame;
@@ -207,6 +210,7 @@ impl FrameDriver {
         }
         Ok(GuiFrameDraws {
             draw_list,
+            world_layers,
             image_owners,
         })
     }

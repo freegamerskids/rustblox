@@ -1472,7 +1472,7 @@ impl Engine {
         let viewport = rbx_gui::Viewport::desktop(input.client_size(), input.gui_inset());
         let dom = self.context.dom();
         let mut scene_phases = crate::engine::gui::GuiScenePhases::default();
-        let scene = GuiScene::from_dom_profiled(&dom, Some(&mut scene_phases));
+        let scene = GuiScene::from_dom_profiled(&dom, viewport.size, Some(&mut scene_phases));
         *phases.style += scene_phases.style;
         *phases.map += scene_phases.map;
         let layout_start = std::time::Instant::now();
@@ -1489,7 +1489,7 @@ impl Engine {
             .sync_absolute_properties(&layout)
             .map_err(EngineError::Dom)?;
         scene
-            .sync_layer_properties(&viewport, &mut written)
+            .sync_layer_properties(&viewport, &layout, &mut written)
             .map_err(EngineError::Dom)?;
         *phases.write += write_start.elapsed();
         *phases.total += start.elapsed();
@@ -1506,7 +1506,7 @@ impl Engine {
         }
         let viewport = rbx_gui::Viewport::desktop(input.client_size(), input.gui_inset());
         let dom = self.context.dom();
-        let scene = GuiScene::from_dom(&dom);
+        let scene = GuiScene::from_dom_profiled(&dom, viewport.size, None);
         let layout = match &self.gui_font {
             Some(font) => scene.layout(&viewport, font.as_ref()),
             None => {
@@ -1518,7 +1518,7 @@ impl Engine {
             .sync_absolute_properties(&layout)
             .map_err(EngineError::Dom)?;
         scene
-            .sync_layer_properties(&viewport, &mut written)
+            .sync_layer_properties(&viewport, &layout, &mut written)
             .map_err(EngineError::Dom)?;
         Ok(written)
     }

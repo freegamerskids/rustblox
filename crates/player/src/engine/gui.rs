@@ -24,22 +24,23 @@ use std::fmt;
 
 use rbx_dom::{Dom, DomError, Instance};
 use rbx_gui::{
-    ApplyStrokeMode, AspectRatioConstraint, AspectType, AutomaticSize, Background, Border,
-    BorderMode, BorderStrokePosition, ClipCommand, Content, Corner, CornerRadii, DominantAxis,
-    DrawCommand, FillDirection, FlexItem, FontFace, FontMetrics, Gradient, GradientType,
-    GridLayout, Gui, GuiKind, HorizontalAlignment, ImageProps, ItemLineAlignment, Layer,
-    LineJoinMode, ListLayout, Node, NodeId, ObjectNode, Padding, PageLayout, ResampleMode,
-    ResolvedObject, RotatedRect, Scale, ScaleType, ScreenGui, ScreenInsets, ScrollBarInset,
-    ScrollingDirection, ScrollingProps, SizeConstraint, SortOrder, StartCorner, Stroke, StrokeDraw,
-    StrokeSizingMode, TableLayout, TableMajorAxis, TextBoxProps, TextDirection, TextProps,
-    TextSizeConstraint, TextStroke, TextTruncate, TextXAlignment, TextYAlignment, TileMode,
-    UIFlexAlignment, UIFlexMode, VerticalAlignment, Viewport, ZIndexBehavior,
+    ApplyStrokeMode, AspectRatioConstraint, AspectType, AutomaticSize, Background, BillboardGui,
+    Border, BorderMode, BorderStrokePosition, ClipCommand, Content, Corner, CornerRadii,
+    DominantAxis, DrawCommand, FillDirection, FlexItem, FontFace, FontMetrics, Gradient,
+    GradientType, GridLayout, Gui, GuiKind, HorizontalAlignment, ImageProps, ItemLineAlignment,
+    Layer, LayerClass, LineJoinMode, ListLayout, Node, NodeId, ObjectNode, Padding, PageLayout,
+    ResampleMode, ResolvedObject, RotatedRect, Scale, ScaleType, ScreenGui, ScreenInsets,
+    ScrollBarInset, ScrollingDirection, ScrollingProps, SizeConstraint, SortOrder, StartCorner,
+    Stroke, StrokeDraw, StrokeSizingMode, SurfaceGui, SurfaceGuiSizingMode, TableLayout,
+    TableMajorAxis, TextBoxProps, TextDirection, TextProps, TextSizeConstraint, TextStroke,
+    TextTruncate, TextXAlignment, TextYAlignment, TileMode, UIFlexAlignment, UIFlexMode,
+    VerticalAlignment, Viewport, WorldCamera, ZIndexBehavior,
 };
 use rbx_input::{
     GuiDelivery, GuiHitTest, GuiNavigationTarget, GuiPointer, GuiTarget, GuiTargetId, InputSink,
     SelectionBehavior,
 };
-use rbx_math::{Color3, Rect, Vector2};
+use rbx_math::{CFrame, Color3, NormalId, Rect, Vector2, Vector3};
 use rbx_script::ScriptMetadata;
 use rbx_variant::{EnumValue, FontStyle, Variant};
 
@@ -137,6 +138,7 @@ pub(crate) fn copy_starter_gui(dom: &Dom, player: &Instance) -> Result<usize, Do
 pub struct GuiSceneCache {
     style: super::style::StyleResolverCache,
     roots: Option<(u64, Vec<Instance>)>,
+    world_layers: Option<(u64, Vec<Instance>)>,
 }
 
 impl GuiSceneCache {
@@ -147,12 +149,26 @@ impl GuiSceneCache {
     }
 
     /// Maps the GUI scene, reusing the cached style when the tree is unchanged.
-    pub(crate) fn scene(&mut self, dom: &Dom, mut phases: Option<&mut GuiScenePhases>) -> GuiScene {
+    ///
+    /// `viewport` is the logical fullscreen size used to place world-space
+    /// layers; screen layers use the inset content rectangle of the layout
+    /// viewport instead.
+    pub(crate) fn scene(
+        &mut self,
+        dom: &Dom,
+        viewport: Vector2,
+        mut phases: Option<&mut GuiScenePhases>,
+    ) -> GuiScene {
         let structure_epoch = dom.structure_epoch();
         if self.roots.as_ref().map(|(epoch, _)| *epoch) != Some(structure_epoch) {
             self.roots = Some((structure_epoch, player_gui_roots(dom)));
         }
+        if self.world_layers.as_ref().map(|(epoch, _)| *epoch) != Some(structure_epoch) {
+            let roots = &self.roots.as_ref().expect("roots were just cached").1;
+            self.world_layers = Some((structure_epoch, world_gui_candidates(roots, dom)));
+        }
         let roots = &self.roots.as_ref().expect("roots were just cached").1;
+        let world_layers = &self.world_layers.as_ref().expect("world layers cached").1;
         let style_start = phases.as_ref().map(|_| std::time::Instant::now());
         let mut style_phases = super::style::StylePhases::default();
         let style = self.style.resolver(dom, roots, Some(&mut style_phases));
@@ -164,7 +180,14 @@ impl GuiSceneCache {
             phases.style_resolve += style_phases.resolve;
             phases.style_overlays += style_phases.overlays;
         }
-        GuiScene::from_roots_with_style(roots, &style, phases)
+        GuiScene::from_roots_with_world_layers(
+            roots,
+            &style,
+            Some(dom),
+            Some(viewport),
+            Some(world_layers),
+            phases,
+        )
     }
 }
 
@@ -174,6 +197,8 @@ pub struct GuiScene {
     instances: HashMap<NodeId, Instance>,
     targets: HashMap<NodeId, GuiTarget>,
     layers: Vec<Instance>,
+    world_camera: Option<WorldCamera>,
+    world_light: [f32; 3],
 }
 
 impl fmt::Debug for GuiScene {
@@ -182,6 +207,7 @@ impl fmt::Debug for GuiScene {
             .debug_struct("GuiScene")
             .field("layers", &self.gui.layers.len())
             .field("objects", &self.instances.len())
+            .field("world_camera", &self.world_camera.is_some())
             .field("targets", &self.targets.len())
             .finish_non_exhaustive()
     }
@@ -238,12 +264,59 @@ impl GuiScene {
         style: &StyleResolver,
         phases: Option<&mut GuiScenePhases>,
     ) -> Self {
+        Self::from_roots_with_world(roots, style, None, None, phases)
+    }
+
+    /// Maps the layers found under `roots` with the camera and lighting input
+    /// needed to place world-space layers.
+    ///
+    /// `dom` resolves an `Adornee` that is not a parent part; `viewport` is the
+    /// logical fullscreen size. Without both, `SurfaceGui` and `BillboardGui`
+    /// layers are still mapped but use a unit pixels-per-stud conversion.
+    pub(crate) fn from_roots_with_world(
+        roots: &[Instance],
+        style: &StyleResolver,
+        dom: Option<&Dom>,
+        viewport: Option<Vector2>,
+        phases: Option<&mut GuiScenePhases>,
+    ) -> Self {
+        let candidates = dom.map(|dom| world_gui_candidates(roots, dom));
+        Self::from_roots_with_world_layers(
+            roots,
+            style,
+            dom,
+            viewport,
+            candidates.as_deref(),
+            phases,
+        )
+    }
+
+    /// Maps the layers found under `roots` with an already-collected world
+    /// layer list.
+    ///
+    /// `world_layers` is the `SurfaceGui`/`BillboardGui` list collected under
+    /// the roots and `Workspace`; the scene cache reuses it while the tree
+    /// structure is unchanged.
+    pub(crate) fn from_roots_with_world_layers(
+        roots: &[Instance],
+        style: &StyleResolver,
+        dom: Option<&Dom>,
+        viewport: Option<Vector2>,
+        world_layers: Option<&[Instance]>,
+        phases: Option<&mut GuiScenePhases>,
+    ) -> Self {
         let map_start = phases.as_ref().map(|_| std::time::Instant::now());
+        let world = match (dom, viewport) {
+            (Some(dom), Some(viewport)) => GuiWorldEnvironment::from_dom(dom, viewport),
+            _ => GuiWorldEnvironment::default(),
+        };
         let mut scene = Self {
             gui: Gui::new(),
             instances: HashMap::new(),
             targets: HashMap::new(),
             layers: Vec::new(),
+            world_camera: world.camera,
+            world_light: world.light,
         };
         for layer in collect_screen_guis(roots) {
             let id = node_id(&layer);
@@ -280,6 +353,46 @@ impl GuiScene {
             };
             scene.gui.layers.push(Layer::Screen(screen));
         }
+        if let (Some(dom), Some(candidates)) = (dom, world_layers) {
+            for layer in candidates {
+                let class = layer.class_name();
+                let id = node_id(layer);
+                let props = EffectiveProperties::new(layer, style);
+                if !props.bool("Enabled").unwrap_or(true) {
+                    continue;
+                }
+                if class == "BillboardGui" {
+                    if let Some(node) = map_billboard_layer(
+                        layer,
+                        id,
+                        &props,
+                        style,
+                        dom,
+                        world,
+                        &mut scene.instances,
+                        &mut scene.targets,
+                    ) {
+                        scene.instances.insert(id, layer.clone());
+                        scene.layers.push(layer.clone());
+                        scene.gui.layers.push(Layer::Billboard(node));
+                    }
+                } else if class == "SurfaceGui"
+                    && let Some(node) = map_surface_layer(
+                        layer,
+                        id,
+                        &props,
+                        style,
+                        dom,
+                        &mut scene.instances,
+                        &mut scene.targets,
+                    )
+                {
+                    scene.instances.insert(id, layer.clone());
+                    scene.layers.push(layer.clone());
+                    scene.gui.layers.push(Layer::Surface(node));
+                }
+            }
+        }
         if let (Some(phases), Some(start)) = (phases, map_start) {
             phases.map += start.elapsed();
         }
@@ -287,19 +400,82 @@ impl GuiScene {
     }
 
     /// Maps the layers found through [`player_gui_roots`].
+    ///
+    /// World layers are mapped with a unit pixels-per-stud conversion because
+    /// no camera is supplied. The player GUI frame passes a viewport to
+    /// `from_dom_profiled` instead, so billboards use camera-correct sizing.
     pub fn from_dom(dom: &Dom) -> Self {
-        Self::from_roots(&player_gui_roots(dom))
+        let roots = player_gui_roots(dom);
+        let mut style_phases = super::style::StylePhases::default();
+        let style = StyleResolver::from_roots_profiled(&roots, Some(&mut style_phases));
+        Self::from_roots_with_world(&roots, &style, Some(dom), None, None)
     }
 
     /// Maps the layers found through [`player_gui_roots`], timing the style
     /// and mapping phases when `phases` is set.
-    pub(crate) fn from_dom_profiled(dom: &Dom, phases: Option<&mut GuiScenePhases>) -> Self {
-        Self::from_roots_profiled(&player_gui_roots(dom), phases)
+    pub(crate) fn from_dom_profiled(
+        dom: &Dom,
+        viewport: Vector2,
+        phases: Option<&mut GuiScenePhases>,
+    ) -> Self {
+        let roots = player_gui_roots(dom);
+        let mut style_phases = super::style::StylePhases::default();
+        let style = StyleResolver::from_roots_profiled(&roots, Some(&mut style_phases));
+        Self::from_roots_with_world(&roots, &style, Some(dom), Some(viewport), phases)
     }
 
     /// The plain GUI description.
     pub fn gui(&self) -> &Gui {
         &self.gui
+    }
+
+    /// The camera used to place world-space layers.
+    pub fn world_camera(&self) -> Option<WorldCamera> {
+        self.world_camera
+    }
+
+    /// The world lighting factor applied by `LightInfluence`.
+    pub fn world_light(&self) -> [f32; 3] {
+        self.world_light
+    }
+
+    /// The `Image` content ids of one layer's image commands, in paint order.
+    pub fn image_owners_for_layer(
+        &self,
+        layout: &rbx_gui::GuiLayout,
+        layer: usize,
+    ) -> Vec<Option<String>> {
+        let Some(resolved) = layout.layers.get(layer) else {
+            return Vec::new();
+        };
+        let mut owners = Vec::new();
+        for &index in &resolved.paint {
+            let node = &layout.nodes[index];
+            let Some(image) = &node.image else {
+                continue;
+            };
+            if image.placements.is_empty() {
+                continue;
+            }
+            let asset = self
+                .instance(node.id)
+                .and_then(|instance| effective_image(instance, &["ImageContent", "Image"]));
+            for _ in &image.placements {
+                owners.push(asset.clone());
+            }
+        }
+        owners
+    }
+
+    /// The `Image` content ids of the screen layers, in paint order.
+    pub fn image_owners_for_screen(&self, layout: &rbx_gui::GuiLayout) -> Vec<Option<String>> {
+        let mut owners = Vec::new();
+        for (index, layer) in layout.layers.iter().enumerate() {
+            if layer.class == LayerClass::Screen {
+                owners.extend(self.image_owners_for_layer(layout, index));
+            }
+        }
+        owners
     }
 
     /// The DOM instance behind one node identity.
@@ -404,21 +580,66 @@ impl GuiScene {
     pub fn sync_layer_properties(
         &self,
         viewport: &rbx_gui::Viewport,
+        layout: &rbx_gui::GuiLayout,
         written: &mut usize,
     ) -> Result<(), DomError> {
         for layer in &self.layers {
-            write_if_changed(
-                layer,
-                "AbsolutePosition",
-                Variant::Vector2(rbx_math::Vector2::ZERO),
-                written,
-            )?;
-            write_if_changed(
-                layer,
-                "AbsoluteSize",
-                Variant::Vector2(viewport.size),
-                written,
-            )?;
+            let resolved = layout
+                .layers
+                .iter()
+                .find(|resolved| resolved.id.0 == node_id(layer).0);
+            match resolved.map(|resolved| resolved.world) {
+                Some(rbx_gui::LayerWorld::Surface(placement)) => {
+                    write_if_changed(
+                        layer,
+                        "AbsolutePosition",
+                        Variant::Vector2(Vector2::ZERO),
+                        written,
+                    )?;
+                    write_if_changed(
+                        layer,
+                        "AbsoluteSize",
+                        Variant::Vector2(placement.canvas_size),
+                        written,
+                    )?;
+                }
+                Some(rbx_gui::LayerWorld::Billboard(placement)) => {
+                    write_if_changed(
+                        layer,
+                        "AbsolutePosition",
+                        Variant::Vector2(Vector2::ZERO),
+                        written,
+                    )?;
+                    write_if_changed(
+                        layer,
+                        "AbsoluteSize",
+                        Variant::Vector2(placement.canvas_size()),
+                        written,
+                    )?;
+                    if let Some(camera) = self.world_camera {
+                        write_if_changed(
+                            layer,
+                            "CurrentDistance",
+                            Variant::Float32(placement.current_distance(camera)),
+                            written,
+                        )?;
+                    }
+                }
+                Some(rbx_gui::LayerWorld::Screen) | None => {
+                    write_if_changed(
+                        layer,
+                        "AbsolutePosition",
+                        Variant::Vector2(rbx_math::Vector2::ZERO),
+                        written,
+                    )?;
+                    write_if_changed(
+                        layer,
+                        "AbsoluteSize",
+                        Variant::Vector2(viewport.size),
+                        written,
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -437,7 +658,7 @@ impl GuiScene {
 
     /// Builds a hit tester over a completed layout pass.
     pub fn hit_tester(&self, layout: rbx_gui::GuiLayout) -> PlayerGuiHitTest {
-        PlayerGuiHitTest::new(layout, self.targets.clone())
+        PlayerGuiHitTest::new(layout, self.targets.clone()).with_world_camera(self.world_camera)
     }
 
     /// Builds a hit tester with reflection class defaults applied.
@@ -479,7 +700,7 @@ impl GuiScene {
                 target.input_sink = input_sink_from_value(value);
             }
         }
-        PlayerGuiHitTest::with_inset(layout, targets, inset)
+        PlayerGuiHitTest::with_inset(layout, targets, inset).with_world_camera(self.world_camera)
     }
 }
 
@@ -629,6 +850,8 @@ pub struct PlayerGuiHitTest {
     deliveries: std::rc::Rc<std::cell::RefCell<Vec<DeliveredGuiAction>>>,
     /// Added to a GUI-space pointer before the layout hit test.
     inset: Vector2,
+    /// Projects billboards and casts surface rays for world-space layers.
+    world_camera: Option<WorldCamera>,
 }
 
 impl PlayerGuiHitTest {
@@ -663,7 +886,19 @@ impl PlayerGuiHitTest {
             targets,
             deliveries,
             inset,
+            world_camera: None,
         }
+    }
+
+    /// Makes this tester include the world-space layers projected by `camera`.
+    pub fn with_world_camera(mut self, camera: Option<WorldCamera>) -> Self {
+        self.world_camera = camera;
+        self
+    }
+
+    /// The camera used for world-space layers.
+    pub fn world_camera(&self) -> Option<WorldCamera> {
+        self.world_camera
     }
 
     /// The shared delivery buffer this tester records into.
@@ -817,9 +1052,12 @@ pub(crate) fn delivered_action(delivery: &GuiDelivery<'_>) -> DeliveredGuiAction
 
 impl GuiHitTest for PlayerGuiHitTest {
     fn hit_test(&mut self, pointer: GuiPointer) -> Vec<GuiTarget> {
-        let hits: Vec<GuiTarget> = self
-            .layout
-            .hit_ids(pointer.position + self.inset)
+        let point = pointer.position + self.inset;
+        let ids = match self.world_camera {
+            Some(camera) => self.layout.hit_ids_with_world(camera, point),
+            None => self.layout.hit_ids(point),
+        };
+        let hits: Vec<GuiTarget> = ids
             .into_iter()
             .filter_map(|id| self.targets.get(&id).cloned())
             .collect();
@@ -849,7 +1087,7 @@ impl GuiHitTest for PlayerGuiHitTest {
     fn navigation_targets(&mut self) -> Vec<GuiNavigationTarget> {
         let mut targets = Vec::new();
         for node in &self.layout.nodes {
-            if !node.visible {
+            if !node.visible || self.layout.layers[node.layer].class != LayerClass::Screen {
                 continue;
             }
             let Some(target) = self.targets.get(&node.id) else {
@@ -944,6 +1182,28 @@ fn write_if_changed(
     Ok(())
 }
 
+/// The first non-empty image content of an instance, following the property
+/// aliases in `properties`.
+pub(crate) fn effective_image(instance: &Instance, properties: &[&str]) -> Option<String> {
+    for property in properties {
+        let Some(value) = instance.get_property(property) else {
+            continue;
+        };
+        match value {
+            Variant::Content(rbx_variant::Content::None) => continue,
+            Variant::Content(rbx_variant::Content::Object(_)) => return None,
+            Variant::Content(rbx_variant::Content::Uri(uri)) if uri.is_empty() => continue,
+            Variant::Content(rbx_variant::Content::Uri(uri)) => return Some(uri),
+            Variant::ContentId(content) if content.0.is_empty() => continue,
+            Variant::ContentId(content) => return Some(content.0),
+            Variant::String(text) if text.is_empty() => continue,
+            Variant::String(text) => return Some(text),
+            _ => continue,
+        }
+    }
+    None
+}
+
 /// The `SelectionGroup` roots enclosing one object and the behavior of the
 /// innermost one.
 struct SelectionContext<'a> {
@@ -963,6 +1223,335 @@ impl Default for SelectionContext<'_> {
 }
 
 /// Maps every object and modifier child of one instance.
+/// World-space mapping inputs read once per scene.
+#[derive(Debug, Clone, Copy)]
+struct GuiWorldEnvironment {
+    camera: Option<WorldCamera>,
+    light: [f32; 3],
+    local_player: Option<rbx_variant::Ref>,
+}
+
+impl Default for GuiWorldEnvironment {
+    fn default() -> Self {
+        Self {
+            camera: None,
+            light: [1.0; 3],
+            local_player: None,
+        }
+    }
+}
+
+impl GuiWorldEnvironment {
+    fn from_dom(dom: &Dom, viewport: Vector2) -> Self {
+        let root = dom.root();
+        let camera = world_camera(dom, &root, viewport);
+        let light = world_light(&root);
+        let local_player = root
+            .find_service("Players")
+            .ok()
+            .flatten()
+            .and_then(|players| match players.get_property("LocalPlayer") {
+                Some(Variant::Ref(referent)) => referent,
+                _ => None,
+            });
+        Self {
+            camera,
+            light,
+            local_player,
+        }
+    }
+}
+
+/// Builds the camera used to place world-space GUI layers.
+fn world_camera(dom: &Dom, root: &Instance, viewport: Vector2) -> Option<WorldCamera> {
+    let workspace = root.find_service("Workspace").ok().flatten()?;
+    let referent = match workspace.get_property("CurrentCamera")? {
+        Variant::Ref(referent) => referent?,
+        _ => return None,
+    };
+    let instance = dom.instance(referent)?;
+    let camera = super::scene::camera_from(&instance, rbx_render::Viewport::new(viewport));
+    let projection = camera.projection();
+    if projection.perspective {
+        Some(WorldCamera::perspective(
+            camera.render_cframe(),
+            viewport,
+            projection.tan_v as f32,
+            projection.tan_h as f32,
+        ))
+    } else {
+        Some(WorldCamera::orthographic(
+            camera.render_cframe(),
+            viewport,
+            projection.half_h as f32,
+            projection.half_w as f32,
+        ))
+    }
+}
+
+/// The display-space world light factor applied by `LightInfluence`.
+///
+/// The canonical approximation is twice the luminance of the combined indoor
+/// and outdoor ambient, scaled by `Lighting.Brightness`, clamped to
+/// `0.05..=1`. The value is neutral because the GUI canvas is composited in
+/// display space, matching the 2D overlay.
+fn world_light(root: &Instance) -> [f32; 3] {
+    let Some(lighting) = root.find_service("Lighting").ok().flatten() else {
+        return [1.0; 3];
+    };
+    let color = |name: &str, fallback: Color3| match lighting.get_property(name) {
+        Some(Variant::Color3(color)) => color,
+        _ => fallback,
+    };
+    let ambient = color("Ambient", Color3::new(0.0, 0.0, 0.0));
+    // `Lighting.OutdoorAmbient` defaults to mid grey in the reflection
+    // database; a tree without a stored value still gets the daylight factor.
+    let outdoor = color("OutdoorAmbient", Color3::new(0.5, 0.5, 0.5));
+    let brightness = match lighting.get_property("Brightness") {
+        Some(Variant::Float32(value)) => value,
+        _ => 1.0,
+    };
+    let luminance = 0.2126 * (ambient.r + outdoor.r)
+        + 0.7152 * (ambient.g + outdoor.g)
+        + 0.0722 * (ambient.b + outdoor.b);
+    let factor = (2.0 * luminance * brightness).clamp(0.05, 1.0);
+    [factor; 3]
+}
+
+/// Collects every `SurfaceGui` and `BillboardGui` under the roots.
+///
+/// Layer collectors are independent canvases wherever they are parented, so
+/// the walk descends through `ScreenGui` and `GuiObject` children. A collector
+/// nested inside another collector is its own layer.
+fn collect_world_guis(roots: &[Instance]) -> Vec<Instance> {
+    fn walk(instance: &Instance, layers: &mut Vec<Instance>) {
+        let class = instance.class_name();
+        if class == "BillboardGui" || class == "SurfaceGui" {
+            layers.push(instance.clone());
+        }
+        for child in instance.children() {
+            walk(&child, layers);
+        }
+    }
+    let mut layers = Vec::new();
+    for root in roots {
+        walk(root, &mut layers);
+    }
+    layers
+}
+
+/// Every world layer under the roots and `Workspace`, deduplicated.
+fn world_gui_candidates(roots: &[Instance], dom: &Dom) -> Vec<Instance> {
+    let mut candidates = collect_world_guis(roots);
+    if let Some(workspace) = dom.root().find_service("Workspace").ok().flatten() {
+        candidates.extend(collect_world_guis(&[workspace]));
+    }
+    candidates.sort_by_key(|layer| layer.referent().get());
+    candidates.dedup_by_key(|layer| layer.referent().get());
+    candidates
+}
+
+/// The world frame and extents a world-space layer adorns.
+fn adornee_frame(instance: &Instance) -> Option<(CFrame, Vector3)> {
+    let database = rbx_reflection::database();
+    let class = instance.class_name();
+    if database.is_a(class, "Attachment") {
+        let cframe = instance_cframe(instance, "WorldCFrame").or_else(|| {
+            let local = instance_cframe(instance, "CFrame")?;
+            let parent = instance.parent()?;
+            Some(instance_cframe(&parent, "CFrame")? * local)
+        })?;
+        return Some((cframe, Vector3::ZERO));
+    }
+    if database.is_a(class, "BasePart") {
+        let cframe = instance_cframe(instance, "CFrame").or_else(|| {
+            let position = match instance.get_property("Position") {
+                Some(Variant::Vector3(position)) => position,
+                _ => return None,
+            };
+            Some(CFrame::from_position(position))
+        })?;
+        let size = match instance.get_property("Size") {
+            Some(Variant::Vector3(size)) => size,
+            _ => Vector3::new(4.0, 1.0, 2.0),
+        };
+        return Some((cframe, size));
+    }
+    if database.is_a(class, "Model") {
+        let cframe = instance_cframe(instance, "WorldPivot")?;
+        return Some((cframe, Vector3::ZERO));
+    }
+    None
+}
+
+fn instance_cframe(instance: &Instance, name: &str) -> Option<CFrame> {
+    match instance.get_property(name) {
+        Some(Variant::CFrame(cframe)) => Some(cframe),
+        _ => None,
+    }
+}
+
+fn resolve_adornee(gui: &Instance, dom: &Dom, props: &EffectiveProperties<'_>) -> Option<Instance> {
+    match props.get("Adornee") {
+        Some(Variant::Ref(Some(referent))) => dom.instance(referent),
+        _ => gui.parent(),
+    }
+}
+
+fn hidden_from_local_player(
+    props: &EffectiveProperties<'_>,
+    local_player: Option<rbx_variant::Ref>,
+) -> bool {
+    match props.get("PlayerToHideFrom") {
+        Some(Variant::Ref(Some(referent))) => local_player == Some(referent),
+        _ => false,
+    }
+}
+
+/// Maps a `BillboardGui` layer.
+#[allow(clippy::too_many_arguments)]
+fn map_billboard_layer(
+    gui: &Instance,
+    id: NodeId,
+    props: &EffectiveProperties<'_>,
+    style: &StyleResolver,
+    dom: &Dom,
+    world: GuiWorldEnvironment,
+    instances: &mut HashMap<NodeId, Instance>,
+    targets: &mut HashMap<NodeId, GuiTarget>,
+) -> Option<BillboardGui> {
+    if hidden_from_local_player(props, world.local_player) {
+        return None;
+    }
+    let adornee = resolve_adornee(gui, dom, props)?;
+    let (adornee_cframe, adornee_size) = adornee_frame(&adornee)?;
+    let size = props.udim2("Size").unwrap_or_default();
+    let size_offset = props.vector2("SizeOffset").unwrap_or(Vector2::ZERO);
+    let mut layer = BillboardGui {
+        id,
+        enabled: true,
+        size,
+        size_offset,
+        pixels_per_stud: 1.0,
+        adornee_cframe,
+        adornee_size,
+        studs_offset: props
+            .get("StudsOffset")
+            .and_then(vector3_value)
+            .unwrap_or(Vector3::ZERO),
+        studs_offset_world_space: props
+            .get("StudsOffsetWorldSpace")
+            .and_then(vector3_value)
+            .unwrap_or(Vector3::ZERO),
+        extents_offset: props
+            .get("ExtentsOffset")
+            .and_then(vector3_value)
+            .unwrap_or(Vector3::ZERO),
+        extents_offset_world_space: props
+            .get("ExtentsOffsetWorldSpace")
+            .and_then(vector3_value)
+            .unwrap_or(Vector3::ZERO),
+        active: props.bool("Active").unwrap_or(false),
+        clips_descendants: props.bool("ClipsDescendants").unwrap_or(false),
+        always_on_top: props.bool("AlwaysOnTop").unwrap_or(false),
+        z_offset: 0.0,
+        brightness: props.f32("Brightness").unwrap_or(1.0),
+        light_influence: props.f32("LightInfluence").unwrap_or(0.0).clamp(0.0, 1.0),
+        max_distance: props.f32("MaxDistance").unwrap_or(f32::INFINITY),
+        distance_step: props.f32("DistanceStep").unwrap_or(0.0),
+        distance_lower_limit: props.f32("DistanceLowerLimit").unwrap_or(0.0),
+        distance_upper_limit: props.f32("DistanceUpperLimit").unwrap_or(-1.0),
+        children: map_children(
+            gui,
+            id.0,
+            &SelectionContext::default(),
+            style,
+            instances,
+            targets,
+        ),
+    };
+    if let Some(camera) = world.camera {
+        let distance = (layer.anchor() - camera.position()).magnitude();
+        layer.pixels_per_stud = camera.pixels_per_stud(distance);
+    }
+    Some(layer)
+}
+
+/// Maps a `SurfaceGui` layer.
+#[allow(clippy::too_many_arguments)]
+fn map_surface_layer(
+    gui: &Instance,
+    id: NodeId,
+    props: &EffectiveProperties<'_>,
+    style: &StyleResolver,
+    dom: &Dom,
+    instances: &mut HashMap<NodeId, Instance>,
+    targets: &mut HashMap<NodeId, GuiTarget>,
+) -> Option<SurfaceGui> {
+    let adornee = resolve_adornee(gui, dom, props)?;
+    if !rbx_reflection::database().is_a(adornee.class_name(), "BasePart") {
+        return None;
+    }
+    let (adornee_cframe, part_size) = adornee_frame(&adornee)?;
+    let face =
+        normal_id_from_value(props.enum_value("Face").unwrap_or(5)).unwrap_or(NormalId::Front);
+    let sizing_mode = match props.enum_value("SizingMode").unwrap_or(0) {
+        1 => SurfaceGuiSizingMode::PixelsPerStud,
+        _ => SurfaceGuiSizingMode::FixedSize,
+    };
+    let mut layer = SurfaceGui {
+        id,
+        enabled: true,
+        face,
+        adornee_cframe,
+        part_size,
+        sizing_mode,
+        canvas_size: props
+            .vector2("CanvasSize")
+            .unwrap_or(Vector2::new(800.0, 600.0)),
+        pixels_per_stud: props.f32("PixelsPerStud").unwrap_or(50.0),
+        z_offset: props.f32("ZOffset").unwrap_or(0.0),
+        active: props.bool("Active").unwrap_or(true),
+        always_on_top: props.bool("AlwaysOnTop").unwrap_or(false),
+        brightness: props.f32("Brightness").unwrap_or(1.0),
+        light_influence: props.f32("LightInfluence").unwrap_or(0.0).clamp(0.0, 1.0),
+        max_distance: props.f32("MaxDistance").unwrap_or(0.0),
+        clips_descendants: props.bool("ClipsDescendants").unwrap_or(false),
+        children: map_children(
+            gui,
+            id.0,
+            &SelectionContext::default(),
+            style,
+            instances,
+            targets,
+        ),
+    };
+    if layer.pixels_per_stud <= 0.0 || !layer.pixels_per_stud.is_finite() {
+        layer.pixels_per_stud = 50.0;
+    }
+    Some(layer)
+}
+
+fn vector3_value(value: Variant) -> Option<Vector3> {
+    match value {
+        Variant::Vector3(vector) => Some(vector),
+        _ => None,
+    }
+}
+
+fn normal_id_from_value(value: u32) -> Option<NormalId> {
+    Some(match value {
+        0 => NormalId::Right,
+        1 => NormalId::Top,
+        2 => NormalId::Back,
+        3 => NormalId::Left,
+        4 => NormalId::Bottom,
+        5 => NormalId::Front,
+        _ => return None,
+    })
+}
+
+/// Maps all GUI children, modifiers and synthetic style modifiers.
 fn map_children(
     instance: &Instance,
     screen_gui: u64,

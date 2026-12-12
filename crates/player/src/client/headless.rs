@@ -369,6 +369,7 @@ pub(crate) fn run_headless_host(
             1.0,
             Vector2::new(size.0 as f32, size.1 as f32),
         )?;
+        gui.prepare_world(&driven.gui.world_layers, 1.0)?;
         if let Some(renderer) = renderer.as_deref_mut() {
             gui.upload_images(renderer)?;
         }
@@ -385,11 +386,13 @@ pub(crate) fn run_headless_host(
         if let Some(renderer) = renderer.as_deref_mut() {
             if let Some(snapshot) = snapshot.as_ref() {
                 let render_start = profile.as_ref().map(|_| std::time::Instant::now());
-                renderer.render_to_offscreen_with_overlay(
+                let world = gui.world_submission();
+                renderer.render_to_offscreen_with_overlay_and_world(
                     snapshot,
                     size.0,
                     size.1,
                     Some(gui.submission()),
+                    Some(&world),
                 )?;
                 if let (Some(profile), Some(start)) = (profile.as_mut(), render_start) {
                     profile.render += start.elapsed();

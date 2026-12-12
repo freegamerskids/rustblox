@@ -35,12 +35,12 @@ use rbx_render::gpu::{
     OverlayGradientPaint, OverlayImage, OverlayLineJoin, OverlayMark, OverlayRect, OverlayResample,
     OverlayRotatedRect, OverlayStroke, OverlayStrokeSizing, OverlaySubmission, OverlayText,
     OverlayTextDirection, OverlayTextRun, OverlayTextStroke, OverlayTextStyle, OverlayTileMode,
+    WorldGuiContent, WorldGuiItem, WorldGuiSubmission,
 };
 use rbx_render::text::{
     DEFAULT_TEXT_SIZE, FontSizeKey, GlyphAtlas, GlyphCache, GlyphProvider, RasterGlyph, TextError,
     TextMetrics,
 };
-use rbx_variant::{Content, Variant};
 
 use crate::engine::{
     GuiScene, MonospaceFontMetrics, PackageFonts, PlayerGuiHitTest, ReflectionMetadata,
@@ -251,12 +251,44 @@ pub struct GuiBuildPhases {
 /// inset, its computed `Absolute*` properties are written back to the tree,
 /// and the hit tester is ready to install on the client's input runtime.
 pub struct GuiFrame {
-    /// The ordered draw list for this frame.
+    /// The ordered screen-space draw list for this frame.
     pub draw_list: DrawList,
+    /// World-space layers, already projected for this frame's camera.
+    pub world_layers: Vec<WorldLayerDraws>,
     /// The hit tester for the next input batch.
     pub hit_test: PlayerGuiHitTest,
-    /// The `Image` content id of each image command, in draw order.
+    /// The `Image` content id of each screen image command, in draw order.
     pub image_owners: Vec<Option<String>>,
+}
+
+/// One world-space GUI canvas ready for the renderer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorldLayerDraws {
+    /// Layer node identity, used as the renderer's cache key.
+    pub key: u64,
+    /// Logical canvas size in pixels.
+    pub canvas_size: Vector2,
+    /// The layer's commands in paint order.
+    pub draw_list: DrawList,
+    /// The `Image` content id of each image command.
+    pub image_owners: Vec<Option<String>>,
+    /// World-space corners in top-left, top-right, bottom-right,
+    /// bottom-left order.
+    pub corners: [[f32; 3]; 4],
+    /// Whether the quad ignores scene depth.
+    pub always_on_top: bool,
+    /// Canvas colour multiplier.
+    pub brightness: f32,
+    /// Blend towards the world light factor.
+    pub light_influence: f32,
+    /// Display-space world light factor.
+    pub light: [f32; 3],
+    /// Camera distance to the canvas in studs.
+    pub distance: f32,
+    /// Maximum camera distance, or a non-positive value for no limit.
+    pub max_distance: f32,
+    /// The newest change epoch in this layer's own instance subtree.
+    pub revision: u64,
 }
 
 impl fmt::Debug for GuiFrame {
@@ -264,6 +296,7 @@ impl fmt::Debug for GuiFrame {
         formatter
             .debug_struct("GuiFrame")
             .field("draws", &self.draw_list.commands.len())
+            .field("world_layers", &self.world_layers.len())
             .field("images", &self.image_owners.len())
             .finish_non_exhaustive()
     }
@@ -310,7 +343,7 @@ impl GuiFrame {
         mut phases: Option<&mut GuiBuildPhases>,
     ) -> Result<Self, rbx_dom::DomError> {
         let mut scene_phases = crate::engine::GuiScenePhases::default();
-        let scene = GuiScene::from_dom_profiled(dom, Some(&mut scene_phases));
+        let scene = GuiScene::from_dom_profiled(dom, viewport.size, Some(&mut scene_phases));
         Self::add_scene_phases(&mut phases, scene_phases);
         Self::compose(scene, font, viewport, inset, selected, phases)
     }
@@ -329,7 +362,7 @@ impl GuiFrame {
         mut phases: Option<&mut GuiBuildPhases>,
     ) -> Result<Self, rbx_dom::DomError> {
         let mut scene_phases = crate::engine::GuiScenePhases::default();
-        let scene = cache.scene(dom, Some(&mut scene_phases));
+        let scene = cache.scene(dom, viewport.size, Some(&mut scene_phases));
         Self::add_scene_phases(&mut phases, scene_phases);
         Self::compose(scene, font, viewport, inset, selected, phases)
     }
@@ -352,6 +385,7 @@ impl GuiFrame {
 
     /// Lays out a mapped scene, writes computed properties and builds the
     /// draw list and hit tester.
+    #[allow(clippy::too_many_arguments)]
     fn compose(
         scene: GuiScene,
         font: &dyn FontMetrics,
@@ -367,16 +401,17 @@ impl GuiFrame {
         }
         let sync_start = std::time::Instant::now();
         let mut written = scene.sync_absolute_properties(&layout)?;
-        scene.sync_layer_properties(viewport, &mut written)?;
+        scene.sync_layer_properties(viewport, &layout, &mut written)?;
         if let Some(phases) = phases.as_deref_mut() {
             phases.sync += sync_start.elapsed();
         }
-        let image_owners = image_owners(&scene, &layout);
+        let image_owners = scene.image_owners_for_screen(&layout);
+        let world_layers = world_layers(&scene, &layout);
         if let Some(selected) = selected {
             scene.append_selection_outline(&mut layout, selected);
         }
         let draw_start = std::time::Instant::now();
-        let draw_list = layout.draw_list();
+        let draw_list = layout.screen_draw_list();
         if let Some(phases) = phases.as_deref_mut() {
             phases.draw_list += draw_start.elapsed();
         }
@@ -388,14 +423,20 @@ impl GuiFrame {
         }
         Ok(Self {
             draw_list,
+            world_layers,
             hit_test,
             image_owners,
         })
     }
 
-    /// The ordered draw list for this frame.
+    /// The ordered screen-space draw list for this frame.
     pub fn draw_list(&self) -> &DrawList {
         &self.draw_list
+    }
+
+    /// The world-space layers for this frame.
+    pub fn world_layers(&self) -> &[WorldLayerDraws] {
+        &self.world_layers
     }
 }
 
@@ -409,6 +450,31 @@ pub struct GuiOverlay {
     images: ImageCache,
     resolver: Box<dyn ImageAssetResolver>,
     fallback: Option<String>,
+    world_canvases: HashMap<u64, WorldCanvasCache>,
+    prepared_world: Vec<PreparedWorldLayer>,
+}
+
+/// One cached world-space canvas.
+#[derive(Debug)]
+struct WorldCanvasCache {
+    frame: OverlayFrame,
+    revision: u64,
+    size: [u32; 2],
+}
+
+/// One frame's world layer metadata, ready for the renderer submission.
+#[derive(Debug, Clone, Copy)]
+struct PreparedWorldLayer {
+    key: u64,
+    size: [u32; 2],
+    corners: [[f32; 3]; 4],
+    always_on_top: bool,
+    brightness: f32,
+    light_influence: f32,
+    light: [f32; 3],
+    distance: f32,
+    max_distance: f32,
+    dirty: bool,
 }
 
 impl GuiOverlay {
@@ -439,6 +505,8 @@ impl GuiOverlay {
             images: ImageCache::new(),
             resolver,
             fallback,
+            world_canvases: HashMap::new(),
+            prepared_world: Vec::new(),
         })
     }
 
@@ -461,6 +529,8 @@ impl GuiOverlay {
             images: ImageCache::new(),
             resolver,
             fallback,
+            world_canvases: HashMap::new(),
+            prepared_world: Vec::new(),
         })
     }
 
@@ -523,6 +593,102 @@ impl GuiOverlay {
         self.draw_list = self.convert(draw_list, image_owners, scale);
         self.frame
             .prepare(&self.draw_list, &mut self.glyphs, viewport)
+    }
+
+    /// Prepares every world-space canvas for the renderer.
+    ///
+    /// `scale` converts logical layout pixels to physical texture pixels. A
+    /// canvas keeps its texture when its own subtree's change epoch and its
+    /// physical size are unchanged, so camera motion over an offset-sized
+    /// billboard costs no rasterisation. A canvas whose billboard uses scale
+    /// sizing changes physical size with distance and is rebuilt.
+    pub fn prepare_world(
+        &mut self,
+        layers: &[WorldLayerDraws],
+        scale: f32,
+    ) -> Result<(), OverlayError> {
+        let scale = sanitize_scale(scale);
+        let mut prepared = Vec::with_capacity(layers.len());
+        let mut live = std::collections::HashSet::with_capacity(layers.len());
+        for layer in layers {
+            live.insert(layer.key);
+            let width = (layer.canvas_size.x * scale).ceil().clamp(1.0, 8192.0) as u32;
+            let height = (layer.canvas_size.y * scale).ceil().clamp(1.0, 8192.0) as u32;
+            let size = [width, height];
+            let dirty = self
+                .world_canvases
+                .get(&layer.key)
+                .is_none_or(|canvas| canvas.revision != layer.revision || canvas.size != size);
+            if dirty {
+                let draw_list = self.convert(&layer.draw_list, &layer.image_owners, scale);
+                let mut canvas =
+                    self.world_canvases
+                        .remove(&layer.key)
+                        .unwrap_or_else(|| WorldCanvasCache {
+                            frame: OverlayFrame::new(),
+                            revision: layer.revision,
+                            size,
+                        });
+                canvas.frame.prepare(
+                    &draw_list,
+                    &mut self.glyphs,
+                    Vector2::new(width as f32, height as f32),
+                )?;
+                canvas.revision = layer.revision;
+                canvas.size = size;
+                self.world_canvases.insert(layer.key, canvas);
+            }
+            prepared.push(PreparedWorldLayer {
+                key: layer.key,
+                size,
+                corners: layer.corners,
+                always_on_top: layer.always_on_top,
+                brightness: layer.brightness,
+                light_influence: layer.light_influence,
+                light: layer.light,
+                distance: layer.distance,
+                max_distance: layer.max_distance,
+                dirty,
+            });
+        }
+        self.world_canvases.retain(|key, _| live.contains(key));
+        self.prepared_world = prepared;
+        Ok(())
+    }
+
+    /// The world-space submission for the renderer.
+    pub fn world_submission(&self) -> WorldGuiSubmission<'_> {
+        let items = self
+            .prepared_world
+            .iter()
+            .map(|layer| {
+                let content = if layer.dirty {
+                    self.world_canvases
+                        .get(&layer.key)
+                        .map(|canvas| WorldGuiContent {
+                            frame: &canvas.frame,
+                        })
+                } else {
+                    None
+                };
+                WorldGuiItem {
+                    key: layer.key,
+                    canvas_size: layer.size,
+                    corners: layer.corners,
+                    always_on_top: layer.always_on_top,
+                    brightness: layer.brightness,
+                    light_influence: layer.light_influence,
+                    light: layer.light,
+                    distance: layer.distance,
+                    max_distance: layer.max_distance,
+                    content,
+                }
+            })
+            .collect();
+        WorldGuiSubmission {
+            items,
+            glyphs: &self.glyphs,
+        }
     }
 
     /// Uploads images resolved since the previous call.
@@ -625,45 +791,87 @@ impl ImageCache {
 }
 
 /// The `Image` content id of every image command, in paint order.
+/// The screen layers' image owners, in paint order.
+#[cfg(test)]
 fn image_owners(scene: &GuiScene, layout: &GuiLayout) -> Vec<Option<String>> {
-    let mut owners = Vec::new();
-    for &index in &layout.paint_order {
-        let node = &layout.nodes[index];
-        let Some(image) = &node.image else {
-            continue;
-        };
-        if image.placements.is_empty() {
-            continue;
-        }
-        let asset = scene
-            .instance(node.id)
-            .and_then(|instance| effective_image(instance, &["ImageContent", "Image"]));
-        for _ in &image.placements {
-            owners.push(asset.clone());
-        }
-    }
-    owners
+    scene.image_owners_for_screen(layout)
 }
 
-/// The first non-empty `Content`/`ContentId` image alias of an instance.
-fn effective_image(instance: &rbx_dom::Instance, properties: &[&str]) -> Option<String> {
-    for property in properties {
-        let Some(value) = instance.get_property(property) else {
+/// Projects every visible world-space layer for the renderer.
+fn world_layers(scene: &GuiScene, layout: &GuiLayout) -> Vec<WorldLayerDraws> {
+    let Some(camera) = scene.world_camera() else {
+        return Vec::new();
+    };
+    let light = scene.world_light();
+    let mut layers = Vec::new();
+    for (index, layer) in layout.layers.iter().enumerate() {
+        let (corners, distance, max_distance, always_on_top, brightness, light_influence) =
+            match layer.world {
+                rbx_gui::LayerWorld::Surface(placement) => {
+                    if placement.canvas_size.x <= 0.0 || placement.canvas_size.y <= 0.0 {
+                        continue;
+                    }
+                    let corners = placement.world_corners();
+                    let centre = (corners[0] + corners[1] + corners[2] + corners[3]) / 4.0;
+                    let distance = (centre - camera.position()).magnitude();
+                    if placement.max_distance > 0.0 && distance > placement.max_distance {
+                        continue;
+                    }
+                    (
+                        corners,
+                        distance,
+                        placement.max_distance,
+                        placement.always_on_top,
+                        placement.brightness,
+                        placement.light_influence,
+                    )
+                }
+                rbx_gui::LayerWorld::Billboard(placement) => {
+                    let Some(corners) = placement.world_corners(camera) else {
+                        continue;
+                    };
+                    (
+                        corners,
+                        placement.distance_to(camera),
+                        placement.max_distance,
+                        placement.always_on_top,
+                        placement.brightness,
+                        placement.light_influence,
+                    )
+                }
+                rbx_gui::LayerWorld::Screen => continue,
+            };
+        let Some(draw_list) = layout.layer_draw_list(index) else {
             continue;
         };
-        match value {
-            Variant::Content(Content::None) => continue,
-            Variant::Content(Content::Object(_)) => return None,
-            Variant::Content(Content::Uri(uri)) if uri.is_empty() => continue,
-            Variant::Content(Content::Uri(uri)) => return Some(uri),
-            Variant::ContentId(content) if content.0.is_empty() => continue,
-            Variant::ContentId(content) => return Some(content.0),
-            Variant::String(text) if text.is_empty() => continue,
-            Variant::String(text) => return Some(text),
-            _ => continue,
+        if draw_list.commands.is_empty() {
+            continue;
         }
+        let mut revision = scene
+            .instance(layer.id)
+            .map(|instance| instance.last_change_epoch())
+            .unwrap_or(0);
+        for &node_index in &layer.paint {
+            if let Some(instance) = scene.instance(layout.nodes[node_index].id) {
+                revision = revision.max(instance.last_change_epoch());
+            }
+        }
+        layers.push(WorldLayerDraws {
+            key: layer.id.0,
+            canvas_size: Vector2::new(layer.canvas.width(), layer.canvas.height()),
+            draw_list,
+            image_owners: scene.image_owners_for_layer(layout, index),
+            corners: corners.map(|corner| [corner.x, corner.y, corner.z]),
+            always_on_top,
+            brightness,
+            light_influence,
+            light,
+            distance,
+            max_distance,
+            revision,
+        });
     }
-    None
+    layers
 }
 
 /// Converts one draw list command by command.
