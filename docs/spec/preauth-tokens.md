@@ -1,0 +1,712 @@
+# OCR2 preauthentication token chain
+
+Status: behavioural/algorithmic spec (owner-authorised reversal, 2026-12-12),
+pinned to `RobloxPlayer` 0.750.0.7502041. This document specifies the record
+the joining client may place in `Open Connection Request 2` (message `0x78`)
+and the rule the receiving peer uses to accept it. It is written for an
+implementer who will write our own Rust from this document and never reads
+disassembly.
+
+Clean-room: no Roblox code is reproduced. Algorithms are named, data layouts
+and byte strings are recorded, and every claim carries an evidence address in
+the pinned binary or an explicit OPEN label. The implementation must be our
+own code.
+
+Sources:
+
+| Key | Source |
+|:---:|:-------|
+| N1 | `RobloxPlayer` 0.750.0.7502041 (macOS x86_64, 127,835,808 bytes), biara/objdump analysis; addresses in this document |
+| JS | `docs/spec/join-security.md` §1–§2 (the enclosing handshake and OCR2 layout) |
+| AT | `docs/spec/auth-ticket.md` §join-script fields |
+| KR | KeyRing loader, parser and lookup in N1 (§1.1) |
+
+Confidence labels: **HIGH** = the code path, constant or data layout was read
+directly out of N1 and is internally consistent; **MED** = one code path or a
+live observation, not verified end to end; **LOW** = inference from field
+names or a single observation; **OPEN** = no reliable answer, the implementer
+must measure.
+
+Notation: `u8/u16/u32/u64` are little-endian unless marked `BE`; `‖` is
+concatenation; `HMAC-SHA-512(K, M)[:n]` is RFC 2104 HMAC with SHA-512,
+truncated to its first `n` bytes; `prefix` always means the first 16 bytes of
+a token string.
+
+## Scope
+
+In scope: the byte layout of the preauthentication record carried in
+`Open Connection Request 2`, its header and box framing, the KeyRing key
+lookup that validates it, the token digest rule, the receiver's verdicts, and
+the conditions under which the 0.750 client emits a record. Out of scope: the
+transport crypto that seals the record (JS §1), the rest of OCR2 (JS §2), the
+server's post-validation use of the record, and the 66-byte key-attestation
+routine mentioned as OPEN in §4.4.
+
+---
+
+## 0. Summary
+
+1. The preauth data is a **record** with two byte strings: `string0` (the
+   header token, usually 33 bytes) and `string1` (the box echo, usually 32
+   bytes), plus a one-byte outer tag `A` (N1 0x102bc5d26 writer,
+   0x102bbb24e reader). The OCR2 header carries `A`, the 8-bit length of
+   `string0`, then `string0`; the sealed box carries the 8-bit length of
+   `string1`, then `string1` (JS §2.2 is now corrected by this document).
+2. `string0` is a **token chain**: a 16-byte `prefix`, then one or two
+   `[tag(1) ‖ token(16)]` records. `string1` is the paired value:
+   `prefix(16) ‖ token(16)`, whose token is bound to the fixed tag `6`.
+3. A record token is **`HMAC-SHA-512(key, prefix ‖ pepper)[:16]`**, where
+   `key` comes from a KeyRing application named `PreAuthKey`, selected by the
+   record tag, optionally mixed with the join's `pepper` string (§3).
+4. The receiving peer returns one of four verdicts: `0 Fail`, `1 Pass`,
+   `2 Failover`, `3 Dupe`; `Pass` requires every record's token to match, and
+   a digest seen before produces `Dupe` (N1 0x102bc69d4, 0x102be23f6,
+   dispatch 0x102bbc64c).
+5. **This 0.750 image has no live code path that populates the record.**
+   No writer of the peer's record pointer (`conn+0x8e8`) exists beyond
+   construction, and the record setters are dead (§4.1). For a client built
+   from this image the static prediction is the **absent** form (`A=0`,
+   `len=0` in the header and one zero byte in the box), which the peer treats
+   as `Pass` while its per-connection gate is off. The gate is the same byte
+   the parser compares with `(kex_version != 0)`, so this prediction must be
+   checked together with the captured `kex_version` (§2.1, §8). The 0.745 capture
+   (`A=0x12`, 33-byte `string0`, 32-byte `string1`) fits the 33/32 form
+   below; which version the live edge currently requires is §8.
+6. The join-script names `PepperId` and `TokenGenAlgorithm` **do not occur**
+   in the 0.750 binary, and the client never reads them. Their values may
+   still be used by the service that mints the record; the client-side names
+   for the same inputs are `SetTokenGenAlgo` / `SetTokenPepper` in the
+   PlayerConfigurer field schema (§4.3).
+
+Implication for our live join: preauth is **not** the first thing to change.
+Our current empty record matches the 0.750 client. A server that requires a
+token will answer the OCR2 with either silence or a RakNet rejection; a
+server that does not require one accepts the empty form. §8 gives the
+one-packet experiment that separates the two.
+
+---
+
+## 1. Data model
+
+### 1.1 The KeyRing (N1 HIGH)
+
+`PreAuthKey` is an **application name in the client KeyRing**, not a
+hard-coded secret. The KeyRing is a JSON document parsed by
+`RBX::Security::KeyRing` (class name/strings around 0x10662b54b; parser and
+loaders around 0x10256c398–0x10256e008). Its schema, recovered from the parser's
+known-key checks and log strings (0x106af8d00–0x106af966a):
+
+```json
+{
+  "creationTime": "<opaque string>",
+  "applications": {
+    "<application name>": {
+      "versions": [
+        { "id": <integer>, "value": "<base64 key>", "allowed": true,
+          "hashJobId": "<optional string>" }
+      ],
+      "send": <version id>,
+      "revert": <version id>
+    }
+  },
+  "consumption": { ... }
+}
+```
+
+- `value` is base64 and decodes to the application key bytes.
+- `id` is the integer used to select a version. On the wire the selector is
+  an **unsigned byte** (the record tag); ids above 255 cannot be addressed by
+  this chain.
+- `allowed` must be true (or a debug flag must short-circuit the check) for a
+  version to be returned (N1 0x10256bb88-0x10256bb95).
+- The loader tolerates unknown JSON keys and reports them through
+  `[DFLog::KeyRing] … unknown key` messages. It reads the document from a
+  config path (`Cannot open KeyRing config at: %s`) and can update it at
+  runtime (`updateFromFile`, `initConfigLoop`, `KeyRingUpdated`).
+
+The KeyRing application-name string `KeyRing` is at 0x10662b54b; the lookup
+used by the preauth chain is N1 0x10256bb22. Its contract is: given the ring,
+an application name, a version id and the pepper, it finds the named
+application, selects the version whose `id` equals the tag byte, rejects
+disallowed versions, and returns either
+
+- the raw stored key bytes when `pepper_string` is empty, or
+- `HMAC-SHA-512(stored_key, pepper_string)[:32]` when it is non-empty
+  (HMAC call N1 0x102df0f76 with output length 0x20).
+
+A missing application, a missing version id, an empty key or a disallowed
+version yields an **empty** result, which the chain treats as `Fail` (§2.4).
+
+The KeyRing also carries applications for other join steps; the same
+mechanism is visible for `RakNetEarlyPublicKey`,
+`RbxTransportEphemeralEarlyPublicKey` and `PartyDataKey`. Only the `PreAuthKey` application is used by
+the token chain.
+
+### 1.2 The per-join pepper (N1 MED)
+
+The second lookup argument is a byte string owned by the connection:
+`conn+0x858` (std::string) on the receiving peer, and a string field in the
+client-side preauth state (`+0x11a8` in the dead consumer, §4.1). The setter
+for the connection field is N1 0x102bc8146; it has **no callers** in this
+build, and the string is zero-initialised by the connection constructor
+(0x102bac204). The live 0.750 value is therefore empty unless an out-of-band
+mechanism sets it. Whether a real join ever carries a non-empty pepper is
+§8.
+
+The same string is appended to the message that the token authenticates, so
+it acts as a per-join salt: with a pepper present the effective key is
+`HMAC(key, pepper)[:32]`, and the signed message is `prefix ‖ pepper`.
+
+### 1.3 The record object (N1 HIGH for layout)
+
+A preauth record is a 0x38-byte object:
+
+| Offset | Size | Field |
+|-------:|-----:|-------|
+| `0x00` | 24 | `string0` (std::string; usually 33 bytes) |
+| `0x18` | 24 | `string1` (std::string; usually 32 bytes) |
+| `0x30` | 1 | outer tag `A` (opaque to the verifier) |
+| `0x31` | 7 | padding |
+
+The peer object holds a shared pointer to this object at `conn+0x8e8`
+(reader in the OCR2 writer 0x102bc60b4; constructor zeroing at 0x102bac231;
+destructor reset at 0x102bacc3f). A null pointer means "no record".
+
+A second holder exists on the receiving side: the peer-crypto object
+(`RBX::Security::RakPeerCrypto`, allocated and constructed by the OCR2 parser
+at 0x102bbb993-0x102bbb9bd) stores the received pair in a shared pointer at
+its own `+0x30` (assign at 0x102bbbd71). "Join security" §1.1 described that
+field as 16 zero bytes; it is in fact this record pointer.
+
+### 1.4 Token chain framing (N1 HIGH)
+
+`string0` is:
+
+```
+prefix(16) ‖ [ tag(u8) ‖ token(16) ] × N
+```
+
+- `N = 1` for a 33-byte `string0`.
+- `N = 2` for a 50-byte `string0`; both records share the prefix and are
+  verified independently.
+- A legacy 32-byte form is `prefix(16) ‖ token(16)` with the **implicit tag
+  6** and no tag byte. It is accepted only while a runtime flag is clear
+  (N1 0x102be2453-0x102be2462 read a byte in `__DATA` and invert it).
+
+`string1` is the paired value:
+
+```
+prefix(16) ‖ token(16)
+```
+
+and its token is defined under the implicit tag 6 (N1 constant at
+0x102be24d0/0x102be2632 region), which is how a minter must compute it and
+how the dead consumer checks it. The prefix in `string1` is expected to equal
+the prefix of `string0`; the verifier does not check that binding itself
+(§3.4), but a minting service must emit the same prefix in both.
+
+### 1.5 OCR2 carriage (N1 HIGH)
+
+Header, inside the AAD, after the 32-byte client public key and the optional
+debug string (JS §2.2):
+
+```
+A(u8) ‖ len0(u8) ‖ string0[len0]
+```
+
+- `len0` is the byte length, not a bit length; maximum 255.
+- When there is no record the writer emits exactly two zero bytes
+  (`A=0`, `len0=0`). The parser reads the same pair and then `len0` bytes
+  (N1 0x102bbb4ae-0x102bbb5dd).
+- `A` is read into the record at `+0x30` and is **not** passed to the token
+  verifier; in the 0.745 capture it was `0x12`, but its meaning is OPEN
+  (candidate: a record kind/version selector). Do not invent a value when
+  echoing a received record: copy it.
+
+Box plaintext, after the endpoint words and the optional alternate block:
+
+```
+len1(u8) ‖ string1[len1]
+```
+
+- When there is no record the writer emits a single zero byte
+  (`len1=0`), per JS §2.2. Otherwise `len1` is the byte length of
+  `string1` (usually 32).
+- The parser reads the echo and stores it; it does **not** run the token
+  verifier on it and does not compare it with `string0` (N1 0x102bbb24e
+  contains exactly one call to the verifier, 0x102bbb5dd, on the header
+  string). Storing the echo is for later use/telemetry (purpose OPEN);
+  acceptance of a join is decided by the header token.
+
+Because both records live inside the sealed structure, they are covered by
+the handshake AEAD: the header token is in the AAD, the echo is inside the
+box. The chain is an application-layer check on top of the transport crypto,
+not a replacement for it.
+
+---
+
+## 2. The verifier's contract (N1 HIGH)
+
+The public contract is the function at N1 0x102be23f6 (wrapper
+0x102bc69d4). The OCR2 parser calls the wrapper after parsing the header
+record. An older consumer (0x10597391e) calls the raw function while reading a
+record from a byte stream, but that consumer is unreferenced in 0.750; only
+the parser path is live.
+
+### 2.1 Inputs
+
+The live path supplies the record bytes, the per-connection pepper, the
+process KeyRing and a per-connection gate byte:
+
+| Input | Source |
+|-------|--------|
+| `records` | `string0` and its 8-bit length, parsed from the OCR2 header |
+| `prefix_source` | the first 16 bytes of `string0` |
+| `pepper` | `conn+0x858` (empty in 0.750 unless set out of band) |
+| `key_ring` | the process KeyRing singleton (N1 0x10256e376) |
+| `enabled_byte` | `conn+0x8c0`; if it is not exactly 1 the wrapper returns `Pass` immediately without inspecting the record (N1 0x102bc69e9) |
+| `mode_flag` | a process-wide runtime flag that disables the legacy 32-byte form |
+
+**Coupling to the key-exchange field (HIGH for the check, OPEN for the live
+value).** The gate byte is the same byte the parser compares against
+`(kex_version != 0)` at 0x102bbb9ce: a peer that expects a nonzero key
+exchange version has this byte set, and the preauth chain is enforced on that
+connection. If a live OCR2 carries `kex_version = 5` and the edge enforces
+preauth, an absent record cannot pass and the record must come from the join
+payload. The live capture in §8 must record `kex_version` together with the
+preauth block for exactly this reason.
+
+### 2.2 Acceptance rules for `string0`
+
+Let `n = len(string0)`.
+
+The live wrapper applies the length gate before the chain walk:
+
+1. If `n = 32`: accepted only while the legacy flag is clear; see §2.3.
+2. If `n = 33`: one record at offset 16.
+3. If `n = 50`: two records at offsets 16 and 33.
+4. Any other `n` yields `Fail` (0), except that the wrapper returns `Pass`
+   first when the per-connection gate is off.
+
+(The raw chain function has no length check of its own; a direct call with a
+handful of trailing bytes can ignore them. Only the wrapper is reachable in
+the OCR2 path, so implement the gate.)
+
+For each record `i` at tag offset `t` (16, or 16 then 33):
+
+```
+tag_i          = string0[t]
+token_i        = string0[t+1 .. t+17]
+message        = string0[0..16] ‖ pepper
+key_i          = lookup(key_ring, "PreAuthKey", tag_i, pepper)
+expected_i     = HMAC-SHA-512(key_i, message)[:16]
+record_i_ok    = (expected_i == token_i)
+```
+
+The chain is valid iff every `record_i_ok` is true. The returned digest is
+the `expected` value of the last record (the wrapper copies it out; it is 16
+bytes). `string1` is not part of this function.
+
+### 2.3 The legacy 32-byte form
+
+When `string0` is 32 bytes, the verifier uses the fixed tag 6 and the same
+message:
+
+```
+token   = string0[16..32]
+expected= HMAC-SHA-512(lookup(ring, "PreAuthKey", 6, pepper),
+                       string0[0..16] ‖ pepper)[:16]
+```
+
+This form is only taken while the process flag read at 0x102be245a is 0. When
+the flag is 1, a 32-byte string is rejected as `Fail`. New code should mint
+the 33-byte form and treat 32 as a legacy input.
+
+### 2.4 Verdicts (N1 HIGH)
+
+The wrapper maps the outcome to a four-value enum; the OCR2 parser dispatches
+on it through the table at 0x102bbc64c to the strings at
+0x106b44f17–0x106b4503e:
+
+| Value | String | Meaning in the parser |
+|------:|--------|-----------------------|
+| 0 | `Preauth-Fail` | no key material / empty record / malformed length; the attempt fails |
+| 1 | `Preauth-Pass` | all records matched; proceed |
+| 2 | `Preauth-Failover` | records well-formed, digest mismatch; the parser proceeds (fallback path) |
+| 3 | `Preauth-Dupe` | the computed digest was already in the connection's recent-digest set; duplicate handling (`Preauth-Dupe-Drop` exists for the drop case) |
+
+Notes:
+
+- The gate byte at `conn+0x8c0` short-circuits to `Pass` when it is not 1.
+  A server that does not enable preauth therefore accepts an empty record.
+- On success the wrapper inserts the 16-byte digest into a set at
+  `conn+0x8a8`; a second identical digest returns `Dupe`. This is an
+  anti-replay check scoped to one connection object.
+- `Failover` is not a successful verification: it is the parser's cue to
+  continue through a fallback path. Our client must never rely on it.
+- The "duplicate" key is the *computed digest*, so replaying a captured
+  `string0` on the same connection yields `Dupe` even though the token
+  matches.
+
+### 2.5 What the verifier does not do
+
+- It does not look at `A` (the record's `+0x30` byte).
+- It does not look at `string1`, and the OCR2 parser does not validate the
+  echo (§1.5).
+- It does not check that `string0` and `string1` share a prefix.
+- It does not combine the token with the connection id, MTU or any other
+  OCR2 field.
+
+---
+
+## 3. Minting: the inverse law
+
+A service that wants a peer to accept a record chooses the KeyRing version
+keys, a per-join pepper, a prefix and tags, and computes:
+
+```
+X          = prefix (16 bytes, arbitrary; see §4 for candidate sources)
+P          = pepper (byte string; may be empty)
+tag0       = inner tag for the header record (KeyRing version id, u8)
+key(k)     = lookup(ring, "PreAuthKey", k, P)          # raw or HMAC(key,P)[:32]
+digest(k)  = HMAC-SHA-512(key(k), X ‖ P)[:16]
+string0    = X ‖ tag0 ‖ digest(tag0)                  # 33 bytes
+string1    = X ‖ digest(6)                            # 32 bytes
+A          = outer tag (opaque; observed 0x12)
+```
+
+For the 50-byte form, `string0 = X ‖ tag0 ‖ digest(tag0) ‖ tag1 ‖ digest(tag1)`
+(50 bytes) and both records must match. A 32-byte legacy `string0` is
+`X ‖ digest(6)` and is only accepted while the receiver's legacy flag is
+clear.
+
+This law is exactly the verifier's contract in §2; it is written in the
+minting direction so a backend implementer can produce records without
+reading the client.
+
+### 3.1 Worked vector V1 — pepper present
+
+Synthetic inputs (all keys are test values, not Roblox material):
+
+```
+X (prefix / input token) = 8899aabbccddeeff0011223344556677
+P (pepper)               = "rbx-preauth-vector-pepper"
+tag0                     = 0x12
+KeyRing application "PreAuthKey":
+  version 0x12 value K18 = 000102030405060708090a0b0c0d0e0f
+  version 0x06 value K6  = 101112131415161718191a1b1c1d1e1f
+  version 0x13 value K13 = 202122232425262728292a2b2c2d2e2f
+```
+
+Intermediate values:
+
+```
+Kd(0x12) = HMAC-SHA-512(K18, P)[:32]
+         = de50250f4b9b61b6b25a2eb3c09215c4c12501d58c3bf0597ea89b79f67a2da0
+Kd(0x06) = HMAC-SHA-512(K6,  P)[:32]
+         = 9e2fd59342eda0be00ef45daebbebc2f4b33cd4b690850c89a7ada35f68a37a7
+message  = X ‖ P
+         = 8899aabbccddeeff0011223344556677
+           7262782d707265617574682d766563746f722d706570706572
+digest(0x12) = HMAC-SHA-512(Kd(0x12), message)[:16]
+             = 78c48dd9dd872678728cbc518e085539
+digest(0x06) = HMAC-SHA-512(Kd(0x06), message)[:16]
+             = 41965ea3b09a8c874b3e675f64253052
+```
+
+Outputs:
+
+```
+string0 = 8899aabbccddeeff0011223344556677 12 78c48dd9dd872678728cbc518e085539   (33 bytes)
+string1 = 8899aabbccddeeff0011223344556677 41965ea3b09a8c874b3e675f64253052     (32 bytes)
+record blob (A=0x12) =
+  12 21 8899aabbccddeeff00112233445566771278c48dd9dd872678728cbc518e085539
+  20 8899aabbccddeeff001122334455667741965ea3b09a8c874b3e675f64253052
+```
+
+(`12 21` = `A=0x12`, `len0=33`; `20` = `len1=32`; the blob is the logical
+record, not a wire datagram with the AEAD wrapper.) `A` was chosen as `0x12`
+only to mirror the 0.745 capture: it is independent of `tag0`, is not part of
+the digest, and the same strings verify under any `A`.
+
+### 3.2 Worked vector V2 — no pepper (0.750 default)
+
+With the same keys and prefix and `P = ""` the lookup returns the raw keys,
+so:
+
+```
+digest(0x12) = HMAC-SHA-512(K18, X)[:16] = 8050e00c615c06d4e69098f4a0bc3457
+digest(0x06) = HMAC-SHA-512(K6,  X)[:16] = 1ed7466ea3603ba0518e5d8989297d83
+string0 = 8899aabbccddeeff0011223344556677 12 8050e00c615c06d4e69098f4a0bc3457   (33 bytes)
+string1 = 8899aabbccddeeff0011223344556677 1ed7466ea3603ba0518e5d8989297d83     (32 bytes)
+```
+
+This is the form to test against a peer that runs with an empty pepper.
+
+### 3.3 Worked vector V3 — 50-byte chain
+
+With `tag0 = 0x12`, `tag1 = 0x13`, the same prefix and pepper:
+
+```
+Kd(0x13) = HMAC-SHA-512(K13, P)[:32]
+         = 68019103e1e607dd6f72afafb7787d27b45f6c6e4fac081d7d7c7c0209e44f1a
+digest(0x13) = HMAC-SHA-512(Kd(0x13), message)[:16]
+             = 9ca772dd38f9b51ee12a59e094b4b01b
+string0(50)  = 8899aabbccddeeff0011223344556677 12 78c48dd9dd872678728cbc518e085539
+               13 9ca772dd38f9b51ee12a59e094b4b01b
+```
+
+The verifier checks both records with the same message; either mismatch is
+`Failover`.
+
+### 3.4 Negative expectations
+
+| Input | Verdict |
+|-------|---------|
+| `len0 = 33`, one byte of `digest(0x12)` changed | 2 (`Failover`) |
+| `len0 = 33`, correct token, replayed on the same connection | 3 (`Dupe`) |
+| `len0 = 0` (absent form) with the gate off | 1 (`Pass`) |
+| `len0 = 0` with the gate on | 0 (`Fail`) |
+| `len0 = 34`, or any length other than 32/33/50 | 0 (`Fail`) |
+| `len0 = 32` with the legacy flag set | 0 (`Fail`) |
+| tag present in no allowed KeyRing version | 0 (`Fail`) |
+| `string0` valid but `string1` absent | header still passes; the echo is not verified |
+
+Only the header token affects acceptance; the `string1` rows are included so
+an implementer does not accidentally make the pair mandatory.
+
+### 3.5 Capture-derived vector (template)
+
+The 0.745 observation available to this document is shape-only, so it cannot
+be turned into a full vector here. When the unredacted pair is available,
+fill this table and it becomes a fourth vector; redact each secret to its
+first four bytes in the committed document.
+
+| Item | Value |
+|------|-------|
+| client version | 0.745.x |
+| `kex_version` (header offset 21) | ? |
+| `A` | `0x12` |
+| `len0` / `len1` | 33 / 32 |
+| `string0[0..16]` | ? (redact to first 4) |
+| `string0[16]` (inner tag) | ? |
+| `string1[0..16]` | must equal `string0[0..16]` |
+| pepper provenance | none / `RandomSeed1` / other |
+| KeyRing `PreAuthKey` version used | must match `string0[16]` |
+
+Checks: (1) `string1[0..16] == string0[0..16]`; (2) `string0[17..33]` equals
+`HMAC-SHA-512(lookup(ring, "PreAuthKey", string0[16], pepper),
+string0[0..16] ‖ pepper)[:16]`; (3) the same with tag 6 reproduces
+`string1[16..32]`. A pair that passes all three is a true instance of this
+law and pins the pepper and KeyRing version.
+
+---
+
+## 4. Where the inputs come from (partly OPEN)
+
+### 4.1 No client-side generator in this image (HIGH for the call graph; live OPEN)
+
+Only three writes to a preauth-record holder exist in N1:
+
+1. the peer constructor zeroes `conn+0x8e8` (0x102bac231),
+2. the peer destructor resets it (0x102bacc3f),
+3. the **OCR2 parser** stores the received pair into the peer-crypto object's
+   `+0x30` slot (0x102bbb993-0x102bbb9bd constructs the object; 0x102bbbd71 →
+   shared-pointer assign 0x102bc6d44). That is a different holder from the
+   peer's `+0x8e8` that the OCR2 writer reads, and no code copies between
+   them. Nothing writes `conn+0x8e8` after construction.
+
+The small setters that would populate it on the sending side
+(0x102bc8122 for the record, 0x102bc8134 for a related string,
+0x102bc8146 for the pepper) have **no call sites** anywhere in the image
+(direct-call scan of all `call rel32`, jmp scan, and dyld rebase-table scan).
+The only consumer that would read a delivered record from a byte stream
+(0x10597391e) is likewise unreferenced. Static conclusion for **this image**:
+a joining client built from it sends the **absent** record. If a live 0.750
+client is observed sending `A=0x12` with a 33-byte string, that value comes
+from a code path outside this call graph (join payload, Lua layer, or a
+different build); capture it and treat it as opaque input to echo (§5). The
+kex/gate coupling in §2.1 is the first thing to check, because a peer that
+expects a nonzero key-exchange version also enforces this chain.
+
+### 4.2 The 0.745 observation (MED)
+
+The captured 0.745 shape has `A=0x12`, a 33-byte `string0`, and a 32-byte
+`string1` in the box. That is exactly the 33/32 form of §2–§3. Two checks
+settle whether it is a genuine pair:
+
+- `string1[0..16] == string0[0..16]` (shared prefix), and
+- `string0[16]` is the tag whose KeyRing key produces `string0[17..33]`
+  under the recipient's pepper.
+
+Neither check was possible from the capture as recorded (tokens redacted).
+§8 lists the capture that closes this.
+
+### 4.3 Join-script field mapping (HIGH for client reads, OPEN for roles)
+
+The 0.750 player configurer reads these join-script fields (string addresses
+in N1, readers around 0x1058b2a24):
+
+| Field | Shape | Client use | Role in the chain |
+|-------|-------|-----------|-------------------|
+| `TokenValue` | base64 → 16 bytes | read at 0x1058b2a24; converted to a 17-byte `[tag=1 ‖ token]` record by 0x102c3785e | candidate `prefix` source; UNCONFIRMED |
+| `NetStackTokenValue` | base64 → 16 bytes | read at 0x1058b2c16 for the RbxTransport path | same shape as `TokenValue`; not used by the RakNet chain |
+| `ClientPublicKeyData` | KeyRing-format JSON (template at 0x1069a3a90) | parsed (0x105a5ffac reads `EphemeralEarlyPubKey` / `ClientPublicKeyData`) | candidate carrier of the `PreAuthKey` application; OPEN |
+| `PepperId` | integer per AT | **name absent from N1**; no reader | likely selects/mints the pepper or the KeyRing version upstream |
+| `TokenGenAlgorithm` | integer per AT | **name absent from N1**; no reader | same; the client-side schema names are `SetTokenGenAlgo` / `SetTokenPepper` (0x106d183b6, 0x106d183c6) |
+| `RandomSeed1` | base64 → 64 bytes | read through the reflection path around 0x1058af9xx; base64-decoded | candidate for the per-join `pepper` or prefix seed; OPEN |
+
+The absence of `PepperId` and `TokenGenAlgorithm` as literals is a
+byte-level fact (`grep` over the 127,835,808-byte image finds no occurrence).
+Either the current join JSON does not carry them, or the client does not read
+them and they are consumed by the service that mints the record. The
+PlayerConfigurer field table lists `SetTokenGenAlgo` and `SetTokenPepper` as
+settable properties, which is consistent with a backend or Lua layer feeding
+them, but no live setter call was found in the native code.
+
+The KeyRing path is the strongest candidate: `ClientPublicKeyData` is
+literally a KeyRing document, and the KeyRing parser knows multi-application
+documents. If a live join's `ClientPublicKeyData` contains an application
+named `PreAuthKey`, the client has everything it needs to verify a received
+pair offline, and a backend can mint with the same document.
+
+### 4.4 The second preauth-like routine (OPEN)
+
+N1 0x102be26fe parses records of 66 bytes (`tag(1) ‖ 0x01 ‖ 64 bytes`) and
+compares key material against the KeyRing before producing a 32-byte value.
+It is a separate construct from the 17-byte token chain and has no
+references in this image. Record it as an unexplained key-attestation/chain routine;
+do not implement it without a capture that uses it.
+
+---
+
+## 5. What the client must do for a live join
+
+1. If the join data supplies a preauth record (outer tag, `string0`,
+   `string1`), store it verbatim and emit the §1.5 framing. Do not re-mint:
+   the outer tag `A` and the inner tags are already chosen by the minter.
+2. If no record is supplied, emit the absent form (`A=0,len0=0` in the
+   header, `len1=0` in the box). This is what the 0.750 client sends.
+3. Do not verify the peer's record before echoing it; verification requires
+   the KeyRing `PreAuthKey` application, which a clean-room client may not
+   have. Echoing is safe because the record is covered by the AEAD and the
+   peer's own gate decides acceptance.
+4. Log the peer's verdict indirectly: the OCR2 reply path exposes only
+   Reply 2 versus silence/rejection, so treat a missing Reply 2 after a
+   correct box as a possible preauth rejection (§8's experiment separates
+   the causes).
+5. Never send `Preauth-Pass`/`Fail` as the header string. Those are internal
+   verdict labels the receiving peer logs, not wire values (this corrects
+   JS §2.4 item 3).
+
+---
+
+## 6. Confidence summary
+
+Per-step confidence for the verification contract:
+
+| Step | Confidence |
+|------|------------|
+| Length gate (32/33/50) and absent record | HIGH |
+| 17-byte record walk and shared prefix | HIGH |
+| Message = `prefix ‖ pepper` | HIGH |
+| KeyRing `PreAuthKey` lookup by tag, allowed-only | HIGH |
+| Pepper mixing `HMAC(key, pepper)[:32]` | HIGH |
+| HMAC-SHA-512 primitive and byte truncation | HIGH |
+| All-records-must-match rule | HIGH |
+| Verdict mapping 0/1/2/3 and the duplicate set | HIGH |
+| Paired tag 6 for `string1` (law) | HIGH |
+| Echo `string1` being checked by a peer | OPEN |
+| Origin of the pair and the live absence at 0.750 | HIGH for this image, MED for the live build (§4.1) |
+
+Claim-by-claim evidence:
+
+| Claim | Confidence | Evidence |
+|-------|------------|----------|
+| Record object layout (`string0`, `string1`, `A`) | HIGH | 0x102bc5d26 writer, 0x102bbb24e reader, 0x102bc6d44 assign |
+| Header framing `A,len0,string0`; absent `0,0` | HIGH | 0x102bc60b4-0x102bc6173; parser 0x102bbb4ae |
+| Box framing `len1,string1`; absent one zero | HIGH | 0x102bc6429-0x102bc64aa |
+| 33/50/32 length acceptance and 17-byte record walk | HIGH | wrapper 0x102bc69d4 gate; 0x102be23f6 fast/slow paths |
+| Token = `HMAC-SHA-512(key, prefix‖pepper)[:16]` | HIGH | 0x102df0f76 → 0x1018eba9d → 0x1018eb86c (SHA-512 IVs at 0x1064fcd10), finalize truncation 0x1018eb703 |
+| Key = KeyRing `PreAuthKey` by tag; pepper mixes with `HMAC(key,pepper)[:32]` | HIGH | 0x10256bb22, 0x10256bd21-0x10256bd7b |
+| Paired tag is 6 | HIGH | 0x102be24d0/0x102be2632 |
+| Verdict values and dispatch strings | HIGH | 0x102bc69d4, table 0x102bbc64c, strings 0x106b44f17+ |
+| Verdict strings are internal, not header values | HIGH | parser dispatch; no string comparison on the header |
+| Gate byte `conn+0x8c0` short-circuits to Pass | HIGH | 0x102bc69e9 |
+| 0.750 joining client sends the absent record | HIGH for this image; MED for the live build | exhaustive writer scan; dead setters |
+| 0.745 pair uses the 33/32 form | MED | capture shape only; prefix equality not checked |
+| Prefix is the join `TokenValue` | LOW | field shape and 17-byte record builder; no link to the record |
+| Pepper source/selectors (`PepperId`, `TokenGenAlgorithm`) | OPEN | names absent from N1 |
+| `PreAuthKey` comes from `ClientPublicKeyData` | MED | KeyRing format + parser; not observed live |
+| Echo `string1` is used beyond storage | OPEN | no verifier call or comparison in the parser |
+| 66-byte key-attestation routine | OPEN | 0x102be26fe, uncalled by the OCR2 path |
+
+---
+
+## 7. Interop checklist
+
+- [ ] Represent the record as `(A: u8, string0: bytes, string1: bytes)`;
+      keep all three opaque when echoing.
+- [ ] Header: write `A`, then `u8 len(string0)`, then `string0`; absent =
+      `00 00`. Box: write `u8 len(string1)`, then `string1`; absent = `00`.
+- [ ] If minting, implement `HMAC-SHA-512` exactly as RFC 2104 defines it
+      with SHA-512, and truncate by taking the first N bytes; the derived key
+      uses N=32, the token uses N=16.
+- [ ] Look up `PreAuthKey` by version id exactly as the tag byte (0–255);
+      require an allowed version; decode `value` from base64.
+- [ ] With a non-empty pepper, derive `HMAC(stored_key, pepper)[:32]` and
+      sign `prefix ‖ pepper`; with an empty pepper, sign `prefix`.
+- [ ] Build 33-byte `string0` = `prefix ‖ tag ‖ digest(tag)` and 32-byte
+      `string1` = `prefix ‖ digest(6)`; never emit a bare 32-byte header
+      record unless interoperating with a legacy peer.
+- [ ] Verify all records of a 50-byte chain; accept only if every digest
+      matches.
+- [ ] Treat `Failover` as not-passed and `Dupe` as replay; never map either
+      to success in our own code.
+- [ ] Reproduce vectors V1 and V2 exactly before sending anything to a live
+      edge; V3 checks the two-record walk.
+
+---
+
+## 8. What still needs a live capture
+
+The static picture is complete for framing and verification; these are the
+measurements that settle the live path. Capture on the pinned client version
+and keep tokens redacted to their first four bytes in the repository.
+
+1. **The official 0.750 omission.** Capture the OCR2 header and box of a
+   real join, including the `kex_version` u16 at header offset 21. Expected
+   by this document: header `A=0, len0=0`, box `len1=0`. If `A=0x12` /
+   33 / 32 appears, the live build differs from the static call graph; record
+   the exact 33/32 bytes, `kex_version` and the client version. The kex value
+   decides whether the gate byte (and therefore the chain check) is on.
+2. **Prefix equality.** In a captured pair check `string0[0..16] ==
+   string1[0..16]` and record `string0[16]`. This distinguishes the chain
+   form from a random blob.
+3. **KeyRing contents.** From the same client, locate the KeyRing config
+   (the loader logs `[DFLog::KeyRing] Parsed KeyRing config at: %s`) and
+   record whether application `PreAuthKey` exists, its version ids, the
+   `send`/`revert` values and whether `value` decodes to 16 or 32 bytes.
+   Also check the join response's `ClientPublicKeyData` for the same
+   application; if present, a clean-room client can verify/mint with no
+   local file.
+4. **Pepper.** The binary has no live setter for `conn+0x858`, so the
+   static default is empty. Test it from the capture: a token that verifies
+   against `PreAuthKey` with an empty pepper is conclusive. If it only
+   verifies under a non-empty pepper, derive the pepper from the join fields
+   (`RandomSeed1` is the leading candidate) and add it to this document.
+5. **Gate behaviour.** Send an OCR2 with the absent record and a correct box,
+   once with `kex_version = 0` and once with the join's advertised nonzero
+   value (5). The parser checks `gate == (kex_version != 0)` before the box
+   is opened, and the same gate enables the chain check, so only one of the
+   two variants can be the edge's expectation. A Reply 2 with `kex_version=0`
+   and an absent record proves the edge does not require preauth and removes
+   this item from the live-join blocker list. Silence in both variants,
+   followed by Reply 2 when a valid captured pair is echoed at the advertised
+   `kex_version`, proves the edge requires the pair.
+6. **Echo usage.** If a server accepts a header token but the box echo is
+   altered, does the join still complete? This measures whether `string1` is
+   used beyond storage.
+7. **Outer tag `A`.** Capture several joins and check whether `A` is constant
+   per server/version. Until then treat `0x12` as observed-only and copy it
+   when echoing.

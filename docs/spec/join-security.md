@@ -436,7 +436,7 @@ Plaintext header (AAD), all fields byte-aligned except where noted:
 | 21 | 2 | `kex_version` | u16 key-exchange version; `5` for the current join (`send` id from `ClientPublicKeyData`; N1 `[conn+0x178]` written at 0x102bc5fe1) |
 | 23 | 32 | `client_pub` | our ephemeral X25519 public key (N1 `sub_102ba1e52` returns `SessionCrypto+0x00`, 32 bytes) |
 | 55 | 1+n | `debug_len` + bytes | present only when two debug FFlags are on (`0x10771bee0` and `0x10771bef8`); a UTF-8 tag string, otherwise omitted. With it absent the header is 55 bytes before the preauth block, i.e. 57 bytes with `A=0,len=0`. |
-| … | 2+n | `preauth_a` + `preauth_len` + bytes | two 8-bit values and an 8-bit-length string from the connection's preauth record (`conn+0x8e8`: byte A at `+0x30`, string at `+0`). When the record is absent the writer emits **two** zero bytes (`A=0`, `len=0`), so the header grows by 2 bytes (N1 0x102bc60eb-0x102bc61a4). |
+| … | 2+n | `preauth_a` + `preauth_len` + bytes | two 8-bit values and an 8-bit-length string from the connection's preauth record (`conn+0x8e8`: byte A at `+0x30`, string at `+0`). When the record is absent the writer emits **two** zero bytes (`A=0`, `len=0`), so the header grows by 2 bytes (N1 0x102bc60eb-0x102bc61a4). The string is a preauthentication token chain, not one of the verdict labels; its format and validation are in `preauth-tokens.md`. |
 
 The parser (N1 0x102bbb24e) reads the same sequence: skip 17 bytes
 (`IgnoreBytes(id+magic)`), read `version`, read `aad_len`, read two u16s, read
@@ -456,7 +456,7 @@ Sealed box plaintext (written after the header, before the nonce/tag):
 | `addr_complement` | u32 | bitwise NOT of the endpoint address word at bytes 4..8 of a BSD-style `sockaddr_in` (N1 0x102bc631a-0x102bc633a reads `[conn+4]`; `conn+0..0x1f` is the copy made by 0x102baab28). For an IPv4 endpoint those four bytes are the address octets in network order, read as a little-endian u32, so the field is `~LE32(a.b.c.d)`. Example: 192.0.2.1 → `FEFDFF3F` → bytes `3F FF FD FE` (the same inverted form RakNet uses for the address in OCR2). |
 | `addr_word` | u16 | `bswap16(server_port)`: the `sin_port` field at bytes 2..4 of the same `sockaddr_in`, which is network order (N1 0x102baafb8 reads `[conn+2]`, 0x102bab564 stores `rol16(port,8)` at `+2`; the native port is also stored at `+0x1C`). Example: port 53640 (`0xD188`) → bytes `D1 88`. |
 | `alt_block` | 4+2 | present only under a second feature flag (`0x10771bf10`): the same two words computed from a second endpoint/config blob (N1 0x102bc6368-0x102bc6413). Send nothing unless that flag is known to be on. |
-| `preauth_echo` | 1+1+n | the same preauth record as in the header, when present; otherwise a single zero byte |
+| `preauth_echo` | 1+n | the 8-bit length of the paired preauth string and its bytes; otherwise a single zero byte. The string is `string1` from `preauth-tokens.md` (usually 32 bytes) and the parser does not re-run the chain check on it. |
 
 Then nonce12 and tag16 as in §1.5, and finally zero padding to `mtu-40`
 bytes, all before the RUPP wrapper is added. `box_len` excludes the nonce/tag
@@ -500,11 +500,14 @@ The server-side parser (N1 0x102bbb24e) checks, in this order:
    official client pads to `mtu-40` anyway).
 2. Header parses and `aad_len` equals the observed header byte offset; else
    `RbxOpenRequest2 unexpected aad size %d`.
-3. The preauth string in the header is one of `Preauth-Fail`, `Preauth-Pass`,
-   `Preauth-Failover`, `Preauth-Dupe` (N1 strings 0x106b44f17..0x106b4503e,
-   dispatch table 0x102bbc64c). `Fail` and `Dupe-Drop` tear the attempt down;
-   `Pass`/`Failover` proceed; `Dupe` checks for a live recent connection and
-   logs `mac was previously used but did not create active rss` otherwise.
+3. The header's preauth string is a 32/33/50-byte token chain, checked by
+   `preauth-tokens.md`; the validator's four outcomes are mapped through the
+   strings `Preauth-Fail`, `Preauth-Pass`, `Preauth-Failover`, `Preauth-Dupe`
+   (N1 strings 0x106b44f17..0x106b4503e, dispatch table 0x102bbc64c). `Fail`
+   and `Dupe-Drop` tear the attempt down; `Pass`/`Failover` proceed; `Dupe`
+   checks for a live recent connection and logs `mac was previously used but
+   did not create active rss` otherwise. Those strings are internal verdict
+   labels, never values carried on the wire.
 4. `kex_version` non-zero must match the server's configured version
    (`0x102bbb9c2`: compares a bool derived from the field with
    `[server+0x8c0]`), else
@@ -911,11 +914,17 @@ Each item names the owner-facing decision and the cheapest measurement.
    globals (0x107ae5fa0, 0x107ae6000), not from the join script; find their
    producer or copy the values the engine derives. This is the second-largest
    unknown after the challenge.
-4. **The preauth record (MED).** Its string is one of
-   `Preauth-Fail/Pass/Failover/Dupe`; where it comes from in the join script
-   and whether a normal join always carries `Pass` is not established. Copy
-   the join script's value if present; otherwise send an empty record and be
-   ready for `Preauth-Fail`.
+4. **The preauth record (MED, now specified).** `preauth-tokens.md` gives the
+   record layout, the 33/32/50-byte token chain, the KeyRing `PreAuthKey`
+   lookup, the HMAC-SHA-512 construction and the validator's four verdicts.
+   This 0.750 image has no live writer for the record pointer, so a client
+   built from it sends the absent form (`A=0, len=0`) unless the live build
+   differs; that prediction is coupled to the OCR2 `kex_version`, because the
+   same gate byte is compared with `(kex_version != 0)`. The 0.745 capture's
+   `A=0x12`/33/32 shape fits the specified chain. Do not send a verdict
+   string. The remaining live questions (whether the edge requires a record,
+   the outer tag's meaning, the KeyRing version in use, the live
+   `kex_version`) are listed in `preauth-tokens.md` §8.
 5. **`addr_complement` / `addr_word` in the OCR2 box (MED).** They are
    `~LE32(ipv4 octets)` and `bswap16(port)` of the endpoint the Reply 1 came
    from — the RUPP/Udmux relay, not the RCC `MachineAddress`. Example:
