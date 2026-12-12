@@ -120,6 +120,8 @@ const SCENE_BINDINGS: &[BindingSpec] = &[
 
 const GLASS_BINDINGS: &[BindingSpec] = &[
     binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
+    binding(0, 6, BindingKind::CubeTexture, ShaderStages::FRAGMENT),
+    binding(0, 7, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
     binding(2, 0, BindingKind::Texture, ShaderStages::FRAGMENT),
     binding(2, 1, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
@@ -132,8 +134,6 @@ const GLASS_BINDINGS: &[BindingSpec] = &[
         BindingKind::NonFilteringSampler,
         ShaderStages::FRAGMENT,
     ),
-    binding(3, 4, BindingKind::CubeTexture, ShaderStages::FRAGMENT),
-    binding(3, 5, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
 ];
 
 const FORCEFIELD_BINDINGS: &[BindingSpec] = &[

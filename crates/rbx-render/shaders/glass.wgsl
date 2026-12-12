@@ -53,6 +53,10 @@ struct DrawUniforms {
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
+// The environment cubemap comes from the frame group so the glass pass keeps
+// a small texture budget of its own.
+@group(0) @binding(6) var env_cube: texture_cube<f32>;
+@group(0) @binding(7) var sky_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: DrawUniforms;
 @group(2) @binding(0) var albedo_texture: texture_2d<f32>;
 @group(2) @binding(1) var albedo_sampler: sampler;
@@ -60,8 +64,6 @@ struct DrawUniforms {
 @group(3) @binding(1) var scene_depth: texture_depth_2d;
 @group(3) @binding(2) var scene_color_sampler: sampler;
 @group(3) @binding(3) var scene_depth_sampler: sampler;
-@group(3) @binding(4) var env_cube: texture_cube<f32>;
-@group(3) @binding(5) var sky_sampler: sampler;
 
 /// Half-width, in UV, of the two depth probes that gate the refraction. The
 /// reference's `RefractionBias` runtime global plays this role.

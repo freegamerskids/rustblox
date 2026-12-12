@@ -100,6 +100,9 @@ pub(crate) struct PassLayouts {
     pub ssao_occlusion: BindGroupLayout,
     pub ssao_blur: BindGroupLayout,
     pub ssao_composite: BindGroupLayout,
+    /// The glass pass's own albedo texture group: one image plus a sampler, so
+    /// the pass stays inside the per-stage sampled-texture limit.
+    pub glass_texture: BindGroupLayout,
     /// The glass pass's scene colour and depth source.
     pub glass_source: BindGroupLayout,
 }
@@ -121,9 +124,15 @@ impl PassLayouts {
             device,
             shaders::shader("local_shadow_blur"),
         ));
-        let glass_source = shaders::create_bind_group_layouts(device, shaders::shader("glass"))
-            .into_iter()
-            .nth(3)
+        let mut glass_layouts =
+            shaders::create_bind_group_layouts(device, shaders::shader("glass")).into_iter();
+        let _glass_frame = glass_layouts.next();
+        let _glass_draw = glass_layouts.next();
+        let glass_texture = glass_layouts
+            .next()
+            .expect("glass shader has a texture group");
+        let glass_source = glass_layouts
+            .next()
             .expect("glass shader has a scene source group");
         let shadow = only_layout(shaders::create_bind_group_layouts(
             device,
@@ -223,6 +232,7 @@ impl PassLayouts {
             ssao_occlusion,
             ssao_blur,
             ssao_composite,
+            glass_texture,
             glass_source,
         }
     }
@@ -644,7 +654,7 @@ impl Pipelines {
             &[
                 layouts.frame.clone(),
                 layouts.draw.clone(),
-                layouts.scene_texture.clone(),
+                layouts.glass_texture.clone(),
                 layouts.glass_source.clone(),
             ],
         );

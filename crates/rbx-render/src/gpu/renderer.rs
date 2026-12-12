@@ -1089,17 +1089,40 @@ impl GpuRenderer {
         let emissive = surface
             .and_then(|surface| surface.emissive.as_ref())
             .or_else(|| variant.and_then(|maps| maps.emissive.as_ref()));
-        let texture = self.textures.material_bind_group(
-            &self.device,
-            &self.queue,
-            &self.layouts.scene_texture,
-            &self.samplers.color,
-            base,
-            normal,
-            roughness,
-            metalness,
-            emissive,
-        );
+        let forcefield = item.appearance.material == crate::material::Material::ForceField;
+        let glass = item.appearance.material == crate::material::Material::Glass;
+        let texture = if glass {
+            // The glass pass samples one map through its own two-entry group;
+            // the material group's seven bindings would push the pass over the
+            // per-stage sampled-texture limit once SSAO's texture is counted.
+            let image = self.textures.get(&self.device, &self.queue, base, false);
+            Arc::new(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rbx-render glass texture"),
+                layout: &self.layouts.glass_texture,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(image.view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.samplers.color),
+                    },
+                ],
+            }))
+        } else {
+            self.textures.material_bind_group(
+                &self.device,
+                &self.queue,
+                &self.layouts.scene_texture,
+                &self.samplers.color,
+                base,
+                normal,
+                roughness,
+                metalness,
+                emissive,
+            )
+        };
         let uniforms = uniforms::draw_uniforms(item);
         let buffer = self
             .device
@@ -1116,8 +1139,6 @@ impl GpuRenderer {
                 resource: buffer.as_entire_binding(),
             }],
         });
-        let forcefield = item.appearance.material == crate::material::Material::ForceField;
-        let glass = item.appearance.material == crate::material::Material::Glass;
         let mut decals = Vec::new();
         for decal in &item.decals {
             if let Some(prepared) = self.prepare_decal(item, decal) {
@@ -1609,14 +1630,6 @@ impl GpuRenderer {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(&self.samplers.depth),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(self.sky.cube_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::Sampler(&self.samplers.color),
                 },
             ],
         })

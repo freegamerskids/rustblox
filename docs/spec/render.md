@@ -800,15 +800,18 @@ boxes on a floor block at 640×360 and 1280×720. The floor darkens at the box
 contact (mean sRGB luminance `148.2 → 102.6` at 640×360), the flat floor away
 from the boxes keeps its exact luminance, and a camera-facing box face is
 unchanged within one byte. With `enabled = false` the frame's FNV-1a hash
-equals the pre-SSAO renderer's (`0x9bd4_723f_968d_365b` at 640×360,
-`0xf15b_a9f2_c27b_872d` at 1280×720): a disabled frame binds a 1×1 white
+equals the renderer's without the chain (`0x2455_cbe1_9425_ad74` at 640×360,
+`0x4fff_498b_2f9c_8907` at 1280×720): a disabled frame binds a 1×1 white
 texture, so the shader's ambient multiply is exactly `ambient * 1.0`, and no
-SSAO pass runs.
+SSAO pass runs. Those hashes are the pre-SSAO image including the material
+detiling of section 2.18, which changed the acceptance scene's material
+tiles.
 
 Differs by: no packed geometry/normal map, so the grazing-angle mask is
 replaced by the pair-mean test; alpha-tested parts are excluded from the
 depth prepass and cast no SSAO; `occ` (the voxel sky-occlusion split) remains
 `0`.
+
 ### 2.18 Glass refraction, ForceField and detiling — `DefaultUnifiedGlassFS`, `DefaultUnifiedForcefieldFS`, `DefaultUnifiedDetiledFS`
 
 **Glass** (`shaders/glass.wgsl`) draws in a second pass after the scene pass.
@@ -816,7 +819,11 @@ The resolved scene colour is copied aside, the scene depth is bound as a
 texture, and the pass runs with no depth attachment, so the shader does the
 depth test itself (window-space `z` against the sampled depth) and discards
 occluded fragments. The copy plus the glass fragments are the pass's whole
-cost, and both are skipped when no glass draw survives culling.
+cost, and both are skipped when no glass draw survives culling. Glass has its
+own two-entry albedo group and reads the environment cubemap from the frame
+group, so the pass stays inside the sixteen sampled textures a fragment stage
+may bind once the frame group carries the shadow, sky, material and SSAO
+textures.
 
 With `P` the surface point, `N` the geometric normal, `V` the unit vector to
 the camera and `opacity = 1 - Transparency`, the reference's construction is:
