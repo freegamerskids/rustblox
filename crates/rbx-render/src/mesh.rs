@@ -1,11 +1,19 @@
-//! Primitive mesh generation for every drawn part shape.
+//! Primitive and built-in `SpecialMesh` geometry.
 //!
-//! Tessellation follows the canonical geometry in `docs/spec/rendering.md`
-//! §3.5.2: a 12-triangle block, a 32×16 UV sphere for balls, a 32-segment
-//! cylinder, exact planar wedge and corner-wedge triangles, and a Y-axis
-//! capsule. Curved silhouettes stay within the spec's `0.01` stud tolerance at
-//! the default quality level. All triangles are counter-clockwise when viewed
-//! from outside.
+//! Primitive tessellation follows `docs/spec/rendering.md` §3.5.2: a
+//! 12-triangle block, a 32×16 UV sphere for balls, a 32-segment cylinder,
+//! exact planar wedge and corner-wedge triangles, and a Y-axis capsule.
+//! Curved silhouettes stay within the spec's `0.01` stud tolerance at the
+//! default quality level.
+//!
+//! Section 3.6.2 also needs the built-in `SpecialMesh` meshes: the classic
+//! head is a rounded block (not a sphere), the deprecated torso is a bevelled
+//! block, and `Prism`, `Pyramid` and `ParallelRamp` have their own silhouettes.
+//! [`rounded_box_mesh`] builds the block-like meshes with analytic normals;
+//! [`special_mesh_unit`] caches one unit-box mesh per shape. All triangles are
+//! counter-clockwise when viewed from outside.
+
+use std::sync::{Arc, LazyLock};
 
 use rbx_math::{Vector2, Vector3};
 
@@ -21,6 +29,20 @@ const CYLINDER_RADIAL_SEGMENTS: usize = 32;
 const CAPSULE_LONGITUDE_SEGMENTS: usize = 32;
 /// Latitude segments of one capsule hemisphere.
 const CAPSULE_HEMISPHERE_SEGMENTS: usize = 8;
+/// Segments across one 90-degree rounding arc of a generated rounded box.
+const ROUNDED_BOX_SEGMENTS: usize = 8;
+
+/// The head mesh's rounding profile, as a fraction of the unit box's size.
+///
+/// The built-in head is a rounded block, not a sphere: measured from the
+/// pinned client's `content/avatar/heads/head.mesh`, its front face is flat
+/// over 42% of the width and 69% of the height, and its vertical edges round
+/// more heavily than its top and bottom edges. These radii reproduce that
+/// silhouette (`docs/spec/rendering.md` 3.6.2).
+const HEAD_ROUNDING: Vector3 = Vector3::new(0.2883, 0.1533, 0.2883);
+
+/// The deprecated torso mesh's rounding profile, as a fraction of the unit box.
+const TORSO_ROUNDING: Vector3 = Vector3::new(0.15, 0.05, 0.15);
 
 /// The six primitive part shapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -412,6 +434,484 @@ impl MeshBuilder {
     fn finish(self) -> MeshData {
         MeshData::assemble(self.positions, self.normals, self.uvs, self.indices)
     }
+}
+
+/// The built-in `SpecialMesh` shapes this crate generates itself.
+///
+/// `Wedge`, `Brick`, `Sphere`, `Cylinder` and `CornerWedge` reuse the part
+/// primitives; the remaining legacy shapes have no `PartShape` equivalent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpecialMeshShape {
+    /// The classic rounded head block.
+    Head,
+    /// The deprecated bevelled torso block.
+    Torso,
+    /// A triangular prism with its ridge along Z.
+    Prism,
+    /// A square pyramid with its apex on the +Y axis.
+    Pyramid,
+    /// A sheared ramp block whose top and bottom faces stay parallel.
+    ParallelRamp,
+}
+
+impl SpecialMeshShape {
+    /// Maps a `SpecialMesh.MeshType` value to a generated shape.
+    ///
+    /// `Head` (0), `Torso` (1), `Prism` (7), `Pyramid` (8) and
+    /// `ParallelRamp` (9) are generated here. `Wedge` (2), `Sphere` (3),
+    /// `Cylinder` (4), `Brick` (6), `RightAngleRamp` (10) and `CornerWedge`
+    /// (11) map onto the matching [`PartShape`] primitive.
+    pub const fn from_mesh_type(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Head),
+            1 => Some(Self::Torso),
+            7 => Some(Self::Prism),
+            8 => Some(Self::Pyramid),
+            9 => Some(Self::ParallelRamp),
+            _ => None,
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Head => 0,
+            Self::Torso => 1,
+            Self::Prism => 2,
+            Self::Pyramid => 3,
+            Self::ParallelRamp => 4,
+        }
+    }
+}
+
+static SPECIAL_MESHES: LazyLock<[Arc<MeshData>; 5]> = LazyLock::new(|| {
+    [
+        Arc::new(rounded_box_mesh(Vector3::ONE, HEAD_ROUNDING)),
+        Arc::new(rounded_box_mesh(Vector3::ONE, TORSO_ROUNDING)),
+        Arc::new(prism_mesh()),
+        Arc::new(pyramid_mesh()),
+        Arc::new(parallel_ramp_mesh()),
+    ]
+});
+
+/// The unit-box geometry of a generated `SpecialMesh` shape.
+///
+/// The mesh is centred on the origin with a `1 × 1 × 1` bounding box and is
+/// cached for the lifetime of the process, so the renderer's mesh cache keys
+/// it once and every instance shares the upload.
+pub fn special_mesh_unit(shape: SpecialMeshShape) -> Arc<MeshData> {
+    Arc::clone(&SPECIAL_MESHES[shape.index()])
+}
+
+/// Generates a block whose edges and corners are rounded by `radii`.
+///
+/// `radii` names the ellipsoid radius along each axis; the flat face
+/// rectangles are inset by the corresponding radii, and the twelve edges and
+/// eight corners are swept between them. All normals are analytic, so the
+/// rounded surface shades smoothly while each flat face stays flat. The
+/// result is centred on the origin with a bounding box of `size`.
+pub fn rounded_box_mesh(size: Vector3, radii: Vector3) -> MeshData {
+    let size = clamp_part_size(size);
+    let half = size * 0.5;
+    let radii = Vector3::new(
+        finite_or(radii.x, 0.0).clamp(0.001, half.x * 0.999),
+        finite_or(radii.y, 0.0).clamp(0.001, half.y * 0.999),
+        finite_or(radii.z, 0.0).clamp(0.001, half.z * 0.999),
+    );
+    let core = half - radii;
+    let segments = ROUNDED_BOX_SEGMENTS;
+    let vertices = 6 * 4 + 12 * (segments + 1) * 2 + 8 * (segments * (segments + 1) + 1);
+    let triangles = 6 * 2 + 12 * segments * 2 + 8 * (segments * segments * 2 + segments);
+    let mut builder = MeshBuilder::with_capacity(vertices, triangles * 3);
+    for axis in 0..3 {
+        for sign in [-1.0_f32, 1.0] {
+            add_rounded_face(&mut builder, half, core, axis, sign, size);
+        }
+    }
+    for first in 0..3 {
+        for second in first + 1..3 {
+            for sign_first in [-1.0_f32, 1.0] {
+                for sign_second in [-1.0_f32, 1.0] {
+                    add_rounded_edge(
+                        &mut builder,
+                        core,
+                        radii,
+                        RoundedEdge {
+                            first,
+                            second,
+                            sign_first,
+                            sign_second,
+                        },
+                        size,
+                    );
+                }
+            }
+        }
+    }
+    for sign_x in [-1.0_f32, 1.0] {
+        for sign_y in [-1.0_f32, 1.0] {
+            for sign_z in [-1.0_f32, 1.0] {
+                add_rounded_corner(&mut builder, core, radii, sign_x, sign_y, sign_z, size);
+            }
+        }
+    }
+    builder.finish()
+}
+
+/// One axis unit vector.
+fn axis_unit(axis: usize) -> Vector3 {
+    match axis {
+        0 => Vector3::X_AXIS,
+        1 => Vector3::Y_AXIS,
+        _ => Vector3::Z_AXIS,
+    }
+}
+
+/// The component of `value` along `axis`.
+fn axis_get(value: Vector3, axis: usize) -> f32 {
+    match axis {
+        0 => value.x,
+        1 => value.y,
+        _ => value.z,
+    }
+}
+
+/// A copy of `value` with `axis` replaced.
+fn axis_set(mut value: Vector3, axis: usize, component: f32) -> Vector3 {
+    match axis {
+        0 => value.x = component,
+        1 => value.y = component,
+        _ => value.z = component,
+    }
+    value
+}
+
+/// A box-projected texture coordinate for a rounded-block vertex.
+///
+/// The generated special meshes have no albedo texture of their own; this
+/// mapping only keeps the tangent basis well conditioned and the material
+/// patterns contiguous within each patch.
+fn rounded_box_uv(position: Vector3, size: Vector3) -> Vector2 {
+    let (ax, ay, az) = (position.x.abs(), position.y.abs(), position.z.abs());
+    if ax >= ay && ax >= az {
+        Vector2::new(position.z / size.z + 0.5, 0.5 - position.y / size.y)
+    } else if ay >= az {
+        Vector2::new(position.x / size.x + 0.5, 0.5 - position.z / size.z)
+    } else {
+        Vector2::new(position.x / size.x + 0.5, 0.5 - position.y / size.y)
+    }
+}
+
+/// Adds a quad with the winding that faces away from its vertex normals.
+fn push_patch_quad(builder: &mut MeshBuilder, mut corners: [(Vector3, Vector3); 4], size: Vector3) {
+    let geometric = (corners[1].0 - corners[0].0).cross(corners[2].0 - corners[0].0);
+    let average = (corners[0].1 + corners[1].1 + corners[2].1 + corners[3].1) * 0.25;
+    if geometric.dot(average) < 0.0 {
+        corners.swap(1, 3);
+    }
+    let indices = corners
+        .map(|(position, normal)| builder.vertex(position, normal, rounded_box_uv(position, size)));
+    builder.quad(indices[0], indices[1], indices[2], indices[3]);
+}
+
+/// Adds a triangle with the winding that faces away from its vertex normals.
+fn push_patch_triangle(
+    builder: &mut MeshBuilder,
+    mut corners: [(Vector3, Vector3); 3],
+    size: Vector3,
+) {
+    let geometric = (corners[1].0 - corners[0].0).cross(corners[2].0 - corners[0].0);
+    let average = (corners[0].1 + corners[1].1 + corners[2].1) / 3.0;
+    if geometric.dot(average) < 0.0 {
+        corners.swap(1, 2);
+    }
+    let indices = corners
+        .map(|(position, normal)| builder.vertex(position, normal, rounded_box_uv(position, size)));
+    builder.triangle(indices[0], indices[1], indices[2]);
+}
+
+/// Adds one flat face of a rounded box.
+fn add_rounded_face(
+    builder: &mut MeshBuilder,
+    half: Vector3,
+    core: Vector3,
+    axis: usize,
+    sign: f32,
+    size: Vector3,
+) {
+    let normal = axis_unit(axis) * sign;
+    let mut center = Vector3::ZERO;
+    center = axis_set(center, axis, axis_get(half, axis) * sign);
+    let first = (axis + 1) % 3;
+    let second = (axis + 2) % 3;
+    let du = axis_unit(first) * axis_get(core, first);
+    let dv = axis_unit(second) * axis_get(core, second);
+    push_patch_quad(
+        builder,
+        [
+            (center - du - dv, normal),
+            (center - du + dv, normal),
+            (center + du + dv, normal),
+            (center + du - dv, normal),
+        ],
+        size,
+    );
+}
+
+/// The two axes and signs of one rounded-box edge.
+#[derive(Clone, Copy)]
+struct RoundedEdge {
+    first: usize,
+    second: usize,
+    sign_first: f32,
+    sign_second: f32,
+}
+
+/// Adds one quarter-ellipse edge strip of a rounded box.
+fn add_rounded_edge(
+    builder: &mut MeshBuilder,
+    core: Vector3,
+    radii: Vector3,
+    edge: RoundedEdge,
+    size: Vector3,
+) {
+    let RoundedEdge {
+        first,
+        second,
+        sign_first,
+        sign_second,
+    } = edge;
+    let third = 3 - first - second;
+    let core_first = axis_get(core, first);
+    let core_second = axis_get(core, second);
+    let core_third = axis_get(core, third);
+    let radius_first = axis_get(radii, first);
+    let radius_second = axis_get(radii, second);
+    let mut previous: Option<[(Vector3, Vector3); 2]> = None;
+    for step in 0..=ROUNDED_BOX_SEGMENTS {
+        let angle = std::f64::consts::FRAC_PI_2 * (step as f64) / (ROUNDED_BOX_SEGMENTS as f64);
+        let (sin, cos) = angle.sin_cos();
+        let mut normal = Vector3::ZERO;
+        normal = axis_set(normal, first, sign_first * cos as f32 / radius_first);
+        normal = axis_set(normal, second, sign_second * sin as f32 / radius_second);
+        let normal = normal.unit();
+        let mut ring = [(Vector3::ZERO, normal); 2];
+        for (slot, sign_third) in ring.iter_mut().zip([-1.0_f32, 1.0]) {
+            let mut position = Vector3::ZERO;
+            position = axis_set(
+                position,
+                first,
+                sign_first * (core_first + radius_first * cos as f32),
+            );
+            position = axis_set(
+                position,
+                second,
+                sign_second * (core_second + radius_second * sin as f32),
+            );
+            position = axis_set(position, third, sign_third * core_third);
+            *slot = (position, normal);
+        }
+        if let Some(previous) = previous {
+            push_patch_quad(builder, [previous[0], previous[1], ring[1], ring[0]], size);
+        }
+        previous = Some(ring);
+    }
+}
+
+/// Adds one ellipsoid-octant corner of a rounded box.
+fn add_rounded_corner(
+    builder: &mut MeshBuilder,
+    core: Vector3,
+    radii: Vector3,
+    sign_x: f32,
+    sign_y: f32,
+    sign_z: f32,
+    size: Vector3,
+) {
+    let center = Vector3::new(sign_x * core.x, sign_y * core.y, sign_z * core.z);
+    let mut previous: Option<Vec<(Vector3, Vector3)>> = None;
+    for ring_index in 0..ROUNDED_BOX_SEGMENTS {
+        let phi = std::f64::consts::FRAC_PI_2 * (ring_index as f64) / (ROUNDED_BOX_SEGMENTS as f64);
+        let (sin_phi, cos_phi) = phi.sin_cos();
+        let mut ring = Vec::with_capacity(ROUNDED_BOX_SEGMENTS + 1);
+        for sample in 0..=ROUNDED_BOX_SEGMENTS {
+            let theta =
+                std::f64::consts::FRAC_PI_2 * (sample as f64) / (ROUNDED_BOX_SEGMENTS as f64);
+            let (sin_theta, cos_theta) = theta.sin_cos();
+            let offset = Vector3::new(
+                sign_x * radii.x * (cos_phi * cos_theta) as f32,
+                sign_y * radii.y * sin_phi as f32,
+                sign_z * radii.z * (cos_phi * sin_theta) as f32,
+            );
+            let normal = Vector3::new(
+                offset.x / (radii.x * radii.x),
+                offset.y / (radii.y * radii.y),
+                offset.z / (radii.z * radii.z),
+            )
+            .unit();
+            ring.push((center + offset, normal));
+        }
+        if let Some(previous) = previous.as_ref() {
+            for sample in 0..ROUNDED_BOX_SEGMENTS {
+                push_patch_quad(
+                    builder,
+                    [
+                        previous[sample],
+                        previous[sample + 1],
+                        ring[sample + 1],
+                        ring[sample],
+                    ],
+                    size,
+                );
+            }
+        }
+        previous = Some(ring);
+    }
+    let Some(last) = previous else {
+        return;
+    };
+    let pole = (
+        center + Vector3::new(0.0, sign_y * radii.y, 0.0),
+        Vector3::new(0.0, sign_y, 0.0),
+    );
+    for sample in 0..ROUNDED_BOX_SEGMENTS {
+        push_patch_triangle(builder, [last[sample], last[sample + 1], pole], size);
+    }
+}
+
+/// The outward normal of a convex polygon centred around the origin.
+fn convex_normal(corners: &[Vector3]) -> Vector3 {
+    let geometric = (corners[1] - corners[0])
+        .cross(corners[2] - corners[0])
+        .unit();
+    let mut centroid = Vector3::ZERO;
+    for corner in corners {
+        centroid = centroid + *corner;
+    }
+    centroid = centroid * (1.0 / corners.len() as f32);
+    if geometric.dot(centroid) < 0.0 {
+        -geometric
+    } else {
+        geometric
+    }
+}
+
+/// Adds a flat convex quad with its outward normal computed from the winding.
+fn push_flat_quad(builder: &mut MeshBuilder, corners: [Vector3; 4], size: Vector3) {
+    let normal = convex_normal(&corners);
+    push_patch_quad(builder, corners.map(|corner| (corner, normal)), size);
+}
+
+/// Adds a flat convex triangle with its outward normal computed from the winding.
+fn push_flat_triangle(builder: &mut MeshBuilder, corners: [Vector3; 3], size: Vector3) {
+    let normal = convex_normal(&corners);
+    push_patch_triangle(builder, corners.map(|corner| (corner, normal)), size);
+}
+
+/// A triangular prism with its ridge along Z.
+fn prism_mesh() -> MeshData {
+    let half = 0.5;
+    let mut builder = MeshBuilder::with_capacity(18, 24);
+    let size = Vector3::ONE;
+    let left = Vector3::new(-half, -half, -half);
+    let right = Vector3::new(half, -half, -half);
+    let peak = Vector3::new(0.0, half, -half);
+    let left_back = Vector3::new(-half, -half, half);
+    let right_back = Vector3::new(half, -half, half);
+    let peak_back = Vector3::new(0.0, half, half);
+    push_flat_triangle(&mut builder, [left, peak, right], size);
+    push_flat_triangle(&mut builder, [left_back, right_back, peak_back], size);
+    push_flat_quad(&mut builder, [left, right, right_back, left_back], size);
+    push_flat_quad(&mut builder, [right, peak, peak_back, right_back], size);
+    push_flat_quad(&mut builder, [peak, left, left_back, peak_back], size);
+    builder.finish()
+}
+
+/// A square pyramid with its apex on the +Y axis.
+fn pyramid_mesh() -> MeshData {
+    let half = 0.5;
+    let mut builder = MeshBuilder::with_capacity(16, 18);
+    let size = Vector3::ONE;
+    let base_left = Vector3::new(-half, -half, -half);
+    let base_right = Vector3::new(half, -half, -half);
+    let base_back_right = Vector3::new(half, -half, half);
+    let base_back_left = Vector3::new(-half, -half, half);
+    let apex = Vector3::new(0.0, half, 0.0);
+    push_flat_quad(
+        &mut builder,
+        [base_left, base_right, base_back_right, base_back_left],
+        size,
+    );
+    push_flat_triangle(&mut builder, [base_left, apex, base_right], size);
+    push_flat_triangle(&mut builder, [base_right, apex, base_back_right], size);
+    push_flat_triangle(&mut builder, [base_back_right, apex, base_back_left], size);
+    push_flat_triangle(&mut builder, [base_back_left, apex, base_left], size);
+    builder.finish()
+}
+
+/// A sheared block whose top and bottom faces stay parallel.
+fn parallel_ramp_mesh() -> MeshData {
+    let half = 0.5;
+    let raw = [
+        Vector3::new(-half, -half, -half),
+        Vector3::new(half, -half, -half),
+        Vector3::new(half, -half, half),
+        Vector3::new(-half, -half, half),
+        Vector3::new(-half, half, half),
+        Vector3::new(half, half, half),
+        Vector3::new(half, half, half * 3.0),
+        Vector3::new(-half, half, half * 3.0),
+    ];
+    let mut bounds_min = raw[0];
+    let mut bounds_max = raw[0];
+    for point in &raw {
+        bounds_min = bounds_min.min(*point);
+        bounds_max = bounds_max.max(*point);
+    }
+    let center = (bounds_min + bounds_max) * 0.5;
+    let extent = bounds_max - bounds_min;
+    let normalized: Vec<Vector3> = raw
+        .iter()
+        .map(|point| {
+            Vector3::new(
+                (point.x - center.x) / extent.x,
+                (point.y - center.y) / extent.y,
+                (point.z - center.z) / extent.z,
+            )
+        })
+        .collect();
+    let mut builder = MeshBuilder::with_capacity(24, 36);
+    let size = Vector3::ONE;
+    push_flat_quad(
+        &mut builder,
+        [normalized[0], normalized[3], normalized[7], normalized[4]],
+        size,
+    );
+    push_flat_quad(
+        &mut builder,
+        [normalized[1], normalized[5], normalized[6], normalized[2]],
+        size,
+    );
+    push_flat_quad(
+        &mut builder,
+        [normalized[0], normalized[1], normalized[5], normalized[4]],
+        size,
+    );
+    push_flat_quad(
+        &mut builder,
+        [normalized[2], normalized[3], normalized[7], normalized[6]],
+        size,
+    );
+    push_flat_quad(
+        &mut builder,
+        [normalized[0], normalized[4], normalized[7], normalized[3]],
+        size,
+    );
+    push_flat_quad(
+        &mut builder,
+        [normalized[1], normalized[2], normalized[6], normalized[5]],
+        size,
+    );
+    builder.finish()
 }
 
 /// Generates the canonical mesh for a primitive shape and size.
@@ -907,8 +1407,34 @@ fn capsule_ring(
 
 #[cfg(test)]
 mod tests {
-    use super::{Bounds, MeshData, PartShape, primitive_mesh};
+    use super::{
+        Bounds, HEAD_ROUNDING, MeshData, PartShape, SpecialMeshShape, primitive_mesh,
+        rounded_box_mesh, special_mesh_unit,
+    };
     use rbx_math::Vector3;
+
+    fn check_outward_winding(label: &str, data: &MeshData) {
+        for triangle in 0..data.triangle_count() {
+            let base = triangle * 3;
+            let indices = [
+                data.indices[base] as usize,
+                data.indices[base + 1] as usize,
+                data.indices[base + 2] as usize,
+            ];
+            let corners = indices.map(|index| data.positions[index]);
+            let geometric = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+            if geometric.magnitude() < 1e-9 {
+                continue;
+            }
+            let average =
+                (data.normals[indices[0]] + data.normals[indices[1]] + data.normals[indices[2]])
+                    / 3.0;
+            assert!(
+                geometric.dot(average) >= 0.0,
+                "{label} triangle {triangle} winds against its normals"
+            );
+        }
+    }
 
     fn mesh(shape: PartShape, size: Vector3) -> MeshData {
         primitive_mesh(shape, size)
@@ -1044,6 +1570,86 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rounded_box_has_a_flat_front_and_rounded_corners() {
+        let head = rounded_box_mesh(Vector3::ONE, HEAD_ROUNDING);
+        assert_eq!(
+            head.bounds,
+            Bounds::from_center_size(Vector3::ZERO, Vector3::ONE)
+        );
+        // The front face stays flat over the inset rectangle.
+        let front: Vec<Vector3> = head
+            .positions
+            .iter()
+            .copied()
+            .filter(|position| (position.z + 0.5).abs() < 1e-6)
+            .collect();
+        assert!(!front.is_empty());
+        let max_x = front
+            .iter()
+            .fold(0.0_f32, |max, point| max.max(point.x.abs()));
+        let max_y = front
+            .iter()
+            .fold(0.0_f32, |max, point| max.max(point.y.abs()));
+        assert!((max_x - (0.5 - HEAD_ROUNDING.x)).abs() < 1e-5);
+        assert!((max_y - (0.5 - HEAD_ROUNDING.y)).abs() < 1e-5);
+        // The flat sides span most of the height, so the head is a rounded
+        // block rather than an ellipsoid; the front face is tall enough for
+        // the face decal.
+        let side_y = head
+            .positions
+            .iter()
+            .filter(|point| (point.x.abs() - 0.5).abs() < 1e-6)
+            .fold(0.0_f32, |max, point| max.max(point.y.abs()));
+        assert!((side_y - (0.5 - HEAD_ROUNDING.y)).abs() < 1e-5);
+        assert!((max_y * 2.0) > 0.6);
+        // Every cube corner is rounded away.
+        assert!(head.positions.iter().all(|point| {
+            !(point.x.abs() > 0.49 && point.y.abs() > 0.49 && point.z.abs() > 0.49)
+        }));
+        assert!(head.triangle_count() > 300);
+        check_outward_winding("Head", &head);
+    }
+
+    #[test]
+    fn special_meshes_have_unit_bounds_and_shared_geometry() {
+        for shape in [
+            SpecialMeshShape::Head,
+            SpecialMeshShape::Torso,
+            SpecialMeshShape::Prism,
+            SpecialMeshShape::Pyramid,
+            SpecialMeshShape::ParallelRamp,
+        ] {
+            let data = special_mesh_unit(shape);
+            let bounds = data.bounds;
+            assert!(
+                (bounds.min + Vector3::new(0.5, 0.5, 0.5)).magnitude() < 1e-5,
+                "{shape:?} min {:?}",
+                bounds.min
+            );
+            assert!(
+                (bounds.max - Vector3::new(0.5, 0.5, 0.5)).magnitude() < 1e-5,
+                "{shape:?} max {:?}",
+                bounds.max
+            );
+            assert!(data.triangle_count() > 0);
+            for (index, tangent) in data.tangents.iter().enumerate() {
+                let length =
+                    (tangent[0] * tangent[0] + tangent[1] * tangent[1] + tangent[2] * tangent[2])
+                        .sqrt();
+                assert!(
+                    (length - 1.0).abs() < 1e-5,
+                    "{shape:?} vertex {index} tangent length {length}"
+                );
+            }
+            check_outward_winding("SpecialMesh", &data);
+        }
+        assert!(std::sync::Arc::ptr_eq(
+            &special_mesh_unit(SpecialMeshShape::Head),
+            &special_mesh_unit(SpecialMeshShape::Head)
+        ));
     }
 
     #[test]

@@ -57,7 +57,10 @@ pub use material::{Material, MaterialCategory, MaterialProperties};
 pub use material_texture::{
     MATERIAL_ATLAS_COLUMNS, MATERIAL_ATLAS_ROWS, MATERIAL_TILE_SIZE, MaterialTextures,
 };
-pub use mesh::{Bounds, MeshData, MeshError, PartShape, clamp_part_size, primitive_mesh};
+pub use mesh::{
+    Bounds, MeshData, MeshError, PartShape, SpecialMeshShape, clamp_part_size, primitive_mesh,
+    rounded_box_mesh, special_mesh_unit,
+};
 pub use post::{
     Bloom, Blur, ColorCorrection, ColorGrading, ColorLut, ColorLutError, DepthOfField,
     GaussianKernel, PostEffect, PostEffectKind, SunRays, TonemapperPreset, combine_blur_sigmas,
