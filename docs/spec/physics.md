@@ -906,6 +906,7 @@ members are:
 | `Active` | `bool`, read-only | Whether the solver currently applies the constraint. Missing/invalid links, cross-world links, disabled constraints and constraints whose two attachments are on the same assembly are inactive. |
 | `Visible` | `bool` | Debug visualization only. |
 | `Color` | `BrickColor` | Debug visualization only. |
+| `GetDebugAppliedForce(bodyId)`, `GetDebugAppliedTorque(bodyId)` | `Vector3` | The force and torque the solver applied to one linked assembly during the latest worldstep, in world space. `bodyId` `0` (the default) selects the assembly that owns `Attachment0`, `1` selects the assembly that owns `Attachment1`; any other value names no linked assembly and reads the zero vector. |
 
 Constraint angles use degrees unless a class explicitly uses radians.
 Angular-velocity properties use radians per second (Decision; the public
@@ -1005,6 +1006,38 @@ but are part of the catalogue.
 `RocketPropulsion` and the surface-joint classes (`Snap`, `Glue`, `Rotate`,
 `Motor` surface variants) are not part of the compatibility contract beyond
 their rigid-joint effect in 3.5; see open question 19.
+
+#### 3.9.7 Debug force and torque read-back
+
+`GetDebugAppliedForce` and `GetDebugAppliedTorque` report what the solver
+actually applied during the most recent worldstep, not what the constraint's
+parameters ask for. The observable model is:
+
+- the value is the sum of every linear (force) or angular (torque) impulse
+  the constraint applied to the selected assembly during that worldstep,
+  divided by the worldstep duration, expressed in world space. Torque is taken
+  about the selected assembly's centre of mass;
+- the velocity-level solve of the constraint and the constant-force movers
+  (`VectorForce`, `Torque`, `LinearVelocity`, `AngularVelocity`, springs, the
+  rope winch and the hinge/prismatic actuators) are included. The position
+  projection that removes residual penetration is not an impulse and is not
+  included;
+- a disabled constraint, a constraint that is not active because its links are
+  missing or on the same assembly, a body the constraint does not link, a
+  constraint class the solver does not simulate (`RigidConstraint` becomes an
+  assembly joint; `AnimationConstraint`, `LineForce`,
+  `CylindricalConstraint`, `TorsionSpringConstraint` and
+  `UniversalConstraint` are not yet solved) and a world that has not stepped
+  all read the zero vector;
+- the values are rebuilt every worldstep. A frame that runs several worldsteps
+  reports the last one;
+- the reaction of a mover that applies force only to `Attachment0`'s assembly
+  is not part of `bodyId = 1`'s reading unless `ReactionForceEnabled` (or
+  `ReactionTorqueEnabled`) applies it.
+
+The impulse accessor is `World::constraint_impulse`, described in section 7.1.
+[[S18]](#sources) does not define these deprecated methods; the semantics
+above are the documented contract of this project.
 
 ### 3.10 Sleep system
 
@@ -1412,6 +1445,49 @@ gap in this revision: no CSG kernel exists. They answer with a dedicated typed
 error after their documented preconditions are checked; they are recorded as
 open question 35.
 
+### 3.12 Inverse kinematics (`IKControl`)
+
+`IKControl` generates a procedural pose by driving a kinematic chain toward a
+target. The chain is the ancestor path from `ChainRoot` to `EndEffector`
+through the rig's rigid joints: a part follows the `Motor6D` (or other rigid
+joint) that names it as `Part1`, an attachment or bone follows its nearest
+ancestral node, and a part without such a joint falls back to a part ancestor
+in the tree. The chain root is included; the end effector's frame is the
+pivot the solve drives.
+
+| Member | Meaning |
+|:-------|:--------|
+| `ChainRoot`, `EndEffector` | The two ends of the chain. A control whose chain does not resolve has no effect. |
+| `Target`, `Offset`, `EndEffectorOffset` | The goal frame is `Target.WorldCFrame * Offset`; `EndEffectorOffset` is applied to the end effector itself, moving the driven pivot and selecting the look axis of a `LookAt` solve. |
+| `Type` | `Transform` matches position and orientation, `Position` only position, `Rotation` only orientation, `LookAt` reaches toward the target and points the end effector's look (forward, `-Z`) axis at it. |
+| `Weight` | `[0, 1]`, clamped. The raw target is the end effector's current frame interpolated toward the goal by `Weight`, so `0` leaves the pose unchanged and `1` aims at the goal. |
+| `SmoothTime` | Seconds. The smoothed target approaches the raw target with the response of a critically damped spring; the discrete law is an exponential approach with time constant `SmoothTime`, sampled on the host's simulation clock. `0` disables smoothing, in which case the smoothed and raw targets are equal. |
+| `Pole` | An optional instance whose position chooses the bend side. The bend is rotated about the root-effector axis, so the pole cannot move the end effector. |
+| `Priority` | Ordering when several controls affect one rig; higher values are resolved later. This repository resolves controls in ascending `Ref` order within one priority and does not blend overlapping chains. |
+| `Enabled` | A disabled control is not resolved. |
+| `GetChainCount()` | The number of segments, one less than the number of nodes; `0` when the chain does not resolve. |
+| `GetChainLength()` | The sum of the world-space distances between consecutive nodes. |
+| `GetNodeWorldCFrame(index)`, `GetNodeLocalCFrame(index)` | The most recently solved node pose. `index` is 1-based from the chain root up to `GetChainCount() + 1`. An out-of-range index reads the identity frame, and so does a control with no resolved chain. |
+| `GetRawFinalTarget()`, `GetSmoothedFinalTarget()` | The goal frame before and after `SmoothTime` smoothing. |
+| `Solve()` | Re-solves once. It has `RobloxScript` security in the pinned dump, so a place script cannot call it; the engine solves enabled controls once per frame. |
+
+The solver is cyclic coordinate descent: for each node from the one nearest
+the end effector back to the root, it rotates that node and everything below
+it about the node's origin so the end effector's pivot lies on the ray from
+the node to the goal. It runs at most `IK_MAX_ITERATIONS` (64) passes and
+stops once the end-effector position error is at most `IK_TOLERANCE`
+(`1e-3` studs). Rotations preserve every segment length, the chain root's
+pivot never moves and the chain root itself may rotate. A target beyond the
+chain's reach leaves the chain extended toward it and reports the remaining
+distance instead of producing a non-finite pose. The solve is deterministic:
+the same chain and goal always produce the same frames.
+
+The orientation rules are applied after the position passes: `Transform` and
+`Rotation` align the end effector's frame with the goal's rotation, and
+`LookAt` aims the effector's look axis at the target position, using the
+chain's extension direction when the pivot coincides with the target. `Weight`
+blends the solved pose with the input pose, position and rotation alike.
+
 ## 4. Test vectors
 
 Unless a vector says otherwise, `Part` means a `Part` with `Shape = Block`,
@@ -1706,6 +1782,29 @@ missing corner `(2,2)` is not a mesh vertex and is not part of the hull.
 | MC14 | `MeshPart` whose mesh reference is empty or fails to load, `Size = (4,2,1)` | collision body is the `Box` of `Size`; `Mass = 5.6` |
 | MC15 | MC1 with `Size = (2,2,2)` | volume is eight times MC1; `Mass ≈ 0.9333333`; the rebuilt hull has the same shape scaled by `2` |
 | MC16 | Two `Hull` tetrahedra with `Size = (1,1,1)`, one at `(0,0,0)` and one at `(0.2,0.2,0.2)` | `GetPartsInPart` reports the pair; a `Blockcast` from the first along `+X` ignores it at travel zero (initial overlap) and hits a wall behind |
+
+### 4.12 Constraint impulses and inverse kinematics
+
+The impulse vectors use a gravity-free world unless stated otherwise; the
+forces are quoted in RMU per stud per second squared and are the average of
+one `1/240 s` worldstep.
+
+| ID | Setup | Expected |
+|:---|:------|:---------|
+| DC1 | `VectorForce` with `Force = (0,12,-4)`, `ApplyAtCenterOfMass = true` on one free part | after one worldstep `GetDebugAppliedForce(0)` is `(0,12,-4)`; `GetDebugAppliedTorque(0)` is zero; `GetDebugAppliedForce(1)` is zero |
+| DC2 | `Torque` with `Torque = (0,0,25)` on one free part | after one worldstep `GetDebugAppliedTorque(0)` is `(0,0,25)` and `GetDebugAppliedForce(0)` is zero |
+| DC3 | `SpringConstraint` between an anchored base (attachment at world `(0,1,0)`) and a free body at `y = 7` (attachment at `(0,6,0)`), `FreeLength = 2`, `Stiffness = 100`, `Damping = 0` | after one worldstep the base reads `+300·ŷ` and the body reads `-300·ŷ`; the two agree in magnitude and oppose in sign |
+| DC4 | `RopeConstraint` of length `3` between an anchored base and a body at `y = 4` moving away at `2` studs/s | after one worldstep the body reads a force along `-Y` and the base an equal force along `+Y` |
+| DC5 | A lone free part, or a constraint whose two attachments are on one assembly, or a disabled constraint | `GetDebugAppliedForce` and `GetDebugAppliedTorque` read zero; the impulse record is absent |
+| IK1 | Chain nodes `(0,0,0)`, `(0,2,0)`, `(0,4,0)`; `Position` target `(2,2.5,0)`; weight `1` | end-effector error `≤ 1e-3`; both segments stay `2` studs; the chain root's position is unchanged |
+| IK2 | IK1 with `Pole` at `(1,-10,0)` and then `(1,10,0)` | the elbow's `y` is negative and positive respectively; both poses still reach the target |
+| IK3 | IK1 with `LookAt` target `(3,2,1)` | the effector's look axis is within `≈ 0.045` radians of the direction to the target (`dot ≥ 0.999`) |
+| IK4 | IK1 with `Transform` target at `(2,2.5,0)` rotated `0.7` rad about `Z` | the effector's right axis matches the target's |
+| IK5 | `Rotation` target at `(10,10,10)` | the effector's position does not move; its rotation matches the target's |
+| IK6 | IK1 with weight `0` | the solved pose equals the input pose exactly |
+| IK7 | IK1 with an unreachable target at `(0,100,0)` | the reported error exceeds `90`; the chain extends along `+Y` to `(0,4,0)`; every coordinate stays finite |
+| IK8 | `GetChainCount` and `GetChainLength` on the IK1 chain | `2` segments and a length of `4` studs; a control without its required properties reads `0` and `0` |
+| IK9 | `GetNodeWorldCFrame(99)` or index `0` | the identity frame |
 
 ## 5. Open questions
 
@@ -2173,6 +2272,33 @@ separating-axis path covers touching and shallow pairs (3.4.3.3).
   the assembly-forming `JointKind::RigidConstraint`, `NoCollisionConstraint`
   is the pair filter of 3.7, and `Motor` remains a rigid joint whose
   `CurrentAngle` is solver-owned but not actuated.
+
+- **Constraint impulses.** The solver threads one `ConstraintImpulse` record
+  per prepared constraint through the worldstep. `apply_forces` and the
+  velocity iterations accumulate the linear impulses a constraint applies to
+  each linked assembly plus their moments about the assembly's centre of mass;
+  position projection is excluded. `World::constraint_impulse` returns the
+  record of the latest worldstep, rebuilt each step, and
+  `ConstraintImpulse::force`/`torque` divide by the step's `delta`. The script
+  layer maps `bodyId` 0/1 to the two records and reads the zero vector for
+  every other id.
+- **Inverse kinematics.** `rbx_physics::ik` is a pure CCD solver over world
+  frames (`IK_MAX_ITERATIONS = 64`, `IK_TOLERANCE = 1e-3` studs). Its rotations
+  use `atan2(|a×b|, a·b)` rather than `acos(a·b)`; the f32 cosine of a
+  near-parallel pair rounds to one before the angle is negligible, which would
+  stall the final passes above the tolerance. The chain is resolved by the
+  provider from the rigid-joint graph, so an R15-style flat part hierarchy and
+  a nested bone hierarchy both resolve. The script host solves every enabled
+  control once per frame, after the animation pass and before the physics
+  step, and keeps the solved frames for the node getters. The solved pose is
+  reported by those getters; it is not written back to part `CFrame`s, because
+  the engine's IK layers the pose under the physical assemblies rather than
+  teleporting them.
+- **Script tests for this slice.** `crates/player/tests/constraint_api.rs`
+  exercises the attachment axes, the bone rest/transformed frames, the IK
+  chain and target getters and the debug force read-back through a real place
+  and frame loop; `crates/rbx-physics/tests/constraint_impulses.rs` and
+  `inverse_kinematics.rs` pin the solver-level vectors of 4.12.
 
 ## 8. Frame-loop integration (this revision)
 

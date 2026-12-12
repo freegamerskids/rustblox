@@ -547,9 +547,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | Callbacks | 21 |
 | Events | 11133 |
 | Reflected function/callback members | 44573 |
-| Members with dedicated behaviour | 44300 |
-| Members with the not-implemented placeholder | 273 |
-| Distinct implemented member names | 3208 |
+| Members with dedicated behaviour | 44360 |
+| Members with the not-implemented placeholder | 213 |
+| Distinct implemented member names | 3221 |
 
 
 | Class | Properties | Readable | Gated | Refused | Functions | Callbacks | Events | Implemented |
@@ -567,15 +567,15 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `AdService` | 23 | 8 | 15 | 0 | 66 | 4 | 28 | 70 |
 | `AdvancedDragger` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `AirController` | 34 | 19 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `AlignOrientation` | 41 | 26 | 15 | 0 | 44 | 0 | 10 | 42 |
-| `AlignPosition` | 40 | 25 | 15 | 0 | 44 | 0 | 10 | 42 |
+| `AlignOrientation` | 41 | 26 | 15 | 0 | 44 | 0 | 10 | 44 |
+| `AlignPosition` | 40 | 25 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `AnalyticsService` | 24 | 8 | 16 | 0 | 58 | 0 | 10 | 58 |
-| `AngularVelocity` | 33 | 18 | 15 | 0 | 44 | 0 | 10 | 42 |
+| `AngularVelocity` | 33 | 18 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `AnimatedImageService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Animation` | 25 | 10 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `AnimationClip` | 28 | 11 | 17 | 0 | 42 | 0 | 10 | 42 |
 | `AnimationClipProvider` | 23 | 8 | 15 | 0 | 61 | 0 | 10 | 61 |
-| `AnimationConstraint` | 42 | 26 | 16 | 0 | 44 | 0 | 10 | 42 |
+| `AnimationConstraint` | 42 | 26 | 16 | 0 | 44 | 0 | 10 | 44 |
 | `AnimationController` | 23 | 8 | 15 | 0 | 44 | 0 | 11 | 44 |
 | `AnimationFromVideoCreatorService` | 23 | 8 | 15 | 0 | 46 | 0 | 10 | 46 |
 | `AnimationFromVideoCreatorStudioService` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 45 |
@@ -610,7 +610,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `AssetSoundEffect` | 25 | 10 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Atmosphere` | 30 | 15 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `AtmosphereSensor` | 26 | 11 | 15 | 0 | 43 | 0 | 11 | 42 |
-| `Attachment` | 36 | 21 | 15 | 0 | 47 | 0 | 10 | 42 |
+| `Attachment` | 36 | 21 | 15 | 0 | 47 | 0 | 10 | 47 |
 | `AudioAnalyzer` | 27 | 12 | 15 | 0 | 46 | 0 | 11 | 46 |
 | `AudioChannelMixer` | 24 | 9 | 15 | 0 | 45 | 0 | 11 | 45 |
 | `AudioChannelSplitter` | 24 | 9 | 15 | 0 | 45 | 0 | 11 | 45 |
@@ -664,7 +664,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `Backpack` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `BackpackItem` | 43 | 15 | 28 | 0 | 65 | 0 | 10 | 65 |
 | `BadgeService` | 23 | 8 | 15 | 0 | 51 | 0 | 12 | 51 |
-| `BallSocketConstraint` | 39 | 22 | 17 | 0 | 44 | 0 | 10 | 42 |
+| `BallSocketConstraint` | 39 | 22 | 17 | 0 | 44 | 0 | 10 | 44 |
 | `BanHistoryPages` | 24 | 9 | 15 | 0 | 44 | 0 | 10 | 42 |
 | `BaseCoreGuiConfiguration` | 24 | 9 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `BaseImportData` | 26 | 11 | 15 | 0 | 45 | 0 | 12 | 45 |
@@ -691,7 +691,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `BodyPosition` | 29 | 14 | 15 | 0 | 44 | 0 | 11 | 43 |
 | `BodyThrust` | 27 | 12 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `BodyVelocity` | 28 | 13 | 15 | 0 | 44 | 0 | 10 | 43 |
-| `Bone` | 39 | 24 | 15 | 0 | 47 | 0 | 10 | 42 |
+| `Bone` | 39 | 24 | 15 | 0 | 47 | 0 | 10 | 47 |
 | `BoolValue` | 24 | 9 | 15 | 0 | 42 | 0 | 11 | 42 |
 | `BoxHandleAdornment` | 37 | 21 | 16 | 0 | 42 | 0 | 14 | 42 |
 | `BranchService` | 23 | 8 | 15 | 0 | 56 | 0 | 13 | 56 |
@@ -753,7 +753,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `Configuration` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `ConfigureServerService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `ConnectivityService` | 24 | 8 | 16 | 0 | 43 | 0 | 10 | 43 |
-| `Constraint` | 29 | 14 | 15 | 0 | 44 | 0 | 10 | 42 |
+| `Constraint` | 29 | 14 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `ContentProvider` | 25 | 10 | 15 | 0 | 57 | 0 | 11 | 57 |
 | `ContextActionService` | 23 | 8 | 15 | 0 | 68 | 0 | 18 | 68 |
 | `ControlState` | 25 | 9 | 16 | 0 | 56 | 0 | 11 | 56 |
@@ -783,7 +783,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `CustomSoundEffect` | 25 | 10 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `CylinderHandleAdornment` | 40 | 24 | 16 | 0 | 42 | 0 | 14 | 42 |
 | `CylinderMesh` | 29 | 11 | 18 | 0 | 42 | 0 | 10 | 42 |
-| `CylindricalConstraint` | 61 | 46 | 15 | 0 | 44 | 0 | 10 | 42 |
+| `CylindricalConstraint` | 61 | 46 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `DataModel` | 48 | 26 | 22 | 0 | 86 | 1 | 25 | 82 |
 | `DataModelChangeLogService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `DataModelDiff` | 2 | 2 | 0 | 0 | 7 | 0 | 1 | 3 |
@@ -937,7 +937,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `HiddenPlayerService` | 24 | 8 | 16 | 0 | 42 | 0 | 10 | 42 |
 | `HiddenSurfaceRemovalAsset` | 25 | 8 | 17 | 0 | 42 | 0 | 10 | 42 |
 | `Highlight` | 32 | 15 | 17 | 0 | 42 | 0 | 10 | 42 |
-| `HingeConstraint` | 44 | 29 | 15 | 0 | 44 | 0 | 10 | 42 |
+| `HingeConstraint` | 44 | 29 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `Hint` | 24 | 9 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Hole` | 27 | 12 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Hopper` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
@@ -949,7 +949,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `HumanoidController` | 23 | 8 | 15 | 0 | 47 | 0 | 11 | 44 |
 | `HumanoidDescription` | 68 | 48 | 20 | 0 | 50 | 0 | 12 | 50 |
 | `HumanoidRigDescription` | 134 | 119 | 15 | 0 | 62 | 0 | 10 | 62 |
-| `IKControl` | 34 | 19 | 15 | 0 | 49 | 0 | 10 | 43 |
+| `IKControl` | 34 | 19 | 15 | 0 | 49 | 0 | 10 | 49 |
 | `ILegacyStudioBridge` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `IXPService` | 23 | 8 | 15 | 0 | 63 | 0 | 13 | 63 |
 | `ImageButton` | 109 | 71 | 38 | 0 | 49 | 0 | 37 | 49 |
@@ -994,9 +994,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `LegacyStudioBridge` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Light` | 27 | 12 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Lighting` | 47 | 30 | 17 | 0 | 49 | 0 | 11 | 44 |
-| `LineForce` | 34 | 19 | 15 | 0 | 44 | 0 | 10 | 42 |
+| `LineForce` | 34 | 19 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `LineHandleAdornment` | 36 | 20 | 16 | 0 | 42 | 0 | 14 | 42 |
-| `LinearVelocity` | 43 | 28 | 15 | 0 | 44 | 0 | 10 | 42 |
+| `LinearVelocity` | 43 | 28 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `LinkedInstanceService` | 23 | 8 | 15 | 0 | 50 | 0 | 12 | 50 |
 | `LinkingService` | 23 | 8 | 15 | 0 | 55 | 0 | 11 | 55 |
 | `LiveScriptingService` | 24 | 8 | 16 | 0 | 42 | 0 | 22 | 42 |
@@ -1130,8 +1130,8 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `PlaceSettings` | 23 | 8 | 15 | 0 | 226 | 0 | 10 | 226 |
 | `PlaceStatsService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `PlacesService` | 23 | 8 | 15 | 0 | 44 | 0 | 10 | 44 |
-| `Plane` | 29 | 14 | 15 | 0 | 44 | 0 | 10 | 42 |
-| `PlaneConstraint` | 29 | 14 | 15 | 0 | 44 | 0 | 10 | 42 |
+| `Plane` | 29 | 14 | 15 | 0 | 44 | 0 | 10 | 44 |
+| `PlaneConstraint` | 29 | 14 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `Platform` | 107 | 80 | 27 | 0 | 77 | 0 | 18 | 77 |
 | `PlatformCloudStorageService` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 45 |
 | `PlatformFriendsService` | 23 | 8 | 15 | 0 | 47 | 0 | 10 | 47 |
@@ -1172,7 +1172,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `PoseBase` | 26 | 11 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `PostEffect` | 24 | 9 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Preloaded` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `PrismaticConstraint` | 44 | 29 | 15 | 0 | 44 | 0 | 10 | 42 |
+| `PrismaticConstraint` | 44 | 29 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `ProceduralBehaviorSchedulerService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `ProceduralModel` | 45 | 16 | 29 | 0 | 67 | 0 | 10 | 65 |
 | `ProcessInstancePhysicsService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
@@ -1217,19 +1217,19 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `RequestOrchestratorService` | 23 | 8 | 15 | 0 | 50 | 0 | 20 | 50 |
 | `ReverbSoundEffect` | 30 | 15 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `RibbonNotificationService` | 23 | 8 | 15 | 0 | 43 | 0 | 14 | 43 |
-| `RigidConstraint` | 30 | 14 | 16 | 0 | 44 | 0 | 10 | 42 |
+| `RigidConstraint` | 30 | 14 | 16 | 0 | 44 | 0 | 10 | 44 |
 | `RobloxPluginGuiService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `RobloxReplicatedStorage` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `RobloxSerializableInstance` | 24 | 8 | 16 | 0 | 42 | 0 | 10 | 42 |
 | `RobloxServerStorage` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `RocketPropulsion` | 35 | 19 | 16 | 0 | 45 | 0 | 11 | 44 |
-| `RodConstraint` | 35 | 20 | 15 | 0 | 44 | 0 | 10 | 42 |
+| `RodConstraint` | 35 | 20 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `RolloutValidation` | 40 | 8 | 32 | 0 | 42 | 0 | 10 | 42 |
 | `RolloutValidationService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `RomarkRbxAnalyticsService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `RomarkService` | 23 | 8 | 15 | 0 | 43 | 0 | 11 | 43 |
 | `RootImportData` | 52 | 37 | 15 | 0 | 45 | 0 | 12 | 45 |
-| `RopeConstraint` | 38 | 23 | 15 | 0 | 44 | 0 | 10 | 42 |
+| `RopeConstraint` | 38 | 23 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `Rotate` | 30 | 15 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `RotateP` | 31 | 16 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `RotateV` | 31 | 16 | 15 | 0 | 42 | 0 | 10 | 42 |
@@ -1291,7 +1291,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `SkateboardPlatform` | 113 | 85 | 28 | 0 | 78 | 0 | 23 | 78 |
 | `Skin` | 24 | 9 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Sky` | 44 | 29 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `SlidingBallConstraint` | 44 | 29 | 15 | 0 | 44 | 0 | 10 | 42 |
+| `SlidingBallConstraint` | 44 | 29 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `SlimAnimationDataEntity` | 32 | 8 | 24 | 0 | 42 | 0 | 10 | 42 |
 | `SlimAnimationReplicationService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `SlimContentProvider` | 23 | 8 | 15 | 0 | 43 | 0 | 10 | 43 |
@@ -1314,7 +1314,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `SpecialMesh` | 31 | 16 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `SphereHandleAdornment` | 37 | 21 | 16 | 0 | 42 | 0 | 14 | 42 |
 | `SpotLight` | 30 | 15 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `SpringConstraint` | 40 | 25 | 15 | 0 | 44 | 0 | 10 | 42 |
+| `SpringConstraint` | 40 | 25 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `StackFrame` | 32 | 8 | 24 | 0 | 42 | 0 | 10 | 42 |
 | `StandalonePluginScripts` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `StandardPages` | 24 | 9 | 15 | 0 | 44 | 0 | 10 | 42 |
@@ -1424,8 +1424,8 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `TimerService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `ToastNotificationService` | 23 | 8 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `Tool` | 53 | 25 | 28 | 0 | 67 | 0 | 15 | 67 |
-| `Torque` | 31 | 16 | 15 | 0 | 44 | 0 | 10 | 42 |
-| `TorsionSpringConstraint` | 39 | 24 | 15 | 0 | 44 | 0 | 10 | 42 |
+| `Torque` | 31 | 16 | 15 | 0 | 44 | 0 | 10 | 44 |
+| `TorsionSpringConstraint` | 39 | 24 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `TotalCountTimeIntervalItem` | 24 | 8 | 16 | 0 | 44 | 0 | 10 | 44 |
 | `TouchInputService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `TouchTransmitter` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
@@ -1468,7 +1468,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `UITextSizeConstraint` | 25 | 10 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `UnionOperation` | 135 | 85 | 50 | 0 | 78 | 0 | 16 | 78 |
 | `UniqueIdLookupService` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 45 |
-| `UniversalConstraint` | 33 | 18 | 15 | 0 | 44 | 0 | 10 | 42 |
+| `UniversalConstraint` | 33 | 18 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `UnreliableRemoteEvent` | 23 | 8 | 15 | 0 | 45 | 0 | 13 | 45 |
 | `UnvalidatedAssetService` | 24 | 8 | 16 | 0 | 45 | 0 | 10 | 45 |
 | `UserGameSettings` | 99 | 21 | 78 | 0 | 53 | 0 | 13 | 53 |
@@ -1482,7 +1482,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `ValueCurve` | 26 | 10 | 16 | 0 | 50 | 0 | 10 | 50 |
 | `Vector3Curve` | 23 | 8 | 15 | 0 | 46 | 0 | 10 | 46 |
 | `Vector3Value` | 24 | 9 | 15 | 0 | 42 | 0 | 11 | 42 |
-| `VectorForce` | 32 | 17 | 15 | 0 | 44 | 0 | 10 | 42 |
+| `VectorForce` | 32 | 17 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `VehicleController` | 23 | 8 | 15 | 0 | 47 | 0 | 11 | 44 |
 | `VehicleSeat` | 114 | 88 | 26 | 0 | 78 | 0 | 18 | 78 |
 | `VelocityMotor` | 34 | 19 | 15 | 0 | 42 | 0 | 10 | 42 |

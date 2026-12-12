@@ -2521,9 +2521,16 @@ world. The two sides meet at the `WorldQueries` trait exported by `rbx-script`
 **Provider surface.** The trait covers `Raycast`, `Blockcast`, `Spherecast`,
 `Shapecast`, `GetPartsInPart`, `GetPartBoundsInBox`, `GetPartBoundsInRadius`
 and the derived `BasePart` members `AssemblyMass`, `AssemblyCenterOfMass`,
-`AssemblyRootPart`, `Mass` and `GetMass`. Filter roots travel as `Ref`s; the
-provider resolves them to its own part ids. The host unions the new and legacy
-lists before the call:
+`AssemblyRootPart`, `Mass` and `GetMass`. It also covers the constraint and
+inverse-kinematics members: `Constraint:GetDebugAppliedForce` and
+`GetDebugAppliedTorque` read the impulse the solver recorded for the latest
+worldstep (`rbx-physics` keeps it per constraint), `IKControl` resolves its
+chain through `WorldQueries::ik_chain` and solves it through
+`WorldQueries::solve_ik`, and `WorldQueries::world_frame` supplies the world
+frame of a target or pole instance. The host solves every enabled `IKControl`
+once per frame, after the animation pass and before the physics step. Filter
+roots travel as `Ref`s; the provider resolves them to its own part ids. The
+host unions the new and legacy lists before the call:
 
 - an include restriction exists when `IncludeInstances` is not `nil` or when
   the legacy `FilterType` is `Include`; an empty include list permits nothing;
