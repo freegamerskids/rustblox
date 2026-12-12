@@ -393,6 +393,27 @@ for steady packets.
 
 ## 2. `Open Connection Request 2` and `Open Connection Reply 2`
 
+### 2.0 The RUPP opt-in byte in OCR1 (N1 HIGH, live HIGH)
+
+Before any sealed OCR2 is considered, the client's plaintext `Open Connection
+Request 1` (`0x7B`) opts in to RUPP reply headers. The 0.750 client's OCR1
+builder (N1 0x102bbfabc) writes:
+
+```
+0x7B ‖ magic(16) ‖ protocol_version(5) ‖ 0x01 ‖ zero padding to the MTU probe
+```
+
+The `0x01` immediately after the protocol version is not padding: the
+server-side handler reads it, logs `Client opt in to receiving Rupp headers`
+(N1 0x102bbfb55) and the reply then carries a RUPP header. Without the byte
+the edge answers with a bare RakNet datagram (live: bare `0x7E`); with it the
+reply is `01 00 00 04 ‖ 0x7E ‖ ...` (live: the four-byte RUPP envelope).
+`RuppTransport` now normalizes this byte on every OCR1 it frames
+(`rbx-net/src/roblox/rupp.rs`, `OCR1_OPT_IN`).
+
+The opt-in changes only reply framing; it does not by itself make a sealed
+OCR2 acceptable (see §8.2).
+
 ### 2.1 Where the keys come from (N1 HIGH for the join-script fields)
 
 The join script (GameJoin `joinScript`) carries the server's per-join X25519
@@ -453,8 +474,8 @@ Sealed box plaintext (written after the header, before the nonce/tag):
 | `mtu` | u16 | the MTU negotiated by Reply 1 |
 | `format` | u8 | cipher format for steady traffic: 1 = ChaCha20-Poly1305, 2 = AES-256-GCM (`sub_102be1a5c() + 1`) |
 | `box_version` | u8 | literal `4` (N1 0x102bc62f0) |
-| `addr_complement` | u32 | bitwise NOT of the endpoint address word at bytes 4..8 of a BSD-style `sockaddr_in` (N1 0x102bc631a-0x102bc633a reads `[conn+4]`; `conn+0..0x1f` is the copy made by 0x102baab28). For an IPv4 endpoint those four bytes are the address octets in network order, read as a little-endian u32, so the field is `~LE32(a.b.c.d)`. Example: 192.0.2.1 → `FEFDFF3F` → bytes `3F FF FD FE` (the same inverted form RakNet uses for the address in OCR2). |
-| `addr_word` | u16 | `bswap16(server_port)`: the `sin_port` field at bytes 2..4 of the same `sockaddr_in`, which is network order (N1 0x102baafb8 reads `[conn+2]`, 0x102bab564 stores `rol16(port,8)` at `+2`; the native port is also stored at `+0x1C`). Example: port 53640 (`0xD188`) → bytes `D1 88`. |
+| `addr_complement` | u32 | bitwise NOT of the endpoint address word at bytes 4..8 of a BSD-style `sockaddr_in` (N1 0x102bc631a-0x102bc633a reads `[conn+4]`; `conn+0..0x1f` is the copy made by 0x102baab28). For an IPv4 endpoint those four bytes are the address octets in network order, read as a little-endian u32, so the register value is `~LE32(a.b.c.d)`. The writer stores that value in native (little-endian) memory and the byte-aligned write path reverses it (`0x102ba4124`, §2.2.1), so the **wire bytes are `LE32(~LE32(a.b.c.d))`**: 192.0.2.1 gives register `FEFDFF3F` and wire `FE FD FF 3F`. |
+| `addr_word` | u16 | the `sin_port` field at bytes 2..4 of the same `sockaddr_in`, read as a native u16 (N1 0x102baafb8 loads `[conn+2]`; 0x102bab564 stores `rol16(port,8)` there). The write path then reverses the two bytes, so the **wire bytes are the network-order port**: port 53640 (`0xD188`) gives the register value `0x88D1` and wire `88 D1`. |
 | `alt_block` | 4+2 | present only under a second feature flag (`0x10771bf10`): the same two words computed from a second endpoint/config blob (N1 0x102bc6368-0x102bc6413). Send nothing unless that flag is known to be on. |
 | `preauth_echo` | 1+n | the 8-bit length of the paired preauth string and its bytes; otherwise a single zero byte. The string is `string1` from `preauth-tokens.md` (usually 32 bytes) and the parser does not re-run the chain check on it. |
 
@@ -462,6 +483,35 @@ Then nonce12 and tag16 as in §1.5, and finally zero padding to `mtu-40`
 bytes, all before the RUPP wrapper is added. `box_len` excludes the nonce/tag
 and the padding; the receiver uses `aad_len + box_len + 28` (N1 0x102bc65a4
 grows the stream to `mtu-40`, 0x102bbb7a2 validates the declared extent).
+
+### 2.2.1 Multi-byte field order in the OCR2 writer (N1 HIGH)
+
+The writer's bit stream has two write paths at every multi-byte integer
+(0x102ba34aa): a byte-aligned fast path that `memcpy`s the source buffer
+whenever the bit position and length are multiples of eight, and a
+bit-at-a-time path otherwise. Every call site in the OCR2 writer selects the
+source buffer through `0x102ba4124`, which is a **byte-reverse copy**
+(`dst[i] = src[len-1-i]`); the branch that writes the unreversed buffer is
+guarded by a flag whose getter (`0x102ba411c`) is a stub returning 0. The
+effect is that the native little-endian register value is reversed before the
+memcpy, so every multi-byte field on the wire is big-endian:
+
+| Field | Wire order |
+|-------|------------|
+| header `box_len` (u16, offset 19) | big-endian |
+| header `kex_version` (u16, offset 21) | big-endian |
+| box capability word (u64) | big-endian |
+| box connection id (u64) | big-endian |
+| box `mtu` (u16) | big-endian |
+| box `addr_complement` / `addr_word` | as §2.2 |
+| nonce (8-byte counter), tag, public key, strings | raw bytes, never reversed |
+
+The first box u64 is the capability word built by `0x102baa27f` (base
+`0x4000B00800` plus flag-selected bits; the 0.745 capture carries
+`0x4000B80880`). The second u64 is a per-connection value obtained from a
+virtual call at `vtable+0x1D0`; random per connection reproduces the observable
+shape. The 0.745 capture's 33/32 preauth record and the 0.750 absent form both
+fit this layout; §8.2 records the live variants.
 
 ### 2.3 Reply 2 (N1 HIGH for the client's reader)
 
@@ -876,25 +926,22 @@ QUIC path as a shortcut.
 | Synthetic KDF/AEAD reference (Python) | reproduces the vector in §1.7 and the ChaCha20 zero-key test vector |
 | Live transport probe (S1 §5.6a.1, prior work) | Reply 1 reached; plaintext OCR2 dropped; QUIC Retry only |
 | Full live join with our client | blocked at OCR2; no 0x9B or spawn traffic observed |
+| OCR2 variant matrix (§8.2, 2026-12-12) | 13 variants, all silent after Reply 1 |
+| Official-client log on this host (2026-12-12) | joined the same RCC build over RbxTransport (QUIC), not RakNet |
 
 ## 8. Open questions and judgement calls
 
 Each item names the owner-facing decision and the cheapest measurement.
 
-1. **KDF transcript order / key halves (blocking a live join).** §1.2 is the
-   client's derivation. The server must use the same order with role labels.
-   Test: implement §1–§2, send OCR2 with a real join script's
-   `EphemeralEarlyPubKey`, and watch for Reply 2. Debug ladder, cheapest
-   first, changing one thing at a time:
-   a. swap `K_a`/`K_b` (seal with the other half);
-   b. use the other epoch's transcript order (the handshake and session orders
-      are opposite, §1.2 — this is the most likely mistake);
-   c. drop the public keys (`SHA-512(DH)` only);
-   d. replace SHA-512 with HKDF-SHA256 (empty salt/info) over `DH ‖ own_pub`;
-   e. replace the 8-byte nonce law with the 12-byte IETF nonce for ChaCha.
-   Each failure is distinguishable by whether OCR2 is answered at all (a bad
-   box should be dropped silently) versus Reply 2 arriving but failing to
-   open (a KDF/direction mismatch).
+1. **KDF transcript order / key halves (resolved for the handshake).** The
+   two-key derivation is confirmed from N1: `derive2` (0x102ba1dd2) hashes
+   `DH ‖ own_pub ‖ peer_pub`, seals with `+0xC0 = digest[32..64]` and opens
+   with `+0xE0 = digest[0..32]`; the writer's seal call selects `+0xC0` in
+   the two-key mode (§1.2, §2.2.1). The live matrix in §8.2 used exactly this
+   derivation. Remaining uncertainty is the *steady* epoch: the two-key
+   `derive1` (0x102ba1e74) reuses the own-first transcript, while our
+   `derive_session` hashes peer-first per §1.2's four-key path. That is
+   Q9-adjacent and cannot be observed until Reply 2 arrives.
 2. **`kex_version` and the Reply 2 header shape (MED).** OCR2's header is 23
    bytes before the optional strings (including the 32-byte public key), with
    `box_len` at 19 and `kex_version` at 21. Reply 2's reader skips only 21
@@ -914,24 +961,30 @@ Each item names the owner-facing decision and the cheapest measurement.
    globals (0x107ae5fa0, 0x107ae6000), not from the join script; find their
    producer or copy the values the engine derives. This is the second-largest
    unknown after the challenge.
-4. **The preauth record (MED, now specified).** `preauth-tokens.md` gives the
-   record layout, the 33/32/50-byte token chain, the KeyRing `PreAuthKey`
-   lookup, the HMAC-SHA-512 construction and the validator's four verdicts.
-   This 0.750 image has no live writer for the record pointer, so a client
-   built from it sends the absent form (`A=0, len=0`) unless the live build
-   differs; that prediction is coupled to the OCR2 `kex_version`, because the
-   same gate byte is compared with `(kex_version != 0)`. The 0.745 capture's
-   `A=0x12`/33/32 shape fits the specified chain. Do not send a verdict
-   string. The remaining live questions (whether the edge requires a record,
-   the outer tag's meaning, the KeyRing version in use, the live
-   `kex_version`) are listed in `preauth-tokens.md` §8.
-5. **`addr_complement` / `addr_word` in the OCR2 box (MED).** They are
-   `~LE32(ipv4 octets)` and `bswap16(port)` of the endpoint the Reply 1 came
-   from — the RUPP/Udmux relay, not the RCC `MachineAddress`. Example:
-   192.0.2.1:53640 → `FEFDFF3F`, `88D1`. If a server rejects OCR2 with an
-   endpoint-related log, try the `MachineAddress:ServerPort` values instead,
-   then zero both fields to see whether they are advisory. The optional
-   `alt_block` should be omitted.
+4. **The preauth record (HIGH for the gate, key-blocked).**
+   `preauth-tokens.md` gives the record layout, the 33/32/50-byte token chain,
+   the KeyRing `PreAuthKey` lookup, the HMAC-SHA-512 construction and the
+   validator's four verdicts. The verifier wrapper (0x102bc69d4) returns
+   `Pass` **only** when the per-connection gate is not 1; when it is 1, an
+   absent record (length 0, not 32/33/50) returns `Fail`, and `Fail` is
+   silent. The gate is the same byte the parser compares with
+   `(kex_version != 0)` (0x102bbb9ce), and the live join advertises `send=5`
+   with a nonzero key document, so a live RCC reached this way enforces the
+   chain. The matrix in §8.2 rules out the alternatives we can control
+   (endpoint, key source, kex 0 with the four built-in keys, MTU/padding,
+   caps, connection id, RUPP framing, header/box versions). The remaining
+   requirement is the issuer's `PreAuthKey` KeyRing material; the probe
+   harness mints the 33/32 form once `--preauth-key <tag>=<hex>` is supplied.
+   Do not send a verdict string, and do not extract the key from the client:
+   a user-supplied KeyRing config is the sanctioned source (`preauth-tokens.md`
+   §7).
+5. **`addr_complement` / `addr_word` in the OCR2 box (MED).** They are the
+   register value `~LE32(ipv4 octets)` and the native u16 of the port, each
+   byte-reversed by the writer, i.e. wire bytes `LE32(~LE32(a.b.c.d))` and the
+   network-order port (§2.2, §2.2.1): 192.0.2.1:53640 → `FE FD FF 3F`,
+   `88 D1`. Live, both the RUPP relay address and the RCC
+   `MachineAddress:ServerPort` were tried (§8.2) and neither changed the
+   outcome. The optional `alt_block` should be omitted.
 6. **`0x9B` challenge (blocker).** §4. Whether our join even receives one is
    unknown. Do not build a solver speculatively; capture first.
 7. **Spawn gate response id (OPEN).** `0x92`'s response is unidentified. If
@@ -958,6 +1011,57 @@ Each item names the owner-facing decision and the cheapest measurement.
 | Replication flows, no character | place-ID spawn gate (§5) | `0x92` sent with a fresh nonce; look for `0x95`/`0x98`/`0x15`, and for `Player.Character` records on `0x83` |
 | `0x9B` received | challenge required (§4) | capture the program; do not answer with a guess |
 
+### 8.2 Live OCR2 matrix (2026-12-12)
+
+Harness: `crates/player/examples/join_probe.rs` (dev-only example). It
+fetches a fresh Game Join response per row, sends OCR1 with the RUPP opt-in
+byte, records Reply 1, then sends one sealed OCR2 under the row's parameters
+and drains the socket for 3 s. Place `920587237`, RCC build
+`0.750.0.7502040`, UDMUX relay `128.116.x.y`, join `send=5`. Every row got
+Reply 1 (`rupp4/1243`: the `01 00 00 04` envelope and MTU 1243) and **no
+datagram after OCR2**.
+
+| Row | Peer key | kex | addr words | MTU / inner pad | other | Reply |
+|-----|----------|----:|------------|-----------------|-------|-------|
+| baseline-ephemeral | `EphemeralEarlyPubKey` | 5 | relay | 1200 / 1129 | — | none |
+| document-key | `ClientPublicKeyData` id 5 | 5 | relay | 1200 / 1129 | — | none |
+| document-first | first document version | 5 | relay | 1200 / 1129 | — | none |
+| document-inner-addr | document | 5 | `MachineAddress` | 1200 / 1129 | — | none |
+| document-reply-mtu | document | 5 | relay | 1243 / 1172 | — | none |
+| document-pad40 | document | 5 | relay | 1200 / 1160 | inner pad `mtu-40` | none |
+| document-caps-base | document | 5 | relay | 1200 / 1129 | caps `0x4000B00800` | none |
+| document-connid-zero | document | 5 | relay | 1200 / 1129 | second u64 = 0 | none |
+| document-bare | document | 5 | relay | 1200 / 1129 | OCR2 without RUPP | none |
+| document-empty-rupp | document | 5 | relay | 1200 / 1129 | four-byte RUPP header | none |
+| document-kex0 | document | 0 | relay | 1200 / 1129 | gate-off probe | none |
+| document-header4 | document | 5 | relay | 1200 / 1129 | header version 4 | none |
+| document-box3 | document | 5 | relay | 1200 / 1129 | box version 3 | none |
+
+Additional rows outside the committed matrix (throwaway probes, same
+protocol): all four built-in early keys at `kex = 0`; the percent-decoded
+base64 **text** of both join keys truncated to 32 bytes; the RUPP endpoint TLV
+set to the relay address; an unconnected ping after OCR1 (no answer). All
+silent.
+
+What the matrix rules out as *sufficient* causes: the endpoint (relay vs
+inner), the peer-key source among everything the join supplies, `kex = 0`
+with the built-in keys, the MTU/padding target, the capability word, the
+connection id, RUPP framing on the OCR2, and the header/box version bytes.
+What it cannot rule out is a malformed *sealed* box that the server drops
+before any log: the server emits no rejection datagram for a failed decrypt,
+a failed kex check, or a failed preauth verdict, so all three look identical
+from our socket.
+
+The decisive static input is the preauth gate: with the gate on (the value
+the join's `send=5` implies), an absent record returns `Fail` before the box
+is even opened, and `Fail` produces silence. The official client observed on
+this host (Sober, client 2.748, same RCC build) selected RbxTransport/QUIC
+(`Transport selection: useRbxTransportEnabled=true`) and never opened a RakNet
+OCR2, so it provides no counter-example; the 0.745 capture used RakNet with a
+33/32 chain. Conclusion: the remaining candidate is a valid preauth chain
+minted with the issuer's KeyRing `PreAuthKey`; the harness supports that test
+via `--preauth-key` and `--pepper` without carrying keys in the tree.
+
 ## 9. Implementation hand-off checklist
 
 The minimum a client must do to advance past the current wall:
@@ -965,8 +1069,10 @@ The minimum a client must do to advance past the current wall:
 1. Parse the join script; take `EphemeralEarlyPubKey`, `ClientTicket`,
    `SessionId`, place id and the security-key blob.
 2. Generate an X25519 keypair; derive `K_a/K_b` (§1.2).
-3. Wrap OCR2 in RUPP (already implemented, S1 §18) and send the §2.2 layout
-   with the box sealed by §1.5.
+3. Wrap OCR2 in RUPP (already implemented, S1 §18), opt in on OCR1 (§2.0),
+   and send the §2.2 layout with the box sealed by §1.5. A gate-on RCC also
+   needs the §2.2 preauth block; absent, it is dropped before decryption
+   (§8.2).
 4. On Reply 2, open the box, take the server session key, derive the steady
    pair, and switch to §1.6 sealing for every datagram.
 5. Send `0x92` with a fresh random `varsint64` nonce (not the place id),

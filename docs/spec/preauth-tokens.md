@@ -10,7 +10,19 @@
 > With no legitimate KeyRing source in hand, the RakNet path is blocked by key
 > material; QUIC/WebTransport (`join-security.md` §6) is the only transport we
 > can ship today. Do not guess, fake or hard-code a chain. §9 records the
-> three experiments and their limits.
+> experiments and their limits.
+>
+> **Update (2026-12-12, §9.5).** A 13-row live matrix that varied the endpoint,
+> every key the join supplies, `kex = 0` with the four built-in keys, the
+> MTU/padding target, the capability word, the connection id, the RUPP framing
+> and the header/box version bytes produced Reply 1 and silence for every row.
+> The 0.750 client's two-key OCR2 builder reads the KeyRing application
+> `RakNetEarlyPublicKey` (N1 0x102ba21b6); the server's four-key derive reads
+> `RakNetEarlyPublicKey` **and** `RakNetEarlySecretKey` (N1 0x102ba22b6). The
+> official client on this host joined the same RCC build over RbxTransport
+> (QUIC), so it provides no RakNet counter-example. The preauth gate remains
+> the only identified rejection point we cannot satisfy from join data; the
+> probe harness now mints the 33/32 form when given `--preauth-key`.
 
 Status: behavioural/algorithmic spec (owner-authorised reversal, 2026-12-12),
 pinned to `RobloxPlayer` 0.750.0.7502041. This document specifies the record
@@ -418,26 +430,30 @@ Intermediate values:
 
 ```
 Kd(0x12) = HMAC-SHA-512(K18, P)[:32]
-         = de50250f4b9b61b6b25a2eb3c09215c4c12501d58c3bf0597ea89b79f67a2da0
+         = 9376e357802456f9e23f2f5f39b844c3376260bd35e01df58b043f8511f7d59c
 Kd(0x06) = HMAC-SHA-512(K6,  P)[:32]
-         = 9e2fd59342eda0be00ef45daebbebc2f4b33cd4b690850c89a7ada35f68a37a7
+         = af8b14f781f25d5c0ad07e31d3eb6e55e5471d683f72e7f61edf0f94dd3ebcc7
 message  = X ‖ P
          = 8899aabbccddeeff0011223344556677
            7262782d707265617574682d766563746f722d706570706572
 digest(0x12) = HMAC-SHA-512(Kd(0x12), message)[:16]
-             = 78c48dd9dd872678728cbc518e085539
+             = 2c46f67ebabfbf8b57a305865724ac29
 digest(0x06) = HMAC-SHA-512(Kd(0x06), message)[:16]
-             = 41965ea3b09a8c874b3e675f64253052
+             = 998332a5383a3b150547a8e1dcece0c7
 ```
+
+(The first publication of this vector carried arithmetic errors in `Kd` and
+both digests. The values above are recomputed with RFC 2104 HMAC-SHA-512 and
+are asserted by `crates/player/examples/join_probe.rs`'s unit test.)
 
 Outputs:
 
 ```
-string0 = 8899aabbccddeeff0011223344556677 12 78c48dd9dd872678728cbc518e085539   (33 bytes)
-string1 = 8899aabbccddeeff0011223344556677 41965ea3b09a8c874b3e675f64253052     (32 bytes)
+string0 = 8899aabbccddeeff0011223344556677 12 2c46f67ebabfbf8b57a305865724ac29   (33 bytes)
+string1 = 8899aabbccddeeff0011223344556677 998332a5383a3b150547a8e1dcece0c7     (32 bytes)
 record blob (A=0x12) =
-  12 21 8899aabbccddeeff00112233445566771278c48dd9dd872678728cbc518e085539
-  20 8899aabbccddeeff001122334455667741965ea3b09a8c874b3e675f64253052
+  12 21 8899aabbccddeeff0011223344556677122c46f67ebabfbf8b57a305865724ac29
+  20 8899aabbccddeeff0011223344556677998332a5383a3b150547a8e1dcece0c7
 ```
 
 (`12 21` = `A=0x12`, `len0=33`; `20` = `len1=32`; the blob is the logical
@@ -451,10 +467,10 @@ With the same keys and prefix and `P = ""` the lookup returns the raw keys,
 so:
 
 ```
-digest(0x12) = HMAC-SHA-512(K18, X)[:16] = 8050e00c615c06d4e69098f4a0bc3457
-digest(0x06) = HMAC-SHA-512(K6,  X)[:16] = 1ed7466ea3603ba0518e5d8989297d83
-string0 = 8899aabbccddeeff0011223344556677 12 8050e00c615c06d4e69098f4a0bc3457   (33 bytes)
-string1 = 8899aabbccddeeff0011223344556677 1ed7466ea3603ba0518e5d8989297d83     (32 bytes)
+digest(0x12) = HMAC-SHA-512(K18, X)[:16] = 47d8d5773d7d63096fd9053f11465034
+digest(0x06) = HMAC-SHA-512(K6,  X)[:16] = af87aaef37e4ed291f6fee416fcbdf4c
+string0 = 8899aabbccddeeff0011223344556677 12 47d8d5773d7d63096fd9053f11465034   (33 bytes)
+string1 = 8899aabbccddeeff0011223344556677 af87aaef37e4ed291f6fee416fcbdf4c     (32 bytes)
 ```
 
 This is the form to test against a peer that runs with an empty pepper.
@@ -935,3 +951,37 @@ then a minted 33/32 chain at `kex 5`; until then the RakNet path cannot be
 completed by our code alone, and the QUIC/WebTransport transport is the only
 one we can ship. Never extract the key from the binary, a running client or
 its memory; that is the one road this project does not take.
+
+### 9.5 Live OCR2 matrix and the KeyRing applications (2026-12-12)
+
+The dev-only harness (`crates/player/examples/join_probe.rs`) fetched a fresh
+Game Join response per row, sent OCR1 with the RUPP opt-in byte
+(`join-security.md` §2.0), then one sealed OCR2 and drained for 3 s. Thirteen
+rows covered: the Ephemeral and both document key selections, relay vs
+`MachineAddress` address words, the Reply-1 MTU and the `mtu-40` inner pad,
+the base capability word, a zero connection id, bare and four-byte RUPP
+framing, `kex = 0`, and header/box version 4/3. Every row received Reply 1
+(`01 00 00 04` envelope, MTU 1243) and nothing after OCR2. Throwaway rows also
+tried all four built-in early keys at `kex = 0`, the base64 **text** of both
+join keys truncated to 32 bytes, a relay-valued RUPP endpoint TLV, and an
+unconnected ping after OCR1; all silent.
+
+Static detail that narrows the key question: the client KeyRing application
+names exist as five lazy-built static strings —
+`RakNetEarlyPublicKey`, `RakNetEarlySecretKey`,
+`RakNetEphemeralEarlyPublicKey`, `RakNetEphemeralEarlySecretKey` and
+`RbxTransportEphemeralEarlyPublicKey` (N1 0x106d022ea, 0x106d022ff,
+0x106d0231d, 0x106d0233b). The two-key OCR2 builder reads only
+`RakNetEarlyPublicKey` (0x102ba21b6); the server-side four-key derive reads
+`RakNetEarlyPublicKey` and `RakNetEarlySecretKey` (0x102ba22b6), padding each
+value to 32 bytes. The join supplies public values only; the secret application
+never appears in the join response. That is consistent with the server minting
+a per-join keypair and the client receiving its public half, but it does not
+supply the `PreAuthKey` version values the gate needs.
+
+The decisive gate fact stands: with the gate byte at 1 (the value implied by
+the join's `send = 5` and the parser's `(kex_version != 0)` comparison), an
+absent record returns `Fail` before decryption, and every failure mode is
+silent. The harness now accepts `--preauth-key <tag>=<64-hex>` and
+`--pepper <hex>`, mints the 33/32 form by §3, and embeds it in the header and
+box; that is the next experiment once a legitimate KeyRing value is supplied.

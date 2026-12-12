@@ -468,7 +468,14 @@ using the bare form.
 
 The live edge answers `0x7B` Open Connection Request 1 with a bare `0x7E`
 Reply 1 (negotiated MTU 1243 in one sample; 1200 in another) once the RUPP
-header carries the join token. A **plaintext** `0x78` Open Connection
+header carries the join token.
+
+**RUPP opt-in byte (live 2026-12-12, N1 0x102bbfabc).** OCR1's first padding
+byte is not zero in the current client: it writes `0x7B ‖ magic ‖ 5 ‖ 0x01`
+and the server logs `Client opt in to receiving Rupp headers` (N1 0x102bbfb55).
+With that byte our probe's Reply 1 changes from a bare `7E 00 FF …` to
+`01 00 00 04 7E 00 FF …`; without it the edge replies bare. `RuppTransport`
+normalizes the byte on every OCR1 it frames. A **plaintext** `0x78` Open Connection
 Request 2 is then silently dropped: no Reply 2 arrives, with the exact
 46-byte field layout in 5.5.
 
