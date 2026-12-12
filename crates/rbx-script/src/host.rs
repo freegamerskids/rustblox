@@ -451,7 +451,9 @@ impl HostState {
     /// Sets the local user id and rebuilds its Level-1 session.
     pub(crate) fn set_local_user_identity(&mut self, user_id: Option<i64>) {
         self.local_user_id = user_id;
-        self.sessions.clear();
+        // Structural navigation sessions (`level1`, `level2a`, ...) belong to
+        // the app's session layer; nominating the local user must not drop
+        // them. Only the Level-1 user session metadata is replaced.
         self.session_tag = "L1".to_owned();
         if let Some(user_id) = user_id {
             let mut metadata = std::collections::HashMap::new();
