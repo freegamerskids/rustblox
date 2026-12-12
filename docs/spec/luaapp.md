@@ -816,8 +816,26 @@ Observed from `player app --headless --frames 300`, the deep-link run with
     `initializeLuaAppWithLoggedInUser` → `startLuaApp`/`userDidLogin`, not a
     script-name special case in the engine.
 
+13. **Authenticated shell, remaining feed blocker.** With the caller's valid
+    `.ROBLOSECURITY` file, the launcher bridge now moves the shell off the
+    landing page: the run shows the home top bar, the For-you tab and the home
+    loading container. The discovery request is still rejected by
+    `apis.roblox.com/discovery-api/omni-recommendation` with `500` and an empty
+    body because the request carries `"sessionId": []`. The session calls
+    observed during boot are the `SessionService` hierarchy
+    (`level1`/`level2a`/`level2b`, Startup/Home/HomePage); the app asks
+    `GetSessionID("level2a")` and `GetSessionID("level2b")` but the host's
+    session service currently returns the same root id for every structural
+    name. The next engine-side gap is therefore the native per-structural
+    session-id mapping (and its session objects on the wire), not the CSRF
+    exchange, the credential attachment or the launcher entry. The rest of the
+    authenticated feed, charts, details and Play handoff are unreachable until
+    that mapping is reproduced.
+
 Confidence: High for items 1–5 (captured GUI tree, request log, message-bus
 trace); item 6 is untested on the current shell. Item 11 is inferred from the
 bundled module's exports and the official startup log, not from a captured
 native call. Item 12's entry names and argument shape are observed in the
-pinned chunk; the launch call is reproduced, not decompiled.
+pinned chunk; the launch call is reproduced, not decompiled. Item 13 is
+observed from an authenticated `player app --headless --frames 600` run with
+the caller's credential.
