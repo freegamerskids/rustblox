@@ -252,7 +252,9 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
     let water = draw.flags.x != 0u;
     let material_scale = max(draw.texture_params.y, 0.05);
     if water {
-        n = normalize(water_surface_normal(input.world_position, draw.texture_params.x) + n * 0.35);
+        // The reference water detail is a perturbation of the flat surface,
+        // not a replacement for it; the opposite weighting reads as foam.
+        n = normalize(n + water_surface_normal(input.world_position, draw.texture_params.x) * 0.35);
     } else {
         n = planar_atlas_normal(
             material_normal,
