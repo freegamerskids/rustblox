@@ -184,6 +184,9 @@ impl crate::client::PlayHost for WindowedApp {
 
     fn advance(&mut self, delta: f64) {
         self.app.engine_mut().advance(delta);
+        if let Err(error) = self.app.answer_messages() {
+            eprintln!("app message bus: {error}");
+        }
     }
 
     fn health(&mut self) -> Result<(), crate::client::PlayError> {

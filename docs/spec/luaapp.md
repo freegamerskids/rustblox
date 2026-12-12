@@ -636,13 +636,34 @@ Roblox files.
   restores the reflected class default; a declared enum property accepts an
   item name.
 - **Web data.** `HttpService:RequestInternal` returns a request object whose
-  callback receives `(success, response)`; the response carries `StatusCode`,
-  `StatusMessage`, `Body`, `Headers` and the per-phase `Stats` table the app's
-  network layer reads. The player transport allows only `https` URLs on
-  Roblox-owned hosts, attaches the caller's `.ROBLOSECURITY` only to those
-  hosts, follows at most three redirects, bounds the body and never logs a
-  query, header or credential. Offline, every request is a typed failure and
-  the app renders its own error and empty states.
+  callback receives `(arrived, response)`; `arrived` says a response was
+  received (a status, not a 2xx result), while `response.Success` is the 2xx
+  predicate. The response carries `StatusCode`, `StatusMessage`, `Body`,
+  `Headers` and the per-phase `Stats` table the app's network layer reads. The
+  player transport allows only `https` URLs on Roblox-owned hosts, attaches the
+  caller's `.ROBLOSECURITY` only to those hosts, follows at most three
+  redirects, bounds the body and never logs a query, header or credential.
+  Offline, every request is a typed failure and the app renders its own error
+  and empty states.
+- **MessageBus.** `MessageBusService` is the app's native-shell seam. The
+  service `game:GetService("MessageBusService")` is the first engine call in
+  the app's `MessageBus` module; the host assigns a message id per
+  `namespace.name`, routes `Subscribe` callbacks, delivers host publishes to
+  Lua, and records `Publish` for the embedding host. The app statically
+  subscribes or publishes these ids at startup: `Credentials.*`,
+  `Game.launch`, `Game.launchSuccess`, `Game.onGameLeave`,
+  `Game.openSurvey`, `Linking.*`, `Locale.RobloxLocaleIdChanged`,
+  `Prefetch.popPendingPrefetchGuid`, `Realtime.appResume`, `Realtime.appStop`,
+  `SystemInfo.getSystemInfo`, `Screen.safeAreaInsets`,
+  `ExternalContentSharing.*` and the telemetry ids. The player host answers
+  `Credentials.isAvailableRequest` with `{ isAvailable = false, FIDO2 =
+  { isAvailable = false } }`; this host has no passkey or keychain facility.
+- **Deep links.** `LinkingService:RegisterLuaUrl` records the URL pattern and
+  an optional Lua callback, and `ScriptContext::dispatch_lua_url` delivers a
+  URL to the first matching callback. The app registers its route patterns
+  with **no** Lua callback (157 `RegisterLuaUrl` calls in a startup run), so
+  the route itself is owned by the native shell; the desktop host cannot drive
+  the app's Navigator by URL yet.
 - **Headless.** The app is driven through the same `PlayHost`/`FrameDriver`
   path as `player play`; `--capture`, `--capture-every`, `--capture-dir`,
   `--input-script` and `--size` produce PNG captures in
@@ -657,12 +678,49 @@ Tests:
   content`) boots the real cached patch, drives 180 frames and asserts the
   `LuaAppScreenGui` root mounts with zero uncaught script errors.
 
-**Current gap.** With a valid credential the app's `/v1/users/authenticated`
-and `/v1/users/authenticated/app-launch-info` requests complete successfully
-and both `Player.UserId` and the authenticated id match, but the shell still
-selects its `LandingPageContents` route instead of the home feed; the native
-login handshake that sets the app's own user store is not reproduced yet. The
-captures that can be produced today therefore show the app's landing surface,
-not `rbx-reference/01-luapp-home.png`; charts and game-details captures wait
-for that handshake. The boot itself (starter, CorePackages, RobloxGui, React
-root, Foundation styles and localization) is error-free.
+**Current gap.** Without a web session the host installs a synthetic local
+user. The app then mounts the full shell: `LuaAppScreenGui` contains
+`RNAppContainer`, `HomeOmniFeed`, the top navigation and the `Home`/`Me` bottom
+navigation. The home feed's `HomeOmniFeedOnScreenListener` invokes `onFocus`
+on its first render and the app POSTs
+`https://apis.roblox.com/discovery-api/omni-recommendation`; the endpoint
+answers `401` for an unauthenticated session. The screen remains on the
+`LoadingStateContainer` spinner past 3000 frames, and a synthetic 200 with an
+empty `sorts` array is also rejected by the app's response parser, so the
+host cannot reach the feed's loaded or empty branch without a real session
+credential. A valid credential has not been available in this checkout during
+this pass; the earlier observation that a valid credential still selected
+`LandingPageContents` predates the current host identity seeding and is not
+re-verified here. Charts and game details depend on the same native route and
+web-session handshake. The boot itself (starter, CorePackages, RobloxGui,
+React root, Foundation styles, localization, `MessageBusService` routing) is
+error-free.
+
+## 13. App burn-down (0.750.0.7502041, 2026-12)
+
+Observed from `player app --headless --frames 3000` and the ignored
+`crates/player/tests/luaapp.rs` boot:
+
+1. **Starter and React root** mount with no uncaught errors.
+2. **Home shell** mounts: `LuaAppScreenGui`/`RNAppContainer`/`NavigatorView`,
+   `HomeOmniFeed`, top navigation (`ROBLOX` logo, `For you`) and bottom
+   navigation (`Home`, `Me`). A click or pointer move is needed before the
+   first capture because the app starts on its launch toast.
+3. **MessageBus** subscriptions are live: the host records 100+ message ids,
+   routes the `Credentials.isAvailableRequest` publish to the response
+   subscriber, and logs no script errors.
+4. **Web startup fan-out** reaches `users.roblox.com` (authenticated identity
+   and app-launch-info), `apis.roblox.com` (omni recommendation, user settings,
+   upsell, modals, heartbeats, account security), `friends.roblox.com` and
+   `locale.roblox.com`. With no credential these return `401`/`403`, except
+   the public locale and attribution endpoints (`200`).
+5. **Home feed** stays in `homePageDataStatus = Fetching`; the app retries the
+   omni request and never leaves the spinner. `rbx-reference/01-luapp-home.png`
+   therefore cannot be matched in an unauthenticated checkout. The route to
+   charts (`roblox://navigation/games`) and game details
+   (`roblox://navigation/game_details?placeId=…`) is native-owned; the app
+   registers the patterns without Lua callbacks.
+6. **Join handoff** is not reached because Play is selected from feed tiles.
+
+Confidence: High for items 1–5 (captured GUI tree, request log, message-bus
+trace); item 6 is untested on the current shell.

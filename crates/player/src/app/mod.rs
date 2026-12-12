@@ -321,6 +321,39 @@ impl App {
     pub fn content(&self) -> &SharedContentHost {
         &self.content
     }
+
+    /// Answers the MessageBus requests the app's native shell would answer.
+    ///
+    /// The app calls several engine-only protocols over `MessageBusService`.
+    /// This host has no native shell, so it answers the ones whose answer is
+    /// known from the local DataModel. The credentials protocol is a passkey
+    /// and keychain facility: the desktop host has none, so the app sees a
+    /// well-formed "not available" answer instead of waiting for a native
+    /// process that does not exist.
+    fn answer_messages(&mut self) -> Result<(), EngineError> {
+        let published = self.engine.context_mut().take_published_messages();
+        for (message, _payload) in published {
+            let response = match message.as_str() {
+                "Credentials.isAvailableRequest" => {
+                    let context = self.engine.context_mut();
+                    let lua = |error: rbx_script::mlua::Error| {
+                        EngineError::Script(rbx_script::ScriptError::from(error))
+                    };
+                    let table = context.create_table().map_err(lua)?;
+                    table.set("isAvailable", false).map_err(lua)?;
+                    let fido = context.create_table().map_err(lua)?;
+                    fido.set("isAvailable", false).map_err(lua)?;
+                    table.set("FIDO2", fido).map_err(lua)?;
+                    ("Credentials.isAvailableResponse", table)
+                }
+                _ => continue,
+            };
+            self.engine
+                .context_mut()
+                .publish_message(response.0, &response.1)?;
+        }
+        Ok(())
+    }
 }
 
 /// Runs `player app --headless`.
@@ -627,6 +660,9 @@ impl PlayHost for AppHost {
 
     fn advance(&mut self, delta: f64) {
         self.app.engine_mut().advance(delta);
+        if let Err(error) = self.app.answer_messages() {
+            eprintln!("app message bus: {error}");
+        }
     }
 
     fn health(&mut self) -> Result<(), PlayError> {
@@ -743,6 +779,41 @@ mod tests {
                 .any(|node| node.name() == "LuaAppStarted"
                     && node.get_property("Value") == Some(Variant::String("42".to_owned()))),
             "SetLocalPlayerInfo reached the local player"
+        );
+    }
+
+    #[test]
+    fn the_host_answers_the_credentials_availability_request() {
+        let starter = r#"
+            local bus = game:GetService("MessageBusService")
+            local response = bus:GetMessageId("Credentials", "isAvailableResponse")
+            bus:Subscribe(response, function(payload)
+                print("available", tostring(payload.isAvailable), tostring(payload.FIDO2 and payload.FIDO2.isAvailable))
+            end, false, false)
+            local request = bus:GetMessageId("Credentials", "isAvailableRequest")
+            bus:Publish(request, { credentialType = "FIDO2" })
+        "#;
+        let patch = rbx_coregui::app::AppPatch::from_text_entries([(
+            "CoreScripts/LuaAppStarterScript".to_owned(),
+            "ModuleScript".to_owned(),
+            Some(starter.to_owned()),
+        )]);
+        let mut options = AppOptions::new();
+        options.fetch_assets = false;
+        options.content_packages = false;
+        let mut app = App::boot_with_patch(&options, &synthetic_place(), patch).expect("app boot");
+        app.answer_messages().expect("host answers the bus");
+        let printed: Vec<String> = app
+            .engine_mut()
+            .take_output()
+            .into_iter()
+            .map(|record| record.text)
+            .collect();
+        assert_eq!(printed, vec!["available false false"]);
+        assert!(
+            app.engine().errors().is_empty(),
+            "{:?}",
+            app.engine().errors()
         );
     }
 
