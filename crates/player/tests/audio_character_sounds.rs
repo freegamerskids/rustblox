@@ -108,6 +108,17 @@ fn base_place() -> Dom {
     dom
 }
 
+fn character_of(dom: &Dom, name: &str) -> Instance {
+    let players = service(dom, "Players");
+    let player = players
+        .find_first_child(name, false)
+        .unwrap_or_else(|| panic!("{name} is not in Players"));
+    match player.get_property("Character") {
+        Some(Variant::Ref(Some(referent))) => dom.instance(referent).expect("live character"),
+        other => panic!("{name}.Character = {other:?}"),
+    }
+}
+
 fn add_probe(dom: &Dom) {
     let starter = service(dom, "StarterPlayer");
     let scripts = starter
@@ -211,6 +222,22 @@ fn the_real_character_sounds_play_for_running_and_jumping() {
             .any(|line| line.get(1).is_some_and(|loaded| loaded == "true")),
         "the Running sound asset resolves and loads; lines {idle:?}"
     );
+    let client_dom = session.client(0).expect("client").context().dom().clone();
+    let character = character_of(&client_dom, "Player1");
+    let root_part = character
+        .find_first_child("HumanoidRootPart", false)
+        .expect("HumanoidRootPart");
+    let running = root_part
+        .find_first_child("Running", false)
+        .expect("the Running sound");
+    match running.get_property("SoundId") {
+        Some(Variant::ContentId(id)) => assert!(
+            id.0.ends_with("/sounds/action_footsteps_plastic.mp3"),
+            "the default script requested its documented footstep asset, got {}",
+            id.0
+        ),
+        other => panic!("Running.SoundId = {other:?}"),
+    }
 
     session
         .client_mut(0)

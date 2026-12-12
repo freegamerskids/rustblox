@@ -844,6 +844,17 @@ sound:Play()
             |client| client.set_sound_resolver(Rc::new(CaptureResolver)),
         )
         .expect("session");
+        let mut session = session;
+        session
+            .client_mut(0)
+            .expect("client")
+            .user_settings()
+            .borrow_mut()
+            .set(
+                "MasterVolume",
+                rbx_services::settings::SettingsValue::Float(1.0),
+            )
+            .expect("unity master volume");
         let options = HeadlessOptions {
             size: (32, 32),
             limit: HeadlessLimit::Frames(8),
