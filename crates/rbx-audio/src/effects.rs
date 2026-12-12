@@ -398,6 +398,361 @@ fn one_pole_alpha(cutoff: f32, sample_rate: f32) -> f32 {
     alpha.clamp(0.0, 1.0)
 }
 
+/// The shape of an `AudioFilter`'s frequency response.
+///
+/// The names follow `Enum.AudioFilterType`. `Lowpass6` is a one-pole
+/// (6 dB/octave) section; the 12, 24 and 48 dB variants are one, two and four
+/// cascaded biquad sections sharing the same Q, so the cascade's response is
+/// the single section's magnitude raised to that power. `docs/spec/audio.md`
+/// records that cascading choice because the public reference does not fix
+/// the per-section Qs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FilterKind {
+    /// A peaking bell around `Frequency`.
+    Peak,
+    /// A low shelf with `Gain` applied below `Frequency`.
+    LowShelf,
+    /// A high shelf with `Gain` applied above `Frequency`.
+    HighShelf,
+    /// One-pole lowpass.
+    Lowpass6,
+    /// One biquad lowpass.
+    Lowpass12,
+    /// Two cascaded lowpass biquads.
+    Lowpass24,
+    /// Four cascaded lowpass biquads.
+    Lowpass48,
+    /// One biquad highpass.
+    Highpass12,
+    /// Two cascaded highpass biquads.
+    Highpass24,
+    /// Four cascaded highpass biquads.
+    Highpass48,
+    /// A constant-zero-dB-peak bandpass.
+    Bandpass,
+    /// A notch.
+    Notch,
+}
+
+impl FilterKind {
+    /// The number of biquad sections the kind cascades, or 0 for the
+    /// one-pole lowpass.
+    #[must_use]
+    pub const fn biquad_sections(self) -> usize {
+        match self {
+            Self::Lowpass6 => 0,
+            Self::Lowpass12 | Self::Highpass12 | Self::Bandpass | Self::Notch => 1,
+            Self::Lowpass24 | Self::Highpass24 => 2,
+            Self::Lowpass48 | Self::Highpass48 => 4,
+            Self::Peak | Self::LowShelf | Self::HighShelf => 1,
+        }
+    }
+}
+
+/// The parameters of an `AudioFilter`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FilterParams {
+    /// The response shape.
+    pub kind: FilterKind,
+    /// The corner, centre or shelf frequency in hertz.
+    pub frequency_hz: f32,
+    /// The biquad quality factor.
+    pub q: f32,
+    /// The shelf or peak gain in dB. Ignored by the pass and notch types.
+    pub gain_db: f32,
+}
+
+impl Default for FilterParams {
+    fn default() -> Self {
+        Self {
+            kind: FilterKind::Peak,
+            frequency_hz: 1_000.0,
+            q: std::f32::consts::FRAC_1_SQRT_2,
+            gain_db: 0.0,
+        }
+    }
+}
+
+impl FilterParams {
+    /// Builds parameters after clamping each field to its documented range.
+    ///
+    /// Frequencies are clamped to 20..=20,000 Hz, Q to 0.1..=10 and the shelf
+    /// gain to -60..=60 dB. NaN is rejected.
+    pub fn new(kind: FilterKind, frequency_hz: f32, q: f32, gain_db: f32) -> AudioResult<Self> {
+        Ok(Self {
+            kind,
+            frequency_hz: clamp_checked(frequency_hz, 20.0, 20_000.0)?,
+            q: clamp_checked(q, 0.1, 10.0)?,
+            gain_db: clamp_checked(gain_db, -60.0, 60.0)?,
+        })
+    }
+
+    /// The filter's amplitude response at `frequency_hz`.
+    ///
+    /// This is `|H(e^{j 2 pi f / fs})|` of the same coefficients the processor
+    /// runs, so [`Self::gain_at_db`] paints exactly the response a script
+    /// hears.
+    #[must_use]
+    pub fn gain_at(self, frequency_hz: f32, sample_rate: f32) -> f32 {
+        if !frequency_hz.is_finite() || !sample_rate.is_finite() || sample_rate <= 0.0 {
+            return 0.0;
+        }
+        let frequency = frequency_hz.clamp(0.0, sample_rate / 2.0);
+        let omega = std::f64::consts::TAU * f64::from(frequency) / f64::from(sample_rate);
+        let mut magnitude = if self.kind == FilterKind::Lowpass6 {
+            one_pole_magnitude(self.frequency_hz, sample_rate, omega)
+        } else {
+            let section = BiquadSection::design(
+                self.kind,
+                self.frequency_hz,
+                self.q,
+                self.gain_db,
+                sample_rate,
+            );
+            section
+                .magnitude(omega)
+                .powi(self.kind.biquad_sections() as i32)
+        };
+        if !magnitude.is_finite() || magnitude < 0.0 {
+            magnitude = 0.0;
+        }
+        magnitude as f32
+    }
+
+    /// The filter's amplitude response at `frequency_hz` in decibels.
+    ///
+    /// A magnitude below the 32-bit float floor reports -120 dB rather than
+    /// negative infinity.
+    #[must_use]
+    pub fn gain_at_db(self, frequency_hz: f32, sample_rate: f32) -> f32 {
+        let amplitude = self.gain_at(frequency_hz, sample_rate);
+        if amplitude <= 1e-6 {
+            -120.0
+        } else {
+            20.0 * amplitude.log10()
+        }
+    }
+}
+
+/// One normalised biquad section (`a0` divided out).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BiquadSection {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+
+impl BiquadSection {
+    /// Designs an RBJ-cookbook section at `sample_rate`.
+    fn design(kind: FilterKind, frequency: f32, q: f32, gain_db: f32, sample_rate: f32) -> Self {
+        let sample_rate = sample_rate.max(1.0);
+        let frequency = frequency.clamp(1.0, sample_rate / 2.0 - 1.0);
+        let omega = std::f64::consts::TAU * f64::from(frequency) / f64::from(sample_rate);
+        let (sin, cos) = omega.sin_cos();
+        let q = f64::from(q.max(1e-4));
+        let alpha = sin / (2.0 * q);
+        let (b0, b1, b2, a0, a1, a2) = match kind {
+            FilterKind::Peak => {
+                let a = 10f64.powf(f64::from(gain_db) / 40.0);
+                (
+                    1.0 + alpha * a,
+                    -2.0 * cos,
+                    1.0 - alpha * a,
+                    1.0 + alpha / a,
+                    -2.0 * cos,
+                    1.0 - alpha / a,
+                )
+            }
+            FilterKind::LowShelf => {
+                let a = 10f64.powf(f64::from(gain_db) / 40.0);
+                let sqrt_a = a.sqrt();
+                let common = 2.0 * sqrt_a * alpha;
+                (
+                    a * ((a + 1.0) - (a - 1.0) * cos + common),
+                    2.0 * a * ((a - 1.0) - (a + 1.0) * cos),
+                    a * ((a + 1.0) - (a - 1.0) * cos - common),
+                    (a + 1.0) + (a - 1.0) * cos + common,
+                    -2.0 * ((a - 1.0) + (a + 1.0) * cos),
+                    (a + 1.0) + (a - 1.0) * cos - common,
+                )
+            }
+            FilterKind::HighShelf => {
+                let a = 10f64.powf(f64::from(gain_db) / 40.0);
+                let sqrt_a = a.sqrt();
+                let common = 2.0 * sqrt_a * alpha;
+                (
+                    a * ((a + 1.0) + (a - 1.0) * cos + common),
+                    -2.0 * a * ((a - 1.0) + (a + 1.0) * cos),
+                    a * ((a + 1.0) + (a - 1.0) * cos - common),
+                    (a + 1.0) - (a - 1.0) * cos + common,
+                    2.0 * ((a - 1.0) - (a + 1.0) * cos),
+                    (a + 1.0) - (a - 1.0) * cos - common,
+                )
+            }
+            FilterKind::Lowpass12 | FilterKind::Lowpass24 | FilterKind::Lowpass48 => (
+                (1.0 - cos) / 2.0,
+                1.0 - cos,
+                (1.0 - cos) / 2.0,
+                1.0 + alpha,
+                -2.0 * cos,
+                1.0 - alpha,
+            ),
+            FilterKind::Highpass12 | FilterKind::Highpass24 | FilterKind::Highpass48 => (
+                (1.0 + cos) / 2.0,
+                -(1.0 + cos),
+                (1.0 + cos) / 2.0,
+                1.0 + alpha,
+                -2.0 * cos,
+                1.0 - alpha,
+            ),
+            FilterKind::Bandpass => (alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos, 1.0 - alpha),
+            FilterKind::Notch => (1.0, -2.0 * cos, 1.0, 1.0 + alpha, -2.0 * cos, 1.0 - alpha),
+            // The one-pole type has no biquad form; it is only reached through
+            // `design` when a caller asks for a section of a kind that has
+            // none, so return a pass-through section.
+            FilterKind::Lowpass6 => (1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+        };
+        let a0 = if a0.abs() < 1e-12 { 1.0 } else { a0 };
+        Self {
+            b0: (b0 / a0) as f32,
+            b1: (b1 / a0) as f32,
+            b2: (b2 / a0) as f32,
+            a1: (a1 / a0) as f32,
+            a2: (a2 / a0) as f32,
+        }
+    }
+
+    /// The section's magnitude response at normalised angular frequency
+    /// `omega`.
+    fn magnitude(self, omega: f64) -> f64 {
+        let (sin1, cos1) = omega.sin_cos();
+        let (sin2, cos2) = (2.0 * omega).sin_cos();
+        let numerator_re =
+            f64::from(self.b0) + f64::from(self.b1) * cos1 + f64::from(self.b2) * cos2;
+        let numerator_im = -(f64::from(self.b1) * sin1 + f64::from(self.b2) * sin2);
+        let denominator_re = 1.0 + f64::from(self.a1) * cos1 + f64::from(self.a2) * cos2;
+        let denominator_im = -(f64::from(self.a1) * sin1 + f64::from(self.a2) * sin2);
+        let numerator = (numerator_re * numerator_re + numerator_im * numerator_im).sqrt();
+        let denominator =
+            (denominator_re * denominator_re + denominator_im * denominator_im).sqrt();
+        if denominator <= 1e-12 {
+            0.0
+        } else {
+            numerator / denominator
+        }
+    }
+
+    /// Runs one sample through the section in direct form II transposed.
+    fn process(&self, state: &mut BiquadState, sample: f32) -> f32 {
+        let output = self.b0 * sample + state.z1;
+        state.z1 = self.b1 * sample - self.a1 * output + state.z2;
+        state.z2 = self.b2 * sample - self.a2 * output;
+        output
+    }
+}
+
+/// The two delay taps of a biquad section.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct BiquadState {
+    z1: f32,
+    z2: f32,
+}
+
+/// The one-pole lowpass magnitude at `omega`.
+fn one_pole_magnitude(frequency: f32, sample_rate: f32, omega: f64) -> f64 {
+    let alpha = f64::from(one_pole_alpha(frequency, sample_rate));
+    if alpha <= 0.0 {
+        return 0.0;
+    }
+    // H(z) = alpha / (1 - (1 - alpha) z^-1).
+    let pole = 1.0 - alpha;
+    let denominator_re = 1.0 - pole * omega.cos();
+    let denominator_im = pole * omega.sin();
+    alpha / (denominator_re * denominator_re + denominator_im * denominator_im).sqrt()
+}
+
+/// The stateful processor of one `AudioFilter` node.
+#[derive(Debug, Clone)]
+pub struct FilterProcessor {
+    params: FilterParams,
+    sample_rate: f32,
+    sections: [BiquadSection; 4],
+    section_count: usize,
+    one_pole_alpha: Option<f32>,
+    channel_state: Vec<ChannelState>,
+}
+
+/// The filter state of one interleaved channel.
+#[derive(Debug, Clone, Default)]
+struct ChannelState {
+    sections: [BiquadState; 4],
+    one_pole: f32,
+}
+
+impl FilterProcessor {
+    /// Builds a processor for `channels` interleaved channels.
+    pub fn new(params: FilterParams, sample_rate: f32, channels: usize) -> Self {
+        let sample_rate = if sample_rate.is_finite() && sample_rate > 0.0 {
+            sample_rate
+        } else {
+            48_000.0
+        };
+        let count = params.kind.biquad_sections();
+        let section = BiquadSection::design(
+            params.kind,
+            params.frequency_hz,
+            params.q,
+            params.gain_db,
+            sample_rate,
+        );
+        Self {
+            params,
+            sample_rate,
+            sections: [section; 4],
+            section_count: count,
+            one_pole_alpha: (params.kind == FilterKind::Lowpass6)
+                .then(|| one_pole_alpha(params.frequency_hz, sample_rate)),
+            channel_state: vec![ChannelState::default(); channels.max(1)],
+        }
+    }
+
+    /// The current parameters.
+    #[must_use]
+    pub const fn params(&self) -> FilterParams {
+        self.params
+    }
+
+    /// Replaces the parameters, resetting the filter state.
+    ///
+    /// Every field changes the response, so the delay taps from the previous
+    /// coefficients cannot be reused.
+    pub fn set_params(&mut self, params: FilterParams) {
+        if params == self.params {
+            return;
+        }
+        let channels = self.channel_state.len();
+        let sample_rate = self.sample_rate;
+        *self = Self::new(params, sample_rate, channels);
+    }
+
+    /// Processes one interleaved sample for `channel`, in place.
+    pub fn process_sample(&mut self, channel: usize, sample: f32) -> f32 {
+        let index = channel % self.channel_state.len();
+        let state = &mut self.channel_state[index];
+        if let Some(alpha) = self.one_pole_alpha {
+            state.one_pole += alpha * (sample - state.one_pole);
+            return state.one_pole;
+        }
+        let mut output = sample;
+        for section in 0..self.section_count {
+            output = self.sections[section].process(&mut state.sections[section], output);
+        }
+        output
+    }
+}
+
 /// The parameters of one legacy `SoundEffect` subclass.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LegacyEffectKind {
@@ -709,5 +1064,92 @@ mod tests {
                 high_gain: 0.0,
             }
         ));
+    }
+
+    #[test]
+    fn filter_parameters_validate_and_clamp() {
+        let params = FilterParams::new(FilterKind::Lowpass12, 1_000.0, 0.707, 0.0).unwrap();
+        assert_eq!(params.frequency_hz, 1_000.0);
+        // Out-of-range fields clamp to the documented limits.
+        let clamped = FilterParams::new(FilterKind::Peak, 1.0, 100.0, 200.0).unwrap();
+        assert_eq!(clamped.frequency_hz, 20.0);
+        assert_eq!(clamped.q, 10.0);
+        assert_eq!(clamped.gain_db, 60.0);
+        assert!(FilterParams::new(FilterKind::Peak, f32::NAN, 1.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn lowpass_response_falls_off_with_order() {
+        let rate = 48_000.0;
+        let first = FilterParams::new(FilterKind::Lowpass12, 1_000.0, 0.707, 0.0).unwrap();
+        // A Butterworth biquad lowpass (Q = 0.707) is flat at DC and -3 dB at
+        // its corner.
+        assert!(first.gain_at_db(0.0, rate).abs() < 0.01);
+        assert!((first.gain_at_db(1_000.0, rate) + 3.0).abs() < 0.5);
+        // One octave above the corner it is roughly 9 dB lower.
+        let octave = first.gain_at_db(2_000.0, rate) - first.gain_at_db(1_000.0, rate);
+        assert!((-11.5..=-8.0).contains(&octave), "octave slope {octave}");
+        // Cascades multiply in dB: the 48 dB type is four times the 12 dB one.
+        let fourth = FilterParams::new(FilterKind::Lowpass48, 1_000.0, 0.707, 0.0).unwrap();
+        assert!(
+            (fourth.gain_at_db(4_000.0, rate) - 4.0 * first.gain_at_db(4_000.0, rate)).abs() < 1e-3
+        );
+        // The 6 dB type keeps the same corner but rolls off more gently.
+        let gentle = FilterParams::new(FilterKind::Lowpass6, 1_000.0, 0.707, 0.0).unwrap();
+        assert!((gentle.gain_at_db(1_000.0, rate) + 3.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn peak_and_notch_read_their_gain_at_the_centre() {
+        let rate = 48_000.0;
+        let peak = FilterParams::new(FilterKind::Peak, 2_000.0, 1.0, 12.0).unwrap();
+        let centre = peak.gain_at_db(2_000.0, rate);
+        assert!((centre - 12.0).abs() < 0.1, "peak centre {centre}");
+        assert!(peak.gain_at_db(20.0, rate).abs() < 0.01);
+        let notch = FilterParams::new(FilterKind::Notch, 2_000.0, 1.0, 0.0).unwrap();
+        assert!(notch.gain_at_db(2_000.0, rate) <= -60.0);
+        assert!(notch.gain_at_db(20.0, rate).abs() < 0.1);
+    }
+
+    #[test]
+    fn filter_processor_removes_high_frequencies() {
+        let rate = 48_000.0f32;
+        let params = FilterParams::new(FilterKind::Lowpass12, 500.0, 0.707, 0.0).unwrap();
+        let mut processor = FilterProcessor::new(params, rate, 1);
+        let mut energy = 0.0f64;
+        let frames = 4_800;
+        for frame in 0..frames {
+            let sample = (std::f32::consts::TAU * 6_000.0 * frame as f32 / rate).sin();
+            let output = processor.process_sample(0, sample);
+            // Skip the filter's settling time.
+            if frame > 480 {
+                energy += f64::from(output) * f64::from(output);
+            }
+        }
+        let rms = (energy / (frames - 481) as f64).sqrt();
+        assert!(rms < 0.05, "6 kHz through a 500 Hz lowpass: {rms}");
+        // The same filter passes a tone below its corner.
+        let mut processor = FilterProcessor::new(params, rate, 1);
+        let mut energy = 0.0f64;
+        for frame in 0..frames {
+            let sample = (std::f32::consts::TAU * 100.0 * frame as f32 / rate).sin();
+            let output = processor.process_sample(0, sample);
+            if frame > 480 {
+                energy += f64::from(output) * f64::from(output);
+            }
+        }
+        let rms = (energy / (frames - 481) as f64).sqrt();
+        assert!(rms > 0.6, "100 Hz through a 500 Hz lowpass: {rms}");
+    }
+
+    #[test]
+    fn filter_processor_rebuilds_on_parameter_change() {
+        let rate = 48_000.0;
+        let mut processor = FilterProcessor::new(FilterParams::default(), rate, 2);
+        assert_eq!(processor.params(), FilterParams::default());
+        let changed = FilterParams::new(FilterKind::Highpass24, 300.0, 0.5, 3.0).unwrap();
+        processor.set_params(changed);
+        assert_eq!(processor.params(), changed);
+        assert!(processor.process_sample(1, 1.0).is_finite());
     }
 }

@@ -101,6 +101,17 @@ impl AudioPlayer {
         self.pending.clear();
     }
 
+    /// Clears the loaded asset and every playback value, as
+    /// `AudioTextToSpeech:Unload` and `VideoPlayer:Unload` do.
+    ///
+    /// `IsReady` becomes false, `TimeLength` and `TimePosition` become 0 and
+    /// pending scheduled actions are cancelled. The asset property is cleared
+    /// too, so a later write of the same asset starts a fresh load.
+    pub fn unload(&mut self) {
+        self.set_asset("");
+        self.events.clear();
+    }
+
     /// `AutoLoad`.
     #[must_use]
     pub const fn auto_load(&self) -> bool {

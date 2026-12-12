@@ -12,6 +12,9 @@
 //!   derives `Connected` and detects cycles.
 //! - [`mixer::LegacyVoice`] and [`mixer::GraphMixer`] render interleaved f32
 //!   PCM from decoded [`source::SampleSource`]s.
+//! - [`stream::StreamRing`] is the fixed-capacity buffer behind
+//!   `AudioStreamReader`, `AudioStreamWriter` and `AudioRecorder`, and
+//!   [`analysis::SpectrumAnalyzer`] is the `AudioAnalyzer` FFT and meter.
 //!
 //! A host supplies decoded samples through [`source::SampleSource`] and turns
 //! [`sound::SoundEvent`]s and [`graph::WiringChange`]s into its event queue.
@@ -19,6 +22,7 @@
 
 #![warn(missing_docs)]
 
+pub mod analysis;
 pub mod curve;
 pub mod effects;
 pub mod error;
@@ -29,16 +33,19 @@ pub mod mixer;
 pub mod player;
 pub mod sound;
 pub mod source;
+pub mod stream;
+pub mod tap;
 
+pub use analysis::{SpectrumAnalyzer, fft_in_place, hann_window, rms_spectrum};
 pub use curve::{
     AttenuationCurve, Curve, CurveKind, DEFAULT_EMITTER_CURVE_MAX, DEFAULT_EMITTER_CURVE_MIN,
     DistanceAttenuationMode, MAX_CURVE_POINTS, RollOffMode, default_emitter_distance_gain,
     legacy_rolloff_gain, preset_distance_gain, scaled_inverse_gain,
 };
 pub use effects::{
-    CompressorParams, EqualizerBand, EqualizerParams, EqualizerProcessor, Gate, GateParams,
-    LEGACY_EQ_LOW_MID_HZ, LEGACY_EQ_MID_HIGH_HZ, LegacyEffect, LegacyEffectClass, LegacyEffectKind,
-    LimiterParams,
+    CompressorParams, EqualizerBand, EqualizerParams, EqualizerProcessor, FilterKind, FilterParams,
+    FilterProcessor, Gate, GateParams, LEGACY_EQ_LOW_MID_HZ, LEGACY_EQ_MID_HIGH_HZ, LegacyEffect,
+    LegacyEffectClass, LegacyEffectKind, LimiterParams,
 };
 pub use error::{AudioError, AudioResult};
 pub use graph::{
@@ -56,3 +63,5 @@ pub use mixer::{GraphMixer, LegacyVoice, LegacyVoiceOptions, VoiceStage, legacy_
 pub use player::{AudioPlayer, PlayerEvent};
 pub use sound::{Sound, SoundEvent, TimeRange};
 pub use source::{SampleBuffer, SampleSource};
+pub use stream::{AudioWindowSize, StreamRing, StreamStats};
+pub use tap::GraphTap;

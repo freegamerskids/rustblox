@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rbx_math::CFrame;
 
 use crate::effects::{
-    CompressorParams, EqualizerParams, EqualizerProcessor, Gate, LegacyEffect, LegacyEffectKind,
-    LimiterParams,
+    CompressorParams, EqualizerParams, EqualizerProcessor, FilterProcessor, Gate, LegacyEffect,
+    LegacyEffectKind, LimiterParams,
 };
 use crate::graph::{Graph, NodeData, WirableClass};
 use crate::group::SoundGroups;
@@ -357,6 +357,7 @@ pub struct GraphMixer<'a> {
     mixer_time: f64,
     local_player: Option<u64>,
     equalizers: BTreeMap<u64, EqualizerProcessor>,
+    filters: BTreeMap<u64, FilterProcessor>,
     memo: BTreeMap<(u64, usize), Vec<f32>>,
     visiting: BTreeSet<(u64, usize)>,
 }
@@ -378,6 +379,7 @@ impl<'a> GraphMixer<'a> {
             mixer_time: 0.0,
             local_player: None,
             equalizers: BTreeMap::new(),
+            filters: BTreeMap::new(),
             memo: BTreeMap::new(),
             visiting: BTreeSet::new(),
         }
@@ -387,6 +389,7 @@ impl<'a> GraphMixer<'a> {
     pub fn set_channels(&mut self, channels: usize) {
         self.channels = channels.max(1);
         self.equalizers.clear();
+        self.filters.clear();
     }
 
     /// The output channel count.
@@ -576,6 +579,7 @@ impl<'a> GraphMixer<'a> {
                 scale(input, gain)
             }
             WirableClass::AudioEqualizer => self.eval_equalizer(node, dt),
+            WirableClass::AudioFilter => self.eval_filter(node, dt),
             WirableClass::AudioCompressor => self.eval_compressor(node, dt),
             WirableClass::AudioLimiter => self.eval_limiter(node, dt),
             WirableClass::AudioGate => self.eval_gate(node, dt),
@@ -587,8 +591,7 @@ impl<'a> GraphMixer<'a> {
             | WirableClass::AudioPitchShifter
             | WirableClass::AudioReverb
             | WirableClass::AudioTremolo
-            | WirableClass::AudioChorus
-            | WirableClass::AudioFilter => self.eval_input_sum(node, "Input", dt),
+            | WirableClass::AudioChorus => self.eval_input_sum(node, "Input", dt),
             _ => vec![0.0; self.channels],
         }
     }
@@ -697,6 +700,28 @@ impl<'a> GraphMixer<'a> {
             .or_insert_with(|| EqualizerProcessor::new(params, self.sample_rate, self.channels));
         if processor.params() != params {
             *processor = EqualizerProcessor::new(params, self.sample_rate, self.channels);
+        }
+        for (channel, sample) in input.iter_mut().enumerate() {
+            *sample = processor.process_sample(channel, *sample);
+        }
+        input
+    }
+
+    fn eval_filter(&mut self, node: u64, dt: f64) -> Vec<f32> {
+        let (params, bypass) = match self.graph.node(node).map(|node| &node.data) {
+            Some(NodeData::Filter(filter)) => (filter.params, filter.bypass),
+            _ => return vec![0.0; self.channels],
+        };
+        let mut input = self.eval_input_sum(node, "Input", dt);
+        if bypass {
+            return input;
+        }
+        let processor = self
+            .filters
+            .entry(node)
+            .or_insert_with(|| FilterProcessor::new(params, self.sample_rate, self.channels));
+        if processor.params() != params {
+            processor.set_params(params);
         }
         for (channel, sample) in input.iter_mut().enumerate() {
             *sample = processor.process_sample(channel, *sample);

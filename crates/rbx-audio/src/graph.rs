@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use rbx_math::{CFrame, Vector3};
 
 use crate::curve::{AttenuationCurve, DistanceAttenuationMode};
-use crate::effects::{CompressorParams, EqualizerParams, Gate, GateParams, LimiterParams};
+use crate::effects::{
+    CompressorParams, EqualizerParams, FilterParams, Gate, GateParams, LimiterParams,
+};
 use crate::error::{AudioError, AudioResult, clamp_checked};
 use crate::math::{angle_degrees, distance};
 use crate::player::AudioPlayer;
@@ -103,6 +105,14 @@ pub enum WirableClass {
     VideoPlayer,
     /// Video consumer.
     VideoDisplay,
+    /// Reads script-authored samples from its input stream.
+    AudioStreamReader,
+    /// Produces the samples a script writes into it.
+    AudioStreamWriter,
+    /// Produces a procedural wind sound.
+    AudioWindSynthesizer,
+    /// Streams local audio input over a realtime connection.
+    RealtimeMedia,
 }
 
 impl WirableClass {
@@ -114,7 +124,9 @@ impl WirableClass {
             | Self::AudioListener
             | Self::AudioDeviceInput
             | Self::AudioTextToSpeech
-            | Self::VideoPlayer => &NO_PINS,
+            | Self::VideoPlayer
+            | Self::AudioStreamWriter
+            | Self::AudioWindSynthesizer => &NO_PINS,
             Self::AudioEmitter
             | Self::AudioDeviceOutput
             | Self::AudioSpeechToText
@@ -133,6 +145,8 @@ impl WirableClass {
             | Self::AudioFilter
             | Self::AudioGate
             | Self::AudioChannelSplitter
+            | Self::AudioStreamReader
+            | Self::RealtimeMedia
             | Self::VideoDisplay => &INPUT_OUTPUT,
             Self::AudioCompressor => &COMPRESSOR_INPUTS,
             Self::AudioChannelMixer => &MIXER_INPUTS,
@@ -148,6 +162,8 @@ impl WirableClass {
             | Self::AudioDeviceInput
             | Self::AudioTextToSpeech
             | Self::VideoPlayer
+            | Self::AudioStreamWriter
+            | Self::AudioWindSynthesizer
             | Self::AudioFader
             | Self::AudioEqualizer
             | Self::AudioCompressor
@@ -168,6 +184,8 @@ impl WirableClass {
             | Self::AudioSpeechToText
             | Self::AudioRecorder
             | Self::AudioAnalyzer
+            | Self::AudioStreamReader
+            | Self::RealtimeMedia
             | Self::VideoDisplay => &NO_PINS,
         }
     }
@@ -474,6 +492,15 @@ pub struct LimiterNode {
     pub bypass: bool,
 }
 
+/// An `AudioFilter` node's data.
+#[derive(Debug, Clone, Default)]
+pub struct FilterNode {
+    /// The resonant filter parameters.
+    pub params: FilterParams,
+    /// `Bypass` passes the input through unchanged.
+    pub bypass: bool,
+}
+
 /// An `AudioGate` node's data, including the stateful hysteresis.
 #[derive(Debug, Clone)]
 pub struct GateNode {
@@ -518,6 +545,8 @@ pub enum NodeData {
     Limiter(LimiterNode),
     /// An `AudioGate`.
     Gate(GateNode),
+    /// An `AudioFilter`.
+    Filter(FilterNode),
     /// An `AudioChannelMixer` with its layout.
     ChannelMixer(ChannelLayout),
     /// An `AudioChannelSplitter` with its layout.
@@ -545,7 +574,12 @@ impl GraphNode {
     #[must_use]
     pub fn new(id: u64, class: WirableClass) -> Self {
         let data = match class {
-            WirableClass::AudioPlayer => NodeData::Player(AudioPlayer::new()),
+            // `AudioTextToSpeech` shares the player state machine's surface
+            // (`Play`/`Pause`/`TimePosition`/`TimeLength`); only its audio
+            // comes from speech generation instead of an asset.
+            WirableClass::AudioPlayer | WirableClass::AudioTextToSpeech => {
+                NodeData::Player(AudioPlayer::new())
+            }
             WirableClass::AudioEmitter => NodeData::Emitter(EmitterNode::default()),
             WirableClass::AudioListener => NodeData::Listener(ListenerNode::default()),
             WirableClass::AudioDeviceOutput => NodeData::DeviceOutput(DeviceOutputNode::default()),
@@ -555,6 +589,7 @@ impl GraphNode {
             WirableClass::AudioCompressor => NodeData::Compressor(CompressorNode::default()),
             WirableClass::AudioLimiter => NodeData::Limiter(LimiterNode::default()),
             WirableClass::AudioGate => NodeData::Gate(GateNode::default()),
+            WirableClass::AudioFilter => NodeData::Filter(FilterNode::default()),
             WirableClass::AudioChannelMixer => NodeData::ChannelMixer(ChannelLayout::default()),
             WirableClass::AudioChannelSplitter => {
                 NodeData::ChannelSplitter(ChannelLayout::default())
