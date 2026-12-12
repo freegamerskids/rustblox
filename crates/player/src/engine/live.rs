@@ -1403,8 +1403,17 @@ fn rtcio_transport(
     rtcio: &RbxTransportJoin,
     join: &PlaceJoin,
 ) -> Result<RtcioTransport, LiveError> {
+    if quinn_log_enabled() {
+        install_quinn_logger();
+    }
     let config = rtcio.client_config(RTCIO_ALPN);
-    let envelope = Arc::new(RuppEnvelope::from_join(rtcio));
+    let adoption = match std::env::var("RUSTBLOX_RTCIO_TOKEN").ok().as_deref() {
+        Some("keep") => TokenAdoption::KeepJoinToken,
+        Some("adopt") => TokenAdoption::AdoptServerTokenAfterFirstServerPacket,
+        Some("immediate") => TokenAdoption::AdoptServerToken,
+        _ => TokenAdoption::default(),
+    };
+    let envelope = Arc::new(RuppEnvelope::from_join_with(rtcio, adoption));
     let connection = RtcioClient::connect(&config, envelope, RTCIO_CONNECT_TIMEOUT)
         .map_err(|error| LiveError::Rtcio(redact_rtcio_error(&error.to_string(), join)))?;
     // The peer address labels inbound datagrams; the QUIC connection is
@@ -1845,10 +1854,12 @@ fn probe_attempt(
         let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         match session.poll(now_ms) {
             Ok(events) => {
-                if events.iter().any(|event| {
-                    !matches!(event, ClientEvent::Connected | ClientEvent::Ping { .. })
-                }) || session.is_joined()
-                {
+                if trace_enabled() {
+                    for event in &events {
+                        eprintln!("rtcio-trace {label} event={}", client_event_kind(event));
+                    }
+                }
+                if session.app_packets_received() > 0 || session.is_joined() {
                     attempt.stages.push(RtcioProbeStage::FirstAppBytes);
                     break;
                 }
@@ -1861,6 +1872,21 @@ fn probe_attempt(
         std::thread::sleep(Duration::from_millis(10));
     }
     attempt
+}
+
+fn client_event_kind(event: &ClientEvent) -> &'static str {
+    match event {
+        ClientEvent::Connected => "Connected",
+        ClientEvent::FeatureReply(_) => "FeatureReply",
+        ClientEvent::Challenge(_) => "Challenge",
+        ClientEvent::Globals(_) => "Globals",
+        ClientEvent::Schema(_) => "Schema",
+        ClientEvent::Joined(_) => "Joined",
+        ClientEvent::Ping { .. } => "Ping",
+        ClientEvent::Rejected { .. } => "Rejected",
+        ClientEvent::Disconnected(_) => "Disconnected",
+        _ => "Other",
+    }
 }
 
 fn exporter_keys_ok(keys: &ExporterKeys) -> bool {
@@ -1940,6 +1966,7 @@ impl log::Log for QuinnLogger {
         if target.starts_with("quinn")
             || target.starts_with("rustls")
             || target.starts_with("rbx_rtcio")
+            || target.starts_with("rbx_net")
         {
             eprintln!("rtcio-log [{} {target}] {}", record.level(), record.args());
         }
