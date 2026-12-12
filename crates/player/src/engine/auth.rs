@@ -471,6 +471,10 @@ pub struct PlaceJoin {
     pub universe_id: Option<i64>,
     /// Queue position.
     pub queue_position: Option<i32>,
+    /// The join script's `PepperId`, a key-derivation selector.
+    pub pepper_id: Option<i64>,
+    /// The join script's `TokenGenAlgorithm`, a key-derivation selector.
+    pub token_gen_algorithm: Option<i64>,
     /// The primary game-server address.
     pub machine_address: Option<String>,
     /// The primary game-server UDP port.
@@ -499,6 +503,16 @@ pub struct PlaceJoin {
 }
 
 impl PlaceJoin {
+    /// The join script's `PepperId` selector, if one was returned.
+    pub fn pepper_id(&self) -> Option<i64> {
+        self.pepper_id
+    }
+
+    /// The join script's `TokenGenAlgorithm` selector, if one was returned.
+    pub fn token_gen_algorithm(&self) -> Option<i64> {
+        self.token_gen_algorithm
+    }
+
     /// The `SessionId` join response value, if one was returned.
     pub fn session_id(&self) -> Option<&[u8]> {
         self.session_id.as_deref().map(Vec::as_slice)
@@ -2162,6 +2176,8 @@ fn place_ticket_from_script(
             .or_else(|| json_i64(script, "characterAppearanceId")),
         universe_id: json_i64(script, "UniverseId"),
         queue_position,
+        pepper_id: json_i64(script, "PepperId"),
+        token_gen_algorithm: json_i64(script, "TokenGenAlgorithm"),
         machine_address: json_string(script, "MachineAddress"),
         server_port: json_u16(script, "ServerPort"),
         server_connections: parse_connections(script.get("ServerConnections")),

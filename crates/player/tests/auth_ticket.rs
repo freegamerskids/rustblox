@@ -44,6 +44,8 @@ fn success_body(ticket: &[u8]) -> Vec<u8> {
             "AccountAge": 0,
             "SessionId": "FAKE-SESSION-ID",
             "RandomSeed1": "FAKE-SEED",
+            "PepperId": 4_294_967_296i64,
+            "TokenGenAlgorithm": 1i64,
             "MachineAddress": "127.0.0.1",
             "ServerPort": 53640
         },
@@ -115,6 +117,8 @@ fn csrf_challenge_then_success() {
         ticket.join().session_id(),
         Some(b"FAKE-SESSION-ID".as_slice())
     );
+    assert_eq!(ticket.join().pepper_id(), Some(4_294_967_296));
+    assert_eq!(ticket.join().token_gen_algorithm(), Some(1));
     let requests = provider.http().requests();
     assert_eq!(requests.len(), 2);
     assert!(!requests[0].has_header("X-CSRF-TOKEN"));
