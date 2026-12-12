@@ -755,3 +755,26 @@ Still open:
 | Scalar provenance (negative) | §5.5: no key-sized private field in `joinScript`/`SerializedClientFields`; `RandomSeed1` presence-only (`0x1058afb2c`); Game Join body field list (`0x105568202`/`0x10556c800`); `ClientPublicKeyData` template `0x1069a3a92` and parser `0x1058ace40`/`0x102569066`; two-String setter `0x105977704`; WebTransport P-256 keygen `0x1031a33c6`/`0x1030f956f` |
 | Close/fallback strings | `0x106d…` cluster (`ConnectionClosed*`, `rbxTransportReasonCode`, RakNet fallback log) |
 | Android cross-check | same decrypt shape: `0x63336bf` (checks), `0x6333d0a` (HKDF), `0x6333e93` (derive), `0x6333f06` (AES-GCM), `0x6333fed` (plaintext); the 40-byte `security_key` literal is absent from the 2.748.0.1527 image, so only the desktop value is recorded |
+
+### 5.6 Embedded-key hypothesis tested (negative, 2026-12-12)
+
+If the ticket scalar were a build constant it would be a shared client key and
+would open every join's `EncryptedServerFields`. Tested exhaustively against a
+live tag (ECDH P-256 → HKDF-SHA256 `ServerFields` → AES-256-GCM):
+
+| Source | Candidates tested | Result |
+|---|---|---|
+| Desktop `RobloxPlayer` (Mach-O x86_64, 127.8 MB) | 9,398 text-encoded 32-byte values (43/44-char base64, 64-char hex) + all 131,041 raw 32-byte windows in the 64 KiB around the single `EncryptedServerFields` string | 0 open the tag |
+| Android `libroblox.so` (2.748.0.1527) | 30,837 base64/hex 32-byte values; PEM/DER EC private keys absent (`BEGIN EC PRIVATE KEY` = 0, SEC1 `30 77 02 01 01 04 20` = 0); `prime256v1` appears once, only as a libcrypto curve name | 0 |
+| Sober data directory | every base64 32-byte value in 43 small files (4.3 MiB) as an X25519 private key whose public is the join's `RakNetEarlyPublicKey` | 0 |
+
+Conclusions (HIGH for the tested forms): the scalar is **not** a plain embedded
+constant in either client, not a DER/PEM key, and not stored beside the
+`EncryptedServerFields` parser. It is either derived at runtime by code, or
+generated per run and published through a channel none of our captures show.
+The `ClientPublicKeyData` in the join response is a stable account value
+(`creationTime` 2022, identical across fresh joins) and is an X25519 KeyRing,
+not the P-256 scalar. Sending P-256 public keys in `rbxTransportEphemeralEarlyPubKey`,
+`raknetClientPublicKeyData`, `clientPublicKeyData` or `ephemeralEarlyPublicKey`
+(64-byte raw, 65-byte `0x04` form) does not make the server encrypt to our key
+(8 joins, all status 2, none decryptable).
