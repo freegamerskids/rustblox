@@ -1,5 +1,17 @@
 # OCR2 preauthentication token chain
 
+> **Verdict (live experiments, 2026-12-12): (b).** RakNet live join is
+> mechanically viable only if we possess the issuer's KeyRing `PreAuthKey`
+> values. The join response supplies no pair and no `PreAuthKey` application
+> (§9.3), so the echo form (a) has no input. A chain that fails validation and
+> the absent form are indistinguishable on the wire (§9.2), and the live
+> edge advertises `kex_version = 5` (the official capture sends it), the value
+> that turns the gate on.
+> With no legitimate KeyRing source in hand, the RakNet path is blocked by key
+> material; QUIC/WebTransport (`join-security.md` §6) is the only transport we
+> can ship today. Do not guess, fake or hard-code a chain. §9 records the
+> three experiments and their limits.
+
 Status: behavioural/algorithmic spec (owner-authorised reversal, 2026-12-12),
 pinned to `RobloxPlayer` 0.750.0.7502041. This document specifies the record
 the joining client may place in `Open Connection Request 2` (message `0x78`)
@@ -713,7 +725,9 @@ and keep tokens redacted to their first four bytes in the repository.
    `send`/`revert` values and whether `value` decodes to 16 or 32 bytes.
    Also check the join response's `ClientPublicKeyData` for the same
    application; if present, a clean-room client can verify/mint with no
-   local file.
+   local file. **Join-response half measured 2026-12-12 (§9.3): no
+   `PreAuthKey` application is present**; only `RakNetEarlyPublicKey` (send 5)
+   is. The local-config half stays OPEN.
 4. **Pepper.** The binary has no live setter for `conn+0x858`, so the
    static default is empty. Test it from the capture: a token that verifies
    against `PreAuthKey` with an empty pepper is conclusive. If it only
@@ -727,10 +741,197 @@ and keep tokens redacted to their first four bytes in the repository.
    and an absent record proves the edge does not require preauth and removes
    this item from the live-join blocker list. Silence in both variants,
    followed by Reply 2 when a valid captured pair is echoed at the advertised
-   `kex_version`, proves the edge requires the pair.
+   `kex_version`, proves the edge requires the pair. **Measured 2026-12-12
+   (§9.2):** kex 0 and kex 5 with the absent form, and a 33-byte invalid
+   chain at kex 5, all get Reply 1 then silence; the edge does not reveal
+   which check rejected. The gate-on reading comes from the join's advertised
+   kex 5 and the official capture, not from the silence.
 6. **Echo usage.** If a server accepts a header token but the box echo is
    altered, does the join still complete? This measures whether `string1` is
    used beyond storage.
 7. **Outer tag `A`.** Capture several joins and check whether `A` is constant
    per server/version. Until then treat `0x12` as observed-only and copy it
    when echoing.
+
+---
+
+## 9. Decisive experiments (live, 2026-12-12)
+
+Three experiments settle the §8 questions that decide whether RakNet live join
+can work without the issuer's keys. Raw datagrams were recorded outside the
+repository; the tables keep every field that decides acceptance and redact
+session material. No key material, join token or RUPP token is recorded here.
+
+### 9.1 Our OCR2 against the 0.745 capture
+
+Built by `crates/rbx-net` (`LiveSessionCrypto::seal_ocr2` plus the RUPP
+phase-1 header) with a fixed client secret, relay 192.0.2.1:53640, MTU 1200
+and the live 71-byte overhead (native 40 plus the 31-byte RUPP header).
+Reproduce with `cargo run -p rbx-net --example ocr2_dump`; the example prints
+the header, the record, the RUPP header and the inner SHA-256.
+
+| Field | Our absent form | Our 33-byte chain | 0.745 capture (JS §5.6a.1) | Difference |
+|:------|:----------------|:------------------|:---------------------------|:-----------|
+| `id` + magic + `version` (0..18) | `78` + magic + `03` | same | same | none |
+| `aad_len` (18) | 57 (`0x39`) | 90 (`0x5a`) | 90 (`0x5a`) | the absent block is 33 bytes shorter |
+| `box_len` (19..21, BE) | 27 (`001b`) | 59 (`003b`) | 93 (`005d`) | 0.750 echoes one record; 0.745 echoed both |
+| `kex_version` (21..23, BE) | 5 (`0005`), or 0 in experiment A | 5 (`0005`) | 5 (`0005`) | none for the live variant |
+| `client_pub` (23..55) | 32 B, per session | same | same | material differs, shape does not |
+| preauth `A,len0,string0` (55..) | `00 00` | `12 21` + 33 B | `12 21` + 33 B | absent vs present; our token is synthetic |
+| box fields (first 26 B) | caps u64be, GUID u64be, mtu u16be, format 1, version 4, endpoint u32be, u16be | same | same | none |
+| box echo | `00` | `20` + 32 B | `21` + 33 B + `20` + 32 B | the 0.750 writer echoes only the paired record (N1 0x102bc6429) |
+| nonce12 | `UniqueNu` + `mber` | same | not retained | the suffix is outside ChaCha's 8-byte input |
+| true extent `aad_len+box_len+28` | 112 | 177 | 211 | follows the record |
+| padding target | 1129 inner / 1160 UDP | same | same | none |
+| bytes after the tag | zero | zero | zero | none |
+
+Exact headers (the 32-byte client key is per-session and shown as `<pub32>`):
+
+```
+absent:  7800ffff00fefefefefdfdfdfd12345678 03 39 001b 0005 <pub32> 0000
+chain:   7800ffff00fefefefefdfdfdfd12345678 03 5a 003b 0005 <pub32>
+         12 21 a0a1a2a3a4a5a6a7a8a9aaabacadaeaf 12 b0b1b2b3b4b5b6b7b8b9babbbcbdbebf
+capture: 7800ffff00fefefefefdfdfdfd12345678 03 5a 005d 0005 <pub32> 12 21 <s0:33>
+```
+
+The RUPP header is identical in shape in both builds: `01 00 00 1f`, token TLV
+`01 11 01` plus 16 opaque bytes (redacted), endpoint TLV `02 06` plus six
+bytes; the payload starts at byte 31 and the whole UDP payload is 1160 bytes
+(inner 1129), zero-filled after the tag. Apart from the record-dependent
+lengths (`aad_len`, `box_len`, `true extent`) and per-session material, no
+field differs: the RUPP framing and the 1160-byte padding target are the same.
+
+Two cross-document corrections follow from this comparison:
+
+- The capture's `00 5d` / `00 05` prove `box_len` and `kex_version` are
+  **big-endian**. The synthetic block in `join-security.md` §1.7 still prints
+  `1300` / `0500` (little-endian) with a 19-byte box; that block is stale
+  relative to this encoder and the capture. The AEAD unit vector in `aead.rs`
+  uses the big-endian form, so the implementation and the wire agree; an
+  implementer copying §1.7's hex would build an unparseable AAD.
+- The current encoder spells the handshake nonce suffix `mber`, while §1.7's
+  vector prints `mbeR` for the same epoch. Only the first eight nonce bytes
+  enter ChaCha20-Poly1305, so ciphertext, tag and acceptance are unchanged;
+  this is a documentation mismatch only.
+
+### 9.2 Kex/gate matrix
+
+Five live attempts against place `920587237` through the UDMUX relay, each a
+fresh join ticket, each stopped cleanly after the handshake timeout. `A` and
+`B` are the two absent-form variants, `C` is the 0.745-shaped but invalid
+chain, and `D`/`E` repeat `B`/`C` at the MTU Reply 1 actually negotiated
+(1243 instead of the client's 1200 cap) to remove the padding size as a
+variable.
+
+| Run | `kex` | Preauth | MTU (UDP size) | `aad_len` / `box_len` | inner / wire | SHA-256(inner) |
+|:----|------:|:--------|:---------------|:----------------------|:-------------|:---------------|
+| A | 0 | absent | 1200 (1160) | 57 / 27 | 1129 / 1160 | `be9cc5bd…c821ab` |
+| B | 5 | absent | 1200 (1160) | 57 / 27 | 1129 / 1160 | `c8c53fc4…9224c2` |
+| C | 5 | invalid 33/32 | 1200 (1160) | 90 / 59 | 1129 / 1160 | `ff2db080…388487` |
+| D | 5 | absent | 1243 (1203) | 57 / 27 | 1172 / 1203 | `35c3d8de…2c7b92` |
+| E | 5 | invalid 33/32 | 1243 (1203) | 90 / 59 | 1172 / 1203 | `5f397e4f…9e0999` |
+
+Full inner hashes, for matching a re-run:
+
+```
+A be9cc5bdbd059c55a2cd5139689c3477c3820e1b24e99a74bb630a828bc821ab
+B c8c53fc47eea6cd237cb8c0d1ca76294ab262e9d39f084452ba21f1e899224c2
+C ff2db080cb39a41c16947d10b3ead8317b812653239075f66675a48634388487
+D 35c3d8de244bb08cf953a20865190e987bc2f559346850bea5a9d3a8d32c7b92
+E 5f397e4f48acc796ceb7e8babfa2ab4e5d9077f2ceda1ef20d8ea054059e0999
+```
+
+Headers sent (exact, `<pub32>` is the run's public ephemeral key; RUPP header
+31 bytes, token redacted):
+
+```
+A: 7800ffff00fefefefefdfdfdfd12345678 03 39 001b 0000 <pub32> 0000
+B: 7800ffff00fefefefefdfdfdfd12345678 03 39 001b 0005 <pub32> 0000
+C: 7800ffff00fefefefefdfdfdfd12345678 03 5a 003b 0005 <pub32>
+   12 21 a0a1a2a3a4a5a6a7a8a9aaabacadaeaf 12 b0b1b2b3b4b5b6b7b8b9babbbcbdbebf
+D: same header as B, inner padded to 1172 / wire 1203
+E: same header as C, inner padded to 1172 / wire 1203
+```
+
+What the edge did after every OCR2 in all five runs:
+
+- One bare `0x7E` Open Connection Reply 1 (28 bytes, no RUPP prefix,
+  `use_security = 0`, MTU 1243) answered the OCR1 probe:
+  `7e 00ffff00fefefefefdfdfdfd12345678 <server_guid:8> 00 04db`. (The GUID
+  is the edge's, not session material; it changed between runs C and A/B.)
+- After the OCR2: **nothing**. No Reply 2, no `0x81` rejection, no `0x7D`,
+  no `0x8A`, no `0x9B`; the receive probe logged no ICMP/`ECONNREFUSED` error,
+  so the silence is absence of datagrams, not a reset.
+- The client sent the same OCR2 20 times at 500 ms intervals (10 s), each
+  with a fresh handshake nonce (`556e…72`, `566e…72`, …), then failed with
+  `HandshakeFailed("no open connection reply 2")`.
+
+Interpretation and limits:
+
+- A rejected chain is **not distinguishable** from the absent form at this
+  layer: both produce the same silence, with no RakNet-level rejection. That
+  is consistent with the gate-on path, but silence alone is also what a box
+  that never decrypts produces. The gate-on conclusion therefore rests on
+  three independent facts, not on the silence: the join script advertises
+  `kex_version = 5` (§9.3), the official 0.745 capture sends `kex_version = 5`
+  with a 33/32 chain to the live edge, and N1 derives the gate byte from
+  exactly that field (`gate == (kex_version != 0)`). A server that accepts the
+  nonzero form has the gate set; the chain is enforced on it.
+- Run A is the only variant that would pass a gate-off (legacy) edge. It was
+  silent too, but this edge's own join data says it is a `kex 5` server, so
+  kex 0 is not its expectation.
+- Runs D/E rule out the padding/MTU mismatch: even when the sealed OCR2
+  matches Reply 1's 1243-byte MTU, the edge stays silent.
+- The experiment cannot prove that our box decrypts on the live edge. If a
+  legitimate KeyRing appears, the next test is a valid minted 33/32 chain at
+  kex 5: Reply 2 confirms the chain was the sole blocker; continued silence
+  moves suspicion to the box/KDF, not the chain.
+
+### 9.3 Join-script provenance
+
+One fresh Game Join v1 response for place `920587237` (`status = 2`,
+`RccVersion = 0.750.0.7502040`, `PlaceVersion = 1838`) was inspected on
+2026-12-12. Values are lengths and roles only; every 16/32/64-byte value is
+redacted.
+
+| Field | Encoding / decoded | Consumer | Usable as a preauth pair? |
+|:------|:-------------------|:---------|:--------------------------|
+| `ClientPublicKeyData` | JSON, 188 chars; keys `applications`, `creationTime`; applications = `{RakNetEarlyPublicKey}` only; `send = revert = 5`; version `id = 5`, `allowed`, 32-byte value | OCR2 `kex_version` and fallback server key | no; no `PreAuthKey` application |
+| `EphemeralEarlyPubKey` | percent-encoded base64, 46 chars → 32 B | OCR2 handshake KDF peer key | no; public key |
+| `TokenValue` | base64, 24 chars → 16 B | RUPP token TLV | no; 16-byte session token |
+| `NetStackTokenValue` | base64, 24 chars → 16 B | RbxTransport token TLV | no; other transport |
+| `RandomSeed1` | base64, 88 chars → 64 B | candidate per-join pepper (§1.2) | pepper only, not a key |
+| `PepperId` | integer `1797099846` | upstream selector | no data |
+| `TokenGenAlgorithm` | integer `1` | upstream selector | no data |
+
+Whole-response scan: the literal `PreAuthKey` occurs **0** times; the only
+KeyRing application is `RakNetEarlyPublicKey`; the field named
+`ClientPublicKey` (as opposed to `ClientPublicKeyData`) is absent; no base64
+field decodes to 33 or 50 bytes; the 16/32/64-byte blobs are `TokenValue`,
+`NetStackTokenValue`, `EphemeralEarlyPubKey`, the `RakNetEarlyPublicKey`
+value, `NetStackConfig.pubKey`, `certHashes[0]` and `RandomSeed1`, and no two
+of them share a 16-byte prefix. The echo form needs a `(string0, string1)`
+pair; the join response contains neither, and minting needs the `PreAuthKey`
+value, which it does not contain either. The client's own reader agrees:
+`auth.rs` parses `PepperId`/`TokenGenAlgorithm` but never feeds them to the
+chain.
+
+### 9.4 What the experiments establish
+
+| Question | Answer |
+|:---------|:-------|
+| Is our OCR2 framed correctly? | Yes, byte-exact against the 0.745 capture in every field except the two record-dependent rows the 0.750 writer changed (§9.1) |
+| Does a rejected chain look different from the absent form? | No; both are silent after Reply 1 (§9.2) |
+| Is the live gate on? | Inferred on for `kex 5`: the join advertises 5, the official capture sends 5 with a chain, and the gate byte is that field's nonzero test (§9.2, §9.3) |
+| Does the join supply a pair to echo? | No: no 33/50-byte blob, no 32-byte token pair, no `PreAuthKey` (§9.3) |
+| Can we mint without the KeyRing? | No; §3 needs the issuer's `PreAuthKey` value, and the HMAC cannot be inverted |
+
+**Answer: (b).** RakNet is not impossible; it is key-blocked. The chain
+algorithm is fully implementable, but every live success requires a token
+minted with the issuer's KeyRing `PreAuthKey`. The join data does not carry
+that material. If the owner can supply a KeyRing config containing
+`PreAuthKey` (the source §7 permits), test it with the worked vector first and
+then a minted 33/32 chain at `kex 5`; until then the RakNet path cannot be
+completed by our code alone, and the QUIC/WebTransport transport is the only
+one we can ship. Never extract the key from the binary, a running client or
+its memory; that is the one road this project does not take.
