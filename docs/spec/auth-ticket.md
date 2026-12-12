@@ -49,9 +49,12 @@ Out of scope:
   to obtain a new cookie;
 - **cookie issuance or refresh.** rustblox never logs in, never creates an
   account and never calls a login or sign-up endpoint;
-- **ticket redemption.** `POST /v1/authentication-ticket/redeem` converts an
-  authentication ticket into a web session cookie. That is the opposite of
-  this spec's input and is deliberately not used;
+- **ticket redemption for direct joins and the ticket commands.**
+  `POST /v1/authentication-ticket/redeem` converts an authentication ticket
+  into a web session cookie. The `auth-ticket` and `join` commands never call
+  it. The launcher path (`docs/spec/launcher.md`) redeems one `roblox-player:`
+  URI ticket, once, in memory, for that run only (owner decision, 2026-12-12);
+  the session it returns is never written, logged or reused;
 - **ticket validation.** A Roblox-issued place ticket can only be validated
   by Roblox's own services. rustblox treats it as opaque bytes. A rustblox
   server may accept, reject or compare it under local policy; it never parses
@@ -166,7 +169,7 @@ All acquisition requests obey these rules regardless of endpoint.
 | Origin / Referer | `Origin: https://www.roblox.com` and `Referer: https://www.roblox.com/` on the browser-shaped auth-ticket route and on Game Join POSTs; configurable if the service rejects them (Q2) | LOW |
 | Timeouts | Connect 10 s, whole exchange 30 s | Rustblox policy |
 | Body caps | JSON 1 MiB; join script 4 MiB; reject before allocating the buffer | Rustblox policy |
-| Cookies from responses | Ignore `Set-Cookie`. The provider never replaces or persists the caller's credential | HIGH |
+| Cookies from responses | Ignore `Set-Cookie`. The provider never replaces or persists the caller's credential. The launcher redemption path is the one exception: it reads the single `.ROBLOSECURITY` cookie from the redeem response into memory for that run and never stores it (section 4.3.2) | HIGH |
 | Proxies | No authenticated proxy support; proxy credentials are not part of this spec | Rustblox policy |
 
 A response body is never logged. A response URL is never logged with its
@@ -299,9 +302,16 @@ different header.
   and never sent to the game server.
 - Consumed once. After a redeem or a launch it is dead; rustblox does not
   cache it for a second launch.
-- Never redeemed by rustblox. `POST /v1/authentication-ticket/redeem` is
-  intentionally not implemented: it would mint a cookie, which is outside
-  this spec's input model.
+- Redeemed only by the launcher path. A `roblox-player:` URI's `gameinfo`
+  ticket is exchanged once at
+  `POST https://auth.roblox.com/v1/authentication-ticket/redeem` for an
+  in-memory session cookie, which acquires that run's place ticket and is
+  zeroized on drop. The request carries `RBXAuthenticationNegotiation: 1`,
+  the CSRF challenge/retry of section 4.2, `Content-Type: application/json`
+  and `{"authenticationTicket":"<ticket>"}`; the response's
+  `.ROBLOSECURITY` cookie is read from `Set-Cookie` and never persisted.
+  `docs/spec/launcher.md` owns the mapping, the user agent and the failure
+  classes. The `auth-ticket` and `join` commands never redeem.
 
 ### 4.4 Place ticket through the Game Join API (primary)
 
@@ -1703,6 +1713,8 @@ host, path (no query), status and attempt only.
 
 ### 14.4 Live join wiring
 
+- `player launch <URI>` is the only consumer of a URI's `gameinfo` ticket;
+  see `docs/spec/launcher.md` for its redemption boundary.
 - `player auth-ticket --place <ID> [--credential-file <FILE>] [--job <ID>]
   [--teleport]` prints `ticket_length`, `expires_at_ms` and the `PlaceJoin`
   metadata. `SessionId` and `RandomSeed1` print as `<redacted>`; the ticket,
