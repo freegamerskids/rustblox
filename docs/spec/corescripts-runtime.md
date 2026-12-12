@@ -871,10 +871,12 @@ sheet from opening):
   `Font` declarations) are listed in that spec.
 - ~~The profile/leaderboard PlayerList mounts visible at join.~~ Resolved: the
   desktop client enables the `AddPlayerListVisibleSettings` engine feature,
-  which turns `FFlagPlayerListPersistVisibility` on. The list then starts
-  hidden, remembers `UserSettings().GameSettings.PlayerListVisible`, and the
-  core `RbxPlayerListToggle` action bound through
-  `ContextActionService:BindCoreAction` shows it on Tab. `BindCoreActionAtPriority`
+  which turns `FFlagPlayerListPersistVisibility` on and reads the persisted
+  `UserSettings().GameSettings.PlayerListVisible`, whose default is on. The
+  compact card therefore mounts visible at join; the core
+  `RbxPlayerListToggle` action bound through
+  `ContextActionService:BindCoreAction` toggles the same panel on Tab (closing
+  it first, opening the overlay on the next press). `BindCoreActionAtPriority`
   is also present for the virtual-cursor module.
 - The topbar's grouped-pill layout is present in the source tree but the
   pinned Windows layout in this build is the legacy bar. Images and icon-font
@@ -1050,16 +1052,22 @@ image is already loaded.
 
 **Capture status at the end of this burn-down.** With the desktop settings,
 `114`-style join capture shows no Luobu warning toast and no Cloud Play
-snackbar, and the leaderboard is hidden. Tab shows its panel; its header and
-row are laid out from the leaderstats count (the panel widens by the stat
-columns and the row's name frame grows with them). The overlay now draws the
-authored surface colours, so the row is the dark `BackgroundSurface` surface
-rather than a grey bar, and the display name and `@username` are both present
-and fully measured. A place that creates leaderstats during server boot does
-not get stat *value* columns in the in-process session: the client replica
-snapshot predates server boot, and the leaderboard store's player records are
-built from that snapshot. The columns are a store/data-timing gap, not a
-layout one; the layout path is exercised by the panel width and row sizing.
+snackbar, and the compact player card (`PlayerList.PlayerScrollList`) is on
+screen at the top right. The persisted `PlayerListVisible` default is on, so
+the card mounts visible at join instead of starting hidden; the core
+`RbxPlayerListToggle` action bound through `ContextActionService:BindCoreAction`
+toggles that same panel, so the first Tab unmounts the card and the next Tab
+opens the leaderboard overlay. Its header and row are laid out from the
+leaderstats count (the panel widens by the stat columns and the row's name
+frame grows with them). The overlay now draws the authored surface colours, so
+the row is the dark `BackgroundSurface` surface rather than a grey bar, and the
+display name and `@username` are both present and fully measured. With a server
+that creates `Wins`/`Coins` leaderstats before the join snapshot, the reopened
+overlay is the full leaderboard: the `People` header and the stat column
+headers and values are on screen (`target/headless/coreui3/leaderboard.png`).
+The session dispatches the server's `PlayerAdded` before the join snapshot, so
+a handler that creates `leaderstats` there reaches the client with the
+snapshot and the store's player records carry the columns.
 The modern escape menu's People, Settings and Help pages are reachable by
 clicking their rail entries in an input script; the rail rows are at
 `People y=152`, `Settings y=200`, `Leaderboard y=248`, `Inventory y=296`,
@@ -1075,14 +1083,43 @@ avatar. The final side-by-side captures are
 `target/headless/styled/compare-topbar.png`,
 `compare-people.png` and `compare-leaderboard.png`.
 
+**Paint order and sheet compositing.** A place `ScreenGui` lives in paint band
+0 and every `CoreGui` screen lives in band 1; `DisplayOrder` only sorts inside
+a band, so a place `ScreenGui` with `DisplayOrder = 2147483647` still paints
+before every core layer (measured against the real CoreScripts in
+`crates/player/tests/corescripts_source.rs::place_gui_paints_below_every_core_gui_layer_at_max_display_order`).
+The escape sheet and its rail are translucent by script design:
+`MenuContainer.BackgroundTransparency = 0.3` over a black
+`BackgroundColor3`, so the world and the place GUI show through at 30%
+composite. Measured on the 1280x720 capture, the sheet surface composites
+`#172022` over the sky; where the place's black label sits behind it the same
+surface reads `#030305` (the rail `#0E0E11` and the People panel `#010102`),
+while the opaque People row surface is `#202227`. The reference captures
+measure the same row surface `#202227` (115) and a sheet composite `#141C21`
+(115): the 30% world share and the surface colours match, and a dark place
+label seen through the sheet darkens the composite rather than painting over
+it. The sheet's own row cards
+(`BackgroundTransparency = 0`) and close control stay crisp above the label,
+which is the observable proof that the label is behind the CoreGui layer.
+
 ### 13.3 In-experience chat, tools and leaderstats
 
 **TextChatService.** The pinned client boots with
 `TextChatService.ChatVersion = TextChatService` and
-`CreateDefaultTextChannels = true`. The host seeds that version when the
-service is first fetched (the reflection default still says
-`LegacyChatService`); an explicit script write still wins. The server creates
-`RBXGeneral` and `RBXSystem` and the default channels' `TextSource` entries.
+`CreateDefaultTextChannels = true`. The server creates the service when the
+place has no `TextChatService` entry and seeds it to `TextChatService` (the
+reflection default still names the legacy chat); a place that saved the service
+keeps its stored `ChatVersion`, and a script write after boot still wins. A
+client replica never seeds `ChatVersion`: it creates its configuration objects
+and mirrors the replicated value, so the server's choice always wins. The
+server creates `RBXGeneral` and `RBXSystem` and the default channels'
+`TextSource` entries at boot, before any script fetches `TextChatService`: the
+service is created on the server and the channels replicate with the join
+snapshot.
+`ExperienceChatMain` waits for `RBXGeneral` before it mounts, so without the
+boot-time creation the `ExperienceChat` ScreenGui stayed empty and `/` never
+focused an input; `crates/player/tests/corescripts_source.rs::slash_opens_chat_enter_sends_escape_closes_and_the_topbar_opens_it`
+covers the client flow.
 The client creates `ChatWindowConfiguration`, `ChatInputBarConfiguration`,
 `BubbleChatConfiguration` and `ChannelTabsConfiguration`. A client
 `TextChannel:SendAsync` runs the local `OnIncomingMessage` callbacks, fires the
@@ -1103,7 +1140,12 @@ box is suppressed. `/` therefore focuses `ChatInputBarConfiguration.TextBox`,
 typed characters reach its `Text`, Enter releases and submits it, and the
 delivered message appears once in the window (`TextChannel:SendAsync` fires the
 optimistic local record and the server's copy carries the same `MessageId`, so
-the UI replaces rather than appends). `session::
+the UI replaces rather than appends). Escape while the input is focused
+releases it and is marked processed, so `RBXEscapeMainMenu` does not toggle the
+sheet; once the input has been submitted, Escape reaches the scripts too, the
+chat window hides, and the escape sheet opens on the same key (the reference
+client also keeps the sheet and the chat window independent). The topbar chat
+control (`ChatIcon`) focuses the input and reopens the window. `session::
 text_chat_defaults_and_client_send_reach_the_server` covers the transport side.
 Bubble chat's `BillboardGui` is a world-space layer: the player GUI host maps
 `SurfaceGui`/`BillboardGui` layers under `PlayerGui`, `CoreGui` and

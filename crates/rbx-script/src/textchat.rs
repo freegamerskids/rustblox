@@ -50,7 +50,6 @@ pub(crate) struct ChatRuntime {
     next_message: u64,
     timestamps: HashMap<Ref, i64>,
     configurations_for: Option<Ref>,
-    version_seeded: bool,
     /// Properties a callback explicitly wrote on a returned
     /// `TextChatMessageProperties`; creation defaults are not overrides.
     pub(crate) written_properties: std::collections::HashSet<(Ref, String)>,
@@ -630,37 +629,42 @@ fn ensure_source_in_defaults(
 }
 
 /// Initialises the native text-chat surface when a context boots.
+///
+/// The server creates `TextChatService` and its default channels even when no
+/// script has fetched the service: the channels replicate with the join
+/// snapshot and `ExperienceChatMain` waits for `RBXGeneral` before mounting
+/// its UI. A place that already configured the service keeps its stored
+/// `ChatVersion`. A client replica creates its configuration objects and waits
+/// for the server's copy, so a replicated `ChatVersion` is never overwritten.
 pub(crate) fn initialize(host: &Rc<RefCell<HostState>>) {
-    let Some(service) = find_service(host, "TextChatService") else {
-        return;
-    };
     let kind = host.borrow().kind;
-    let result = match kind {
-        crate::ScriptContextKind::Client => ensure_configurations(host, &service),
-        _ => ensure_default_channels(host, &service),
+    if kind == crate::ScriptContextKind::Client {
+        if let Some(service) = find_service(host, "TextChatService") {
+            let _ = ensure_configurations(host, &service);
+        }
+        return;
+    }
+    let data_model = host.borrow().data_model.clone();
+    let (service, placed) = match data_model.find_service("TextChatService") {
+        Ok(Some(service)) => (service, true),
+        _ => match data_model.get_service("TextChatService") {
+            Ok(Some(service)) => (service, false),
+            _ => return,
+        },
     };
-    let _ = result;
+    if !placed {
+        // A place without a `TextChatService` entry gets the pinned desktop
+        // default surface (the reflection default still names the legacy
+        // chat). A place that saved the service keeps its stored value.
+        let _ = service.load_property("ChatVersion", Variant::Enum(EnumValue(1)));
+    }
+    let _ = ensure_default_channels(host, &service);
 }
 
 /// Applies a `GetService("TextChatService")` fetch to the native surface.
 pub(crate) fn on_get_service(host: &Rc<RefCell<HostState>>, service: &Instance) {
     if service.class_name() != "TextChatService" {
         return;
-    }
-    // The 0.750 desktop default is the text-chat surface. The reflection
-    // default still names the legacy chat, so seed the modern value on the
-    // first fetch; a later explicit write still wins.
-    let seed = {
-        let mut state = host.borrow_mut();
-        if state.chat.version_seeded {
-            false
-        } else {
-            state.chat.version_seeded = true;
-            true
-        }
-    };
-    if seed {
-        let _ = service.load_property("ChatVersion", Variant::Enum(EnumValue(1)));
     }
     let kind = host.borrow().kind;
     let _ = match kind {

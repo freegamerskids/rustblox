@@ -713,6 +713,38 @@ print("client sent", message.Text, message.Status.Name)
     );
 }
 
+/// The server owns the default text-chat channels and creates them at boot,
+/// before any script fetches `TextChatService`, so the client replica receives
+/// them with the join snapshot. `ExperienceChatMain` waits for `RBXGeneral`
+/// before it mounts its UI.
+#[test]
+fn text_chat_default_channels_replicate_at_boot() {
+    let dom = place(
+        "RemoteEvent",
+        "",
+        r#"
+local service = game:GetService("TextChatService")
+local general = service:WaitForChild("RBXGeneral", 5)
+print(
+    "client channel at boot",
+    general ~= nil,
+    service.ChatVersion == Enum.ChatVersion.TextChatService
+)
+"#,
+    );
+    let mut session = Session::new(dom, 1, DT).expect("session");
+    for _ in 0..360 {
+        session.advance();
+    }
+    let lines = lines(&mut session);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "[client1] client channel at boot true true"),
+        "{lines:?}"
+    );
+}
+
 #[test]
 fn humanoid_equip_tool_moves_the_tool_and_raises_events() {
     let dom = place(
