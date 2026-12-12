@@ -294,6 +294,8 @@ the default `run`/`session` load path.
 
 ```
 player join <PLACE_ID> [--credential-file F] [--frames N]
+player join <PLACE_ID> --headless [--size WxH] [--input-script F]
+                       [--capture N:PATH] [--corescripts roblox]
 player join --place <PLACE_ID> [...]
 player run|session|play --join <PLACE_ID> [options]
 ```
@@ -315,10 +317,14 @@ player run|session|play --join <PLACE_ID> [options]
 
 1. The production provider acquires one place ticket (section 4 of
    `auth-ticket.md`). The ticket is not printed.
-2. The advertised `MachineAddress`/`ServerPort` falls back to
-   `ServerConnections`, then `UdmuxEndpoints`. The client binds a local UDP
-   socket and runs `rbx-net`'s `ClientSession` to `Joined`; a `0x9B` challenge
-   is reported as unsupported.
+2. When the response carries a 16-byte `TokenValue` and a
+   `UdmuxEndpoints` entry, the client dials the relay and wraps every datagram
+   in the RUPP envelope (`net-transport-roblox.md` 5.6a); otherwise it dials
+   `MachineAddress`/`ServerPort`, then `ServerConnections`, then
+   `UdmuxEndpoints`, directly. The client binds a local UDP socket and runs
+   `rbx-net`'s `ClientSession`. A plaintext client reaches Open Connection
+   Reply 1 against the live edge; the encrypted OCR2 tail of 5.6a.1 is the
+   remaining transport wall. A `0x9B` challenge is reported as unsupported.
 3. The server's `0x97` schema is decoded, the received `0x0B` bodies are
    decoded against it, and the resulting `rbx_formats::Tree` is imported into a
    `Dom` whose roots resolve through `GetService` with
@@ -351,6 +357,25 @@ drains, place/player/peer ids, MTU, local player, root child count).
 - The clock is caller-owned. `LiveClient::advance(seconds)` adds the rounded
   milliseconds to the session clock before the engine runs; no wall clock is
   read after `LiveClient::connect`.
+
+### 5.3a Headless boot configuration
+
+`join --headless` builds the client with `LiveBootConfig` so the replica runs
+the same core UI as `play --headless`: the Studio source packages (or a
+`--corescripts-dir`), the `CoreScriptOrigin` selection, the client locale,
+core localization tables loaded from the content host, merged client flags
+(`--fflag` plus the cached desktop settings), the Luau bytecode cache, the
+touch capability and the scripted `PlayerModule` are all installed before
+`Engine::boot`. `LiveClient::connect_with_content_and_boot_config` is the
+wall-clock entry point; `PendingJoin::finish_with_boot_config` is the
+deterministic one.
+
+`client::run_join_headless` installs the package fonts, resolves GUI images
+through the live content host and drives the same `run_headless_host` loop as
+`play --headless`: fixed `--dt`, `--input-script` timelines, `--capture`,
+`--capture-every`, `--capture-on-input-mark`, `--frames` or
+`--until-input-done`. A capture is the same post-tonemap plus GUI image a
+window would present.
 
 ### 5.4 Output and statuses
 

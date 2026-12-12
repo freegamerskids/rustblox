@@ -75,6 +75,15 @@ pub const DEFAULT_USER_AGENT: &str = concat!(
     " (+https://github.com/freegamerskids/rustblox)"
 );
 
+/// The user agent the Game Join API requires.
+///
+/// The live endpoint answers a non-client agent with HTTP 200 and
+/// `status: 12` ("Unable to join Game 211"), i.e. a well-formed refusal that
+/// never names the real cause. The official client sends
+/// `Roblox/WinInet` on this route; the ticket, auth and join-script routes
+/// accept rustblox's own agent. See `docs/spec/auth-ticket.md` 4.4.3.
+pub const GAME_JOIN_USER_AGENT: &str = "Roblox/WinInet";
+
 /// Connect timeout of the production HTTP transport.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -470,6 +479,21 @@ pub struct PlaceJoin {
     pub server_connections: Vec<ServerConnection>,
     /// The advertised UDMUX endpoints.
     pub udmux_endpoints: Vec<ServerConnection>,
+    /// The 16-byte RakNet UDMUX join token (`TokenValue`).
+    token_value: Option<Zeroizing<Vec<u8>>>,
+    /// The 16-byte RbxTransport/WebTransport join token
+    /// (`NetStackTokenValue`).
+    netstack_token_value: Option<Zeroizing<Vec<u8>>>,
+    /// The RbxTransport port advertised beside the NetStack fields.
+    netstack_port: Option<u16>,
+    /// The percent-decoded `NetStackConfig` JSON document.
+    netstack_config: Option<Zeroizing<String>>,
+    /// The `APIsecurityToken` session JWT the client echoes in `0x90`.
+    api_security_token: Option<Zeroizing<String>>,
+    /// The client public-key document (`ClientPublicKeyData`).
+    client_public_key_data: Option<String>,
+    /// The server ephemeral public key (`EphemeralEarlyPubKey`).
+    ephemeral_early_public_key: Option<String>,
     session_id: Option<Zeroizing<Vec<u8>>>,
     random_seed1: Option<Zeroizing<String>>,
 }
@@ -478,6 +502,46 @@ impl PlaceJoin {
     /// The `SessionId` join response value, if one was returned.
     pub fn session_id(&self) -> Option<&[u8]> {
         self.session_id.as_deref().map(Vec::as_slice)
+    }
+
+    /// The 16-byte RakNet UDMUX join token, when the response carried one.
+    ///
+    /// This is the value the RUPP header's token TLV carries for a RakNet
+    /// connection. It is opaque session material: never log or persist it.
+    pub fn token_value(&self) -> Option<&[u8]> {
+        self.token_value.as_deref().map(Vec::as_slice)
+    }
+
+    /// The 16-byte RbxTransport join token (`NetStackTokenValue`).
+    pub fn netstack_token_value(&self) -> Option<&[u8]> {
+        self.netstack_token_value.as_deref().map(Vec::as_slice)
+    }
+
+    /// The advertised RbxTransport port.
+    pub fn netstack_port(&self) -> Option<u16> {
+        self.netstack_port
+    }
+
+    /// The percent-decoded `NetStackConfig` JSON document.
+    pub fn netstack_config(&self) -> Option<&str> {
+        self.netstack_config.as_deref().map(String::as_str)
+    }
+
+    /// The session JWT the client echoes in its `0x90` join data.
+    ///
+    /// This is session material: it is zeroized on drop and never printed.
+    pub fn api_security_token(&self) -> Option<&str> {
+        self.api_security_token.as_deref().map(String::as_str)
+    }
+
+    /// The client's public-key document from the join script.
+    pub fn client_public_key_data(&self) -> Option<&str> {
+        self.client_public_key_data.as_deref()
+    }
+
+    /// The server's ephemeral public key from the join script.
+    pub fn ephemeral_early_public_key(&self) -> Option<&str> {
+        self.ephemeral_early_public_key.as_deref()
     }
 
     /// The server-chosen `RandomSeed1` value, if one was returned.
@@ -527,10 +591,44 @@ impl PlaceJoin {
             "RandomSeed1",
             self.random_seed1.as_deref().map(String::as_str),
         );
+        insert_string(&mut map, "APIsecurityToken", self.api_security_token());
+        insert_string(
+            &mut map,
+            "ClientPublicKeyData",
+            self.client_public_key_data.as_deref(),
+        );
+        insert_string(
+            &mut map,
+            "EphemeralEarlyPubKey",
+            self.ephemeral_early_public_key.as_deref(),
+        );
         let mut value = Value::Object(map);
         let result = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
         scrub_json(&mut value);
         result
+    }
+}
+
+#[cfg(test)]
+impl PlaceJoin {
+    /// Builds a join whose only purpose is testing endpoint selection.
+    pub(crate) fn for_endpoint_test(
+        machine: &str,
+        port: u16,
+        relay: (&str, u16),
+        token: [u8; 16],
+    ) -> Self {
+        Self {
+            place_id: 1,
+            machine_address: Some(machine.to_owned()),
+            server_port: Some(port),
+            udmux_endpoints: vec![ServerConnection {
+                address: relay.0.to_owned(),
+                port: relay.1,
+            }],
+            token_value: Some(Zeroizing::new(token.to_vec())),
+            ..Self::default()
+        }
     }
 }
 
@@ -552,6 +650,16 @@ impl fmt::Debug for PlaceJoin {
             .field("server_port", &self.server_port)
             .field("server_connections", &self.server_connections)
             .field("udmux_endpoints", &self.udmux_endpoints)
+            .field("token_value", &"<redacted>")
+            .field("netstack_token_value", &"<redacted>")
+            .field("netstack_port", &self.netstack_port)
+            .field("netstack_config", &"<redacted>")
+            .field("api_security_token", &"<redacted>")
+            .field("client_public_key_data", &self.client_public_key_data)
+            .field(
+                "ephemeral_early_public_key",
+                &self.ephemeral_early_public_key,
+            )
             .field("session_id", &"<redacted>")
             .field("random_seed1", &"<redacted>")
             .finish()
@@ -1820,9 +1928,12 @@ impl<H: TicketHttp, C: TicketClock> LiveTicketProvider<H, C> {
         request
             .headers
             .insert("Cookie", format!(".ROBLOSECURITY={cookie}"));
-        request
-            .headers
-            .insert("User-Agent", self.user_agent.clone());
+        let user_agent = if spec.route == Route::GameJoin {
+            GAME_JOIN_USER_AGENT
+        } else {
+            self.user_agent.as_str()
+        };
+        request.headers.insert("User-Agent", user_agent.to_owned());
         request.headers.insert("Accept", "application/json");
         if spec.method == Method::Post {
             request.headers.insert("Content-Type", "application/json");
@@ -2055,6 +2166,17 @@ fn place_ticket_from_script(
         server_port: json_u16(script, "ServerPort"),
         server_connections: parse_connections(script.get("ServerConnections")),
         udmux_endpoints: parse_connections(script.get("UdmuxEndpoints")),
+        token_value: json_base64(script, "TokenValue", 16).map(Zeroizing::new),
+        netstack_token_value: json_base64(script, "NetStackTokenValue", 16).map(Zeroizing::new),
+        netstack_port: json_u16(script, "NetStackPort"),
+        netstack_config: json_string(script, "NetStackConfig")
+            .map(|text| percent_decode(&text))
+            .filter(|text| !text.is_empty())
+            .map(Zeroizing::new),
+        api_security_token: json_string(script, "APIsecurityToken").map(Zeroizing::new),
+        client_public_key_data: json_string(script, "ClientPublicKeyData"),
+        ephemeral_early_public_key: json_string(script, "EphemeralEarlyPubKey")
+            .map(|text| percent_decode(&text)),
         session_id,
         random_seed1,
     };
@@ -2119,6 +2241,91 @@ fn json_u16(value: &Value, key: &str) -> Option<u16> {
 
 fn json_string(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+/// Decodes a standard-base64 join-script field with an exact length.
+///
+/// The 16-byte token fields are opaque bytes; a value that does not decode to
+/// exactly `length` bytes is treated as absent rather than guessed at.
+fn json_base64(value: &Value, key: &str, length: usize) -> Option<Vec<u8>> {
+    let text = value.get(key).and_then(Value::as_str)?;
+    let decoded = decode_base64(text)?;
+    (decoded.len() == length).then_some(decoded)
+}
+
+/// Decodes standard base64 (RFC 4648 alphabet, optional `=` padding).
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() > 4096 || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let pad = chunk.iter().rev().take_while(|byte| **byte == b'=').count();
+        if pad > 2 {
+            return None;
+        }
+        let mut groups = [0u8; 4];
+        for (index, byte) in chunk.iter().enumerate() {
+            groups[index] = if *byte == b'=' {
+                if index + pad < 4 {
+                    return None;
+                }
+                0
+            } else {
+                value(*byte)?
+            };
+        }
+        let bits = (u32::from(groups[0]) << 18)
+            | (u32::from(groups[1]) << 12)
+            | (u32::from(groups[2]) << 6)
+            | u32::from(groups[3]);
+        out.push((bits >> 16) as u8);
+        if pad < 2 {
+            out.push((bits >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(bits as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Replaces `%XX` escapes and leaves everything else unchanged.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = |byte: u8| -> Option<u8> {
+                match byte {
+                    b'0'..=b'9' => Some(byte - b'0'),
+                    b'a'..=b'f' => Some(byte - b'a' + 10),
+                    b'A'..=b'F' => Some(byte - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                out.push(char::from(high << 4 | low));
+                index += 3;
+                continue;
+            }
+        }
+        out.push(char::from(bytes[index]));
+        index += 1;
+    }
+    out
 }
 
 fn parse_connections(value: Option<&Value>) -> Vec<ServerConnection> {

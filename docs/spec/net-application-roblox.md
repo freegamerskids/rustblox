@@ -2866,3 +2866,25 @@ Everything marked `[INFERENCE]` is isolated:
 
 The section 11 attribute and tag carriers are a different channel and remain
 out of scope for this layer.
+
+## 17. Live join field notes (2026-12-12)
+
+A live Game Join response and a live client exchange add the following
+observations. They are recorded here because they change what the join
+envelope must carry; they do not promote any open question to fact.
+
+| Observation | Detail | Confidence |
+|:------------|:-------|:-----------|
+| Join-script session fields | A current join script carries `APIsecurityToken` (a JWT), `RandomSeed1` (64-byte base64), `SessionId` (a JSON document string containing `SessionId`, `GameId`, `PlaceId`, `UniverseId` and metadata), `ClientPublicKeyData` (JSON with `applications.RakNetEarlyPublicKey`, versions and a `creationTime`), `EphemeralEarlyPubKey` (percent-encoded 32-byte key), `TokenValue` (16-byte base64), `NetStackTokenValue` (16-byte base64), `TokenGenAlgorithm` (`1`), `PepperId` (`i64`), `NetStackPort` and `NetStackConfig` (percent-encoded JSON with `pubKey`, `port`, `caps`, `certHashes`). | HIGH for presence; LOW for semantics |
+| `0x90` echo | The client claims `RandomSeed1`, `SessionId`, `APIsecurityToken`, `ClientPublicKeyData` and `EphemeralEarlyPubKey` back in its `0x90` JSON. `session_id` is treated as opaque bytes; the JSON-document form above is what the live response carries. | MED |
+| `0x8A` carriage | `TokenValue` selects RakNet; `NetStackTokenValue` selects RbxTransport. They are different 16-byte values for the same join. | HIGH for the difference; MED for the selection rule |
+| Disconnect 280 | The official 0.745 client reaches `Connection accepted`, creates a replicator, then receives RakNet disconnect reason `280` ("Disconnected from game, please reconnect") about 2.5 s later on a live join. | LOW; the reason is not public |
+| `0x9B` / `0xF8` challenge | The challenge is ~1.9-2 KB. Public research reports that it decodes (XOR + xxh32 + zstd) to Luau bytecode whose opcodes are remapped, runs against a sandbox with Roblox globals and a bespoke PCG `Random`, and must be answered inside a ~15 ms window. The answer is a `u32`; the carrier differs by transport (`0x9B` over RakNet, `0xF8` rewritten to `0x9B` on RbxTransport). This implementation does not solve it. | LOW-MED (public write-up; not reproduced here) |
+| Spawn attestation | The same public research reports that the server decides whether to spawn the local character from a session-bound attestation only the genuine client produces, so a reimplementation can receive replication without a character. That matches the observed disconnect; treat "character spawn" as an OPEN acceptance risk, not a replication-decode bug. | LOW |
+
+The join envelope implementation sends the fields it has (`RandomSeed1`,
+`SessionId`, `APIsecurityToken`, `ClientPublicKeyData`,
+`EphemeralEarlyPubKey`) and leaves `__joinTicket` absent until its exact
+shape is observed. The server may treat a missing `__joinTicket` as a stall;
+this is one of the reasons a live join does not complete.
+

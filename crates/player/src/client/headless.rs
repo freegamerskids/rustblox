@@ -39,7 +39,7 @@ use super::frame::{FrameDriver, FrameProfile};
 use super::host::{PlayHost, SessionClientView};
 use super::input::{InputTranslator, key_event};
 use super::input_script::{InputScript, KeyAction, MouseLockAction, ScheduledEvent, ScriptEvent};
-use super::overlay::{GuiOverlay, ImageAssetResolver, NullImageResolver};
+use super::overlay::{GuiOverlay, ImageAssetResolver, NullImageResolver, StoreImageResolver};
 use super::runner::{PlayError, PlayOptions, build_play_session_profiled};
 use crate::engine::{BootPhases, ServicesConfig};
 
@@ -229,6 +229,35 @@ pub fn run_play_headless(
         stderr,
     )
     .map(|_| ())
+}
+
+/// Runs `player join --headless`: offscreen frames over a joined live client.
+///
+/// The live client already owns its replica and script host; this installs the
+/// package fonts, resolves GUI images through its content host and drives the
+/// same offscreen loop [`run_play_headless`] uses. Input, captures and stop
+/// conditions are identical, so a live capture and a local capture of the same
+/// place use the same code path.
+pub fn run_join_headless(
+    mut client: crate::engine::live::LiveClient,
+    options: HeadlessOptions,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<HeadlessReport, PlayError> {
+    options.validate()?;
+    client.install_package_fonts();
+    let resolver: Option<Box<dyn ImageAssetResolver>> = client
+        .content()
+        .map(|host| Box::new(StoreImageResolver::new(host.clone())) as Box<dyn ImageAssetResolver>);
+    let mut renderer = open_headless_renderer()?;
+    run_headless_host(
+        Box::new(client),
+        resolver,
+        options,
+        Some(&mut renderer),
+        stdout,
+        stderr,
+    )
 }
 
 /// Opens the display-free wgpu adapter and device.

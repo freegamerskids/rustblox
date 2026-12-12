@@ -48,7 +48,8 @@ Usage:
   player play --join <ID> [options]
   player auth-ticket --place <ID> [--credential-file <FILE>]
   player join <PLACE_ID> [--credential-file <FILE>] [--job <ID>] [--teleport]
-              [--frames N]
+              [--frames N] [--headless [--size WxH] [--input-script F]
+              [--capture N:PATH] [--corescripts roblox]]
   player join --place <ID> [options]   (equivalent)
   player app [--headless]
   player launch <URI> [options]
@@ -108,6 +109,11 @@ Auth-ticket and join options:
   --teleport         Mark the join as a teleport
   --join <ID>        Join this live place and run its client replica
   --frames <N>       Frames to advance after the live join (default 60)
+  --headless         Render the live replica offscreen (join only)
+  --size WxH         Offscreen size for `join --headless` (default 1280x720)
+  --input-script F   Input timeline for `join --headless`
+  --capture N:PATH   Capture frame N to PATH for `join --headless`
+  --corescripts MODE Core UI source for `join --headless`: roblox, rustblox or auto
   -h, --help         Print this help
 
 Session options:
@@ -298,6 +304,8 @@ enum Invocation {
     AuthTicket(TicketOptions),
     /// Acquire a ticket and run the live client replica.
     Join(TicketOptions),
+    /// Acquire a ticket and render the live replica offscreen.
+    JoinHeadless(LiveJoinOptions),
 }
 
 /// Options for the ticket-acquisition commands.
@@ -331,6 +339,17 @@ struct LivePlayOptions {
     play: PlayOptions,
 }
 
+/// Options for `player join --headless`.
+#[derive(Debug)]
+struct LiveJoinOptions {
+    /// Ticket acquisition and the target place.
+    ticket: TicketOptions,
+    /// Content, core scripts, locale and audio; `play.place` is unused.
+    play: PlayOptions,
+    /// Offscreen size, input script, captures and frame limit.
+    headless: HeadlessOptions,
+}
+
 /// Options for one headless run.
 #[derive(Debug)]
 struct RunOptions {
@@ -352,6 +371,15 @@ struct RunOptions {
     services: ServiceOptions,
     strict: bool,
     verbose: bool,
+}
+
+/// Whether a command accepts the offscreen-play options.
+///
+/// `join --headless` renders the live replica through the same frame, input
+/// and capture machinery as `play --headless`, so the two commands share the
+/// option set. A plain `join` rejects them after parsing.
+fn play_like(command: Command) -> bool {
+    matches!(command, Command::Play | Command::Join)
 }
 
 /// Host settings for the local server data services.
@@ -473,6 +501,7 @@ fn dispatch(
         Invocation::PlayJoin(options) => execute_play_join(options, stdout, stderr),
         Invocation::AuthTicket(options) => execute_auth_ticket(options, stdout),
         Invocation::Join(options) => execute_join(options, stdout, stderr),
+        Invocation::JoinHeadless(options) => execute_join_headless(options, stdout, stderr),
     }
 }
 
@@ -531,6 +560,91 @@ fn execute_join(
         client.advance(DEFAULT_DT);
         write_live_output(&mut client, stdout, stderr)?;
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Acquires a ticket, joins the live place and renders it offscreen.
+///
+/// The live client is built with the same content host, Roblox core scripts,
+/// merged client flags, localizations and scripted player module the local
+/// `play --headless` path uses; only the replica source differs (the server's
+/// join snapshot instead of a place file).
+fn execute_join_headless(
+    options: LiveJoinOptions,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<ExitCode, CliError> {
+    let credential = auth::load_credential(options.ticket.credential_file.as_deref())
+        .map_err(CliError::Credential)?;
+    let mut provider =
+        auth::LiveTicketProvider::new(auth::UreqTicketHttp::new(), auth::SystemTicketClock);
+    let ticket = provider
+        .place_ticket(&credential, &options.ticket.target())
+        .map_err(CliError::Auth)?;
+    let version = options
+        .play
+        .client_version
+        .clone()
+        .unwrap_or_else(ClientVersion::pinned);
+    let content = live_content_host(
+        options.play.content_dir.clone(),
+        options.play.fetch_assets,
+        options.play.asset_cache_dir.clone(),
+        ClientPackageConfig::new(
+            options.play.content_packages,
+            options.play.content_cache_dir.clone(),
+            version.clone(),
+        ),
+    )
+    .map_err(EngineError::from)
+    .map_err(CliError::Engine)?;
+    let core_localizations = match content.borrow().load_core_localizations() {
+        Ok(tables) => tables.unwrap_or_default(),
+        Err(error) => {
+            writeln!(stderr, "warning: core localization tables: {error}")
+                .map_err(CliError::Output)?;
+            Vec::new()
+        }
+    };
+    let client_settings = engine::load_client_flags(&engine::ClientFlagOptions {
+        place: options.play.asset_cache_dir.join("live-join.rbxlx"),
+        content_dir: options.play.content_dir.clone(),
+        content_cache_dir: options.play.content_cache_dir.clone(),
+        client_version: version.clone(),
+        fetch: options.play.fetch_assets,
+        command_line: options.play.flag_overrides.clone(),
+    });
+    let boot = engine::live::LiveBootConfig {
+        corescripts_dir: options.play.corescripts_dir.clone(),
+        corescripts_source: options.play.corescripts_source.clone(),
+        corescripts_origin: options.play.corescripts_origin,
+        locale: Some(options.play.locale.clone()),
+        core_localizations,
+        client_settings: Some(client_settings),
+        bytecode_cache: options
+            .play
+            .corescripts_source
+            .as_ref()
+            .map(|_| engine::bytecode_cache_dir(&options.play.content_cache_dir, &version)),
+        touchscreen: options.play.touch,
+        scripted_player_module: true,
+    };
+    let mut client =
+        engine::live::LiveClient::connect_with_content_and_boot_config(&ticket, content, boot)
+            .map_err(CliError::Live)?;
+    writeln!(
+        stdout,
+        "joined: place_id={} player_id={} peer_id={} mtu={}",
+        client.place_id(),
+        client.player_id(),
+        client.peer_id(),
+        client
+            .mtu()
+            .map_or_else(|| "none".to_owned(), |mtu| mtu.to_string())
+    )
+    .map_err(CliError::Output)?;
+    write_live_output(&mut client, stdout, stderr)?;
+    client::run_join_headless(client, options.headless, stdout, stderr).map_err(CliError::Play)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1125,11 +1239,50 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                     Some((name, value)) => (name, Some(value.to_owned())),
                     None => (rest, None),
                 };
-                if matches!(command, Command::AuthTicket | Command::Join)
-                    && !matches!(name, "place" | "credential-file" | "job" | "teleport")
-                    && !(command == Command::Join && name == "frames")
-                {
-                    return Err(format!("--{name} is not valid for `{}`", command.name()));
+                if matches!(command, Command::AuthTicket | Command::Join) {
+                    let allowed = if command == Command::AuthTicket {
+                        matches!(name, "place" | "credential-file" | "job" | "teleport")
+                    } else {
+                        // `join` shares the headless-play options when
+                        // `--headless` is present; a plain join rejects them
+                        // after parsing.
+                        matches!(
+                            name,
+                            "place"
+                                | "credential-file"
+                                | "job"
+                                | "teleport"
+                                | "frames"
+                                | "headless"
+                                | "size"
+                                | "width"
+                                | "height"
+                                | "input-script"
+                                | "capture"
+                                | "capture-every"
+                                | "capture-dir"
+                                | "capture-on-input-mark"
+                                | "until-input-done"
+                                | "dt"
+                                | "mute"
+                                | "touch"
+                                | "profile-frames"
+                                | "corescripts"
+                                | "corescripts-dir"
+                                | "corescripts-source"
+                                | "content-dir"
+                                | "fetch-assets"
+                                | "asset-cache-dir"
+                                | "content-packages"
+                                | "content-cache-dir"
+                                | "client-version-upload"
+                                | "locale"
+                                | "fflag"
+                        )
+                    };
+                    if !allowed {
+                        return Err(format!("--{name} is not valid for `{}`", command.name()));
+                    }
                 }
                 match name {
                     "place" => {
@@ -1208,8 +1361,10 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         })?;
                     }
                     "width" => {
-                        if command != Command::Play {
-                            return Err("--width is only valid for `play`".to_owned());
+                        if !play_like(command) {
+                            return Err(
+                                "--width is only valid for `play` or `join --headless`".to_owned()
+                            );
                         }
                         let value = option_value(&mut args, inline, "--width")?;
                         width = value.parse::<u32>().map_err(|_| {
@@ -1221,8 +1376,10 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         width_set = true;
                     }
                     "height" => {
-                        if command != Command::Play {
-                            return Err("--height is only valid for `play`".to_owned());
+                        if !play_like(command) {
+                            return Err(
+                                "--height is only valid for `play` or `join --headless`".to_owned()
+                            );
                         }
                         let value = option_value(&mut args, inline, "--height")?;
                         height = value.parse::<u32>().map_err(|_| {
@@ -1255,8 +1412,10 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         }
                     }
                     "mute" => {
-                        if command != Command::Play {
-                            return Err("--mute is only valid for `play`".to_owned());
+                        if !play_like(command) {
+                            return Err(
+                                "--mute is only valid for `play` or `join --headless`".to_owned()
+                            );
                         }
                         if inline.is_some() {
                             return Err("--mute does not take a value".to_owned());
@@ -1264,56 +1423,74 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         mute = true;
                     }
                     "headless" => {
-                        if command != Command::Play {
-                            return Err("--headless is only valid for `play`".to_owned());
+                        if !play_like(command) {
+                            return Err("--headless is only valid for `play` or `join --headless`"
+                                .to_owned());
                         }
                         no_value(inline, "--headless")?;
                         headless = true;
                     }
                     "touch" => {
-                        if command != Command::Play {
-                            return Err("--touch is only valid for `play`".to_owned());
+                        if !play_like(command) {
+                            return Err(
+                                "--touch is only valid for `play` or `join --headless`".to_owned()
+                            );
                         }
                         no_value(inline, "--touch")?;
                         touch = true;
                     }
                     "profile-frames" => {
-                        if command != Command::Play {
-                            return Err("--profile-frames is only valid for `play`".to_owned());
+                        if !play_like(command) {
+                            return Err(
+                                "--profile-frames is only valid for `play` or `join --headless`"
+                                    .to_owned(),
+                            );
                         }
                         no_value(inline, "--profile-frames")?;
                         profile_frames = true;
                     }
                     "size" => {
-                        if command != Command::Play {
-                            return Err("--size is only valid for `play`".to_owned());
+                        if !play_like(command) {
+                            return Err(
+                                "--size is only valid for `play` or `join --headless`".to_owned()
+                            );
                         }
                         let value = option_value(&mut args, inline, "--size")?;
                         size = Some(parse_size(&value)?);
                     }
                     "until-input-done" => {
-                        if command != Command::Play {
-                            return Err("--until-input-done is only valid for `play`".to_owned());
+                        if !play_like(command) {
+                            return Err(
+                                "--until-input-done is only valid for `play` or `join --headless`"
+                                    .to_owned(),
+                            );
                         }
                         no_value(inline, "--until-input-done")?;
                         until_input_done = true;
                     }
                     "input-script" => {
-                        if command != Command::Play {
-                            return Err("--input-script is only valid for `play`".to_owned());
+                        if !play_like(command) {
+                            return Err(
+                                "--input-script is only valid for `play` or `join --headless`"
+                                    .to_owned(),
+                            );
                         }
                         input_script = Some(path_option(&mut args, inline, "--input-script")?);
                     }
                     "capture" => {
-                        if command != Command::Play {
-                            return Err("--capture is only valid for `play`".to_owned());
+                        if !play_like(command) {
+                            return Err("--capture is only valid for `play` or `join --headless`"
+                                .to_owned());
                         }
                         let value = option_value(&mut args, inline, "--capture")?;
                         captures.push(parse_capture(&value)?);
                     }
                     "capture-every" => {
-                        if command != Command::Play {
-                            return Err("--capture-every is only valid for `play`".to_owned());
+                        if !play_like(command) {
+                            return Err(
+                                "--capture-every is only valid for `play` or `join --headless`"
+                                    .to_owned(),
+                            );
                         }
                         let value = option_value(&mut args, inline, "--capture-every")?;
                         let interval = value.parse::<u64>().map_err(|_| {
@@ -1325,16 +1502,17 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         capture_every = Some(interval);
                     }
                     "capture-dir" => {
-                        if command != Command::Play {
-                            return Err("--capture-dir is only valid for `play`".to_owned());
+                        if !play_like(command) {
+                            return Err(
+                                "--capture-dir is only valid for `play` or `join --headless`"
+                                    .to_owned(),
+                            );
                         }
                         capture_dir = Some(path_option(&mut args, inline, "--capture-dir")?);
                     }
                     "capture-on-input-mark" => {
-                        if command != Command::Play {
-                            return Err(
-                                "--capture-on-input-mark is only valid for `play`".to_owned()
-                            );
+                        if !play_like(command) {
+                            return Err("--capture-on-input-mark is only valid for `play` or `join --headless`".to_owned());
                         }
                         no_value(inline, "--capture-on-input-mark")?;
                         capture_on_input_mark = true;
@@ -1677,13 +1855,109 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             teleport,
             frames: frames.unwrap_or(DEFAULT_FRAMES),
         };
-        return Ok(match command {
-            Command::AuthTicket => Invocation::AuthTicket(options),
-            Command::Join => Invocation::Join(options),
-            Command::Run | Command::Session | Command::Play => {
-                return Err(format!("`{}` does not take --place", command.name()));
+        if command == Command::Join {
+            let headless_only = size.is_some()
+                || until_input_done
+                || dt_set
+                || input_script.is_some()
+                || !captures.is_empty()
+                || capture_every.is_some()
+                || capture_dir.is_some()
+                || capture_on_input_mark
+                || profile_frames
+                || mute
+                || touch
+                || width_set
+                || height_set
+                || corescripts_dir.is_some()
+                || corescripts_mode.is_some()
+                || corescripts_origin.is_some();
+            if !headless {
+                if headless_only {
+                    return Err(
+                        "--size, --width, --height, --input-script, --capture, --dt, \
+                         --mute, --touch, --corescripts and --profile-frames require \
+                         `join --headless`"
+                            .to_owned(),
+                    );
+                }
+                return Ok(Invocation::Join(options));
             }
-        });
+            if until_input_done && frames.is_some() {
+                return Err("--frames and --until-input-done cannot be combined".to_owned());
+            }
+            if size.is_some() && (width_set || height_set) {
+                return Err("--size cannot be combined with --width or --height".to_owned());
+            }
+            if corescripts_dir.is_some() && corescripts_mode.as_deref() == Some("roblox") {
+                return Err(
+                    "--corescripts-dir cannot be combined with --corescripts roblox".to_owned(),
+                );
+            }
+            let (frame_width, frame_height) = match size {
+                Some((width, height)) => (width, height),
+                None => (width, height),
+            };
+            if capture_on_input_mark && input_script.is_none() {
+                return Err("--capture-on-input-mark requires --input-script".to_owned());
+            }
+            let limit = if until_input_done {
+                HeadlessLimit::UntilInputDone
+            } else {
+                HeadlessLimit::Frames(frames.unwrap_or(DEFAULT_FRAMES))
+            };
+            let capture_dir = capture_dir
+                .or_else(|| capture_on_input_mark.then(|| PathBuf::from("target/headless")));
+            let headless_options = HeadlessOptions {
+                size: (frame_width, frame_height),
+                limit,
+                dt,
+                input_script,
+                captures,
+                capture_every,
+                capture_dir,
+                capture_on_input_mark,
+                profile_frames,
+            };
+            headless_options
+                .validate()
+                .map_err(|error| error.to_string())?;
+            let headless_content_cache_dir = content_cache_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("rbx-corescripts-cache"));
+            let corescripts_source = core_scripts_source(
+                corescripts_mode.as_deref().unwrap_or("auto"),
+                &headless_content_cache_dir,
+            );
+            let play = PlayOptions {
+                place: PathBuf::new(),
+                width: frame_width,
+                height: frame_height,
+                fps_cap,
+                session_clients: DEFAULT_SESSION_CLIENTS,
+                content_dir,
+                fetch_assets: fetch_assets.unwrap_or(true),
+                asset_cache_dir: asset_cache_dir
+                    .unwrap_or_else(|| PathBuf::from("rbx-assets-cache")),
+                content_packages: content_packages.unwrap_or(true),
+                content_cache_dir: headless_content_cache_dir,
+                client_version,
+                locale,
+                mute,
+                corescripts_dir,
+                corescripts_source,
+                corescripts_origin: corescripts_origin.unwrap_or_default(),
+                flag_overrides,
+                touch,
+                max_frames: None,
+            };
+            return Ok(Invocation::JoinHeadless(LiveJoinOptions {
+                ticket: options,
+                play,
+                headless: headless_options,
+            }));
+        }
+        return Ok(Invocation::AuthTicket(options));
     }
     if place_id.is_some() {
         return Err("--place is only valid for `auth-ticket` and `join`".to_owned());
@@ -2494,6 +2768,62 @@ mod tests {
         assert_eq!(options.place, PathBuf::from("place.rbxl"));
         assert_eq!(services.data_dir, Some(PathBuf::from("state")));
         assert!(services.http_allow);
+    }
+
+    #[test]
+    fn join_headless_parses_the_offscreen_options() {
+        let Invocation::JoinHeadless(options) = parse_args(&[
+            "join",
+            "456",
+            "--headless",
+            "--size",
+            "640x480",
+            "--frames",
+            "2",
+            "--capture",
+            "1:/tmp/join.png",
+            "--input-script",
+            "timeline.txt",
+            "--corescripts",
+            "roblox",
+        ])
+        .expect("parse") else {
+            panic!("expected a headless join invocation");
+        };
+        assert_eq!(options.ticket.place_id, 456);
+        assert_eq!(options.headless.size, (640, 480));
+        assert_eq!(options.headless.limit, HeadlessLimit::Frames(2));
+        assert_eq!(options.headless.captures.len(), 1);
+        assert_eq!(options.headless.captures[0].frame, 1);
+        assert!(options.headless.input_script.is_some());
+        assert_eq!(options.play.width, 640);
+        assert_eq!(options.play.height, 480);
+        assert!(options.play.corescripts_source.is_some());
+        assert_eq!(options.play.corescripts_origin, CoreScriptOrigin::default());
+
+        assert!(parse_args(&["join", "456", "--size", "640x480"]).is_err());
+        assert!(
+            parse_args(&[
+                "join",
+                "456",
+                "--headless",
+                "--input-script",
+                "timeline.txt"
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse_args(&[
+                "join",
+                "456",
+                "--headless",
+                "--corescripts-dir",
+                "x",
+                "--corescripts",
+                "roblox"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

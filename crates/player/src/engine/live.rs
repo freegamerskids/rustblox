@@ -26,6 +26,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,7 +36,7 @@ use rbx_formats::dom::ImportReport;
 use rbx_net::roblox::join::NetValueLimits;
 use rbx_net::roblox::{
     ApplicationMessage, ClientEvent, ClientSession, JoinError, JoinRejection, JoinSchema, Referent,
-    UdpTransport, with_remote_events,
+    RuppHeader, RuppTransport, Transport, UdpTransport, with_remote_events,
 };
 use rbx_raknet::{Address, DisconnectReason};
 use rbx_script::{ErrorRecord, NetworkError, NetworkService, OutputRecord, ScriptContextKind};
@@ -179,6 +180,35 @@ impl std::error::Error for LiveError {
     }
 }
 
+/// Boot-time configuration a live client applies before its first script line.
+///
+/// The local play path configures the same settings between engine creation
+/// and `Engine::boot`; a live join creates its engine inside
+/// [`PendingJoin::finish`], so it needs this bundle to reach the same state.
+/// Every field defaults to "use the fallback chrome": no Studio source, no
+/// client flags, no extra localizations.
+#[derive(Clone, Debug, Default)]
+pub struct LiveBootConfig {
+    /// A user-supplied `ExtraContent` core-script root.
+    pub corescripts_dir: Option<PathBuf>,
+    /// Roblox's Studio source packages; wins over `corescripts_dir`.
+    pub corescripts_source: Option<PathBuf>,
+    /// Where the modules the Studio package omits come from.
+    pub corescripts_origin: rbx_coregui::CoreScriptOrigin,
+    /// Client locale, when the caller wants a non-default one.
+    pub locale: Option<String>,
+    /// Core localization tables loaded from the content host.
+    pub core_localizations: Vec<rbx_services::localization::LocalizationTableData>,
+    /// Merged client flags (`FFlag`/`FInt`/...), applied before boot.
+    pub client_settings: Option<rbx_script::ClientSettings>,
+    /// Luau bytecode cache root for the Studio source packages.
+    pub bytecode_cache: Option<PathBuf>,
+    /// Mark the platform as touch-capable before the first script step.
+    pub touchscreen: bool,
+    /// Install the Luau `PlayerModule` before boot.
+    pub scripted_player_module: bool,
+}
+
 /// A client session that has been created but has not finished joining.
 ///
 /// The caller drives [`PendingJoin::poll`] while the remote peer sends its
@@ -230,16 +260,21 @@ impl PendingJoin {
             live_join_config(ticket).map_err(|error| LiveError::Config(error.to_string()))?;
         let player_id = live.player_id();
         let config = live.into_client_config();
-        let server = server_address(join)?;
+        let (server, rupp) = live_endpoint(join)?;
         let bind = match server {
             Address::V4 { .. } => "0.0.0.0:0",
             Address::V6 { .. } => "[::]:0",
         };
-        let transport = UdpTransport::bind(bind).map_err(|error| match error {
-            rbx_net::roblox::TransportError::Io { kind, .. } => LiveError::Bind(kind),
-            _ => LiveError::Bind(io::ErrorKind::Other),
-        })?;
-        let mut session = ClientSession::new(Box::new(transport), server, client_guid(), config);
+        let transport: Box<dyn Transport> =
+            Box::new(UdpTransport::bind(bind).map_err(|error| match error {
+                rbx_net::roblox::TransportError::Io { kind, .. } => LiveError::Bind(kind),
+                _ => LiveError::Bind(io::ErrorKind::Other),
+            })?);
+        let transport: Box<dyn Transport> = match rupp {
+            Some((token, endpoint)) => Box::new(RuppTransport::new(transport, token, endpoint)),
+            None => transport,
+        };
+        let mut session = ClientSession::new(transport, server, client_guid(), config);
         let payloads = Rc::new(RefCell::new(Vec::new()));
         let queue = Rc::clone(&payloads);
         let join_data_end = Rc::new(Cell::new(false));
@@ -356,10 +391,37 @@ impl PendingJoin {
         self.finish_with_optional_content(Some(content), true)
     }
 
+    /// Builds the replica with explicit core-script and boot settings.
+    ///
+    /// This is the live join's equivalent of the local play path's
+    /// engine-creation hook: Roblox's Studio source packages, merged client
+    /// flags, localizations, locale and the scripted `PlayerModule` are all
+    /// installed before the engine boots. `content` supplies the packages and
+    /// the localization tables.
+    pub fn finish_with_boot_config(
+        self,
+        content: Option<SharedContentHost>,
+        boot: LiveBootConfig,
+    ) -> Result<LiveClient, LiveError> {
+        self.finish_with_optional_content_and_boot(content, &boot)
+    }
+
     fn finish_with_optional_content(
         self,
         content: Option<SharedContentHost>,
         scripted_player_module: bool,
+    ) -> Result<LiveClient, LiveError> {
+        let boot = LiveBootConfig {
+            scripted_player_module,
+            ..LiveBootConfig::default()
+        };
+        self.finish_with_optional_content_and_boot(content, &boot)
+    }
+
+    fn finish_with_optional_content_and_boot(
+        self,
+        content: Option<SharedContentHost>,
+        boot: &LiveBootConfig,
     ) -> Result<LiveClient, LiveError> {
         if !self.session.is_joined() {
             return Err(LiveError::NotJoined);
@@ -433,7 +495,24 @@ impl PendingJoin {
         let service: Rc<RefCell<dyn NetworkService>> = network.clone();
         engine.context_mut().set_network_service(service);
         engine.set_local_player(local_player.as_ref().map(Instance::referent));
-        engine.set_scripted_player_module(scripted_player_module);
+        if let Some(source) = boot.corescripts_source.clone() {
+            engine.set_core_scripts_source(Some(source));
+        } else {
+            engine.set_core_scripts_dir(boot.corescripts_dir.clone());
+        }
+        engine.set_core_scripts_origin(boot.corescripts_origin);
+        if let Some(locale) = &boot.locale {
+            engine.set_locale(locale.clone());
+        }
+        if !boot.core_localizations.is_empty() {
+            engine.set_core_localizations(boot.core_localizations.clone());
+        }
+        if let Some(settings) = &boot.client_settings {
+            engine.context_mut().apply_client_settings(settings);
+        }
+        engine.set_core_scripts_bytecode_cache(boot.bytecode_cache.clone());
+        engine.set_touchscreen_capability(boot.touchscreen);
+        engine.set_scripted_player_module(boot.scripted_player_module);
         let intent = network.borrow().intent_flag();
         engine
             .characters()
@@ -521,10 +600,35 @@ impl LiveClient {
         Self::connect_with(ticket, Some(content), true)
     }
 
+    /// Performs a wall-clock join with explicit boot configuration.
+    ///
+    /// The headless `join` command uses this so Roblox's source core scripts,
+    /// merged client flags, localizations and the scripted `PlayerModule` are
+    /// installed before the joined engine's first script line.
+    pub fn connect_with_content_and_boot_config(
+        ticket: &PlaceTicket,
+        content: SharedContentHost,
+        boot: LiveBootConfig,
+    ) -> Result<Self, LiveError> {
+        Self::connect_with_boot(ticket, Some(content), boot)
+    }
+
     fn connect_with(
         ticket: &PlaceTicket,
         content: Option<SharedContentHost>,
         scripted_player_module: bool,
+    ) -> Result<Self, LiveError> {
+        let boot = LiveBootConfig {
+            scripted_player_module,
+            ..LiveBootConfig::default()
+        };
+        Self::connect_with_boot(ticket, content, boot)
+    }
+
+    fn connect_with_boot(
+        ticket: &PlaceTicket,
+        content: Option<SharedContentHost>,
+        boot: LiveBootConfig,
     ) -> Result<Self, LiveError> {
         let mut pending = PendingJoin::connect(ticket)?;
         let start = Instant::now();
@@ -532,8 +636,7 @@ impl LiveClient {
             let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             let _ = pending.poll(now_ms)?;
             if pending.is_ready() {
-                return pending
-                    .finish_with_optional_content(content.clone(), scripted_player_module);
+                return pending.finish_with_boot_config(content.clone(), boot.clone());
             }
             if now_ms >= LIVE_JOIN_TIMEOUT_MS {
                 return Err(LiveError::Timeout);
@@ -1038,18 +1141,40 @@ fn is_end_tag(body: &[u8]) -> bool {
     body == [0, 0, 0, 13] || body == [13, 0, 0, 0]
 }
 
-/// Resolves the advertised game-server address.
-fn server_address(join: &PlaceJoin) -> Result<Address, LiveError> {
-    let (host, port) = if let Some(address) = join.machine_address.as_deref() {
-        (address, join.server_port)
-    } else if let Some(connection) = join.server_connections.first() {
-        (connection.address.as_str(), Some(connection.port))
-    } else if let Some(connection) = join.udmux_endpoints.first() {
-        (connection.address.as_str(), Some(connection.port))
-    } else {
-        return Err(LiveError::MissingMetadata("MachineAddress"));
-    };
-    let port = port.ok_or(LiveError::MissingMetadata("ServerPort"))?;
+/// Resolves the address the join session dials and its optional RUPP header.
+///
+/// A live join advertises a private `MachineAddress`/`ServerPort` for the game
+/// server and a public `UdmuxEndpoints` entry for its relay. The private
+/// address is not routable from a client, so when the response carries both a
+/// relay and a 16-byte `TokenValue`, the session dials the relay and every
+/// datagram is wrapped in a RUPP header carrying that token and the private
+/// endpoint. Without a token the session dials the first advertised address
+/// directly, which is what a rustblox-to-rustblox session does.
+/// The RUPP material a live endpoint supplies: the join token and the inner
+/// endpoint TLV value.
+pub(crate) type RuppEndpoint = ([u8; 16], [u8; 6]);
+
+pub(crate) fn live_endpoint(
+    join: &PlaceJoin,
+) -> Result<(Address, Option<RuppEndpoint>), LiveError> {
+    if let (Some(relay), Some(token)) = (join.udmux_endpoints.first(), join.token_value()) {
+        let token = <[u8; 16]>::try_from(token).map_err(|_| {
+            LiveError::Config("the join response's TokenValue is not 16 bytes".to_owned())
+        })?;
+        let (host, port) = match (join.machine_address.as_deref(), join.server_port) {
+            (Some(host), Some(port)) => (host, port),
+            _ => (relay.address.as_str(), relay.port),
+        };
+        let inner = resolve_ipv4(host, port)?;
+        let endpoint = RuppHeader::endpoint_value(inner, port);
+        let outer = resolve_address(&relay.address, relay.port)?;
+        return Ok((outer, Some((token, endpoint))));
+    }
+    Ok((server_address(join)?, None))
+}
+
+/// Resolves a host and port to a RakNet address.
+fn resolve_address(host: &str, port: u16) -> Result<Address, LiveError> {
     let mut resolved = (host, port)
         .to_socket_addrs()
         .map_err(|_| LiveError::ServerAddress)?;
@@ -1069,6 +1194,32 @@ fn server_address(join: &PlaceJoin) -> Result<Address, LiveError> {
     })
 }
 
+/// Resolves an IPv4 host to its four octets.
+fn resolve_ipv4(host: &str, port: u16) -> Result<[u8; 4], LiveError> {
+    let mut resolved = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| LiveError::ServerAddress)?;
+    match resolved.next().ok_or(LiveError::ServerAddress)? {
+        SocketAddr::V4(address) => Ok(address.ip().octets()),
+        SocketAddr::V6(_) => Err(LiveError::ServerAddress),
+    }
+}
+
+/// Resolves the advertised game-server address without a relay.
+fn server_address(join: &PlaceJoin) -> Result<Address, LiveError> {
+    let (host, port) = if let Some(address) = join.machine_address.as_deref() {
+        (address, join.server_port)
+    } else if let Some(connection) = join.server_connections.first() {
+        (connection.address.as_str(), Some(connection.port))
+    } else if let Some(connection) = join.udmux_endpoints.first() {
+        (connection.address.as_str(), Some(connection.port))
+    } else {
+        return Err(LiveError::MissingMetadata("MachineAddress"));
+    };
+    let port = port.ok_or(LiveError::MissingMetadata("ServerPort"))?;
+    resolve_address(host, port)
+}
+
 /// A per-process client GUID.
 fn client_guid() -> u64 {
     let nanos = SystemTime::now()
@@ -1081,6 +1232,39 @@ fn client_guid() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relay_and_token_select_the_udmux_endpoint() {
+        let join =
+            PlaceJoin::for_endpoint_test("10.9.8.7", 0xd75f, ("128.116.44.33", 0xd75f), [0x11; 16]);
+        let (outer, rupp) = live_endpoint(&join).expect("endpoint");
+        assert_eq!(
+            outer,
+            Address::V4 {
+                address: [128, 116, 44, 33],
+                port: 0xd75f
+            }
+        );
+        let (token, endpoint) = rupp.expect("rupp metadata");
+        assert_eq!(token, [0x11; 16]);
+        assert_eq!(endpoint, [10, 9, 8, 7, 0xd7, 0x5f]);
+    }
+
+    #[test]
+    fn without_a_token_the_machine_address_is_dialled_directly() {
+        let mut join = PlaceJoin::default();
+        join.machine_address = Some("127.0.0.1".to_owned());
+        join.server_port = Some(40_000);
+        let (outer, rupp) = live_endpoint(&join).expect("endpoint");
+        assert_eq!(
+            outer,
+            Address::V4 {
+                address: [127, 0, 0, 1],
+                port: 40_000
+            }
+        );
+        assert!(rupp.is_none());
+    }
 
     #[test]
     fn the_join_data_end_tag_accepts_both_byte_orders() {

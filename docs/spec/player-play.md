@@ -769,3 +769,32 @@ Before this revision `player play --join` parsed as the headless `join`
 invocation and advanced 60 frames without opening a window. That fallback is
 retired: `play --join` always opens the window, and the headless live command
 is `player join` or `player run|session --join`.
+
+## 6. Headless live join (2026-12-12)
+
+`player join <PLACE_ID> --headless` is the offscreen twin of `play --join`.
+It acquires one place ticket, joins the live server, and renders the replica
+through `client::run_join_headless`, the same `run_headless_host` loop as
+`play --headless`:
+
+- `--size WxH` (default 1280x720), `--frames N`, `--dt S`,
+  `--input-script F`, `--capture N:PATH`, `--capture-every N`,
+  `--capture-on-input-mark`, `--until-input-done` and `--profile-frames` have
+  the same meaning as for `play --headless`.
+- `--corescripts roblox|rustblox|auto`, `--corescripts-dir`,
+  `--corescripts-source studio|compiled|auto`, `--locale`, `--fflag`,
+  `--content-dir`, `--fetch-assets`, `--asset-cache-dir`,
+  `--content-packages` and `--content-cache-dir` select the live client's
+  boot exactly as they select a local client's. The merged client flags, core
+  localizations, Studio source packages and the scripted `PlayerModule` are
+  installed before the joined engine boots (`LiveBootConfig`).
+- A plain `join` rejects the offscreen options; `play --join` keeps its
+  window and continues to reject `--headless`.
+- The command prints the same `joined: place_id=… player_id=… peer_id=… mtu=…`
+  line and tags output `[client1]`.
+
+The live transport's current limit is recorded in
+`net-transport-roblox.md` 5.6a.1: a RUPP-wrapped plaintext RakNet client
+reaches Open Connection Reply 1, and the encrypted OCR2 tail is the wall. The
+headless path is complete and exercised by the local runner; it produces
+captures as soon as a live join completes.

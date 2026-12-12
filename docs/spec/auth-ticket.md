@@ -364,7 +364,7 @@ The minimum rustblox request is `{"placeId":<id>,"isTeleport":false}` for
 | `Origin` | `https://www.roblox.com` | LOW |
 | `Referer` | `https://www.roblox.com/` | LOW |
 | `Accept` | `application/json` | MED |
-| `User-Agent` | rustblox agent | HIGH for our header; acceptance OPEN |
+| `User-Agent` | `Roblox/WinInet` | HIGH: the endpoint answers any other agent with `200` + `status: 12` (4.4.5); observed 2026-12-12 |
 
 #### 4.4.4 Response
 
@@ -457,6 +457,27 @@ Content-Type: application/json
 `authenticationTicket` from this response is not used by rustblox: it is a
 launcher negotiation credential, while `ClientTicket` is the place ticket.
 They are not interchangeable.
+
+#### 4.4.5 Live Game Join contract (2026-12-12)
+
+A live observation against the pinned service (place `920587237`, client
+version `0.750`) resolved several OPEN items in this section. Confidence is
+in the row.
+
+| Observation | Detail | Confidence |
+|:------------|:-------|:-----------|
+| User agent gate | A Game Join `POST` with `User-Agent: rustblox/0.1.0` (or a browser agent) returns HTTP `200`, `status: 12`, `message: "Unable to join Game 211"`. The same body with `User-Agent: Roblox/WinInet` returns `status: 2` and a `joinScript`. A non-zero `browserTrackerId` and a `gameJoinAttemptId` are not required once the agent matches. | HIGH (reproduced four times, 2026-12-12) |
+| `status: 12` is ambiguous | The `Game 211` suffix is not the place id and does not mean "place refused": the server uses it for the agent gate. A provider must not classify `status: 12` as a place/permission refusal without another signal, and must not retry it with a different body. It should report the numeric status plus the sanitized message class. | HIGH for the gate; `[INFERENCE]` for other causes of 12 |
+| Auth and ticket routes | `POST /v1/authentication-ticket` succeeds with rustblox's own agent as long as `Referer`/`Origin` are present; only Game Join is gated. | HIGH |
+| `X-CSRF-TOKEN` on Game Join | The first `POST` returns `403` with `x-csrf-token`; the CSRF retry is required before a `status: 2`. | HIGH |
+| Join-script additions | The current `joinScript` also carries `NetStackTokenValue` (16-byte base64), `NetStackPort`, `NetStackConfig` (percent-encoded JSON: `pubKey`, `port`, `caps`, `certHashes`), `TokenValue` (16-byte base64), `TokenGenAlgorithm` (`1`), `PepperId` (`i64`), `ClientPublicKeyData` (JSON with `applications.RakNetEarlyPublicKey`), `EphemeralEarlyPubKey` (percent-encoded base64 32 bytes), `RandomSeed1` (base64 64 bytes), `APIsecurityToken`, `AgeChecked`, `GameChatType`, `RccVersion`, `PlaceVersion`. | HIGH for presence; LOW for semantics |
+| Two transports advertised | `MachineAddress`/`ServerPort`/`ServerConnections` describe the RakNet listener; `UdmuxEndpoints` and `NetStackPort`/`NetStackConfig` describe the RbxTransport (QUIC/WebTransport) edge. The pinned `0.750` client prefers RbxTransport when the NetStack fields are valid. | MED |
+| Session id form | `SessionId` is a JSON document string (`{"SessionId":...,"GameId":...,"PlaceId":...,"UniverseId":...,"ClientIpAddress":...}`) in this response, not the bare UUID the field table assumes. The `0x90`/`0x8A` carriage must treat it as opaque bytes. | MED |
+
+The `User-Agent` gate is why the provider pins
+`GAME_JOIN_USER_AGENT = "Roblox/WinInet"` in
+`crates/player/src/engine/auth.rs` while every other route keeps
+`DEFAULT_USER_AGENT`.
 
 ### 4.5 Place ticket through the legacy launcher (fallback)
 
@@ -664,7 +685,7 @@ secret query.
 | Rate limited | `429` code `3` | `RateLimited { retry_after }` | Bounded |
 | Server failure | `5xx` | `Transient { attempts }` | Bounded |
 | Ticket missing or empty on a `200` | `200` without `ClientTicket` | `MalformedResponse` | No |
-| Non-joining place status | `200`, `status != 2` | `PlaceRefused { status, reason }` | No |
+| Non-joining place status | `200`, `status != 2` | `PlaceRefused { status, reason }`; `status: 12` after the user-agent gate is also seen, so the numeric status is carried and not folded into "banned/restricted" | No |
 | Creator/experience ban | `200`, `statusData.creatorExperienceBan` present | `PlaceRefused { status, Banned }` | No |
 | Ticket over the cap | local | `TicketTooLarge { len }` | No |
 | TLS, DNS, connection reset | transport | `Network` | Bounded for reset/timeout; no for certificate failure |
@@ -1194,6 +1215,7 @@ must satisfy:
 | T13 Freshness | Fake clock advances past 120 s | Ticket discarded; a new acquisition is requested |
 | T14 No credential | Empty credential | `NoCredential`; zero requests |
 | T15 No login | Any error | No request to a login, signup, redeem or challenge endpoint |
+| T16 Game Join agent | A successful place-ticket exchange and a successful account-ticket exchange | The `/v1/join-game` request carries `User-Agent: Roblox/WinInet`; `/v1/authentication-ticket` keeps the configured provider agent |
 
 The suite is deterministic. It uses a fixed clock, a fixed script and
 synthetic bytes; it never depends on wall-clock time or the network.

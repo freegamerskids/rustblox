@@ -8,10 +8,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use player::engine::auth::{
-    self, FakeClock, FakeResponse, FakeTicketHttp, FakeTicketProvider, ForbiddenReason, JobId,
-    LiveTicketProvider, Method, PlaceJoin, PlaceRefusal, PlaceTarget, PlaceTicket,
-    SessionCredential, TicketClock, TicketError, TicketObserver, TicketProvider, TicketTrace,
-    TransportError, TransportErrorKind, write_ticket_report,
+    self, DEFAULT_USER_AGENT, FakeClock, FakeResponse, FakeTicketHttp, FakeTicketProvider,
+    ForbiddenReason, GAME_JOIN_USER_AGENT, JobId, LiveTicketProvider, Method, PlaceJoin,
+    PlaceRefusal, PlaceTarget, PlaceTicket, SessionCredential, TicketClock, TicketError,
+    TicketObserver, TicketProvider, TicketTrace, TransportError, TransportErrorKind,
+    write_ticket_report,
 };
 use serde_json::json;
 
@@ -636,6 +637,51 @@ fn account_ticket_uses_assertion_csrf_and_negotiation_header() {
     let body: serde_json::Value =
         serde_json::from_slice(requests[1].body()).expect("assertion body");
     assert_eq!(body["clientAssertion"], "FAKE-ASSERTION");
+}
+
+#[test]
+fn game_join_uses_the_client_user_agent() {
+    // The live Game Join endpoint refuses a non-client agent with a
+    // well-formed `status: 12` refusal, so the route must carry the official
+    // client's agent while the other routes keep rustblox's own.
+    let mut provider = make_provider(
+        vec![
+            csrf_response("FAKE-CSRF-TOKEN"),
+            json_response(
+                200,
+                serde_json::from_slice(&success_body(FAKE_TICKET)).expect("json"),
+            ),
+        ],
+        FakeClock::new(0),
+    );
+    let credential = credential("FAKE-COOKIE");
+    provider
+        .place_ticket(&credential, &target(123_456_789))
+        .expect("ticket");
+    let requests = provider.http().requests();
+    let join = requests
+        .iter()
+        .find(|request| request.path == "/v1/join-game")
+        .expect("join request");
+    assert_eq!(join.header("User-Agent"), Some(GAME_JOIN_USER_AGENT));
+
+    let mut provider = make_provider(
+        vec![
+            json_response(200, json!({ "clientAssertion": "FAKE-ASSERTION" })),
+            csrf_response("FAKE-CSRF-TOKEN"),
+            FakeResponse::new(200).with_header("rbx-authentication-ticket", "FAKE-ACCOUNT-TICKET"),
+        ],
+        FakeClock::new(0),
+    );
+    provider
+        .account_ticket(&credential)
+        .expect("account ticket");
+    let requests = provider.http().requests();
+    let auth = requests
+        .iter()
+        .find(|request| request.path == "/v1/authentication-ticket")
+        .expect("auth request");
+    assert_eq!(auth.header("User-Agent"), Some(DEFAULT_USER_AGENT));
 }
 
 #[test]

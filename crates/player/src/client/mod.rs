@@ -35,7 +35,8 @@ pub mod timing;
 
 pub use frame::{DrivenFrame, FrameDriver, GuiFrameDraws};
 pub use headless::{
-    HeadlessCapture, HeadlessLimit, HeadlessOptions, HeadlessReport, run_play_headless,
+    HeadlessCapture, HeadlessLimit, HeadlessOptions, HeadlessReport, run_join_headless,
+    run_play_headless,
 };
 pub use host::{HostOutput, PlayHost, SessionClientView};
 pub use runner::{
