@@ -445,6 +445,7 @@ fn run(
         let (events, event_rx) = mpsc::channel();
         tokio::spawn(read_datagrams(connection.clone(), events.clone()));
         tokio::spawn(accept_streams(connection.clone(), events.clone()));
+        tokio::spawn(accept_uni_streams(connection.clone(), events.clone()));
         tokio::spawn(watch_closed(connection.clone(), events.clone()));
 
         let shared = Arc::new(Shared {
@@ -669,6 +670,52 @@ async fn accept_streams(connection: quinn::Connection, events: Sender<RtcioEvent
             drop(send);
         });
     }
+}
+
+/// Reads server-initiated unidirectional streams.
+///
+/// The live edge answers each client channel on its own unidirectional
+/// stream: the 7-byte RtcIo channel header, then size-prefixed messages. The
+/// client-initiated bidirectional stream carries only the client's direction.
+async fn accept_uni_streams(connection: quinn::Connection, events: Sender<RtcioEvent>) {
+    log::debug!("rbx-rtcio: waiting for server uni streams");
+    while let Ok(mut recv) = connection.accept_uni().await {
+        log::debug!("rbx-rtcio: server uni stream opened");
+        // Read the header in the accept loop: the edge can close the
+        // connection immediately after opening these streams, and a spawned
+        // task may lose the race against the close.
+        let mut header = [0u8; CHANNEL_HEADER_LEN];
+        if recv.read_exact(&mut header).await.is_err() {
+            log::debug!("rbx-rtcio: server uni stream ended before its header");
+            continue;
+        }
+        let Some(header) = ChannelHeader::decode(&header) else {
+            log::debug!(
+                "rbx-rtcio: peer uni stream without a valid RtcIo channel header: {}",
+                hex(&header)
+            );
+            continue;
+        };
+        log::debug!(
+            "rbx-rtcio: server uni channel app={} channel=0x{:08x}",
+            header.app,
+            header.channel
+        );
+        let events = events.clone();
+        tokio::spawn(async move {
+            read_stream(recv, header.app, header.channel, events).await;
+        });
+    }
+    log::debug!("rbx-rtcio: server uni stream acceptance ended");
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
 }
 
 async fn watch_closed(connection: quinn::Connection, events: Sender<RtcioEvent>) {
