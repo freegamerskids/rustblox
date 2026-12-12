@@ -743,3 +743,411 @@ fn size_of(instance: &Instance) -> Option<rbx_math::Vector2> {
         _ => None,
     }
 }
+
+/// The People page mounts its rows a little after the Escape sheet opens: the
+/// pinned desktop build defers the contents behind the side-sheet animation
+/// (`FFlagDeferPeoplePageContentsBesideSideSheet`) and shows its placeholder
+/// until the sheet settles. The page must actually settle and mount the row,
+/// not leave the placeholder up forever.
+#[test]
+#[ignore = "needs Roblox CoreScripts in rbx-corescripts-cache"]
+fn people_rows_mount_once_the_side_sheet_settles() {
+    use player::engine::{GuiScene, MonospaceFontMetrics};
+    use rbx_gui::{Insets as GuiInsets, Viewport as GuiViewport};
+    use rbx_math::Vector2;
+
+    let mut session = desktop_session_with_leaderstats();
+    for _ in 0..200 {
+        session.advance();
+    }
+    press(session.client_mut(0).expect("client"), HostKey::Escape);
+
+    let rows = |session: &Session| -> Option<(Instance, Instance)> {
+        let core = core_gui(session.client(0).expect("client"));
+        let page = core
+            .descendants()
+            .into_iter()
+            .find(|i| i.name() == "peoplepage")?;
+        let mut display = None;
+        let mut user = None;
+        for instance in page.descendants() {
+            match instance.get_property("Text") {
+                Some(Variant::String(text)) if text == "Player1" => display = Some(instance),
+                Some(Variant::String(text)) if text == "@Player1" => user = Some(instance),
+                _ => {}
+            }
+        }
+        Some((display?, user?))
+    };
+
+    // 200 ms after Escape the sheet is still moving and the page placeholder
+    // is up. The rows are not mounted yet.
+    for _ in 0..12 {
+        session.advance();
+    }
+    assert!(
+        rows(&session).is_none(),
+        "the People placeholder is up while the side sheet animates"
+    );
+
+    // The settle animation is 0.4 s; allow a second of frames for it.
+    let mut mounted_at = None;
+    for frame in 0..60 {
+        session.advance();
+        if rows(&session).is_some() {
+            mounted_at = Some(frame);
+            break;
+        }
+    }
+    let mounted_at = mounted_at.expect("the People rows mount once the side sheet settles");
+    assert!(
+        mounted_at < 50,
+        "the side sheet settles promptly (mounted after {mounted_at} frames)"
+    );
+
+    // The mounted labels must reach the paint list with their laid-out size.
+    let client = session.client(0).expect("client");
+    let dom = client.context().dom();
+    let (display, user) = rows(&session).expect("rows are mounted");
+    for instance in [&display, &user] {
+        let size = size_of(instance).expect("row label has an absolute size");
+        assert!(
+            size.x > 0.0 && size.y > 0.0,
+            "{} is laid out ({size:?})",
+            instance.get_full_name()
+        );
+    }
+    let roots = player::engine::player_gui_roots(&dom);
+    let scene = GuiScene::from_roots(&roots);
+    let viewport = GuiViewport::new(Vector2::new(1280.0, 720.0), GuiInsets::default());
+    let layout = scene.layout(&viewport, &MonospaceFontMetrics::default());
+    let paints_display = layout.nodes.iter().any(|node| {
+        node.text.as_ref().is_some_and(|text| {
+            text.lines
+                .iter()
+                .flat_map(|line| line.runs.iter())
+                .any(|run| run.text.contains("Player1"))
+        }) && node.absolute_size.x > 0.0
+            && node.absolute_size.y > 0.0
+    });
+    assert!(paints_display, "the row name reaches the paint list");
+    assert!(
+        layout
+            .nodes
+            .iter()
+            .any(|node| node.text.as_ref().is_some_and(|text| {
+                text.lines
+                    .iter()
+                    .flat_map(|line| line.runs.iter())
+                    .any(|run| run.text == "@Player1")
+            })),
+        "the row username reaches the paint list"
+    );
+}
+
+/// The compact player card is on screen at join because the pinned desktop
+/// profile persists `PlayerListVisible` on. Tab through the window input path
+/// unmounts it (the card disappears from the paint list) and the next Tab
+/// mounts it again. The Escape sheet closes with a 0.4 s tween, and
+/// `GuiService.MenuIsOpen` stays true until it finishes, so the test waits for
+/// the close before pressing Tab — exactly what a real player's timing does.
+#[test]
+#[ignore = "needs Roblox CoreScripts in rbx-corescripts-cache"]
+fn tab_through_the_input_path_unmounts_and_remounts_the_painted_card() {
+    use player::client::FrameDriver;
+    use player::client::host::{PlayHost, SessionClientView};
+    use player::engine::{GuiScene, MonospaceFontMetrics};
+    use rbx_gui::{Insets as GuiInsets, Viewport as GuiViewport};
+    use rbx_math::Vector2;
+
+    let mut view = SessionClientView::new(desktop_session_with_leaderstats());
+    let mut driver = FrameDriver::new(Vector2::new(1280.0, 720.0));
+    let font = MonospaceFontMetrics::default();
+    let mut step = |view: &mut SessionClientView, events: Vec<HostEvent>| {
+        driver.advance(view, DT, events, &font).expect("frame");
+    };
+    for _ in 0..200 {
+        step(&mut view, Vec::new());
+    }
+
+    let painted_card = |view: &SessionClientView| -> bool {
+        let client = view.engine();
+        let dom = client.context().dom();
+        let core = core_gui(client);
+        let Some(screen) = core.find_first_child("PlayerList", false) else {
+            return false;
+        };
+        let roots = player::engine::player_gui_roots(&dom);
+        let scene = GuiScene::from_roots(&roots);
+        let viewport = GuiViewport::new(Vector2::new(1280.0, 720.0), GuiInsets::default());
+        let layout = scene.layout(&viewport, &MonospaceFontMetrics::default());
+        let id = screen.referent().get();
+        let Some(layer) = layout.layers.iter().find(|layer| layer.id.0 == id) else {
+            return false;
+        };
+        layer.paint.iter().any(|&index| {
+            let node = &layout.nodes[index];
+            node.absolute_size.x > 0.0
+                && node.absolute_size.y > 0.0
+                && node.background.as_ref().is_some_and(|background| {
+                    background.transparency < 1.0 && background.color.r < 0.2
+                })
+        })
+    };
+    let menu_open = |view: &SessionClientView| {
+        view.engine()
+            .context()
+            .core_gui_service()
+            .is_some_and(|service| service.menu_is_open())
+    };
+
+    assert!(painted_card(&view), "the compact card paints at join");
+
+    step(&mut view, vec![key(HostKey::Escape, true)]);
+    step(&mut view, vec![key(HostKey::Escape, false)]);
+    for _ in 0..90 {
+        step(&mut view, Vec::new());
+    }
+    assert!(menu_open(&view), "Escape opens the core menu");
+
+    step(&mut view, vec![key(HostKey::Escape, true)]);
+    step(&mut view, vec![key(HostKey::Escape, false)]);
+    for _ in 0..120 {
+        step(&mut view, Vec::new());
+        if !menu_open(&view) {
+            break;
+        }
+    }
+    assert!(!menu_open(&view), "the close tween releases MenuIsOpen");
+
+    step(&mut view, vec![key(HostKey::Tab, true)]);
+    step(&mut view, vec![key(HostKey::Tab, false)]);
+    for _ in 0..40 {
+        step(&mut view, Vec::new());
+    }
+    assert!(!painted_card(&view), "the first Tab unmounts the card");
+
+    step(&mut view, vec![key(HostKey::Tab, true)]);
+    step(&mut view, vec![key(HostKey::Tab, false)]);
+    for _ in 0..40 {
+        step(&mut view, Vec::new());
+    }
+    assert!(painted_card(&view), "the second Tab mounts the leaderboard");
+
+    let engine = view.session_mut().client_mut(0).expect("client");
+    for error in engine.take_errors() {
+        assert!(
+            !error.message.contains("PlayerList"),
+            "player list error: {:?}",
+            error.message
+        );
+    }
+}
+
+/// The pinned desktop chrome is the side-sheet unibar, not the legacy
+/// reference bar: the top-left pill carries the unibar launcher and chat, and
+/// the drawer owns the Robux widget and the People/Settings/Leaderboard rows.
+/// This pins the cluster set that the legacy Android capture groups into four
+/// separate pills.
+#[test]
+#[ignore = "needs Roblox CoreScripts in rbx-corescripts-cache"]
+fn desktop_chrome_is_the_side_sheet_unibar_with_the_drawer_widgets() {
+    let mut session = desktop_session();
+    for _ in 0..200 {
+        session.advance();
+    }
+    let core = core_gui(session.client(0).expect("client"));
+    let topbar = core
+        .find_first_child("TopBarApp", false)
+        .expect("TopBarApp folder")
+        .find_first_child("TopBarApp", false)
+        .expect("TopBarApp ScreenGui");
+    let unibar = find(&topbar, "Unibar").expect("the unibar mounts");
+    assert!(find(&unibar, "nine_dot").is_some(), "unibar launcher entry");
+    assert!(find(&unibar, "chat").is_some(), "unibar chat entry");
+    assert!(
+        find(&topbar, "ChatIcon").is_none(),
+        "the legacy topbar chat button is not the pinned desktop chrome"
+    );
+    press(session.client_mut(0).expect("client"), HostKey::Escape);
+    for _ in 0..60 {
+        session.advance();
+    }
+    let core = core_gui(session.client(0).expect("client"));
+    let drawer = core
+        .find_first_child("Drawer", false)
+        .expect("the side sheet mounts");
+    for name in ["RobuxWidget", "people", "settings", "leaderboard"] {
+        assert!(
+            find(&drawer, name).is_some(),
+            "the side sheet owns the {name} entry"
+        );
+    }
+}
+
+/// A place `ScreenGui` with `DisplayOrder = i32::MAX` still paints below the
+/// Escape sheet. The sheet is translucent by authored design, so the rendered
+/// test compares the same frame with the place layer enabled and disabled: if
+/// the place painted above any CoreGui surface the difference would be a full
+///-strength colour (the test label is pure magenta); behind the sheet it is a
+/// small attenuated difference.
+#[test]
+#[ignore = "needs Roblox CoreScripts and a GPU adapter; renders the real core UI"]
+fn place_gui_paints_behind_the_people_panel() {
+    use player::client::overlay::{GuiFrame, GuiOverlay, NullImageResolver};
+    use player::engine::MonospaceFontMetrics;
+    use rbx_gui::Viewport as GuiViewport;
+    use rbx_math::{Color3, UDim2, Vector2};
+    use rbx_render::gpu::{GpuOptions, GpuRenderer, open_default_device};
+    use rbx_render::{QualityLevel, Viewport};
+
+    const WIDTH: u32 = 1280;
+    const HEIGHT: u32 = 720;
+    let size = Vector2::new(WIDTH as f32, HEIGHT as f32);
+
+    let mut session = session_with_dom(camera_dom(), true);
+    for _ in 0..200 {
+        session.advance();
+    }
+    let dom = session.client(0).expect("client").context().dom();
+    let players = dom
+        .root()
+        .find_first_child("Players", true)
+        .expect("Players service");
+    let player_gui = players
+        .descendants()
+        .into_iter()
+        .find(|instance| instance.class_name() == "PlayerGui")
+        .expect("PlayerGui");
+    let screen = dom
+        .new_instance_with_parent("ScreenGui", Some(&player_gui))
+        .expect("ScreenGui is loadable");
+    screen.set_name("WorstCaseHud").expect("name");
+    screen
+        .load_property("DisplayOrder", Variant::Int32(i32::MAX))
+        .expect("DisplayOrder");
+    screen
+        .load_property("IgnoreGuiInset", Variant::Bool(true))
+        .expect("IgnoreGuiInset");
+    let label = dom
+        .new_instance_with_parent("TextLabel", Some(&screen))
+        .expect("TextLabel is loadable");
+    label
+        .load_property("Size", Variant::UDim2(UDim2::from_offset(880.0, 200.0)))
+        .expect("Size");
+    label
+        .load_property("Position", Variant::UDim2(UDim2::from_offset(100.0, 140.0)))
+        .expect("Position");
+    label
+        .load_property(
+            "BackgroundColor3",
+            Variant::Color3(Color3::new(1.0, 0.0, 1.0)),
+        )
+        .expect("BackgroundColor3");
+    label
+        .load_property("BackgroundTransparency", Variant::Float32(0.0))
+        .expect("BackgroundTransparency");
+    label
+        .load_property("Text", Variant::String("PLACE LABEL".to_owned()))
+        .expect("Text");
+    label
+        .load_property("TextColor3", Variant::Color3(Color3::new(1.0, 1.0, 1.0)))
+        .expect("TextColor3");
+    label
+        .load_property("TextSize", Variant::Float32(64.0))
+        .expect("TextSize");
+    session.advance();
+
+    press(session.client_mut(0).expect("client"), HostKey::Escape);
+    for _ in 0..90 {
+        session.advance();
+    }
+
+    let client = session.client_mut(0).expect("client");
+    let inset = client.gui_inset();
+    let settings = player::engine::SceneSettings {
+        frame_index: 240,
+        frame_delta: DT as f32,
+        viewport: Viewport::new(size),
+        quality: QualityLevel::AUTOMATIC,
+        light_grid: false,
+    };
+    let snapshot = client.build_snapshot(&settings).expect("camera snapshot");
+    let dom = client.context().dom();
+    let core = core_gui(client);
+    let menu = find(&core, "MenuContainer").expect("SettingsHub menu container");
+    let menu_position = position_of(&menu).expect("menu position");
+    let menu_size = size_of(&menu).expect("menu size");
+    let label_position = position_of(&label).expect("label position");
+    let label_size = size_of(&label).expect("label size");
+    assert!(
+        label_size.x > 0.0 && label_size.y > 0.0,
+        "the place label is laid out ({label_size:?})"
+    );
+
+    let render = |dom: &Dom| -> Vec<u8> {
+        let font = MonospaceFontMetrics::default();
+        let viewport = GuiViewport::desktop(size, inset);
+        let frame = GuiFrame::build(dom, &font, &viewport, inset).expect("GUI frame");
+        let mut overlay = GuiOverlay::new(Box::new(NullImageResolver)).expect("overlay");
+        overlay
+            .prepare(&frame.draw_list, &frame.image_owners, 1.0, size)
+            .expect("overlay prepares");
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the paint-order pixel test");
+            return Vec::new();
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        renderer
+            .render_to_rgba_with_overlay(&snapshot, WIDTH, HEIGHT, Some(overlay.submission()))
+            .expect("offscreen render succeeds")
+    };
+
+    let with_label = render(&dom);
+    screen
+        .load_property("Enabled", Variant::Bool(false))
+        .expect("Enabled");
+    let without_label = render(&dom);
+    if with_label.is_empty() {
+        return;
+    }
+    let pixel = |pixels: &[u8], x: usize, y: usize| {
+        let index = (y * WIDTH as usize + x) * 4;
+        [pixels[index], pixels[index + 1], pixels[index + 2]]
+    };
+    let difference = |x: usize, y: usize| {
+        let a = pixel(&with_label, x, y);
+        let b = pixel(&without_label, x, y);
+        (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0)
+    };
+
+    // Inside the sheet the label is behind the sheet's translucent layers.
+    let menu_left = menu_position.x.max(0.0) as usize;
+    let menu_top = menu_position.y.max(0.0) as usize;
+    let menu_right = ((menu_position.x + menu_size.x) as usize).min(WIDTH as usize);
+    let menu_bottom = ((menu_position.y + menu_size.y) as usize).min(HEIGHT as usize);
+    let label_left = label_position.x.max(0.0) as usize;
+    let label_top = label_position.y.max(0.0) as usize;
+    let label_right = ((label_position.x + label_size.x) as usize).min(WIDTH as usize);
+    let label_bottom = ((label_position.y + label_size.y) as usize).min(HEIGHT as usize);
+    let mut inside_max = 0;
+    for y in label_top.max(menu_top)..label_bottom.min(menu_bottom) {
+        for x in label_left.max(menu_left)..label_right.min(menu_right) {
+            inside_max = inside_max.max(difference(x, y));
+        }
+    }
+    let mut outside_max = 0;
+    for y in label_top..label_bottom {
+        for x in label_left..label_right.min(menu_left) {
+            outside_max = outside_max.max(difference(x, y));
+        }
+    }
+    assert!(
+        outside_max >= 80,
+        "the label is actually painted outside the sheet (difference {outside_max})"
+    );
+    assert!(
+        inside_max <= 110,
+        "the place label must stay behind the People panel: the difference inside the sheet is {inside_max} (outside {outside_max})"
+    );
+}
