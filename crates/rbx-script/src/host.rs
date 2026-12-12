@@ -402,6 +402,11 @@ pub(crate) struct HostState {
     pub(crate) gui_focused: bool,
     /// `AppStorageService`/`LocalStorageService` items.
     pub(crate) local_storage: HashMap<String, String>,
+    /// `HttpService:RequestInternal` callbacks waiting for the next receive
+    /// phase, as the official engine delivers them asynchronously.
+    pub(crate) pending_web_callbacks: VecDeque<(bool, Table, Function)>,
+    /// Marks a host-delivered callback as running with core-script access.
+    pub(crate) callback_core: bool,
     /// `MemStorageService` items.
     pub(crate) mem_storage: HashMap<String, String>,
     /// Localization entries by `LocalizationTable` instance.
@@ -602,6 +607,8 @@ impl HostState {
             },
             gui_focused: false,
             local_storage: HashMap::new(),
+            pending_web_callbacks: VecDeque::new(),
+            callback_core: false,
             localization_tables: HashMap::new(),
             core_localization_tables: Vec::new(),
             locale: "en-us".to_owned(),
@@ -647,6 +654,9 @@ impl HostState {
 
     /// Whether the currently running chunk belongs to a core script.
     pub(crate) fn is_core_script_current(&self) -> bool {
+        if self.callback_core {
+            return true;
+        }
         if let Some(thread) = self
             .active
             .last()
@@ -1638,6 +1648,35 @@ pub(crate) fn is_eligible(host: &HostState, instance: &Instance) -> bool {
     }
 }
 
+/// Delivers the queued `HttpService:RequestInternal` callbacks.
+pub(crate) fn drain_web_callbacks(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+) -> Result<(), ScriptError> {
+    let _ = lua;
+    // Only the callbacks queued before this phase run now. A callback that
+    // starts another request waits for the next frame, like the native
+    // engine's asynchronous request dispatch.
+    let pending = {
+        let mut state = host.borrow_mut();
+        std::mem::take(&mut state.pending_web_callbacks)
+    };
+    for (success, response, callback) in pending {
+        host.borrow_mut().callback_core = true;
+        let result = callback.call::<()>((success, Value::Table(response)));
+        host.borrow_mut().callback_core = false;
+        if let Err(error) = result {
+            let message = error.to_string();
+            host.borrow_mut().errors.push(crate::ErrorRecord {
+                message: message.clone(),
+                trace: message,
+                script: None,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Pops deferred jobs and runnable threads until both queues are empty.
 pub(crate) fn drain_workpoint(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
     loop {
@@ -1738,7 +1777,8 @@ pub(crate) fn create_function_thread(
     let mut state = host.borrow_mut();
     let id = state.next_thread;
     state.next_thread += 1;
-    let core = script.is_some_and(|script| state.script_core.contains(&script))
+    let core = state.callback_core
+        || script.is_some_and(|script| state.script_core.contains(&script))
         || state
             .active
             .last()
@@ -1783,7 +1823,8 @@ pub(crate) fn register_raw_thread(
     }
     let id = state.next_thread;
     state.next_thread += 1;
-    let core = script.is_some_and(|script| state.script_core.contains(&script))
+    let core = state.callback_core
+        || script.is_some_and(|script| state.script_core.contains(&script))
         || state
             .active
             .last()

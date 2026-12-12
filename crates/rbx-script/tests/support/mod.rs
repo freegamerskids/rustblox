@@ -28,6 +28,8 @@ const SERVICES: &[&str] = &[
     "MemStorageService",
     "AvatarChatService",
     "TextService",
+    "HttpService",
+    "AppStorageService",
     "Players",
 ];
 

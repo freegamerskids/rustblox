@@ -256,3 +256,86 @@ print(ok, string.find(tostring(err), "ThumbnailSize expected") ~= nil)
     );
     assert!(context.errors().is_empty(), "{:?}", context.errors());
 }
+
+/// A deterministic app-shell transport for the request-dispatch tests.
+#[derive(Debug)]
+struct FixedWeb;
+
+impl rbx_script::WebApi for FixedWeb {
+    fn request(&self, request: rbx_script::WebRequest) -> Result<rbx_script::WebResponse, String> {
+        Ok(rbx_script::WebResponse {
+            success: true,
+            status: 200,
+            status_message: "OK".to_owned(),
+            headers: std::collections::BTreeMap::new(),
+            body: format!("{{\"url\":\"{}\"}}", request.url).into_bytes(),
+        })
+    }
+
+    fn user_agent(&self) -> String {
+        "rustblox-test".to_owned()
+    }
+}
+
+#[test]
+fn request_internal_delivers_callbacks_asynchronously_with_core_access() {
+    let mut context = new_context(ScriptContextKind::Client);
+    context.set_web_api(Rc::new(FixedWeb));
+    let core_gui = service(&mut context, "CoreGui");
+    let script = make_script(
+        &mut context,
+        &core_gui,
+        "Requester",
+        "LocalScript",
+        r#"
+local HttpService = game:GetService("HttpService")
+local request = HttpService:RequestInternal({Url = "https://apis.roblox.com/one", Method = "GET"})
+request:Start(function(success, response)
+    print("callback", success, response.StatusCode)
+    local nested = HttpService:RequestInternal({Url = "https://apis.roblox.com/two", Method = "GET"})
+    nested:Start(function(ok, nested_response)
+        print("nested", ok, nested_response.StatusCode)
+    end)
+end)
+print("after-start")
+"#,
+    );
+    context.mark_core_script(&script);
+    context.boot();
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+    assert_eq!(context.printed_lines(), vec!["after-start"]);
+    context.advance(1.0 / 60.0);
+    assert_eq!(
+        context.printed_lines(),
+        vec!["after-start", "callback true 200"]
+    );
+    context.advance(1.0 / 60.0);
+    assert_eq!(
+        context.printed_lines(),
+        vec!["after-start", "callback true 200", "nested true 200"]
+    );
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+}
+
+#[test]
+fn app_storage_reports_loaded_immediately() {
+    let mut context = new_context(ScriptContextKind::Client);
+    let core_gui = service(&mut context, "CoreGui");
+    let script = make_script(
+        &mut context,
+        &core_gui,
+        "StorageLoaded",
+        "LocalScript",
+        r#"
+game:GetService("AppStorageService"):WhenLoaded(function()
+    print("loaded")
+end)
+print("after")
+"#,
+    );
+    context.mark_core_script(&script);
+    context.boot();
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+    assert_eq!(context.printed_lines(), vec!["loaded", "after"]);
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+}

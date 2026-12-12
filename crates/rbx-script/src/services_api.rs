@@ -5204,6 +5204,7 @@ fn begin_request_internal(
     response.set("Stats", stats)?;
     let request = lua.create_table()?;
     let callback_response = response.clone();
+    let callback_host = Rc::clone(host);
     request.set(
         "Start",
         lua.create_function(move |_, (_this, callback): (Value, Function)| {
@@ -5211,7 +5212,13 @@ fn begin_request_internal(
             // The app's network layer reads the first value as the response
             // while older core packages read `(success, response)`; a table is
             // truthy and carries the fields, so both read the same object.
-            callback.call::<()>((success, Value::Table(callback_response.clone())))?;
+            // Delivery waits for the next frame, as the native engine never
+            // calls the callback synchronously from `Start`.
+            callback_host.borrow_mut().pending_web_callbacks.push_back((
+                success,
+                callback_response.clone(),
+                callback,
+            ));
             Ok(())
         })?,
     )?;

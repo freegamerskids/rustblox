@@ -115,6 +115,11 @@ pub(crate) fn run_frame(
         |phases| &mut phases.network,
         || crate::net::receive_phase(lua, host),
     )?;
+    timed(
+        &mut profile,
+        |phases| &mut phases.network,
+        || crate::host::drain_web_callbacks(lua, host),
+    )?;
     if let Some(run_service) = run_service {
         fire_timed(
             lua,

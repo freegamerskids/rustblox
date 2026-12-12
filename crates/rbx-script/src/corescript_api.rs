@@ -308,8 +308,15 @@ pub(crate) fn member_function(
         }
         ("AppStorageService" | "LocalStorageService", "WhenLoaded") => {
             let host = Rc::clone(host);
-            lua.create_function(move |_, _: AnyUserData| {
+            lua.create_function(move |_, args: mlua::Variadic<Value>| {
                 require_core(&host, "WhenLoaded")?;
+                // The in-memory store is already loaded; the app passes a
+                // callback and treats storage as ready when it runs.
+                for value in args.into_iter().skip(1) {
+                    if let Value::Function(callback) = value {
+                        callback.call::<()>(())?;
+                    }
+                }
                 Ok(())
             })
             .ok()
