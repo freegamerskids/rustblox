@@ -345,6 +345,17 @@ impl App {
                 .context_mut()
                 .set_session_metadata(session, "RequestId", request_id.clone());
         }
+        if user.authenticated {
+            // The native `userDidLogin` notification is delivered by the
+            // SessionService wrapper as a Level1 session carrying the user id.
+            // Seeding it before the shell starts is what makes the app's page
+            // session manager treat the client as signed in.
+            for key in ["Metadata.User.UserId", "UserId", "userId"] {
+                engine
+                    .context_mut()
+                    .set_session_metadata("level1", key, user.id.to_string());
+            }
+        }
         seed_app_storage(engine.context_mut(), &user, &options.locale);
         let network: Rc<RefCell<dyn NetworkService>> = Rc::new(RefCell::new(AppNetwork {
             local_player: player.referent(),
