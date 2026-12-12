@@ -60,6 +60,17 @@ where
     lua.create_userdata(LuaType(value))
 }
 
+/// Creates a `DateTime` userdata from milliseconds since the Unix epoch.
+///
+/// Text-chat messages carry their timestamp this way: the property type is the
+/// `DateTime` datatype, which has no `Variant` representation.
+pub(crate) fn datetime_value(lua: &Lua, millis: i64) -> mlua::Result<Value> {
+    Ok(Value::UserData(create_userdata(
+        lua,
+        datetime::DateTime { millis },
+    )?))
+}
+
 /// Looks up an engine axis by its documented name, case-insensitively.
 pub(super) fn axis(name: &str) -> Option<Axis> {
     if name.eq_ignore_ascii_case("X") {

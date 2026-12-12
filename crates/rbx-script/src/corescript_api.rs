@@ -1755,8 +1755,9 @@ fn translator_table(lua: &Lua, translator: Translator) -> mlua::Result<mlua::Tab
     table.set(
         "Translate",
         lua.create_function(
-            move |_, (_, context, text): (Value, Option<String>, String)| {
-                Ok(translate_translator.translate(context.as_deref(), &text))
+            move |_, (_, context, text): (Value, Option<Value>, String)| {
+                Ok(translate_translator
+                    .translate(context_string(context.as_ref()).as_deref(), &text))
             },
         )?,
     )?;
@@ -1764,12 +1765,24 @@ fn translator_table(lua: &Lua, translator: Translator) -> mlua::Result<mlua::Tab
     table.set(
         "RobloxOnlyTranslate",
         lua.create_function(
-            move |_, (_, context, text): (Value, Option<String>, String)| {
-                Ok(roblox_translator.translate(context.as_deref(), &text))
+            move |_, (_, context, text): (Value, Option<Value>, String)| {
+                Ok(roblox_translator.translate(context_string(context.as_ref()).as_deref(), &text))
             },
         )?,
     )?;
     Ok(table)
+}
+
+/// The translation context of a `Translate` call.
+///
+/// The documented context is an `Instance` (or nil); the entry tables our
+/// translator serves match on a string context, and a plain string remains
+/// accepted for callers that pass one.
+fn context_string(context: Option<&Value>) -> Option<String> {
+    match context {
+        Some(Value::String(text)) => text.to_str().ok().map(|text| text.to_owned()),
+        _ => None,
+    }
 }
 
 /// Converts a Lua argument table to [`FormatArgs`].

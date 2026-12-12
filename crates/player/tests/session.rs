@@ -141,9 +141,9 @@ print("client fired")
         output,
         [
             "[server] server ready",
+            "[server] server player added Player1",
             "[client1] client local Player1",
             "[client1] client fired",
-            "[server] server player added Player1",
             "[server] server got hello Player1",
             "[client1] client got pong:hello",
         ]
@@ -190,7 +190,7 @@ fn server_property_change_replicates_to_the_client() {
         "RemoteEvent",
         r#"
 local part = workspace.Part
-task.wait(0.01)
+task.wait(0.5)
 part.Name = "Renamed"
 print("server renamed")
 "#,
@@ -670,4 +670,130 @@ print("boot", version, value)
         "boot output missing: {output:?}"
     );
     assert_no_errors(&mut session);
+}
+
+#[test]
+fn text_chat_defaults_and_client_send_reach_the_server() {
+    let dom = place(
+        "RemoteEvent",
+        r#"
+local service = game:GetService("TextChatService")
+local general = service:FindFirstChild("RBXGeneral")
+local system = service:FindFirstChild("RBXSystem")
+print("server channels", general ~= nil, system ~= nil)
+general.MessageReceived:Connect(function(message)
+    print("server received", message.Text, message.Status.Name)
+end)
+"#,
+        r#"
+local service = game:GetService("TextChatService")
+local general = service:WaitForChild("RBXGeneral", 5)
+print("client channel", general ~= nil)
+task.wait(1)
+local message = general:SendAsync("hello from the client")
+print("client sent", message.Text, message.Status.Name)
+"#,
+    );
+    let mut session = Session::new(dom, 1, DT).expect("session");
+    for _ in 0..120 {
+        session.advance();
+    }
+    let lines = lines(&mut session);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("server channels true true")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("server received hello from the client Success")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn humanoid_equip_tool_moves_the_tool_and_raises_events() {
+    let dom = place(
+        "RemoteEvent",
+        r#"
+local character = Instance.new("Model")
+character.Name = "Rig"
+character.Parent = workspace
+local humanoid = Instance.new("Humanoid")
+humanoid.Parent = character
+local tool = Instance.new("Tool")
+tool.Name = "Sword"
+tool.Parent = workspace
+tool.Equipped:Connect(function() print("tool equipped") end)
+humanoid:EquipTool(tool)
+print("tool parent is character", tool.Parent == character)
+humanoid:UnequipTools()
+print("tool unequipped", tool.Parent ~= character)
+"#,
+        "",
+    );
+    let mut session = Session::new(dom, 1, DT).expect("session");
+    for _ in 0..5 {
+        session.advance();
+    }
+    let lines = lines(&mut session);
+    assert!(
+        lines.iter().any(|line| line == "[server] tool equipped"),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "[server] tool parent is character true"),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "[server] tool unequipped true"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn later_server_leaderstats_replicate_incrementally_to_the_client() {
+    let dom = place(
+        "RemoteEvent",
+        r#"
+game:GetService("Players").PlayerAdded:Connect(function(player)
+    task.wait(0.5)
+    local stats = Instance.new("Folder")
+    stats.Name = "leaderstats"
+    stats.Parent = player
+    local coins = Instance.new("IntValue")
+    coins.Name = "Coins"
+    coins.Value = 42
+    coins.Parent = stats
+end)
+"#,
+        r#"
+local players = game:GetService("Players")
+local player = players.LocalPlayer
+for _ = 1, 20 do
+    local stats = player:FindFirstChild("leaderstats")
+    if stats and stats:FindFirstChild("Coins") then
+        print("client stats", stats.Coins.Value)
+        return
+    end
+    task.wait(0.5)
+end
+print("client stats missing")
+"#,
+    );
+    let mut session = Session::new(dom, 1, DT).expect("session");
+    for _ in 0..300 {
+        session.advance();
+    }
+    let lines = lines(&mut session);
+    assert!(
+        lines.iter().any(|line| line == "[client1] client stats 42"),
+        "{lines:?}"
+    );
 }

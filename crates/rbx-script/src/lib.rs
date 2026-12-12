@@ -49,6 +49,8 @@ mod task;
 mod terrain;
 mod terrain_api;
 mod text;
+mod textchat;
+mod tool_api;
 mod web_api;
 mod world;
 mod world_api;
@@ -91,8 +93,8 @@ pub use input::{
 };
 pub use metadata::{MemberSecurity, PropertySpec, ScriptMetadata};
 pub use net::{
-    MAX_REMOTE_TABLE_DEPTH, NetworkError, NetworkEvent, NetworkService, RemoteArgs, RemoteCall,
-    RemoteGraph, RemoteTable, RemoteTableId, RemoteValue,
+    ChatMessageData, MAX_REMOTE_TABLE_DEPTH, NetworkError, NetworkEvent, NetworkService,
+    RemoteArgs, RemoteCall, RemoteGraph, RemoteTable, RemoteTableId, RemoteValue,
 };
 pub use services::{
     DataStoreProvider, DataStoreTransform, HashTransform, HttpProvider, HttpResponseView, KeyInfo,

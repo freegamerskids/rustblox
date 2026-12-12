@@ -58,8 +58,9 @@ use rbx_net::roblox::{
 use rbx_raknet::roblox::{ChainTrailer, decode_chain_body};
 use rbx_raknet::wire::{Reader, Writer};
 use rbx_script::{
-    ErrorRecord, NetworkError, NetworkEvent, NetworkService, OutputKind, RemoteArgs, RemoteCall,
-    RemoteGraph, RemoteTableId, RemoteValue, ScriptContextKind, ScriptError, ScriptMetadata,
+    ChatMessageData, ErrorRecord, NetworkError, NetworkEvent, NetworkService, OutputKind,
+    RemoteArgs, RemoteCall, RemoteGraph, RemoteTableId, RemoteValue, ScriptContextKind,
+    ScriptError, ScriptMetadata,
 };
 use rbx_variant::{Ref, Variant};
 
@@ -90,6 +91,17 @@ const INTENT_REFERENT: Referent = Referent {
 /// The synthetic handle of the character-intent remote.
 fn intent_reference() -> Ref {
     Ref::new(u64::from(u32::MAX)).expect("the intent reference is non-zero")
+}
+
+/// The wire referent of the host-private text-chat remote.
+const CHAT_REFERENT: Referent = Referent {
+    peer: SERVER_PEER,
+    instance: u32::MAX - 1,
+};
+
+/// The synthetic handle of the text-chat remote.
+fn chat_reference() -> Ref {
+    Ref::new(u64::from(u32::MAX - 1)).expect("the chat reference is non-zero")
 }
 
 /// The application protocol version both peers claim.
@@ -347,8 +359,12 @@ impl Session {
         let schema_bytes = schema.encode(&NetValueLimits::DEFAULT)?;
         let identity = Rc::new(RefCell::new(ServerIdentity::new()));
 
-        // Phase one: create every player, join every client and deliver its
-        // initial snapshot while the server scripts have not started yet.
+        // Phase one: create every player and connect every client's
+        // transport. The initial snapshot waits until the server has booted
+        // and run its first frame, matching the official join sequence: by
+        // then server scripts have created `leaderstats`, the player's
+        // `Backpack` and the default text channels, so the client boots over
+        // the same tree it would see from a live server.
         let mut now_ms = 0u64;
         let globals = build_globals(&server_dom, &schema, &identity)?;
         let mut joins = Vec::with_capacity(clients);
@@ -374,40 +390,31 @@ impl Session {
                     true,
                 )
                 .map_err(|error| SessionError::Protocol(error.to_string()))?;
+            server_session
+                .remote_mut()
+                .set_event_handler(
+                    RemoteInstance::new(chat_reference(), RemoteKind::Event),
+                    true,
+                )
+                .map_err(|error| SessionError::Protocol(error.to_string()))?;
 
-            let scope = scope_for(&server_dom, player.referent());
-            let data = build_join_data(&server_dom, &scope, &identity)?;
-            let batches =
-                data.encode_batches(&schema, &NetValueLimits::DEFAULT, JOIN_BATCH_BYTES)?;
-            for batch in &batches {
-                server_session.send_chain(now_ms, &[(ID_REPLIC_JOIN_DATA, batch.as_slice())])?;
-            }
-            // Tag 13 marks the initial join data complete for a compatible
-            // client; this host also tracks the batch count itself.
-            server_session.send_chain(now_ms, &[(0x10, &13u32.to_be_bytes())])?;
             let join_count = Rc::new(Cell::new(0usize));
             let payloads = Rc::new(RefCell::new(Vec::new()));
             install_application_handler(&mut client_session, &payloads, &join_count);
-            let expected = batches.len();
-            drive_until(
-                &mut server_session,
-                &mut client_session,
-                &mut now_ms,
-                |_, _| join_count.get() >= expected,
-            )?;
             joins.push(JoinedPeer {
-                server: server_session,
+                server: Some(server_session),
                 client: client_session,
                 player: player.referent(),
                 player_id,
-                scope,
                 payloads,
                 server_payloads,
+                join_count,
             });
         }
 
-        // Phase two: install the server replication service and start the
-        // server scripts now that every client is in the session.
+        // Phase two: install the server replication service, boot the server
+        // scripts and run their first frame. Player creation and setup writes
+        // are discarded: the join snapshot carries the resulting tree.
         let server_characters = server.characters();
         let peers = joins
             .iter()
@@ -415,7 +422,8 @@ impl Session {
                 session: None,
                 player: peer.player,
                 payloads: Rc::clone(&peer.server_payloads),
-                known: peer.scope.iter().copied().collect(),
+                known: HashSet::new(),
+                ready: false,
                 visual: VisualQueue::new(),
                 reported: false,
                 removing: false,
@@ -440,34 +448,58 @@ impl Session {
             next_token: 1,
             now_ms,
         }));
-        let mut client_joins = Vec::with_capacity(joins.len());
-        for (index, peer) in joins.into_iter().enumerate() {
-            let JoinedPeer {
-                server: server_session,
-                client,
-                player: _,
-                player_id,
-                scope: _,
-                payloads,
-                server_payloads: _,
-            } = peer;
-            if let Some(slot) = server_network.borrow_mut().peers.get_mut(index) {
-                slot.session = Some(server_session);
-            }
-            client_joins.push(ClientJoin {
-                client,
-                player_id,
-                payloads,
-            });
+        for (index, peer) in joins.iter_mut().enumerate() {
+            let session = peer
+                .server
+                .take()
+                .ok_or(SessionError::InvalidConfig("a server session is missing"))?;
+            server_network.borrow_mut().peers[index].session = Some(session);
         }
-        // Player creation and the setup writes are already in the snapshot;
-        // discard their occurrences so the first send does not replay them.
         server_dom.drain_events();
         let service: Rc<RefCell<dyn NetworkService>> = server_network.clone();
         server.context_mut().set_network_service(service);
         server.boot_profiled(phases.as_deref_mut().map(|phases| &mut phases.server_boot));
+        server.advance(dt);
+        server_dom.drain_events();
 
-        // Phase three: build each client replica and script host over the
+        // Phase three: deliver each client's snapshot from the booted server.
+        for index in 0..joins.len() {
+            let scope = scope_for(&server_dom, joins[index].player);
+            let data = build_join_data(&server_dom, &scope, &identity)?;
+            let batches =
+                data.encode_batches(&schema, &NetValueLimits::DEFAULT, JOIN_BATCH_BYTES)?;
+            let expected = batches.len();
+            let join_count = Rc::clone(&joins[index].join_count);
+            {
+                let mut network = server_network.borrow_mut();
+                let session = network.peers[index]
+                    .session
+                    .as_mut()
+                    .ok_or(SessionError::InvalidConfig("a server session is missing"))?;
+                for batch in &batches {
+                    session.send_chain(now_ms, &[(ID_REPLIC_JOIN_DATA, batch.as_slice())])?;
+                }
+                // Tag 13 marks the initial join data complete for a compatible
+                // client; this host also tracks the batch count itself.
+                session.send_chain(now_ms, &[(0x10, &13u32.to_be_bytes())])?;
+                drive_until(session, &mut joins[index].client, &mut now_ms, |_, _| {
+                    join_count.get() >= expected
+                })?;
+                network.peers[index].known = scope.iter().copied().collect();
+                network.peers[index].ready = true;
+            }
+        }
+
+        let mut client_joins = Vec::with_capacity(joins.len());
+        for join in joins.into_iter() {
+            client_joins.push(ClientJoin {
+                client: join.client,
+                player_id: join.player_id,
+                payloads: join.payloads,
+            });
+        }
+
+        // Phase four: build each client replica and script host over the
         // snapshot, apply the initial specialised visuals, then boot.
         let mut handles = Vec::with_capacity(client_joins.len());
         for (index, join) in client_joins.into_iter().enumerate() {
@@ -483,6 +515,7 @@ impl Session {
             }
             let client_start = phases.as_ref().map(|_| std::time::Instant::now());
             let bindings = snapshot_bindings(&replica.tree, &replica.imported)?;
+            apply_join_assigned_properties(&replica.tree, &bindings, &replica.dom);
             let identity = Rc::new(RefCell::new(ClientIdentity::new(bindings)));
             let local_player = find_local_player(&replica.dom, join.player_id);
             // `DisplayName` is client-only and not part of the replicated
@@ -668,13 +701,13 @@ impl Session {
 
 /// A peer whose join completed but whose client context is not built yet.
 struct JoinedPeer {
-    server: ServerSession,
+    server: Option<ServerSession>,
     client: ClientSession,
     player: Ref,
     player_id: i64,
-    scope: Vec<Ref>,
     payloads: Rc<RefCell<Vec<Incoming>>>,
     server_payloads: Rc<RefCell<Vec<Incoming>>>,
+    join_count: Rc<Cell<usize>>,
 }
 
 struct ClientJoin {
@@ -1040,6 +1073,54 @@ fn snapshot_bindings(
     Ok(bindings)
 }
 
+/// Applies join properties that the file importer refuses because they are
+/// engine-assigned rather than serialized.
+///
+/// `Player.UserId` is the important case: the join record carries it, but its
+/// reflection `can_load` flag describes place files and is false, so the
+/// generic importer would leave the player at the default `0`. Only scalar
+/// values are applied; instance references were already resolved by the
+/// importer.
+fn apply_join_assigned_properties(
+    tree: &rbx_formats::Tree,
+    bindings: &[(Referent, Ref)],
+    dom: &Dom,
+) {
+    let database = rbx_reflection::database();
+    let by_referent: HashMap<u32, Ref> = bindings
+        .iter()
+        .map(|(referent, reference)| (referent.instance, *reference))
+        .collect();
+    for (reference, item) in &tree.items {
+        let Some(instance_id) = u32::try_from(reference.get()).ok() else {
+            continue;
+        };
+        let Some(live) = by_referent.get(&instance_id).copied() else {
+            continue;
+        };
+        let Some(instance) = dom.instance(live) else {
+            continue;
+        };
+        for (name, value) in &item.properties {
+            let Some(descriptor) = database.property(&item.class, name) else {
+                continue;
+            };
+            if descriptor.can_load || matches!(value, Variant::Ref(_)) {
+                continue;
+            }
+            let result = instance.load_property(name, value.clone());
+            if std::env::var_os("RUSTBLOX_DEBUG_JOIN").is_some()
+                && matches!(item.class.as_str(), "TextSource" | "Player")
+            {
+                eprintln!(
+                    "[join-apply] {} {name} = {value:?} -> {result:?}",
+                    item.class
+                );
+            }
+        }
+    }
+}
+
 /// Finds the client's own `Player` replica by `UserId`, then by name.
 fn find_local_player(dom: &Dom, player_id: i64) -> Option<Instance> {
     let root = dom.root();
@@ -1269,6 +1350,8 @@ impl ServerIdentity {
         };
         identity.forward.insert(intent_reference(), INTENT_REFERENT);
         identity.reverse.insert(INTENT_REFERENT, intent_reference());
+        identity.forward.insert(chat_reference(), CHAT_REFERENT);
+        identity.reverse.insert(CHAT_REFERENT, chat_reference());
         identity
     }
 
@@ -1324,6 +1407,9 @@ struct PeerReplication {
     player: Ref,
     payloads: Rc<RefCell<Vec<Incoming>>>,
     known: HashSet<Ref>,
+    /// Whether the initial join snapshot has been sent. Until then the peer
+    /// receives no creation records: the snapshot is authoritative.
+    ready: bool,
     visual: VisualQueue,
     reported: bool,
     removing: bool,
@@ -1480,6 +1566,9 @@ impl ServerNetwork {
     /// Sends one peer's deletes, creation/state records and visuals.
     fn send_peer(&mut self, index: usize, now: u64) -> Result<(), NetworkError> {
         if self.peers.get(index).is_none() {
+            return Ok(());
+        }
+        if !self.peers[index].ready {
             return Ok(());
         }
         let joined = self.peers[index]
@@ -1748,6 +1837,17 @@ impl ServerNetwork {
             RemoteDelivery::Event { remote, args, .. } => {
                 if remote == intent_reference() {
                     self.apply_intent(index, &args);
+                    return Ok(());
+                }
+                if remote == chat_reference() {
+                    if let Some(message) = chat_from_args(&args) {
+                        let sender = self.peers[index].player;
+                        self.events.push(NetworkEvent::ChatSend {
+                            channel: message.channel,
+                            sender,
+                            message,
+                        });
+                    }
                     return Ok(());
                 }
                 let player = self.peers[index].player;
@@ -2065,6 +2165,33 @@ impl NetworkService for ServerNetwork {
             .map_err(remote_error)
     }
 
+    fn deliver_chat(
+        &mut self,
+        recipient: Option<Ref>,
+        message: ChatMessageData,
+    ) -> Result<(), NetworkError> {
+        let args = chat_args(&message);
+        let indices: Vec<usize> = match recipient {
+            Some(player) => self.peer_for_player(player).into_iter().collect(),
+            None => (0..self.peers.len()).collect(),
+        };
+        for index in indices {
+            let player = self.peers[index].player;
+            let Some(session) = self.peers[index].session.as_mut() else {
+                continue;
+            };
+            if !session.is_joined() {
+                continue;
+            }
+            let _ = session.remote_mut().fire_client(
+                player,
+                RemoteInstance::new(chat_reference(), RemoteKind::Event),
+                args.clone(),
+            );
+        }
+        Ok(())
+    }
+
     fn set_event_handler(&mut self, remote: Ref, connected: bool) -> Result<(), NetworkError> {
         let remote = self.remote_instance(remote)?;
         for peer in &mut self.peers {
@@ -2183,6 +2310,8 @@ impl ClientIdentity {
         }
         identity.forward.insert(INTENT_REFERENT, intent_reference());
         identity.reverse.insert(intent_reference(), INTENT_REFERENT);
+        identity.forward.insert(CHAT_REFERENT, chat_reference());
+        identity.reverse.insert(chat_reference(), CHAT_REFERENT);
         identity
     }
 
@@ -2243,6 +2372,9 @@ struct ClientNetwork {
     instances: ClientInstances,
     local_player: Option<Ref>,
     events: Vec<NetworkEvent>,
+    /// Snapshot players whose client `PlayerAdded` has not fired yet.
+    pending_players: Vec<Ref>,
+    pending_player_frames: u8,
     visual: VisualReplica,
     intent: Option<MovementIntent>,
     pending_properties: Vec<(Ref, String, Variant)>,
@@ -2273,6 +2405,13 @@ impl ClientNetwork {
     ) -> Result<Self, SessionError> {
         let instances = ClientInstances::new(Rc::clone(&identity));
         session.enable_remotes(schema.clone(), Box::new(instances.clone()), local_player)?;
+        session
+            .remote_mut()
+            .set_event_handler(
+                RemoteInstance::new(chat_reference(), RemoteKind::Event),
+                true,
+            )
+            .map_err(|error| SessionError::Protocol(error.to_string()))?;
         let mut visual = VisualReplica::new(SERVER_PEER);
         {
             let identity = identity.borrow();
@@ -2280,6 +2419,24 @@ impl ClientNetwork {
                 visual.bind(*referent, *reference);
             }
         }
+        // The snapshot materialises every player before client scripts start.
+        // Deliver `Players.PlayerAdded` for them at the first receive point,
+        // as the live client does while the join snapshot is applied, so core
+        // controllers that build per-player state observe each player.
+        let pending_players = dom
+            .root()
+            .find_service("Players")
+            .ok()
+            .flatten()
+            .map(|players| {
+                players
+                    .children()
+                    .into_iter()
+                    .filter(|child| child.is_a("Player"))
+                    .map(|player| player.referent())
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Self {
             session,
             dom,
@@ -2287,6 +2444,8 @@ impl ClientNetwork {
             instances,
             local_player,
             events: Vec::new(),
+            pending_players,
+            pending_player_frames: 2,
             visual,
             intent: None,
             pending_properties: Vec::new(),
@@ -2543,11 +2702,31 @@ impl ClientNetwork {
 
     fn delivery_to_event(&self, delivery: RemoteDelivery) -> Result<NetworkEvent, NetworkError> {
         match delivery {
-            RemoteDelivery::Event { remote, args, .. } => Ok(NetworkEvent::RemoteEvent {
-                remote,
-                sender: None,
-                args: wire_args_to_script(&args)?,
-            }),
+            RemoteDelivery::Event { remote, args, .. } => {
+                if remote == chat_reference() {
+                    // Unknown/malformed records have no channel and are
+                    // ignored by the text-chat dispatcher.
+                    let message = chat_from_args(&args).unwrap_or(ChatMessageData {
+                        channel: chat_reference(),
+                        channel_name: String::new(),
+                        text: String::new(),
+                        metadata: String::new(),
+                        message_id: String::new(),
+                        timestamp_ms: 0,
+                        sender_user_id: 0,
+                        sender_name: String::new(),
+                        sender_display_name: String::new(),
+                        prefix_text: String::new(),
+                        status: 1,
+                    });
+                    return Ok(NetworkEvent::ChatReceived { message });
+                }
+                Ok(NetworkEvent::RemoteEvent {
+                    remote,
+                    sender: None,
+                    args: wire_args_to_script(&args)?,
+                })
+            }
             RemoteDelivery::Invocation {
                 call, remote, args, ..
             } => Ok(NetworkEvent::RemoteInvocation {
@@ -2577,6 +2756,15 @@ impl NetworkService for ClientNetwork {
 
     fn receive(&mut self) -> Result<(), NetworkError> {
         let now = self.tick();
+        if !self.pending_players.is_empty() {
+            if self.pending_player_frames > 0 {
+                self.pending_player_frames -= 1;
+            } else {
+                for player in self.pending_players.drain(..) {
+                    self.events.push(NetworkEvent::PlayerAdded(player));
+                }
+            }
+        }
         let mut first_error = None;
         match self.session.poll(now) {
             Ok(events) => {
@@ -2754,6 +2942,28 @@ impl NetworkService for ClientNetwork {
             .map_err(remote_error)
     }
 
+    fn send_chat(&mut self, mut message: ChatMessageData) -> Result<(), NetworkError> {
+        if !self.session.is_joined() {
+            return Ok(());
+        }
+        // The message carries the client replica's reference for the channel.
+        // The server owns the wire referent, so send that identity's instance
+        // id; the server's channel tree uses the same id.
+        if let Some(referent) = self.visual.referent_for(message.channel)
+            && let Some(reference) = rbx_variant::Ref::new(u64::from(referent.instance))
+        {
+            message.channel = reference;
+        }
+        let args = chat_args(&message);
+        self.session
+            .remote_mut()
+            .fire_server(
+                RemoteInstance::new(chat_reference(), RemoteKind::Event),
+                args,
+            )
+            .map_err(remote_error)
+    }
+
     fn set_event_handler(&mut self, remote: Ref, connected: bool) -> Result<(), NetworkError> {
         let remote = self.remote_instance(remote)?;
         self.session
@@ -2817,6 +3027,56 @@ fn intent_args(intent: MovementIntent) -> WireArgs {
             yaw,
         ],
     }
+}
+
+/// Encodes one text-chat record as the host-private remote's argument tuple.
+fn chat_args(message: &ChatMessageData) -> WireArgs {
+    WireArgs {
+        graph: WireGraph::new(),
+        values: vec![
+            WireValue::Instance(message.channel),
+            WireValue::String(message.text.as_bytes().to_vec()),
+            WireValue::String(message.metadata.as_bytes().to_vec()),
+            WireValue::String(message.message_id.as_bytes().to_vec()),
+            WireValue::Number(message.timestamp_ms as f64),
+            WireValue::Number(message.sender_user_id as f64),
+            WireValue::String(message.sender_name.as_bytes().to_vec()),
+            WireValue::String(message.sender_display_name.as_bytes().to_vec()),
+            WireValue::String(message.prefix_text.as_bytes().to_vec()),
+            WireValue::Number(f64::from(message.status)),
+            WireValue::String(message.channel_name.as_bytes().to_vec()),
+        ],
+    }
+}
+
+/// Decodes one text-chat record from the host-private remote.
+fn chat_from_args(args: &WireArgs) -> Option<ChatMessageData> {
+    let value = |index: usize| args.values.get(index);
+    let string = |index: usize| match value(index) {
+        Some(WireValue::String(bytes)) => Some(String::from_utf8(bytes.clone()).ok()?),
+        _ => None,
+    };
+    let number = |index: usize| match value(index) {
+        Some(WireValue::Number(number)) if number.is_finite() => Some(*number),
+        _ => None,
+    };
+    let channel = match value(0) {
+        Some(WireValue::Instance(reference)) => *reference,
+        _ => return None,
+    };
+    Some(ChatMessageData {
+        channel,
+        channel_name: string(10).unwrap_or_default(),
+        text: string(1)?,
+        metadata: string(2)?,
+        message_id: string(3)?,
+        timestamp_ms: number(4)? as i64,
+        sender_user_id: number(5)? as i64,
+        sender_name: string(6)?,
+        sender_display_name: string(7)?,
+        prefix_text: string(8)?,
+        status: number(9)? as u32,
+    })
 }
 
 fn remote_number(value: &WireValue) -> Option<f64> {

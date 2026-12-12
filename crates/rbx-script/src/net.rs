@@ -296,6 +296,38 @@ impl fmt::Display for NetworkError {
 
 impl std::error::Error for NetworkError {}
 
+/// One text-chat message that crosses the network.
+///
+/// The host carries the message as a flat record: the channel is an instance
+/// in each side's tree, the sender is identified by the `TextSource` user id
+/// and name, and the engine assigns the message id and timestamp. Offline
+/// sessions do not filter, so `status` is `TextChatMessageStatus.Success`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatMessageData {
+    /// The `TextChannel` the message was sent to.
+    pub channel: Ref,
+    /// The channel's name, used to resolve the peer-side instance.
+    pub channel_name: String,
+    /// The message text.
+    pub text: String,
+    /// Caller metadata.
+    pub metadata: String,
+    /// Engine-assigned message id, used by the UI to update one message.
+    pub message_id: String,
+    /// Milliseconds since the Unix epoch.
+    pub timestamp_ms: i64,
+    /// The sender's `Player.UserId`.
+    pub sender_user_id: i64,
+    /// The sender's `TextSource` name.
+    pub sender_name: String,
+    /// The sender's display name.
+    pub sender_display_name: String,
+    /// Decorated prefix text added by an `OnIncomingMessage` callback.
+    pub prefix_text: String,
+    /// The numeric `TextChatMessageStatus`.
+    pub status: u32,
+}
+
 /// An occurrence the network service delivers to the script host.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NetworkEvent {
@@ -334,6 +366,20 @@ pub enum NetworkEvent {
         call: RemoteCall,
         /// The callback's return tuple, or its error text.
         result: Result<RemoteArgs, String>,
+    },
+    /// A client sent a text-chat message to the server.
+    ChatSend {
+        /// The `TextChannel` in the server tree.
+        channel: Ref,
+        /// The sending player.
+        sender: Ref,
+        /// The message record.
+        message: ChatMessageData,
+    },
+    /// The server delivered a text-chat message to this client.
+    ChatReceived {
+        /// The message record.
+        message: ChatMessageData,
     },
 }
 
@@ -410,6 +456,27 @@ pub trait NetworkService {
 
     /// Marks whether a remote function has a callback on this side.
     fn set_function_ready(&mut self, remote: Ref, ready: bool) -> Result<(), NetworkError>;
+
+    /// Sends one text-chat message from the client to the server.
+    ///
+    /// The default does nothing, which keeps a context without text-chat
+    /// transport local-only.
+    fn send_chat(&mut self, _message: ChatMessageData) -> Result<(), NetworkError> {
+        Ok(())
+    }
+
+    /// Delivers one text-chat message from the server to one client, or to
+    /// every client when `recipient` is `None`.
+    ///
+    /// The default does nothing; a local server with no clients has no
+    /// recipient.
+    fn deliver_chat(
+        &mut self,
+        _recipient: Option<Ref>,
+        _message: ChatMessageData,
+    ) -> Result<(), NetworkError> {
+        Ok(())
+    }
 
     /// Whether the service consumes the tree's occurrence queue itself.
     ///
@@ -886,9 +953,16 @@ fn dispatch_event(
 ) -> Result<(), ScriptError> {
     match event {
         NetworkEvent::PlayerAdded(player) => {
-            fire_players_signal(lua, host, "PlayerAdded", player, None)
+            fire_players_signal(lua, host, "PlayerAdded", player, None)?;
+            if let Some(instance) = host.borrow().instance(player) {
+                crate::textchat::on_player_added(host, &instance);
+            }
+            Ok(())
         }
         NetworkEvent::PlayerRemoving { player, reason } => {
+            if let Some(instance) = host.borrow().instance(player) {
+                crate::textchat::on_player_removing(host, &instance);
+            }
             fire_players_signal(lua, host, "PlayerRemoving", player, Some(reason))
         }
         NetworkEvent::RemoteEvent {
@@ -910,6 +984,14 @@ fn dispatch_event(
             args,
         } => dispatch_invocation(lua, host, call, remote, sender, args),
         NetworkEvent::RemoteResult { call, result } => dispatch_result(lua, host, call, result),
+        NetworkEvent::ChatSend {
+            channel,
+            sender,
+            message,
+        } => crate::textchat::server_receive(lua, host, channel, sender, message),
+        NetworkEvent::ChatReceived { message } => {
+            crate::textchat::client_receive(lua, host, message)
+        }
     }
 }
 

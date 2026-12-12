@@ -2340,7 +2340,11 @@ impl CharacterSystem {
             });
         }
 
-        // 5: clear the player's runtime containers.
+        // 5: clear the player's runtime containers. The engine owns the
+        // `Backpack` and `StarterGear` folders, so they exist even with an
+        // empty StarterPack.
+        let backpack = ensure_player_folder(&dom, player, "Backpack")?;
+        let _starter_gear = ensure_player_folder(&dom, player, "StarterGear")?;
         for container_name in ["Backpack", "PlayerGui"] {
             if let Some(container) = player.find_first_child(container_name, false) {
                 for child in container.children() {
@@ -2348,6 +2352,7 @@ impl CharacterSystem {
                 }
             }
         }
+        copy_starter_pack(&dom, &backpack)?;
         // A respawn repopulates `PlayerGui` from `StarterGui`; the initial
         // player creation does the same before the join snapshot.
         super::gui::copy_starter_gui(&dom, player).map_err(character::reject)?;
@@ -3112,4 +3117,43 @@ fn finite_float(value: &Variant, property: &str) -> Result<f32, CharacterError> 
             "{property} expects a finite number"
         ))),
     }
+}
+
+/// Returns the player's runtime `Folder` with `name`, creating it if absent.
+fn ensure_player_folder(
+    dom: &rbx_dom::Dom,
+    player: &Instance,
+    name: &str,
+) -> Result<Instance, CharacterError> {
+    if let Some(folder) = player.find_first_child(name, false) {
+        return Ok(folder);
+    }
+    let folder = dom
+        .new_instance_with_parent("Folder", Some(player))
+        .map_err(character::reject)?;
+    character::set(
+        &folder,
+        "Name",
+        rbx_variant::Variant::String(name.to_owned()),
+    )?;
+    Ok(folder)
+}
+
+/// Copies every tool in `StarterPack` into a freshly emptied `Backpack`.
+fn copy_starter_pack(dom: &rbx_dom::Dom, backpack: &Instance) -> Result<(), CharacterError> {
+    let Some(starter_pack) = dom.root().find_service("StarterPack").ok().flatten() else {
+        return Ok(());
+    };
+    for child in starter_pack.children() {
+        if !child.is_a("Tool") && !child.is_a("HopperBin") {
+            continue;
+        }
+        let Some(clone) = child.clone_instance().map_err(character::reject)? else {
+            continue;
+        };
+        clone
+            .set_parent(Some(backpack))
+            .map_err(character::reject)?;
+    }
+    Ok(())
 }

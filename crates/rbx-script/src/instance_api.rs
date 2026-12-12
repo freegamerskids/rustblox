@@ -162,6 +162,12 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     {
         return Ok(Value::Function(function));
     }
+    if let Some(function) = crate::textchat::member_function(&this.host, &this.instance, key) {
+        return Ok(Value::Function(function));
+    }
+    if let Some(function) = crate::tool_api::member_function(&this.host, &this.instance, key) {
+        return Ok(Value::Function(function));
+    }
     if let Some(function) = crate::services_api::member_function(&this.host, &this.instance, key) {
         return Ok(Value::Function(function));
     }
@@ -288,6 +294,11 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
             let value = crate::api::property_value(lua, host, class, key, &value)?;
             return Ok(Some(value));
         }
+    }
+    if let Some(value) =
+        crate::textchat::property(lua, host, instance, key).map_err(mlua::Error::from)?
+    {
+        return Ok(Some(value));
     }
     if let Some(value) =
         crate::net::special_property(lua, host, instance, key).map_err(mlua::Error::from)?
@@ -568,6 +579,9 @@ pub(crate) fn write_property(
     if crate::corescript_api::write_property(host, instance, name, &value)? {
         return Ok(());
     }
+    if crate::textchat::write_property(lua, host, instance, class, name, &value)? {
+        return Ok(());
+    }
     if crate::net::write_member(lua, host, instance, name, &value)? {
         return Ok(());
     }
@@ -772,6 +786,7 @@ fn notify_written_part(
     class: &str,
     name: &str,
 ) -> Result<(), ScriptError> {
+    crate::textchat::on_service_property_changed(host, instance, name);
     crate::spatial_api::notify_property_written(host, instance, name);
     if name != "CFrame" {
         return Ok(());
@@ -1366,7 +1381,10 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
             );
         }
         match service {
-            Some(service) => Ok(Value::UserData(instance_value(lua, &host, &service)?)),
+            Some(service) => {
+                crate::textchat::on_get_service(&host, &service);
+                Ok(Value::UserData(instance_value(lua, &host, &service)?))
+            }
             None => Err(mlua::Error::RuntimeError(format!(
                 "{class} is not a valid service"
             ))),

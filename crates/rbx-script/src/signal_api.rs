@@ -508,6 +508,7 @@ pub(crate) fn dispatch_dom_event(
     let args = event_args(lua, host, event.args())?;
     let signal = HostSignal::Dom(event.signal().clone());
     fire_signal(lua, host, signal, args)?;
+    crate::tool_api::dispatch_dom_event(lua, host, event)?;
     host::wake_child_waits(lua, host, event)?;
     if matches!(event.signal().kind(), SignalKind::Destroying)
         && let SignalTarget::Instance { referent, .. } = event.signal().target()

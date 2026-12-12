@@ -5138,6 +5138,21 @@ fn begin_request_internal(
                 .unwrap_or_else(crate::WebResponse::failure),
         )
     });
+    let offline = crate::textchat::offline_http_response(&url);
+    let web_response = match offline {
+        Some(body) => {
+            let mut headers = std::collections::BTreeMap::new();
+            headers.insert("content-type".to_owned(), "application/json".to_owned());
+            Some(crate::WebResponse {
+                success: true,
+                status: 200,
+                status_message: "OK".to_owned(),
+                headers,
+                body: body.into_bytes(),
+            })
+        }
+        None => web_response,
+    };
     let enabled = runtime(host)
         .and_then(|runtime| runtime.http())
         .is_some_and(|http| http.http_enabled());

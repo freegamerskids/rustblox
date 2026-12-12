@@ -1331,6 +1331,7 @@ impl SignalSink<'_> {
     fn deliver_event(&self, event: InputEventView) -> Result<(), ScriptError> {
         // The `PlayerMouse` signals mirror the same input batch.
         crate::mouse::fire_input(self.lua, self.host, &event)?;
+        crate::tool_api::fire_input(self.lua, self.host, &event)?;
         match event {
             InputEventView::InputObjectChanged { input, property } => {
                 let changed = self.lua.create_string(property.name())?;

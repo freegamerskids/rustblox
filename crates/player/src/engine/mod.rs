@@ -652,6 +652,22 @@ pub struct Engine {
     gui_sync_error: Option<String>,
     gui_font: Option<Rc<PackageFonts>>,
     host_gui_layout: bool,
+    chat_layout: ChatLayoutState,
+    chat_status_sent: bool,
+    chat_status_frames: u8,
+}
+
+/// Cached engine-side layout of the default chat window.
+#[derive(Default)]
+struct ChatLayoutState {
+    window: Option<Ref>,
+    input: Option<Ref>,
+    applied: Option<(
+        rbx_math::Vector2,
+        rbx_math::Vector2,
+        rbx_math::Vector2,
+        rbx_math::Vector2,
+    )>,
 }
 
 impl fmt::Debug for Engine {
@@ -833,6 +849,9 @@ impl Engine {
             gui_sync_error: None,
             gui_font: None,
             host_gui_layout: false,
+            chat_layout: ChatLayoutState::default(),
+            chat_status_sent: false,
+            chat_status_frames: 30,
         })
     }
 
@@ -952,6 +971,14 @@ impl Engine {
     /// Runs the initial resumption point, filling optional phase timings.
     pub fn boot_profiled(&mut self, mut phases: Option<&mut EngineBootPhases>) {
         let start = phases.as_ref().map(|_| std::time::Instant::now());
+        if self.context.kind() == ScriptContextKind::Client {
+            // The desktop client starts with chat visible in its saved
+            // settings. The service singleton is created lazily, so repeat the
+            // signed-in default before core scripts read it.
+            if let Ok(Some(settings)) = self.context.get_service("UserGameSettings") {
+                let _ = settings.load_property("ChatVisible", rbx_variant::Variant::Bool(true));
+            }
+        }
         self.install_player_module();
         if let (Some(phases), Some(start)) = (phases.as_deref_mut(), start) {
             phases.player_module += start.elapsed();
@@ -1238,6 +1265,22 @@ impl Engine {
         if let (Some(phases), Some(start)) = (phases.as_deref_mut(), scheduler_start) {
             phases.scheduler += start.elapsed();
         }
+        if self.context.kind() == ScriptContextKind::Client && !self.chat_status_sent {
+            if self.chat_status_frames > 0 {
+                self.chat_status_frames -= 1;
+            } else if let Some(player) = self
+                .context
+                .local_player()
+                .and_then(|player| self.context.dom().instance(player))
+            {
+                let _ = self.context.set_property(
+                    &player,
+                    "ChatAvailabilityStatus",
+                    rbx_variant::Variant::String("Enabled".to_owned()),
+                );
+                self.chat_status_sent = true;
+            }
+        }
         // Row 13: after the PreRender drain and before the render snapshot.
         if self.context.kind() == ScriptContextKind::Client {
             time_into(phases.as_deref_mut().map(|p| &mut p.effects), || {
@@ -1266,10 +1309,103 @@ impl Engine {
                     }
                 }));
             self.gui_sync_error = result.err().map(|error| error.to_string());
+            self.sync_text_chat_layout();
         }
         if let (Some(phases), Some(start)) = (phases, total_start) {
             phases.total += start.elapsed();
         }
+    }
+
+    /// Writes the engine-owned `ChatWindowConfiguration` rectangle.
+    ///
+    /// The chat UI reads `AbsolutePosition`/`AbsoluteSize` from the
+    /// configuration object; the documented `WidthScale`/`HeightScale` and
+    /// alignments define the window inside the viewport. The values only
+    /// change when the viewport or a scale changes, so the steady-state frame
+    /// writes nothing and fires no signal.
+    fn sync_text_chat_layout(&mut self) {
+        let Some(input) = &self.input else {
+            return;
+        };
+        let viewport = input.client_size();
+        if !(viewport.x.is_finite() && viewport.y.is_finite())
+            || viewport.x <= 1.0
+            || viewport.y <= 1.0
+        {
+            return;
+        }
+        let dom = self.context.dom();
+        let Ok(Some(service)) = dom.root().find_service("TextChatService") else {
+            return;
+        };
+        let children = service.children();
+        let config = match self.chat_layout.window {
+            Some(reference) => dom.instance(reference),
+            None => None,
+        }
+        .or_else(|| {
+            children
+                .iter()
+                .find(|child| child.class_name() == "ChatWindowConfiguration")
+                .cloned()
+        });
+        let input_config = match self.chat_layout.input {
+            Some(reference) => dom.instance(reference),
+            None => None,
+        }
+        .or_else(|| {
+            children
+                .iter()
+                .find(|child| child.class_name() == "ChatInputBarConfiguration")
+                .cloned()
+        });
+        let Some(config) = config else {
+            self.chat_layout = ChatLayoutState::default();
+            return;
+        };
+        self.chat_layout.window = Some(config.referent());
+        self.chat_layout.input = input_config.as_ref().map(Instance::referent);
+        let width_scale = float_property(&config, "WidthScale", 1.0).clamp(0.5, 2.0);
+        let height_scale = float_property(&config, "HeightScale", 1.0).clamp(0.5, 2.0);
+        let horizontal = enum_property(&config, "HorizontalAlignment", 1);
+        let vertical = enum_property(&config, "VerticalAlignment", 1);
+        let inset = input.gui_inset();
+        let padding = 16.0;
+        let width = (400.0 * width_scale)
+            .min(viewport.x - padding * 2.0)
+            .max(1.0);
+        let height = (300.0 * height_scale)
+            .min(viewport.y - inset.y - padding * 2.0)
+            .max(1.0);
+        let x = match horizontal {
+            2 => viewport.x - width - padding,
+            0 => (viewport.x - width) * 0.5,
+            _ => padding,
+        };
+        let y = match vertical {
+            2 => viewport.y - height - padding,
+            0 => (viewport.y - height) * 0.5,
+            _ => inset.y + padding * 0.5,
+        };
+        let position = rbx_math::Vector2::new(x, y);
+        let size = rbx_math::Vector2::new(width, height);
+        // The input bar is the message list's width, directly beneath it.
+        let input_position = rbx_math::Vector2::new(x, y + height + 4.0);
+        let input_size = rbx_math::Vector2::new(width, 33.0);
+        if self.chat_layout.applied == Some((position, size, input_position, input_size)) {
+            return;
+        }
+        let _ = config.load_property("AbsolutePosition", rbx_variant::Variant::Vector2(position));
+        let _ = config.load_property("AbsoluteSize", rbx_variant::Variant::Vector2(size));
+        if let Some(input_config) = &input_config {
+            let _ = input_config.load_property(
+                "AbsolutePosition",
+                rbx_variant::Variant::Vector2(input_position),
+            );
+            let _ = input_config
+                .load_property("AbsoluteSize", rbx_variant::Variant::Vector2(input_size));
+        }
+        self.chat_layout.applied = Some((position, size, input_position, input_size));
     }
 
     /// Declares that the host owns the GUI layout.
@@ -1627,6 +1763,23 @@ impl Engine {
     /// Every uncaught-error record captured so far.
     pub fn errors(&self) -> Vec<ErrorRecord> {
         self.context.errors()
+    }
+}
+
+/// Reads one finite float property, falling back to `default`.
+fn float_property(instance: &Instance, name: &str, default: f32) -> f32 {
+    match instance.get_property(name) {
+        Some(rbx_variant::Variant::Float32(value)) if value.is_finite() => value,
+        Some(rbx_variant::Variant::Float64(value)) if value.is_finite() => value as f32,
+        _ => default,
+    }
+}
+
+/// Reads one enum property's numeric value, falling back to `default`.
+fn enum_property(instance: &Instance, name: &str, default: u32) -> u32 {
+    match instance.get_property(name) {
+        Some(rbx_variant::Variant::Enum(value)) => value.0,
+        _ => default,
     }
 }
 

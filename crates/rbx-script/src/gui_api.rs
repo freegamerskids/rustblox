@@ -575,7 +575,7 @@ fn write_property(instance: &rbx_dom::Instance, name: &str, value: rbx_variant::
 }
 
 /// Captures focus for one text box and fires the focus pair.
-fn capture_focus(
+pub(crate) fn capture_focus(
     lua: &Lua,
     host: &Rc<RefCell<HostState>>,
     instance: &rbx_dom::Instance,
@@ -646,7 +646,7 @@ fn capture_focus(
 }
 
 /// Releases focus for one text box and fires `FocusLost`.
-fn release_focus(
+pub(crate) fn release_focus(
     lua: &Lua,
     host: &Rc<RefCell<HostState>>,
     instance: &rbx_dom::Instance,

@@ -1073,6 +1073,55 @@ avatar. The final side-by-side captures are
 `target/headless/styled/compare-topbar.png`,
 `compare-people.png` and `compare-leaderboard.png`.
 
+### 13.3 In-experience chat, tools and leaderstats
+
+**TextChatService.** The pinned client boots with
+`TextChatService.ChatVersion = TextChatService` and
+`CreateDefaultTextChannels = true`. The host seeds that version when the
+service is first fetched (the reflection default still says
+`LegacyChatService`); an explicit script write still wins. The server creates
+`RBXGeneral` and `RBXSystem` and the default channels' `TextSource` entries.
+The client creates `ChatWindowConfiguration`, `ChatInputBarConfiguration`,
+`BubbleChatConfiguration` and `ChannelTabsConfiguration`. A client
+`TextChannel:SendAsync` runs the local `OnIncomingMessage` callbacks, fires the
+client `MessageReceived`, and crosses the session's private chat remote. The
+server runs `ShouldDeliverCallback`, fires its `MessageReceived`, and delivers
+one record per allowed `TextSource`; the client fires `MessageReceived` from
+that record. Offline messages carry `Enum.TextChatMessageStatus.Success` and
+are not filtered, matching the desktop's no-filtering-available path. The
+access-management AMP request is answered with the unrestricted
+`social/CommunicationRestrictions` access list, and `UserGameSettings.ChatVisible`
+and the player's `ChatAvailabilityStatus` start at the signed-in desktop value.
+The engine applies the status once after the join handler has connected, so
+`ExperienceChat` enables its message store (probe `getCanLocalUserChat` is
+true) and the window, system message and channel tab render. The chat input
+bar's enable transition still ends in
+`ChatInputBar:1411: attempt to call a nil value`; `ChatInputBarConfiguration.TextBox`
+stays nil and a typed `/`-focused line is not delivered by that UI. The
+TextChatService send/delivery pipeline itself is covered by
+`session::text_chat_defaults_and_client_send_reach_the_server`.
+
+**Backpack and tools.** The backpack CoreScript mounts the hotbar from
+`Backpack` and shows the tool's `TextureId` in each slot; the engine's
+`Humanoid:EquipTool`/`UnequipTools`, `Tool:Activate`/`Deactivate`, and the
+`Equipped`/`Unequipped`/`Activated` events are implemented. `Digit1`
+(and the other number keys) or a slot click equips a tool, moves it from
+`Backpack` to the character and raises `Equipped`; Backquote expands the
+inventory panel with its search row. The expanded grid's slot icons are still
+blank in the headless capture (the hotbar icons draw). `session::humanoid_equip_tool_moves_the_tool_and_raises_events`
+covers the API side.
+
+**Leaderstats and `Players.PlayerAdded`.** The join snapshot is taken after the
+server has booted and run its first frame, so later server-side instance
+creation is ordinary incremental replication; a synthetic
+`leaderstats` folder created after join reaches the client with both values
+(`session::later_server_leaderstats_replicate_incrementally_to_the_client`).
+The snapshot players' client `PlayerAdded` is queued until the client has
+booted. The modern PlayerList's `LeaderboardStore` still shows no stat columns
+in the Tab leaderboard: it does not pick up the client's `leaderstats` folder
+even though the replica has it, while a later re-parent makes one column
+appear. That store timing remains open.
+
 ## 12. Open questions
 
 - Which engine component starts `LoadingScript`, `Connection` and

@@ -231,6 +231,9 @@ pub(crate) struct HostFunctions {
     pub(crate) spatial_methods: HashMap<&'static str, Function>,
     pub(crate) anim_methods: HashMap<&'static str, Function>,
     pub(crate) net_methods: HashMap<&'static str, Function>,
+    /// Text-chat and tool members, keyed by the member name.
+    pub(crate) textchat_methods: HashMap<&'static str, Function>,
+    pub(crate) tool_methods: HashMap<&'static str, Function>,
     pub(crate) input_methods: HashMap<&'static str, Function>,
     pub(crate) input_action_helper: Option<Function>,
     pub(crate) character_methods: HashMap<&'static str, Function>,
@@ -329,6 +332,10 @@ pub(crate) struct HostState {
     pub(crate) physics_output: crate::PhysicsStepOutput,
     /// The network service installed by the integration layer.
     pub(crate) network: Option<Rc<RefCell<dyn crate::NetworkService>>>,
+    /// Text-chat engine state owned by this context.
+    pub(crate) chat: crate::textchat::ChatRuntime,
+    /// `Tool`s currently equipped to a character, for `Equipped` events.
+    pub(crate) equipped_tools: HashSet<Ref>,
     /// The audio service installed by the integration layer.
     pub(crate) audio: Option<Rc<RefCell<dyn crate::AudioService>>>,
     /// The effect methods installed by the integration layer.
@@ -527,6 +534,8 @@ impl HostState {
             on_client_invoke: HashMap::new(),
             remote_calls: HashMap::new(),
             network_errors: Vec::new(),
+            chat: crate::textchat::ChatRuntime::default(),
+            equipped_tools: HashSet::new(),
             services: None,
             service_host: crate::services::HostServices::default(),
             input: None,
@@ -602,6 +611,18 @@ impl HostState {
                         name.to_owned(),
                         crate::flags::FlagValue::String(value.to_owned()),
                     );
+                }
+                // The desktop client runs the consolidated in-experience chat
+                // on the engine's text-chat pipeline: saved chat settings,
+                // the engine bubble surface, per-bubble customization and the
+                // input-bar autocomplete configuration are all available.
+                for feature in [
+                    "TextChatServiceSettingsSaved",
+                    "EnableDisplayBubble",
+                    "EnablePerBubbleCustomization",
+                    "EnableChatInputBarConfigurationAutocompleteEnabled",
+                ] {
+                    flags.set_engine_feature(feature.to_owned(), true);
                 }
                 flags
             },
@@ -1445,6 +1466,10 @@ impl ScriptContext {
     /// Runs the initial resumption point: queues a start job for every
     /// eligible enabled script in preorder and drains the work queues.
     pub fn boot(&mut self) {
+        if self.state.borrow().booted {
+            return;
+        }
+        crate::textchat::initialize(&self.state);
         {
             let mut host = self.state.borrow_mut();
             if host.booted {

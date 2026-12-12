@@ -165,6 +165,8 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     crate::terrain_api::install(lua, host)?;
     crate::anim_api::install(lua, host)?;
     crate::character_api::install(lua, host)?;
+    crate::tool_api::install(lua, host)?;
+    crate::textchat::install(lua, host)?;
     signal_api::install(lua, host)?;
     crate::input::install(lua, host)?;
     let (invoke_server_begin, invoke_client_begin) = crate::net::install(lua, host)?;
@@ -770,7 +772,6 @@ fn fill_game_settings(
         service.set(name, Value::Number(1.0))?;
     }
     for name in [
-        "ChatVisible",
         "ChatTranslationEnabled",
         "ChatTranslationFTUXShown",
         "CameraYInverted",
@@ -798,6 +799,7 @@ fn fill_game_settings(
                 .map(Value::UserData)?,
         )?;
     }
+    service.set("ChatVisible", Value::Boolean(true))?;
     service.set("ControlMode", Value::Integer(0))?;
     service.set("ComputerCameraMovementMode", Value::Integer(0))?;
     service.set("ComputerMovementMode", Value::Integer(0))?;

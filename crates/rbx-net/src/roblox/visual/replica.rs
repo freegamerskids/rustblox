@@ -41,6 +41,13 @@ impl VisualReplica {
         self.bindings.insert(referent, reference);
     }
 
+    /// Resolves a replica reference to its wire referent.
+    pub fn referent_for(&self, reference: Ref) -> Option<Referent> {
+        self.bindings
+            .iter()
+            .find_map(|(referent, bound)| (*bound == reference).then_some(*referent))
+    }
+
     /// Resolves a wire referent to a replica reference.
     pub fn resolve(&self, referent: Referent) -> Option<Ref> {
         self.bindings
