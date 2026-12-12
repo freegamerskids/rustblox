@@ -445,3 +445,253 @@ fn a_file_mesh_special_mesh_uses_its_texture_and_a_missing_mesh_falls_back() {
     ));
     assert!(missing.texture.is_none(), "a missing mesh has no texture");
 }
+
+/// The world-space width of user 156's R6 head.
+///
+/// User 156's cached appearance is an R6 avatar whose `Head` is the classic
+/// 2×1×1 part with a `SpecialMesh` of `MeshType = Head` and `Scale = 1.25`.
+/// A `SpecialMesh` is drawn from its own `Scale`, so the rendered head is a
+/// 1.25-stud cube: it must not pick up the part's 2-stud width, and it must
+/// not apply `Scale` twice (1.5625). This is the regression that the earlier
+/// head silhouette defect would show on screen.
+#[test]
+fn the_r6_head_is_one_and_a_quarter_studs_wide_in_world_space() {
+    let fixture = Fixture::new("head-width", false);
+    let workspace = fixture
+        .dom
+        .root()
+        .get_service("Workspace")
+        .unwrap()
+        .unwrap();
+    let model = engine::native_r6_rig(&fixture.dom, "Rig").unwrap();
+    // User 156's body colours: FDEA8D head, FFAF00 torso, 1B2A35 limbs.
+    for (name, color) in [
+        (
+            "Head",
+            Color3::new(253.0 / 255.0, 234.0 / 255.0, 141.0 / 255.0),
+        ),
+        ("Torso", Color3::new(1.0, 175.0 / 255.0, 0.0)),
+        (
+            "Left Arm",
+            Color3::new(27.0 / 255.0, 42.0 / 255.0, 53.0 / 255.0),
+        ),
+        (
+            "Right Arm",
+            Color3::new(27.0 / 255.0, 42.0 / 255.0, 53.0 / 255.0),
+        ),
+        (
+            "Left Leg",
+            Color3::new(27.0 / 255.0, 42.0 / 255.0, 53.0 / 255.0),
+        ),
+        (
+            "Right Leg",
+            Color3::new(27.0 / 255.0, 42.0 / 255.0, 53.0 / 255.0),
+        ),
+    ] {
+        let part = model
+            .descendants()
+            .into_iter()
+            .find(|descendant| descendant.name() == name && descendant.is_a("BasePart"))
+            .unwrap_or_else(|| panic!("the rig has a {name}"));
+        set(&part, "Color", Variant::Color3(color));
+    }
+    model.set_parent(Some(&workspace)).unwrap();
+    let mut engine = fixture.finish();
+    let input = engine.build_frame_input(&Default::default());
+    let part = |name: &str| {
+        input
+            .scene
+            .parts
+            .iter()
+            .find(|part| part.path.ends_with(name))
+            .unwrap_or_else(|| panic!("{name} reaches the scene"))
+    };
+
+    // The rig itself carries the classic head mesh, not a scaled-up part.
+    let head_part = model
+        .descendants()
+        .into_iter()
+        .find(|descendant| descendant.name() == "Head" && descendant.is_a("BasePart"))
+        .expect("the R6 rig has a Head");
+    assert_eq!(
+        head_part.get_property("Size"),
+        Some(Variant::Vector3(rbx_math::Vector3::new(2.0, 1.0, 1.0))),
+        "the R6 head part keeps its 2x1x1 collision box"
+    );
+    let mesh = head_part
+        .find_first_child_of_class("SpecialMesh")
+        .expect("the R6 head has its SpecialMesh");
+    assert_eq!(
+        mesh.get_property("MeshType"),
+        Some(Variant::Enum(EnumValue(0))),
+        "the R6 head uses the classic Head mesh type"
+    );
+    assert_eq!(
+        mesh.get_property("Scale"),
+        Some(Variant::Vector3(rbx_math::Vector3::new(1.25, 1.25, 1.25))),
+        "the classic head mesh is scaled 1.25"
+    );
+
+    // The rendered head geometry is the mesh's own 1.25 cube.
+    let head = part("Rig.Head");
+    let rbx_render::Geometry::Mesh { mesh, size } = head.geometry.clone() else {
+        panic!("the head is drawn as its SpecialMesh geometry");
+    };
+    assert_eq!(
+        size,
+        rbx_math::Vector3::new(1.25, 1.25, 1.25),
+        "the head mesh size is SpecialMesh.Scale, not the 2x1x1 part Size"
+    );
+    assert_eq!(
+        mesh.bounds,
+        rbx_render::Bounds::from_center_size(rbx_math::Vector3::ZERO, rbx_math::Vector3::ONE),
+        "the generated head mesh is normalised to the unit box"
+    );
+    let head_world = head.geometry.local_bounds().transformed(head.cframe);
+    assert!(
+        (head_world.size().x - 1.25).abs() < 1.0e-4,
+        "the rendered head is 1.25 studs wide, got {:?}",
+        head_world.size()
+    );
+
+    // The torso is the 2-stud reference width.
+    let torso = part("Rig.Torso");
+    assert_eq!(
+        torso.geometry,
+        rbx_render::Geometry::Primitive {
+            shape: rbx_render::PartShape::Block,
+            size: rbx_math::Vector3::new(2.0, 2.0, 1.0),
+        }
+    );
+    let torso_world = torso.geometry.local_bounds().transformed(torso.cframe);
+    assert!(
+        (torso_world.size().x - 2.0).abs() < 1.0e-4,
+        "the torso is 2 studs wide, got {:?}",
+        torso_world.size()
+    );
+}
+
+/// The head/torso pixel ratio of the control (no assets, no hat, no face).
+///
+/// A 2×1×1 `Head` part with `SpecialMesh.Scale = 1.25` and a 2×2×1 block
+/// torso are rendered with an orthographic camera. At 50 px per stud the head
+/// must be 62.5 px and the torso 100 px wide, so their ratio is 0.625. The
+/// real client thumbnail of user 156 measures 58/92 px = 0.63 across the
+/// head and torso front faces, inside the 5% acceptance band.
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn the_head_to_torso_pixel_ratio_is_sixty_two_and_a_half_percent() {
+    use rbx_math::Vector2;
+    use rbx_render::gpu::{GpuOptions, GpuRenderer, open_default_device};
+    use rbx_render::{
+        Camera, FrameInput, OrthographicMode, ProjectionType, QualityLevel, Viewport,
+    };
+
+    let fixture = Fixture::new("head-pixels", false);
+    let workspace = fixture
+        .dom
+        .root()
+        .get_service("Workspace")
+        .unwrap()
+        .unwrap();
+    // The head probe is the 2x1x1 part plus its 1.25 SpecialMesh at y = 5.
+    let head = add_special_mesh(&fixture.dom, &workspace, "HeadProbe", 0, 1.25, None, None);
+    set(&head, "Color", Variant::Color3(Color3::new(1.0, 0.9, 0.55)));
+    set(&head, "Material", Variant::Enum(EnumValue(272)));
+    // A 2x2x1 block torso below it.
+    let torso = fixture.dom.create_for_load("Part").unwrap();
+    set(&torso, "Name", Variant::String("TorsoProbe".to_owned()));
+    set(
+        &torso,
+        "Size",
+        Variant::Vector3(rbx_math::Vector3::new(2.0, 2.0, 1.0)),
+    );
+    set(
+        &torso,
+        "CFrame",
+        Variant::CFrame(rbx_math::CFrame::new(0.0, 2.5, 0.0)),
+    );
+    set(&torso, "Anchored", Variant::Bool(true));
+    set(
+        &torso,
+        "Color",
+        Variant::Color3(Color3::new(1.0, 0.6, 0.05)),
+    );
+    set(&torso, "Material", Variant::Enum(EnumValue(272)));
+    torso.set_parent(Some(&workspace)).unwrap();
+
+    let mut engine = fixture.finish();
+    let input = engine.build_frame_input(&Default::default());
+    let camera = Camera {
+        cframe: rbx_math::CFrame::look_at(
+            rbx_math::Vector3::new(0.0, 3.5, -30.0),
+            rbx_math::Vector3::new(0.0, 3.5, 0.0),
+        ),
+        projection_type: ProjectionType::Orthographic,
+        orthographic_size: 8.0,
+        orthographic_mode: OrthographicMode::Vertical,
+        viewport: Viewport::new(Vector2::new(400.0, 400.0)),
+        ..Camera::default()
+    };
+    let frame = FrameInput {
+        camera: Some(camera),
+        scene: input.scene,
+        lighting: input.lighting,
+        quality: QualityLevel::AUTOMATIC,
+        ..FrameInput::default()
+    };
+    let snapshot = frame.build().expect("the camera produces a snapshot");
+    let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+        eprintln!("no GPU adapter available; skipping the ignored head pixel test");
+        return;
+    };
+    let mut renderer = GpuRenderer::new(device, queue);
+    let width = 400_u32;
+    let height = 400_u32;
+    let pixels = renderer
+        .render_to_rgba(&snapshot, width, height)
+        .expect("offscreen render succeeds");
+    let pixel = |x: u32, y: u32| {
+        let index = ((y * width + x) * 4) as usize;
+        [
+            pixels[index] as i32,
+            pixels[index + 1] as i32,
+            pixels[index + 2] as i32,
+        ]
+    };
+    // The head is the pale yellow band; the torso is the orange band.
+    let head_mask = |rgb: [i32; 3]| rgb[0] > 170 && rgb[1] > 165 && rgb[2] > 80 && rgb[2] < 185;
+    let torso_mask = |rgb: [i32; 3]| rgb[0] > 170 && rgb[1] > 110 && rgb[1] < 185 && rgb[2] < 70;
+    let max_run = |mask: &dyn Fn([i32; 3]) -> bool| {
+        (0..height)
+            .map(|y| {
+                let mut best = 0_u32;
+                let mut run = 0_u32;
+                for x in 0..width {
+                    if mask(pixel(x, y)) {
+                        run += 1;
+                        best = best.max(run);
+                    } else {
+                        run = 0;
+                    }
+                }
+                best
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let head_width = max_run(&head_mask);
+    let torso_width = max_run(&torso_mask);
+    assert!(head_width > 0, "the head reaches the frame");
+    assert!(torso_width > 0, "the torso reaches the frame");
+    let ratio = head_width as f32 / torso_width as f32;
+    println!("head {head_width}px / torso {torso_width}px = {ratio:.4}");
+    assert!(
+        (ratio - 0.625).abs() < 0.02,
+        "head {head_width}px / torso {torso_width}px = {ratio:.3}, expected 0.625"
+    );
+    assert!(
+        (head_width as f32 - 62.5).abs() <= 2.0,
+        "the 1.25-stud head is {head_width}px at 50 px/stud, expected 62.5px"
+    );
+}

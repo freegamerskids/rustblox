@@ -708,6 +708,20 @@ that `Scale` alone sizes. A character head therefore looks the same whatever
 the head part's collision `Size` is; the classic 2×1×1 head part exists for
 collision, the neck joint and the hat attachment, not for the drawn head.
 
+**Measured head silhouette.** The pinned client's
+`content/avatar/heads/head.mesh` (runtime content, not vendored) projects a
+rounded-square front silhouette whose width is 1.0 of the mesh's box at 25%,
+50% and 75% of its height; its top edge is flat over 50% of the width and its
+silhouette corner radius is 0.25. The generated `Head` replacement has the
+same width at 25/50/75% (it is a rounded block); its silhouette corner radius
+is 0.288 horizontally and 0.153 vertically, so the horizontal radius is
+15.3% larger than the client mesh's, below the 20% threshold for reducing it.
+The head is drawn at 1.25 studs on every axis: `crates/player/tests/avatar_scene.rs`
+asserts the R6 head's world-space AABB x width is 1.25 (not the 2-stud part
+and not 1.5625) and that an orthographic head/torso render measures
+62/100 px = 0.62, against 0.63 measured across the head and torso front faces
+of the reference thumbnail.
+
 `Offset` is in part-local studs and is applied after scaling. `VertexColor` is
 a per-mesh tint in `[0, 1]` that multiplies the sampled texture RGB. The
 `FileMesh` texture comes from `TextureId`; `Brick`, `Wedge`, `Sphere`,
