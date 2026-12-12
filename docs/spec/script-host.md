@@ -938,7 +938,8 @@ legacy `wait`).
 - pending timers, runnable entries and deferred jobs for the thread are removed;
 - a thread that is currently running, or that is an ancestor of the currently
   running thread through a resume chain, cannot be cancelled and raises;
-- a dead thread cannot be cancelled and raises (decision in item 50);
+- cancelling an already-finished or already-cancelled thread is a no-op; the
+  engine's own cleanup paths cancel a saved thread unconditionally;
 - cancelling a suspended thread succeeds; its stack is discarded and any
   `pcall`/`xpcall` frames it was inside never return;
 - cancelling a signal-handler thread that is currently queued removes its
@@ -1908,11 +1909,11 @@ Expected output order:
 scheduled suspended
 cancelled dead
 self false
-again false
+again true
 ```
 
 Assertions: a cancelled thread is dead and never runs; cancelling the current
-thread raises; cancelling an already-dead thread raises (canonical; see item 50);
+thread raises; cancelling an already-dead thread succeeds and changes nothing (item 50);
 a `Wait`/handler thread cancelled while suspended is removed from its queue.
 
 ### T18. `synchronize`/`desynchronize`
@@ -2264,8 +2265,10 @@ an observed fact.
 ### 12.8 Task library
 
 49. **Dead-thread `task.spawn`.** Canonical: raises (Luau resume rules).
-50. **Dead-thread `task.cancel`.** S14 does not say. Canonical: raises; tests
-    assert failure (item 50).
+50. **Dead-thread `task.cancel`.** S14 does not say; observed CoreScript
+    behaviour does: `FocusNavigationUtils` cancels every saved thread in an
+    effect cleanup, including one that has already finished, without a `pcall`.
+    Canonical: a no-op; the thread stays dead.
 51. **Cancel granularity.** Canonical: removes timers, runnable entries, queued
     handler invocations and hidden `Wait` connections for that thread.
 52. **`task.wait` durations.** Canonical: negative = 0; NaN = error; +infinity =

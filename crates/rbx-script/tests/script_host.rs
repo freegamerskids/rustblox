@@ -878,7 +878,7 @@ print("again", (pcall(task.cancel, t)))
             "scheduled suspended",
             "cancelled dead",
             "self false",
-            "again false"
+            "again true"
         ]
     );
 }

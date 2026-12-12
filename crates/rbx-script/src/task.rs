@@ -49,9 +49,12 @@ pub(crate) fn install(
         let target = args.next().unwrap_or(Value::Nil);
         let rest: Vec<Value> = args.collect();
         let duration = duration_number(&duration, "delay")?;
+        // A timer starts a fresh scheduler slice; its function runs at the
+        // caller's generation depth rather than a new nested one. Only
+        // deferred work and signal dispatches deepen the re-entrancy chain.
         let depth = {
             let state = delay_host.borrow();
-            next_depth(&state)?
+            state.current_depth()
         };
         let script = delay_host.borrow().current_script();
         let thread = tasks::schedule(lua, &delay_host, target, depth, script)?;
@@ -154,7 +157,11 @@ fn cancel_thread(
         host::thread_id(&state, thread)
     };
     let Some(id) = known else {
-        if thread.status() != mlua::thread::ThreadStatus::Resumable {
+        let status = thread.status();
+        if status == mlua::thread::ThreadStatus::Finished {
+            return Ok(());
+        }
+        if status != mlua::thread::ThreadStatus::Resumable {
             return Err(ScriptError::InvalidThreadState(
                 "cannot cancel a thread that is not suspended",
             ));
@@ -176,9 +183,10 @@ fn cancel_thread(
             .get(&id)
             .ok_or(ScriptError::InvalidThreadState("unknown thread"))?;
         if record.finished || record.cancelled {
-            return Err(ScriptError::InvalidThreadState(
-                "cannot cancel a dead thread",
-            ));
+            // Cancelling a thread that has already finished or was already
+            // cancelled is a no-op: the engine's own cleanup paths cancel a
+            // saved thread unconditionally.
+            return Ok(());
         }
         if state.active.contains(&id) {
             return Err(ScriptError::InvalidThreadState(
