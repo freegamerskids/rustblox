@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use rbx_raknet::{Address, Clock, Config, Event, Output, Reliability, Session, State};
 
 use crate::roblox::error::Error;
+use crate::roblox::rtcio::RtcioClientWire;
 use crate::roblox::transport::Transport;
 
 #[derive(Debug, Clone, Copy)]
@@ -194,6 +195,112 @@ impl Wire {
         }
         self.pending.extend(output.events);
         Ok(())
+    }
+}
+
+/// The client session's transport driver.
+///
+/// The RakNet variant owns the UDP session; the RtcIo variant owns a QUIC
+/// connection carrying `Replication` channel messages (`docs/spec/rtcio-app.md`
+/// §8). Both expose the same operations so the join state machine above is
+/// transport-agnostic.
+pub(crate) enum ClientWire {
+    /// RakNet over a datagram transport.
+    RakNet(Box<Wire>),
+    /// RtcIo reliable channel messages over QUIC.
+    Rtcio(Box<RtcioClientWire>),
+}
+
+impl ClientWire {
+    /// Wraps one RakNet session.
+    pub(crate) fn raknet(wire: Wire) -> Self {
+        Self::RakNet(Box::new(wire))
+    }
+
+    /// Wraps one RtcIo message wire.
+    pub(crate) fn rtcio(wire: RtcioClientWire) -> Self {
+        Self::Rtcio(Box::new(wire))
+    }
+
+    pub(crate) fn state(&self) -> State {
+        match self {
+            Self::RakNet(wire) => wire.state(),
+            Self::Rtcio(wire) => wire.state(),
+        }
+    }
+
+    pub(crate) fn mtu(&self) -> Option<u16> {
+        match self {
+            Self::RakNet(wire) => wire.mtu(),
+            Self::Rtcio(wire) => wire.mtu(),
+        }
+    }
+
+    pub(crate) fn take_events(&mut self) -> Vec<Event> {
+        match self {
+            Self::RakNet(wire) => wire.take_events(),
+            Self::Rtcio(wire) => wire.take_events(),
+        }
+    }
+
+    pub(crate) fn start(&mut self, now_ms: u64) -> Result<(), Error> {
+        match self {
+            Self::RakNet(wire) => wire.start(now_ms),
+            Self::Rtcio(wire) => {
+                wire.start();
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn receive(&mut self, now_ms: u64) -> Result<(), Error> {
+        match self {
+            Self::RakNet(wire) => wire.receive(now_ms),
+            Self::Rtcio(wire) => wire.receive().map_err(Error::Transport),
+        }
+    }
+
+    pub(crate) fn poll(&mut self, now_ms: u64) -> Result<(), Error> {
+        match self {
+            Self::RakNet(wire) => wire.poll(now_ms),
+            Self::Rtcio(wire) => {
+                wire.poll();
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn send_unreliable(&mut self, now_ms: u64, payload: &[u8]) -> Result<(), Error> {
+        match self {
+            Self::RakNet(wire) => wire.send_unreliable(now_ms, payload),
+            Self::Rtcio(wire) => wire.send_unreliable(payload).map_err(Error::Transport),
+        }
+    }
+
+    pub(crate) fn send(&mut self, now_ms: u64, payload: &[u8]) -> Result<(), Error> {
+        match self {
+            Self::RakNet(wire) => wire.send(now_ms, payload),
+            Self::Rtcio(wire) => wire.send(payload).map_err(Error::Transport),
+        }
+    }
+
+    pub(crate) fn close(&mut self, now_ms: u64, reason: Option<i32>) -> Result<(), Error> {
+        match self {
+            Self::RakNet(wire) => wire.close(now_ms, reason),
+            Self::Rtcio(wire) => {
+                wire.close(reason);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for ClientWire {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RakNet(wire) => formatter.debug_tuple("RakNet").field(wire).finish(),
+            Self::Rtcio(wire) => formatter.debug_tuple("Rtcio").field(wire).finish(),
+        }
     }
 }
 

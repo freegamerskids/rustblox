@@ -17,8 +17,9 @@ use crate::roblox::messages::{
 };
 use crate::roblox::physics::{PhysicsLimits, PhysicsMessage, PhysicsPacket};
 use crate::roblox::remote::{ID_REPLIC_EVENT, RemoteInstances, RemoteService};
+use crate::roblox::rtcio::{RtcioClientWire, RtcioTransport};
 use crate::roblox::session::SessionState;
-use crate::roblox::session::wire::Wire;
+use crate::roblox::session::wire::{ClientWire, Wire};
 use crate::roblox::transport::Transport;
 
 const ID_DATA_MESSAGE: u8 = crate::roblox::application::ID_DATA;
@@ -194,7 +195,7 @@ pub enum ClientEvent {
 
 /// A client session over a [`Transport`] and `rbx-raknet`.
 pub struct ClientSession {
-    wire: Wire,
+    wire: ClientWire,
     config: ClientConfig,
     state: SessionState,
     join_deadline_ms: Option<u64>,
@@ -230,6 +231,22 @@ impl ClientSession {
         config: ClientConfig,
     ) -> Self {
         let wire = Wire::client(config.raknet.clone(), client_guid, server, transport);
+        Self::with_wire(ClientWire::raknet(wire), config)
+    }
+
+    /// Creates a client session over an opened RtcIo message transport.
+    ///
+    /// RtcIo supplies reliability and ordering itself
+    /// (`docs/spec/rtcio-app.md` §4), so the session does not run `rbx-raknet`
+    /// above it: the wire emits `Connected` once the application channels are
+    /// open and one `ReliableOrdered` message per channel message. The
+    /// `0x8A` join is the first such message (§8).
+    pub fn new_rtcio(transport: RtcioTransport, config: ClientConfig) -> Self {
+        let wire = ClientWire::rtcio(RtcioClientWire::new(transport));
+        Self::with_wire(wire, config)
+    }
+
+    fn with_wire(wire: ClientWire, config: ClientConfig) -> Self {
         Self {
             wire,
             config,

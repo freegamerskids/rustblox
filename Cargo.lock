@@ -2290,6 +2290,7 @@ dependencies = [
  "rbx-raknet",
  "rbx-reflection",
  "rbx-render",
+ "rbx-rtcio",
  "rbx-script",
  "rbx-services",
  "rbx-terrain",
@@ -2681,6 +2682,7 @@ version = "0.1.0"
 name = "rbx-net"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "chacha20",
  "getrandom 0.4.4",
  "lz4_flex",
@@ -2690,8 +2692,10 @@ dependencies = [
  "rbx-math",
  "rbx-raknet",
  "rbx-reflection",
+ "rbx-rtcio",
  "rbx-variant",
  "ruzstd",
+ "serde_json",
  "sha2",
  "subtle",
  "x25519-dalek",

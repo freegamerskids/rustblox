@@ -38,6 +38,7 @@ pub mod join_security;
 pub mod messages;
 pub mod physics;
 pub mod remote;
+pub mod rtcio;
 pub mod rupp;
 pub mod session;
 pub mod transport;
@@ -77,6 +78,12 @@ pub use remote::{
     RemoteDelivery, RemoteError, RemoteGraph, RemoteInstance, RemoteInstances, RemoteKind,
     RemoteLane, RemoteLimits, RemotePayload, RemoteRole, RemoteService, RemoteTable, RemoteTableId,
     RemoteValue, RemoteWarning, remote_schema, with_remote_events,
+};
+pub use rtcio::{
+    APP_CONTROL, APP_REPLICATION, CONTROL_CHANNEL_ID, GAME_CHANNEL, QDMUX_SUFFIX,
+    REPLICATION_MAX_CHANNEL, RTCIO_ALPN, RUPP_HEADER_BYTES, RbxTransportJoin,
+    RbxTransportJoinError, RtcioClientWire, RtcioLink, RtcioSender, RtcioTransport, RuppEnvelope,
+    TokenAdoption,
 };
 pub use rupp::{
     ENDPOINT_VALUE_LEN, MAX_HEADER_BYTES, RUPP_MARKER, RuppError, RuppHeader, RuppTransport,

@@ -122,6 +122,11 @@ pub enum TransportError {
     /// A join security step failed while the transport was rewriting a
     /// datagram.
     Security(crate::roblox::join_security::SecurityError),
+    /// The RtcIo/QUIC transport failed while carrying a datagram.
+    ///
+    /// The message is the transport's redacted diagnostic; it never contains
+    /// a token or an exporter key.
+    Rtcio(String),
 }
 
 impl From<std::io::Error> for TransportError {
@@ -144,6 +149,7 @@ impl fmt::Display for TransportError {
                 formatter.write_str("transport cannot represent the address")
             }
             Self::Security(error) => write!(formatter, "join security error: {error}"),
+            Self::Rtcio(message) => write!(formatter, "RtcIo transport error: {message}"),
         }
     }
 }
