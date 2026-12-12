@@ -32,6 +32,7 @@
 //! `docs/spec/net-transport-roblox.md` section 17 record them.
 
 pub mod application;
+pub mod build_security;
 pub mod error;
 pub mod join;
 pub mod join_security;
@@ -49,6 +50,10 @@ pub use application::{
     ID_COMPRESSED_PACKET, ID_DATA, ID_REPLIC_END, encode_batch_item, encode_batch_message,
     encode_chain,
 };
+pub use build_security::{
+    CRYPTO_HASH, SECURITY_KEY, SECURITY_KEY_BASE, SECURITY_MIX_1, SECURITY_MIX_2, crypto_hash_seed,
+    mix32, ticket_hash, ticket_hash_xor, xxh32,
+};
 pub use error::{DecodeError, Error, JoinRejection, TransportError};
 pub use join::{
     DeferredStrings, JoinData, JoinDataLimits, JoinError, JoinInstance, JoinSchema, NetworkValue,
@@ -63,7 +68,7 @@ pub use messages::{
     FeatureEntry, FeatureReply, Globals, JoinLimits, JoinReply, JoinRequest, LegacyTicket,
     MARKER_LITTLE_ENDIAN, PlaceNonce, Referent, SCHEMA_MAGIC, SchemaInfo, ServiceEntry, SpawnName,
     SubmitTicket, TICKET_HASH_OFFSET, decode_marker, decode_marker_ack, decode_schema_frame,
-    encode_marker, encode_marker_ack, encode_schema_frame, ticket_hash,
+    encode_marker, encode_marker_ack, encode_schema_frame,
 };
 pub use physics::{
     AppliedMotion, ChildBody, ClientBody, HistoryFrame, HumanoidState, ID_PHYSICS, ID_TIMESTAMP,

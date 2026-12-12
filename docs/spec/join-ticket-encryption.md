@@ -53,8 +53,10 @@ described, never copied).
    fields are still written, from build constants and from a hash of the join
    ticket (§6).
 6. The `0x8A` `security_key` is a **build constant** derived at send time from a
-   40-byte literal, not join material; the `crypto_hash` is a 32-byte value
-   derived from the client ticket bytes (§6.4, §6.5).
+   40-byte literal, not join material, and is exactly 58 bytes on the pinned
+   build (§6.4). The `crypto_hash` field is an **empty varstring** in this
+   build: the 32-byte mixer output is the keystream seed for an empty base
+   String (§6.5).
 7. The ticket is processed when the client builds the `0x90` join info, in this
    order: parse → key present → decrypt → timestamp window → signature →
    duplicate suppression. The decrypted fields are merged into the join data
@@ -390,60 +392,109 @@ The exact mode/IV and the runtime values of the three words remain OPEN
 (`join-security.md` §8 Q3); this section only fixes the key material and its
 composition.
 
-### 6.4 `security_key` (HIGH for mechanism, OPEN for exact bytes)
+### 6.4 `security_key` (HIGH for mechanism and exact bytes)
 
 The field is built by `0x105aa12dc(out, &global, 0x2e)`:
 
 * source = the Roblox String at `0x107ae5fa0`, which the static initialiser
-  `0x105aa2197` sets to the 40-byte ASCII literal at `0x106d48734`:
+  `0x105aa2197` fills from the 40-byte ASCII literal at `0x106d48734`:
   `p85ns4s719soo715rr06p50s11nq32628rq3pp91`;
 * the builder appends the byte `0x21` (`'!'`) from `0x106b31f6e`, then, for
   `k = 0,8,16,24` (four rounds, little-endian byte order), the bytes
-  `(0xC2FDF7B3 >> k)`, `(0x10777a518 >> k)`,
-  `(mix(0x10777a510 * 0x763A05DD) >> k)` and
-  `(mix(0x10777a510 * 0x10777a514 * 0x763A05DD) >> k)`, where `mix` is the
-  SIMD constant-time table mixer at `0x105aa0dc9`; then the character passed in
-  `edx` = `0x2e` (`'.'`) (`0x105aa1351`–`0x105aa14e7`).
+  `(0xC2FDF7B3 >> k)`, `(0xEBFF54BE >> k)`, `(0xB76A7F4F >> k)` and
+  `(0x0BD2C540 >> k)`, then the character passed in `edx` = `0x2e` (`'.'`)
+  (`0x105aa1351`–`0x105aa14e7`).
+
+The two mixed words come from the desktop table mixer `0x105aa0dc9`; the
+argument words are the build constants at `0x10777a510`–`0x10777a518`:
+
+| argument | expression | `mix` result |
+|---|---|---|
+| `0xEAFBDF7F` | `u32[0x10777a510] * 0x763A05DD` | `0xB76A7F4F` |
+| `0xFB927EA9` | `u32[0x10777a510] * u32[0x10777a514] * 0x763A05DD` | `0x0BD2C540` |
+
+with `u32[0x10777a510] = 0x752FAB0B`, `u32[0x10777a514] = 0x557BB5D7` and
+`u32[0x10777a518] = 0xEBFF54BE`. The third word is itself
+`mix(0x557BB5D7 * 0x763A05DD)`, so the three words are self-consistent with the
+setter pair `0x105aa0da0`/`0x105aa0dac`, which has no caller in the image.
+
+Emulating the mixer (it reads only `__TEXT` tables and makes no calls) and
+following the builder's append order gives the exact 58-byte field (HIGH;
+checked by executing `0x105aa0dc9` on the image, not by a wire capture):
+
+```
+hex: 7038356e733473373139736f6f373135727230367035307331316e7133323632387271337070393121
+     b3be4f40f7547fc5fdff6ad2c2ebb70b2e
+ascii: p85ns4s719soo715rr06p50s11nq32628rq3pp91!
+       <16 bytes b3 be 4f 40 f7 54 7f c5 fd ff 6a d2 c2 eb b7 0b>
+       .
+```
 
 Consequences:
 
 * the key is deterministic per build and **not** join material; it is the same
   for every join of this client build;
-* the `0x2e` in the builder is the appended character, **not** a 46-byte copy
-  length. Earlier notes read it as a length (`join-security.md` §3.1); the
-  corrected reading makes the field an ASCII string of the 40-byte literal plus
-  18 appended bytes (MED for the exact length until the mixer is emulated).
-* the only inputs are the literals above and the tables; an implementer can
-  reproduce the exact string by emulating `0x105aa12dc`, or take it from a
-  one-off instrumentation run. No secrets are involved.
+* the field is 58 bytes: the 40-byte literal, `!`, 16 mixed bytes and `.`. The
+  `0x2e` in the builder is the appended character, **not** a 46-byte copy
+  length; the earlier 46/58-byte ambiguity in `join-security.md` §3.1 is
+  resolved in favour of 58;
+* a search of the Android `libroblox.so` 2.748.0.1527 image for the 40-byte
+  literal finds no match, so that build's key cannot be cross-checked from the
+  available image. The key is per build; only the pinned desktop
+  `0.750.0.7502041` value is recorded here.
+* no secrets are involved: every client of the build sends the same bytes.
 
-### 6.5 `crypto_hash` (HIGH for mechanism, MED for the mixer output)
+### 6.5 `crypto_hash` (HIGH)
 
 Written after the two ticket hashes:
 
-1. `h1 = XXH32(client_ticket_bytes, seed = 1)` (`0x1031edf13` is XXH32: primes
-   `0x9E3779B1`, `0x85EBCA77`, `0xC2B2AE3D`, `0x27D4EB2F`, `0x165667B1`; the
-   writer passes `edx = 1` at `0x1057c40bd`).
-2. `h2 = mix32(h1)` (`0x1057c4400`, a build-specific integer mixer; address
-   cited for emulation).
+1. `h1 = XXH32(client_ticket_bytes, seed = 1)` (`0x1031edf13` is standard
+   XXH32: primes `0x9E3779B1`, `0x85EBCA77`, `0xC2B2AE3D`, `0x27D4EB2F`,
+   `0x165667B1`; the writer passes `edx = 1` at `0x1057c40bd`).
+2. `h2 = mix32(h1)` (`0x1057c4400`). The mixer reads
+   `C1 = u32[0x10777a514] = 0x557BB5D7` and
+   `C2 = u32[0x10777a510] = 0x752FAB0B`, computes
+   `r14 = (C1 + 0x763A05DD) * C2 = 0xDF3C4CBC`, and selects constants and
+   rotation amounts from `r14`'s bits and two SIMD mask tables
+   (`0x1069a0d80`, `0x1069a0d90`). For this build the selected path reduces to
+   (32-bit wrapping, `rol` = rotate left):
+
+   ```
+   a = (C1 + h1) rol 25
+   a -= C2
+   b = (C2 * a) rol 13
+   c = (C1 ^ (C2 - b)) rol 17
+   d = (-C1 - C2 + c) rol 23
+   e = C2 + (-d)
+   h2 = -(((e + C1) rol 3) ^ C2)
+   ```
+
+   checked against the image on 200 random inputs.
 3. The two `varuint`s are `h2` and `(h2 + 0xF4520FF3) mod 2^32`
    (`0x1057c40d8`; the constant `0x0BADF00D` in `join-security.md` §3.1 is the
    same value seen from the other side: `h2 - 0x0BADF00D ≡ h2 + 0xF4520FF3`).
-4. `buf32 = mix32bytes(h1, h2)` (`0x105aa1860`): with `A = h1`, `B = h2`,
-   for `i = 0..15` write `buf[2i] = low8(A)`, `buf[2i+1] = low8(B)`, then
-   `A = (A >> 8) + B`, `B = (B << 8) + A` (all 32-bit wrapping); the exact
-   recurrence is at `0x105aa1881`–`0x105aa18a5`.
-5. `crypto_hash = keystream_xor(buf32, key = String at 0x107ae6000)`
-   (`0x102d725cb` XORs the buffer with 64-byte blocks from a keyed generator
-   `0x102d72486`; RC4-shaped, MED on the exact primitive). The key
-   String is zero-initialised by the static initialiser and has no other
-   writer, so in this build it is empty and the XOR is the identity; the
-   function then returns without touching the buffer (`0x102d725ee`).
-6. The result is written as a `varstring`.
+4. `0x105aa1860` builds a 32-byte buffer from `(A, B) = (h2, h1)` — the builder
+   passes `esi = h2`, `edx = h1` at `0x1057c4124`–`0x1057c412a`, so the earlier
+   note had the two arguments swapped. For `i = 0..15` write
+   `buf[2i] = low8(A)`, `buf[2i+1] = low8(B)`, then `A = (A >> 8) + B`,
+   `B = (B << 8) + A` (all 32-bit wrapping); the recurrence is at
+   `0x105aa1881`–`0x105aa18a5`.
+5. That buffer is the **keystream seed**, not the wire field. `0x105aa1860`
+   decodes the String passed in `rdi` — a copy of the global String at
+   `0x107ae6000` — and calls `0x102d725cb(data, len, seed, A‖B)`; that routine
+   XORs the String's bytes in place with a keyed keystream whose first 32 key
+   bytes are the seed. If `len == 0` it returns before touching anything
+   (`0x102d725ee`).
+6. The global String at `0x107ae6000` is zero-initialised by the static
+   initialiser `0x105aa2197` and has no other writer: the only references to
+   it in the image are the builder's copy and the initialiser's stores and
+   destructor registration. It is therefore empty, and the `crypto_hash` field
+   this build writes is an **empty varstring**. The 32-byte seed does not reach
+   the wire in this build; it is recorded in §9.2 for future builds.
 
 The first hash is a standard XXH32 and can be verified offline (§9.2). The
-mixer `0x1057c4400` is build-specific and should be emulated or captured; until
-then the exact `crypto_hash` bytes are OPEN.
+mixer and the byte recurrence are now emulated; `h2` is the exact value the
+wire carries in both varuints (the second with the offset applied).
 
 ## 7. Ordering and acceptance over RtcIo
 
@@ -533,18 +584,30 @@ Expected: decrypt succeeds only with the scalar above; any other scalar fails
 GCM authentication. AAD is empty. The client builds the public key as
 `0x04‖X‖Y` before ECDH.
 
-### 9.2 XXH32 (ticket hash) vectors
+### 9.2 Ticket hash and crypto-hash vectors
 
-`XXH32(data, seed=1)`:
+`h1 = XXH32(data, seed=1)`, `h2 = mix32(h1)` (`0x1057c4400`):
 
-| data | result |
-|---|---|
-| empty | `0x0B2CB792` |
-| `synthetic-ticket-bytes` | `0x727EF769` |
-| `join-ticket-test-vector` | `0x5BE07840` |
+| data | `h1` | `h2` | `(h2 + 0xF4520FF3) mod 2^32` |
+|---|---|---|---|
+| empty | `0x0B2CB792` | `0x18E19A5F` | `0x0D33AA52` |
+| `synthetic-ticket-bytes` | `0x727EF769` | `0x98A45A76` | `0x8CF66A69` |
+| `join-ticket-test-vector` | `0x5BE07840` | `0x8ACB89B7` | `0x7F1D99AA` |
+| `TICKET` | `0x75B26FB7` | `0xF1BF114E` | `0xE6112141` |
 
 Check: `XXH32("", 0) = 0x02CC5D05` (standard reference). The `0x8A` writer uses
-seed 1.
+seed 1. The 32-byte seed built by `0x105aa1860` from `(A, B) = (h2, h1)` with
+the §6.5 recurrence:
+
+```
+empty                   5f922c2cc5c53535dadaafaff7f72a2a9b9bcece101023232e2e3636a8a82b2b
+synthetic-ticket-bytes  7669c3c35e5e7a7adbdb13132121aeae8787a2a28282747497977f7f54547777
+join-ticket-test-vector b740c9c90c0cfbfbf2f2f6f6cfcf5d5d4343a3a3d0d0d4d46b6bf8f83d3db2b2
+TICKET                  4eb7c8c8f6f67f7f5b5bc7c7dbdbf4f4040427278383e1e16161d8d85656e9e9
+```
+
+The `0x8A` `crypto_hash` varstring is empty for all four rows in this build
+(§6.5 step 6); the seeds are the mixer output only.
 
 ### 9.3 Ticket parsing vectors
 
@@ -564,9 +627,13 @@ seed 1.
 | HKDF info | `ServerFields` (`0x1069a7c77`, 12 bytes) |
 | HKDF salt | 32 × `0x00` (`0x1069a7c90`, length 0x20) |
 | `security_key` base | `p85ns4s719soo715rr06p50s11nq32628rq3pp91` (`0x106d48734`, 40 bytes) |
+| `security_key` (exact, 58 bytes) | `7038356e…b2e` (§6.4; tail `21 b3be4f40 f7547fc5 fdff6ad2 c2ebb70b 2e`) |
+| `security_key` `mix` words | `0xB76A7F4F` (`mix(0xEAFBDF7F)`) and `0x0BD2C540` (`mix(0xFB927EA9)`) |
 | `security_key` appended char | `0x2e` (`'.'`) |
 | `security_key` extra byte | `0x21` (`'!'`, `0x106b31f6e`) |
-| `crypto_hash` keystream key String | `0x107ae6000` (zero-initialised, empty in this build) |
+| `crypto_hash` wire field | empty varstring (base String `0x107ae6000` is empty) |
+| `crypto_hash` seed | `mix32bytes(h2, h1)` per §6.5; not on the wire |
+| ticket hash words | `h2`, `(h2 + 0xF4520FF3) mod 2^32`; `mix32` constants `C1 = 0x557BB5D7`, `C2 = 0x752FAB0B`, `r14 = 0xDF3C4CBC` |
 | self-check mask | `0xF4520FF3` (complement of `0x0BADF00D`) |
 | `0x8A` marker | `0xC001CAFE` |
 | ticket-hash seed | 1 |
@@ -574,21 +641,31 @@ seed 1.
 
 ## 10. Open questions
 
+Resolved in this revision:
+
+* **Exact `security_key` bytes (Q2).** §6.4 records the 58 bytes; they are a
+  build constant and are implemented in `rbx-net`.
+* **`0x1057c4400` mixer output (Q3).** §6.5 records the reduced mixer and the
+  `h2` vectors; the wire `crypto_hash` is empty in this build.
+
+Still open:
+
 1. **Client scalar provenance (Q1).** §5.4 E1–E4. This is the one fact that
    blocks a from-scratch client from opening a live `EncryptedServerFields`.
-2. **Exact `security_key` bytes (Q2).** §6.4: emulate `0x105aa12dc` or read the
-   field from one official-client `0x8A` over RakNet; the 40-byte literal and
-   the mixer addresses are recorded.
-3. **`0x1057c4400` mixer output (Q3).** Needed for an exact `crypto_hash`;
-   either emulate the function or read the field from the wire.
-4. **RtcIo acceptance ordering (Q4).** §7: whether the server's control
+2. **RtcIo acceptance ordering (Q4).** §7: whether the server's control
    messages, channel ids, or the security-object `+0x40` pre-call are
    prerequisites.
-5. **Whether the RCC validates `security_key`/`crypto_hash` on RtcIo (Q5).** The
-   body is plaintext on that path; if the RCC ignores the two fields, a client
-   may send the build-derived constant and a best-effort hash until measured.
-   Do not assume it does.
-6. **Signature key source (Q6).** The verifier key (`+0x10a8`, base64 64-byte
+3. **Whether the RCC validates `security_key`/`crypto_hash` on RtcIo (Q5).** The
+   body is plaintext on that path; the pinned build sends the derived
+   `security_key` and an empty `crypto_hash`. **Measured 2026-12-12:** the live
+   probe sent `0x90`, `0x92`, `0x8A` and `0x8F` with the exact 58-byte key and
+   the derived hash pair (and, in a second run, the join script's
+   `Platform`/`ProductName` values), then received
+   `CONNECTION_CLOSE(Application(error_code=0, reason=""))` with no `0x93`,
+   `0x81` or `0x97`. The key/hash bytes alone therefore do not explain the
+   close; the remaining candidates are the Q1 session material and fields
+   outside §6.4–6.5.
+4. **Signature key source (Q6).** The verifier key (`+0x10a8`, base64 64-byte
    P-256) is not any KeyRing application examined; likely issued per join. Same
    experiments as Q1 apply to the settings object.
 
@@ -610,7 +687,9 @@ seed 1.
 | RtcIo body-seal guard | `0x1057c3e86`, `0x1057c41c9`–`0x1057c41f4` |
 | Transport pre-call | RtcIo `0x1057c3f2b`–`0x1057c3f50` (security vtable +0x40); RakNet `0x1057c3f6c`–`0x1057c3fa1` (peer vtable +0x2d8, 0x1000, `+0x1e0`/`+0x1f0`) |
 | RakNet body key | `0x1057c4188`–`0x1057c41c4` (`%d%d%d%d`, resize 16); constants `0x10777a510/514/518`, `0x1069aab4c` |
-| `security_key` builder | `0x105aa12dc`; literal `0x106d48734`; byte `0x106b31f6e`; mixer `0x105aa0dc9` |
-| `crypto_hash` | XXH32 `0x1031edf13`; mixer `0x1057c4400`; byte-mix `0x105aa1860`; RC4 `0x102d725cb`; key String `0x107ae6000` |
+| `security_key` builder | `0x105aa12dc`; literal `0x106d48734`; byte `0x106b31f6e`; mixer `0x105aa0dc9` invoked on `0xEAFBDF7F`/`0xFB927EA9`; exact value §6.4 |
+| Ticket hash pair | XXH32 `0x1031edf13` seed 1; `mix32` `0x1057c4400` (`C1`/`C2`/`r14` above); varuints at `0x1057c40d6`/`0x1057c40e0`; vectors §9.2 |
+| `crypto_hash` | mixer seed `0x105aa1860` (args `esi = h2`, `edx = h1`); in-place keystream `0x102d725cb`; base String `0x107ae6000` empty via `0x105aa2197`; early return `0x102d725ee`; field empty |
+| Mixer verification | `0x105aa0dc9` and `0x1057c4400` executed natively from a relocated image; `mix32` checked on 200 random inputs; XXH32 checked on the §9.2 vectors |
 | Close/fallback strings | `0x106d…` cluster (`ConnectionClosed*`, `rbxTransportReasonCode`, RakNet fallback log) |
-| Android cross-check | same decrypt shape: `0x63336bf` (checks), `0x6333d0a` (HKDF), `0x6333e93` (derive), `0x6333f06` (AES-GCM), `0x6333fed` (plaintext) |
+| Android cross-check | same decrypt shape: `0x63336bf` (checks), `0x6333d0a` (HKDF), `0x6333e93` (derive), `0x6333f06` (AES-GCM), `0x6333fed` (plaintext); the 40-byte `security_key` literal is absent from the 2.748.0.1527 image, so only the desktop value is recorded |

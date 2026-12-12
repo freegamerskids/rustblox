@@ -15,8 +15,8 @@
 //! - [`CLIENT_INFO_FLAGS`] fixes the pre-JSON flag-list width of `0x90` to one
 //!   byte, the run-together "short flags list" of section 8.4 (`[INFERENCE]`).
 //! - [`TICKET_HASH_OFFSET`] and [`ticket_hash`] define the `0x8A` self-check.
-//!   The hash algorithm is not public; rustblox uses FNV-1a 64 and treats the
-//!   value only as a format diagnostic, never as authentication.
+//!   The writer and hash are recovered: XXH32 with seed 1, then the build
+//!   mixer in [`crate::roblox::build_security`].
 //! - [`SCHEMA_MAGIC`] is the two-byte `0x97` codec selector this crate writes.
 //!   Observed pairs differ per place; the decoder accepts any pair through the
 //!   shape check in `rbx-raknet`.
@@ -37,6 +37,7 @@ use zeroize::Zeroize as _;
 use rbx_raknet::roblox::{BatchData, SchemaFormat};
 use rbx_raknet::wire::{Reader, Writer};
 
+use crate::roblox::build_security::{CRYPTO_HASH, SECURITY_KEY, ticket_hash, ticket_hash_xor};
 use crate::roblox::error::{DecodeError, Error};
 
 /// Client information (`0x90`).
@@ -65,6 +66,9 @@ pub const ID_MARKER_ACK: u8 = 0x04;
 pub const ID_KICK: u8 = 0x98;
 
 /// The fixed offset between the two `0x8A` ticket self-check words.
+///
+/// The second word is `first + 0xF4520FF3` mod 2^32, which is the same as
+/// `first - 0x0BADF00D` mod 2^32; the check below is therefore 32-bit.
 pub const TICKET_HASH_OFFSET: u64 = 0x0BAD_F00D;
 
 /// The number of flag bytes before the `0x90` JSON document.
@@ -136,20 +140,6 @@ impl Default for JoinLimits {
     fn default() -> Self {
         Self::DEFAULT
     }
-}
-
-/// FNV-1a 64 over `bytes`.
-///
-/// The wire's ticket-hash algorithm is not public. Rustblox uses this only as
-/// the `0x8A` format self-check (`hash2 = hash1 -` [`TICKET_HASH_OFFSET`]); it
-/// is never an authentication decision and the ticket bytes are still opaque.
-pub fn ticket_hash(bytes: &[u8]) -> u64 {
-    let mut hash = 0xCBF2_9CE4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
-    }
-    hash
 }
 
 fn check_limit(field: &'static str, length: usize, limit: usize) -> Result<(), Error> {
@@ -596,6 +586,22 @@ impl SubmitTicket {
         }
     }
 
+    /// The engine security key bytes.
+    pub fn security_key(&self) -> &[u8] {
+        match self {
+            Self::Current(ticket) => &ticket.security_key,
+            Self::Legacy(ticket) => &ticket.security_key,
+        }
+    }
+
+    /// The ticket-derived hash bytes.
+    pub fn crypto_hash(&self) -> &[u8] {
+        match self {
+            Self::Current(ticket) => &ticket.crypto_hash,
+            Self::Legacy(ticket) => &ticket.crypto_hash,
+        }
+    }
+
     /// The session identity bytes.
     pub fn session_id(&self) -> &[u8] {
         match self {
@@ -605,14 +611,16 @@ impl SubmitTicket {
     }
 
     /// True when the second self-check word is the first minus
-    /// [`TICKET_HASH_OFFSET`].
+    /// [`TICKET_HASH_OFFSET`] in 32-bit wrapping arithmetic.
     pub const fn self_check(&self) -> bool {
         match self {
             Self::Current(ticket) => {
-                ticket.ticket_hash_xor.wrapping_add(TICKET_HASH_OFFSET) == ticket.ticket_hash
+                (ticket.ticket_hash_xor as u32).wrapping_add(TICKET_HASH_OFFSET as u32)
+                    == ticket.ticket_hash as u32
             }
             Self::Legacy(ticket) => {
-                ticket.ticket_hash_xor.wrapping_add(TICKET_HASH_OFFSET) == ticket.ticket_hash
+                (ticket.ticket_hash_xor as u32).wrapping_add(TICKET_HASH_OFFSET as u32)
+                    == ticket.ticket_hash as u32
             }
         }
     }
@@ -625,12 +633,12 @@ impl SubmitTicket {
             player_id,
             client_ticket,
             protocol_version,
-            security_key: Vec::new(),
+            security_key: SECURITY_KEY.to_vec(),
             platform: b"rustblox".to_vec(),
             product_name: b"rustblox".to_vec(),
             ticket_hash: hash,
-            ticket_hash_xor: hash.wrapping_sub(TICKET_HASH_OFFSET),
-            crypto_hash: Vec::new(),
+            ticket_hash_xor: ticket_hash_xor(hash),
+            crypto_hash: CRYPTO_HASH.to_vec(),
             session_id: Vec::new(),
         })
     }

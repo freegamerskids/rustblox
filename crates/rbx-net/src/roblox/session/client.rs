@@ -6,14 +6,15 @@ use crate::roblox::application::{
     ApplicationHandler, ApplicationMessage, BatchCompression, ID_DATA, ID_REPLIC_END,
     encode_batch_message, encode_chain,
 };
+use crate::roblox::build_security::{CRYPTO_HASH, SECURITY_KEY, ticket_hash, ticket_hash_xor};
 use crate::roblox::error::{DecodeError, Error, JoinRejection};
 use crate::roblox::join::{JoinData, JoinSchema, NetValueLimits};
 use crate::roblox::join_security::{ChallengeSolver, SecurityError, TicketSealer};
 use crate::roblox::messages::{
     Challenge, ChallengeAnswer, ClientInfo, CurrentTicket, EarlyData, FeatureReply, Globals,
     ID_CHALLENGE, ID_FEATURE_REPLY, ID_GLOBALS, ID_KICK, ID_MARKER, ID_SCHEMA, ID_SUBMIT_TICKET,
-    JoinLimits, JoinRequest, PlaceNonce, SchemaInfo, SubmitTicket, TICKET_HASH_OFFSET,
-    decode_kick_message, decode_marker, decode_schema_frame, encode_marker_ack, ticket_hash,
+    JoinLimits, JoinRequest, PlaceNonce, SchemaInfo, SubmitTicket, decode_kick_message,
+    decode_marker, decode_schema_frame, encode_marker_ack,
 };
 use crate::roblox::physics::{PhysicsLimits, PhysicsMessage, PhysicsPacket};
 use crate::roblox::remote::{ID_REPLIC_EVENT, RemoteInstances, RemoteService};
@@ -73,7 +74,7 @@ impl Default for ClientConfig {
             ticket: Vec::new(),
             player_id: 0,
             protocol_version: 36,
-            security_key: Vec::new(),
+            security_key: SECURITY_KEY.to_vec(),
             platform: b"rustblox".to_vec(),
             product_name: b"rustblox".to_vec(),
             session_id: Vec::new(),
@@ -136,8 +137,8 @@ impl ClientConfig {
             platform: self.platform.clone(),
             product_name: self.product_name.clone(),
             ticket_hash: hash,
-            ticket_hash_xor: hash.wrapping_sub(TICKET_HASH_OFFSET),
-            crypto_hash: Vec::new(),
+            ticket_hash_xor: ticket_hash_xor(hash),
+            crypto_hash: CRYPTO_HASH.to_vec(),
             session_id: self.session_id.clone(),
         })
     }
