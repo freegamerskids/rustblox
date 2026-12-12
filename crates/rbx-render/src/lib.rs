@@ -17,6 +17,7 @@ mod camera;
 mod decal;
 mod effects;
 mod grass;
+mod light_grid;
 mod lighting;
 mod local_light;
 mod local_shadow;
@@ -55,6 +56,14 @@ pub use grass::{
     GRASS_FULL_DENSITY_STUDS, GRASS_GENERATION_MARGIN, GRASS_JITTER_STUDS, GRASS_LEAN,
     GRASS_MAX_BLADES, GRASS_MIN_DENSITY, GRASS_RADIUS, GRASS_SWAY, GrassMeshData, GrassVertex,
     GrassWind, build_grass_mesh, is_grass,
+};
+pub use light_grid::{
+    FROXEL_COUNT, FROXEL_FAR, FROXEL_MAX_INDICES, FROXEL_MAX_LIGHTS_PER_TILE, FROXEL_NEAR,
+    FROXEL_SLICES, FROXEL_TILES_X, FROXEL_TILES_Y, FroxelClusters, FroxelRange,
+    LIGHT_GRID_DEFAULT_BOUNCE, LIGHT_GRID_MAX_CELLS_PER_AXIS, LIGHT_GRID_MAX_LIGHTS,
+    LIGHT_GRID_SAMPLE_OFFSET, LIGHT_GRID_SPLAT_BUDGET, LIGHT_GRID_VOXEL_SIZE, LightGrid,
+    LightGridInput, LightGridSample, LightGridSettings, build_froxel_clusters, build_light_grid,
+    build_lighting_volumes, froxel_index,
 };
 pub use lighting::{
     AMBIENT_MAXIMUM, Atmosphere, Celestial, Fog, LightAttenuationMode, Lighting, LightingSnapshot,

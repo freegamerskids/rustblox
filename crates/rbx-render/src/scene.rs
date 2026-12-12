@@ -993,6 +993,8 @@ pub struct FrameInput {
     /// Enabled post effects in depth-first order, `Lighting` descendants
     /// first and then camera descendants.
     pub post_effects: Vec<PostEffect>,
+    /// Light-grid and froxel-cluster settings for this frame.
+    pub light_grid: crate::light_grid::LightGridSettings,
 }
 
 impl Default for FrameInput {
@@ -1007,6 +1009,7 @@ impl Default for FrameInput {
             lighting: Lighting::default(),
             quality: QualityLevel::AUTOMATIC,
             post_effects: Vec::new(),
+            light_grid: crate::light_grid::LightGridSettings::default(),
         }
     }
 }
@@ -1138,14 +1141,20 @@ impl FrameInput {
                 })
                 .then_with(|| left.2.key.cmp(&right.2.key))
         });
-        let lights = self
+        let grid_settings = self.light_grid.clamped();
+        let light_limit = if grid_settings.enabled {
+            crate::light_grid::LIGHT_GRID_MAX_LIGHTS
+        } else {
+            resolved.max_local_lights as usize
+        };
+        let lights: Vec<LocalLight> = self
             .scene
             .lights
             .iter()
             .filter(|light| {
                 light.enabled && light.brightness_value() > 0.0 && light.range_value() > 0.0
             })
-            .take(resolved.max_local_lights as usize)
+            .take(light_limit)
             .map(|light| LocalLight {
                 range: light.range_value(),
                 angle: light.angle_value(),
@@ -1153,6 +1162,50 @@ impl FrameInput {
                 ..*light
             })
             .collect();
+        let (light_grid, clusters) = if grid_settings.enabled {
+            let mut occluders = Vec::new();
+            let mut region: Option<Bounds> = None;
+            for part in &self.scene.parts {
+                if part.appearance.effective_transparency() >= 1.0 {
+                    continue;
+                }
+                let bounds = part.geometry.local_bounds().transformed(part.cframe);
+                region = Some(match region {
+                    Some(current) => {
+                        Bounds::new(current.min.min(bounds.min), current.max.max(bounds.max))
+                    }
+                    None => bounds,
+                });
+                if part.appearance.effective_transparency() <= 0.5 {
+                    occluders.push(bounds);
+                }
+            }
+            for draw in &self.scene.terrain {
+                if draw.mesh.is_empty() {
+                    continue;
+                }
+                region = Some(match region {
+                    Some(current) => Bounds::new(
+                        current.min.min(draw.bounds.min),
+                        current.max.max(draw.bounds.max),
+                    ),
+                    None => draw.bounds,
+                });
+                if !draw.water {
+                    occluders.push(draw.bounds);
+                }
+            }
+            crate::light_grid::build_lighting_volumes(
+                grid_settings,
+                &camera,
+                &occluders,
+                region,
+                &lights,
+                lighting.attenuation,
+            )
+        } else {
+            (None, None)
+        };
         let mut highlights = Vec::new();
         let mut highlight_targets = Vec::new();
         for highlight in self.scene.highlights.iter().take(MAX_HIGHLIGHTS) {
@@ -1211,6 +1264,8 @@ impl FrameInput {
             transparent,
             terrain: terrain.into_iter().map(|(_, _, draw)| draw).collect(),
             lights,
+            light_grid,
+            clusters,
             highlights,
             highlight_targets,
             effects: self.scene.effects.clone(),
@@ -1260,6 +1315,11 @@ pub struct RenderSnapshot {
     pub terrain: Vec<TerrainDraw>,
     /// Enabled local lights.
     pub lights: Vec<LocalLight>,
+    /// The CPU light grid for this frame, when the feature is enabled and a
+    /// region exists.
+    pub light_grid: Option<std::sync::Arc<crate::light_grid::LightGrid>>,
+    /// Froxel light lists, when the feature is enabled.
+    pub clusters: Option<std::sync::Arc<crate::light_grid::FroxelClusters>>,
     /// Enabled highlights, at most [`MAX_HIGHLIGHTS`] slots.
     pub highlights: Vec<Highlight>,
     /// The drawn parts of each enabled highlight, aligned with
@@ -1350,6 +1410,59 @@ mod tests {
     #[test]
     fn missing_camera_produces_no_snapshot() {
         assert!(FrameInput::default().build().is_none());
+    }
+
+    #[test]
+    fn light_grid_removes_the_local_light_cap() {
+        use crate::QualityLevel;
+        use crate::light_grid::LightGridSettings;
+        use crate::local_light::{LocalLight, LocalLightKind};
+
+        let lights: Vec<LocalLight> = (0..9)
+            .map(|index| LocalLight {
+                id: RenderId(index + 1),
+                kind: LocalLightKind::Point,
+                cframe: rbx_math::CFrame::new(index as f32 * 2.0 - 8.0, 0.0, -18.0),
+                range: 12.0,
+                ..LocalLight::default()
+            })
+            .collect();
+        let wall = ScenePart {
+            id: RenderId(20),
+            path: "Workspace.Wall".to_owned(),
+            cframe: rbx_math::CFrame::new(0.0, 0.0, -24.0),
+            geometry: Geometry::Primitive {
+                shape: crate::PartShape::Block,
+                size: Vector3::new(40.0, 30.0, 1.0),
+            },
+            ..ScenePart::default()
+        };
+        let base = FrameInput {
+            camera: Some(crate::Camera::default()),
+            scene: Scene {
+                parts: vec![wall],
+                lights,
+                ..Scene::default()
+            },
+            quality: QualityLevel(7),
+            ..FrameInput::default()
+        };
+        let off = base.build().expect("camera present");
+        assert_eq!(off.lights.len(), 4, "the quality cap still applies");
+        assert!(off.light_grid.is_none());
+        assert!(off.clusters.is_none());
+        let on = FrameInput {
+            light_grid: LightGridSettings {
+                enabled: true,
+                ..LightGridSettings::default()
+            },
+            ..base
+        }
+        .build()
+        .expect("camera present");
+        assert_eq!(on.lights.len(), 9, "every reachable light is kept");
+        assert!(on.light_grid.is_some(), "the wall covers a grid");
+        assert!(on.clusters.is_some(), "froxel lists are built");
     }
 
     #[test]

@@ -453,6 +453,7 @@ fn gpu_screenshots_the_ui_design() {
         frame_delta: DT as f32,
         viewport: Viewport::new(size),
         quality: QualityLevel::AUTOMATIC,
+        light_grid: false,
     };
     let snapshot = engine
         .build_snapshot(&settings)

@@ -43,6 +43,12 @@ struct FrameUniforms {
     water_params: vec4<f32>,         // wave size, wave speed per minute, reflectance, time
     sky_orientation: mat3x3<f32>,    // inverse SkyboxOrientation
     sky_celestial: vec4<f32>,        // star count, celestial bodies, sky faces, sprite mask
+    light_grid_origin: vec4<f32>,    // xyz grid origin, w inverse cell size
+    light_grid_dims: vec4<f32>,      // xyz cell counts, w grid present
+    light_grid_params: vec4<f32>,    // indirect bounce, sample offset
+    cluster_params: vec4<f32>,       // tiles x, tiles y, depth slices, clusters present
+    cluster_depth: vec4<f32>,        // near, far, log(far/near), max lights per froxel
+    screen_size: vec4<f32>,          // width, height, inverse width, inverse height
 };
 
 struct DrawUniforms {
@@ -80,6 +86,10 @@ struct LocalShadowUniforms {
 @group(0) @binding(13) var material_sampler: sampler;
 @group(0) @binding(14) var ambient_occlusion: texture_2d<f32>;
 @group(0) @binding(15) var ambient_occlusion_sampler: sampler;
+@group(0) @binding(19) var<storage, read> cluster_ranges: array<vec2<u32>>;
+@group(0) @binding(20) var<storage, read> cluster_indices: array<u32>;
+@group(0) @binding(21) var light_grid: texture_3d<f32>;
+@group(0) @binding(22) var light_grid_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: DrawUniforms;
 @group(0) @binding(16) var<uniform> local_shadows: LocalShadowUniforms;
 @group(0) @binding(17) var local_shadow_moments: texture_2d_array<f32>;
@@ -301,7 +311,51 @@ fn local_shadow_factor(
     return local_evsm_visibility(moments.x, moments.y, receiver);
 }
 
-fn ambient_irradiance(normal: vec3<f32>, ao: f32) -> vec3<f32> {
+// Samples the CPU light grid: rgb is the local-light fill, a is the sky
+// visibility. Positions outside the volume fall back to no fill and open sky,
+// matching the reference shaders' out-of-bounds branch.
+fn sample_light_grid(world: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
+    if frame.light_grid_dims.w < 0.5 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let point = world + normal * frame.light_grid_params.y;
+    let coordinate = (point - frame.light_grid_origin.xyz) * frame.light_grid_origin.w;
+    let dimensions = frame.light_grid_dims.xyz;
+    if coordinate.x < 0.0 || coordinate.y < 0.0 || coordinate.z < 0.0 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    if coordinate.x > dimensions.x || coordinate.y > dimensions.y || coordinate.z > dimensions.z {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    return textureSampleLevel(light_grid, light_grid_sampler, coordinate / dimensions, 0.0);
+}
+
+// The froxel a fragment selects: screen tile plus an exponential radial slice.
+fn froxel_index(pixel: vec2<f32>, world: vec3<f32>) -> u32 {
+    let tiles_x = max(u32(frame.cluster_params.x + 0.5), 1u);
+    let tiles_y = max(u32(frame.cluster_params.y + 0.5), 1u);
+    let slices = max(u32(frame.cluster_params.z + 0.5), 1u);
+    let tile_x = clamp(
+        u32(pixel.x * frame.screen_size.z * f32(tiles_x)),
+        0u,
+        tiles_x - 1u,
+    );
+    let tile_y = clamp(
+        u32(pixel.y * frame.screen_size.w * f32(tiles_y)),
+        0u,
+        tiles_y - 1u,
+    );
+    let distance = max(length(world - frame.camera_position.xyz), frame.cluster_depth.x);
+    let ratio = clamp(
+        log(distance / frame.cluster_depth.x) / frame.cluster_depth.z,
+        0.0,
+        1.0,
+    );
+    let slice = min(u32(ratio * f32(slices)), slices - 1u);
+    return tile_x + tiles_x * (tile_y + tiles_y * slice);
+}
+
+fn ambient_irradiance(normal: vec3<f32>, ao: f32, skylight: f32) -> vec3<f32> {
     let technology = i32(frame.lighting_params.z + 0.5);
     let shift = frame.lighting_params.y
         * (frame.color_shift_top.rgb * max(normal.y, 0.0)
@@ -310,18 +364,36 @@ fn ambient_irradiance(normal: vec3<f32>, ao: f32) -> vec3<f32> {
     var ambient: vec3<f32>;
     // The indoor/outdoor split is not a function of the lighting tier:
     // `OutdoorAmbient` lights surfaces open to the sky in every technology,
-    // and `GlobalShadows = false` removes the split.
-    let base = select(
-        max(frame.outdoor_ambient.rgb, frame.ambient.rgb),
-        frame.ambient.rgb,
-        frame.outdoor_ambient.w < 0.5,
-    );
-    // The screen-space occlusion factor scales the flat ambient only, per
-    // docs/spec/render.md §2.17; sky irradiance is added after it.
-    ambient = base * frame.ambient.w * ao;
+    // and `GlobalShadows = false` removes the split. With a light grid the
+    // sky visibility scales only the outdoor part, as the reference does with
+    // `AmbientColorNoIBL + SkyAmbientNoIBL * skylight`.
+    // The screen-space occlusion factor scales the flat ambient only; sky
+    // irradiance is added after it.
+    if frame.light_grid_dims.w < 0.5 {
+        let base = select(
+            max(frame.outdoor_ambient.rgb, frame.ambient.rgb),
+            frame.ambient.rgb,
+            frame.outdoor_ambient.w < 0.5,
+        );
+        ambient = base * frame.ambient.w * ao;
+    } else {
+        let indoor = frame.ambient.rgb;
+        let outdoor = select(
+            max(frame.outdoor_ambient.rgb, indoor),
+            indoor,
+            frame.outdoor_ambient.w < 0.5,
+        );
+        let sky = clamp(skylight, 0.0, 1.0);
+        ambient = (indoor + max(outdoor - indoor, vec3<f32>(0.0)) * sky)
+            * frame.ambient.w * ao;
+    }
     // EnvironmentDiffuseScale adds the sky's diffuse irradiance, as the
     // reference's ambient cube does for Future materials.
-    ambient = ambient + sky_irradiance(normal) * frame.atmosphere_params.y;
+    var sky_scale = 1.0;
+    if frame.light_grid_dims.w >= 0.5 {
+        sky_scale = clamp(skylight, 0.0, 1.0);
+    }
+    ambient = ambient + sky_irradiance(normal) * frame.atmosphere_params.y * sky_scale;
     // The reference clamps the ambient sum at LightConfig0.w before it is
     // multiplied by the albedo.
     return min(ambient, vec3<f32>(frame.lighting_params.w)) + shift;
@@ -494,6 +566,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         let mask = textureSampleLevel(emissive_texture, surface_sampler, uv, 0.0).r;
         emission = emission + draw.emissive.rgb * mask * draw.emissive.w;
     }
+    let grid = sample_light_grid(input.world_position, n);
     var shaded = emission;
     if additive {
         shaded = draw.emission.rgb;
@@ -527,41 +600,78 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
                     * frame.moon_radiance.rgb;
         }
         let mode = u32(frame.lighting_params.x + 0.5);
-        let count = min(frame.light_count.x, 32u);
-        for (var i = 0u; i < count; i = i + 1u) {
-            let light = lights[i];
-            let radiance = local_light_radiance(light, input.world_position, mode);
-            if radiance <= 0.0 {
-                continue;
+        if frame.cluster_params.w >= 0.5 {
+            // Froxel cluster list: every light reachable from this view cell,
+            // independent of the old global cap.
+            let froxel = froxel_index(input.clip_position.xy, input.world_position);
+            let range = cluster_ranges[froxel];
+            let first = range.x;
+            let count = min(range.y, u32(frame.cluster_depth.w + 0.5));
+            for (var k = 0u; k < count; k = k + 1u) {
+                let light = lights[cluster_indices[first + k]];
+                let radiance = local_light_radiance(light, input.world_position, mode);
+                if radiance <= 0.0 {
+                    continue;
+                }
+                // The surface term needs the direction towards the light.
+                let direction = -local_light_direction(light, input.world_position);
+                let n_dot_l = max(dot(n, direction), 0.0);
+                if n_dot_l <= 0.0 {
+                    continue;
+                }
+                var local_visibility = 1.0;
+                if light.padding.x >= 0.0 {
+                    local_visibility = local_shadow_factor(
+                        u32(light.padding.x + 0.5),
+                        input.world_position,
+                        n,
+                        light.position.xyz,
+                    );
+                }
+                diffuse_energy = diffuse_energy
+                    + light.color.rgb * radiance * n_dot_l * local_visibility;
+                let local_specular = technology == 4 || technology == 5;
+                if local_specular && specular_enabled {
+                    specular_energy = specular_energy
+                        + reference_specular(n, v, direction, f0, roughness, n_dot_l)
+                            * light.color.rgb * radiance * local_visibility;
+                }
             }
-            // `local_light_direction` points from the emitter to the
-            // receiver; the surface term needs the direction towards the
-            // light, as the sun and moon terms use.
-            let direction = -local_light_direction(light, input.world_position);
-            let n_dot_l = max(dot(n, direction), 0.0);
-            if n_dot_l <= 0.0 {
-                continue;
+        } else {
+            let count = min(frame.light_count.x, 32u);
+            for (var i = 0u; i < count; i = i + 1u) {
+                let light = lights[i];
+                let radiance = local_light_radiance(light, input.world_position, mode);
+                if radiance <= 0.0 {
+                    continue;
+                }
+                // The surface term needs the direction towards the light.
+                let direction = -local_light_direction(light, input.world_position);
+                let n_dot_l = max(dot(n, direction), 0.0);
+                if n_dot_l <= 0.0 {
+                    continue;
+                }
+                var local_visibility = 1.0;
+                if light.padding.x >= 0.0 {
+                    local_visibility = local_shadow_factor(
+                        u32(light.padding.x + 0.5),
+                        input.world_position,
+                        n,
+                        light.position.xyz,
+                    );
+                }
+                diffuse_energy = diffuse_energy
+                    + light.color.rgb * radiance * n_dot_l * local_visibility;
+                let local_specular = technology == 4 || technology == 5;
+                if local_specular && specular_enabled {
+                    specular_energy = specular_energy
+                        + reference_specular(n, v, direction, f0, roughness, n_dot_l)
+                            * light.color.rgb * radiance * local_visibility;
+                }
             }
-            // A light with a local shadow slot attenuates its own diffuse and
-            // specular terms by the map's visibility. Lights without a slot
-            // multiply by exactly 1.0, so a frame with local shadows off is
-            // bit-identical to the sun-only path.
-            var local_visibility = 1.0;
-            if light.padding.x >= 0.0 {
-                local_visibility = local_shadow_factor(
-                    u32(light.padding.x + 0.5),
-                    input.world_position,
-                    n,
-                    light.position.xyz,
-                );
-            }
-            diffuse_energy = diffuse_energy + light.color.rgb * radiance * n_dot_l * local_visibility;
-            let local_specular = technology == 4 || technology == 5;
-            if local_specular && specular_enabled {
-                specular_energy = specular_energy
-                    + reference_specular(n, v, direction, f0, roughness, n_dot_l)
-                        * light.color.rgb * radiance * local_visibility;
-            }
+        }
+        if frame.light_grid_dims.w >= 0.5 {
+            diffuse_energy = diffuse_energy + grid.rgb * frame.light_grid_params.x;
         }
         specular_energy = specular_energy * specular_balance;
         // The reference multiplies albedo by the accumulated diffuse light
@@ -581,7 +691,8 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         ).r;
         let in_depth_prepass = draw.albedo.w >= 1.0 && !(has_surface && alpha_mode == 1u);
         let ao = select(1.0, ao_sample, in_depth_prepass);
-        let ambient = albedo * (vec3<f32>(1.0) - vec3<f32>(metalness)) * ambient_irradiance(n, ao);
+        let ambient = albedo * (vec3<f32>(1.0) - vec3<f32>(metalness))
+            * ambient_irradiance(n, ao, grid.a);
         shaded = diffuse + specular_energy + ambient + emission;
         if specular_enabled {
             let reflected = reflect(-v, n);

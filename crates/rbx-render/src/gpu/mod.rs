@@ -28,6 +28,7 @@ mod ssao;
 mod targets;
 mod texture_cache;
 mod uniforms;
+mod volumes;
 mod world_gui;
 
 pub use overlay::{
@@ -437,6 +438,92 @@ mod tests {
         assert!(
             (center - sky).abs() > 0.01,
             "the terrain does not differ from the sky: {center} vs {sky}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn light_grid_reaches_terrain() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the terrain light-grid test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 6.0, 10.0), Vector3::ZERO),
+            ..Camera::with_viewport(Vector2::new(48.0, 48.0))
+        };
+        let green = Color3::new(1.0, 1.0, 1.0);
+        let vertices = vec![
+            TerrainVertex {
+                position: Vector3::new(-8.0, -2.0, -8.0),
+                normal: Vector3::Y_AXIS,
+                color: green,
+                material: crate::Material::Grass,
+            },
+            TerrainVertex {
+                position: Vector3::new(-8.0, -2.0, 8.0),
+                normal: Vector3::Y_AXIS,
+                color: green,
+                material: crate::Material::Grass,
+            },
+            TerrainVertex {
+                position: Vector3::new(8.0, -2.0, 8.0),
+                normal: Vector3::Y_AXIS,
+                color: green,
+                material: crate::Material::Grass,
+            },
+            TerrainVertex {
+                position: Vector3::new(8.0, -2.0, -8.0),
+                normal: Vector3::Y_AXIS,
+                color: green,
+                material: crate::Material::Grass,
+            },
+        ];
+        let terrain = TerrainDraw {
+            key: 1,
+            mesh: Arc::new(TerrainMeshData {
+                vertices,
+                indices: vec![0, 1, 2, 0, 2, 3],
+            }),
+            water: false,
+            opacity: 1.0,
+            bounds: Bounds::new(Vector3::new(-8.0, -2.0, -8.0), Vector3::new(8.0, -2.0, 8.0)),
+        };
+        let light = crate::LocalLight {
+            id: RenderId(7),
+            kind: crate::LocalLightKind::Point,
+            cframe: CFrame::from_position(Vector3::new(0.0, 1.0, 0.0)),
+            color: Color3::new(1.0, 0.0, 0.0),
+            brightness: 8.0,
+            range: 20.0,
+            ..crate::LocalLight::default()
+        };
+        let input = FrameInput {
+            camera: Some(camera),
+            scene: Scene {
+                terrain: vec![terrain],
+                lights: vec![light],
+                ..Scene::default()
+            },
+            lighting: black_room_lighting(),
+            quality: QualityLevel(21),
+            light_grid: crate::LightGridSettings {
+                enabled: true,
+                ..crate::LightGridSettings::default()
+            },
+            ..FrameInput::default()
+        };
+        let snapshot = input.build().expect("camera present");
+        assert!(snapshot.light_grid.is_some());
+        let pixels = renderer
+            .render_to_rgba(&snapshot, 48, 48)
+            .expect("terrain grid render succeeds");
+        let center = patch_mean(&pixels, 48, 24, 30, 3);
+        assert!(
+            center[0] > center[1] + 5.0 && center[0] > center[2] + 5.0,
+            "the red light must reach the terrain: {center:?}"
         );
     }
 
@@ -3136,6 +3223,352 @@ mod tests {
             }
         }
         bounds
+    }
+
+    fn light_grid_room(width: f32, depth: f32, height: f32, window: bool) -> Vec<ScenePart> {
+        let mut parts = Vec::new();
+        let mut id = 1_u64;
+        let mut part = |position: Vector3, size: Vector3| {
+            parts.push(ScenePart {
+                id: RenderId(id),
+                path: format!("Workspace.Room{id}"),
+                cframe: CFrame::from_position(position),
+                geometry: Geometry::Primitive {
+                    shape: PartShape::Block,
+                    size,
+                },
+                appearance: crate::Appearance {
+                    color: Color3::new(1.0, 1.0, 1.0),
+                    material: crate::Material::SmoothPlastic,
+                    ..crate::Appearance::default()
+                },
+                ..ScenePart::default()
+            });
+            id += 1;
+        };
+        part(
+            Vector3::new(0.0, -1.0, 0.0),
+            Vector3::new(width, 2.0, depth),
+        );
+        part(
+            Vector3::new(0.0, height + 1.0, 0.0),
+            Vector3::new(width, 2.0, depth),
+        );
+        part(
+            Vector3::new(-width * 0.5 - 1.0, height * 0.5, 0.0),
+            Vector3::new(2.0, height + 2.0, depth + 4.0),
+        );
+        part(
+            Vector3::new(width * 0.5 + 1.0, height * 0.5, 0.0),
+            Vector3::new(2.0, height + 2.0, depth + 4.0),
+        );
+        part(
+            Vector3::new(0.0, height * 0.5, -depth * 0.5 - 1.0),
+            Vector3::new(width + 4.0, height + 2.0, 2.0),
+        );
+        let front = depth * 0.5 + 1.0;
+        if !window {
+            part(
+                Vector3::new(0.0, height * 0.5, front),
+                Vector3::new(width + 4.0, height + 2.0, 2.0),
+            );
+        } else {
+            // A window opening between x = -6..6 and y = -2..4.
+            part(
+                Vector3::new(0.0, height * 0.5 - 8.0, front),
+                Vector3::new(width + 4.0, height - 12.0, 2.0),
+            );
+            part(
+                Vector3::new(0.0, height * 0.5 + 8.0, front),
+                Vector3::new(width + 4.0, height - 12.0, 2.0),
+            );
+            part(
+                Vector3::new(-(width * 0.25 + 3.0), 1.0, front),
+                Vector3::new(width * 0.5 - 6.0, 12.0, 2.0),
+            );
+            part(
+                Vector3::new(width * 0.25 + 3.0, 1.0, front),
+                Vector3::new(width * 0.5 - 6.0, 12.0, 2.0),
+            );
+        }
+        parts
+    }
+
+    fn black_room_lighting() -> Lighting {
+        Lighting {
+            ambient: Color3::new(0.0, 0.0, 0.0),
+            outdoor_ambient: Color3::new(0.0, 0.0, 0.0),
+            brightness: 0.0,
+            global_shadows: false,
+            environment_diffuse_scale: 0.0,
+            environment_specular_scale: 0.0,
+            technology: Technology::Future,
+            ..Lighting::default()
+        }
+    }
+
+    fn patch_mean(pixels: &[u8], width: u32, x: u32, y: u32, half: u32) -> [f32; 3] {
+        let mut sum = [0.0_f32; 3];
+        let mut count = 0.0_f32;
+        for py in y.saturating_sub(half)..y + half {
+            for px in x.saturating_sub(half)..x + half {
+                let index = ((py * width + px) * 4) as usize;
+                for channel in 0..3 {
+                    sum[channel] += pixels[index + channel] as f32;
+                }
+                count += 1.0;
+            }
+        }
+        [
+            sum[0] / count.max(1.0),
+            sum[1] / count.max(1.0),
+            sum[2] / count.max(1.0),
+        ]
+    }
+
+    fn write_light_grid_capture(name: &str, pixels: &[u8], width: u32, height: u32) {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/headless/lightgrid");
+        std::fs::create_dir_all(&directory).expect("capture directory");
+        let path = directory.join(name);
+        std::fs::write(&path, encode_png(pixels, width, height)).expect("capture written");
+        println!("wrote {}", path.display());
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; writes target/headless/lightgrid/coloured-room.png"]
+    fn light_grid_bleeds_a_coloured_light_onto_ceiling() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the light-grid capture");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 320_u32;
+        let height = 180_u32;
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 5.0, 10.0), Vector3::new(0.0, 9.0, 0.0)),
+            ..Camera::with_viewport(Vector2::new(width as f32, height as f32))
+        };
+        // The light sits above the ceiling, so no direct N·L term reaches the
+        // ceiling's underside: every red pixel there comes from the grid fill.
+        let light = crate::LocalLight {
+            id: RenderId(100),
+            kind: crate::LocalLightKind::Point,
+            cframe: CFrame::from_position(Vector3::new(0.0, 16.0, 0.0)),
+            color: Color3::new(1.0, 0.05, 0.02),
+            brightness: 8.0,
+            range: 30.0,
+            ..crate::LocalLight::default()
+        };
+        let scene = Scene {
+            parts: light_grid_room(40.0, 32.0, 12.0, false),
+            lights: vec![light],
+            ..Scene::default()
+        };
+        let base = FrameInput {
+            camera: Some(camera),
+            scene,
+            lighting: black_room_lighting(),
+            quality: QualityLevel(21),
+            ..FrameInput::default()
+        };
+        let off = base.build().expect("camera present");
+        let off_pixels = renderer
+            .render_to_rgba(&off, width, height)
+            .expect("grid-off render");
+        let on = FrameInput {
+            light_grid: crate::LightGridSettings {
+                enabled: true,
+                local_light_bounce: 1.0,
+                ..crate::LightGridSettings::default()
+            },
+            ..base
+        }
+        .build()
+        .expect("camera present");
+        let on_pixels = renderer
+            .render_to_rgba(&on, width, height)
+            .expect("grid-on render");
+        let ceiling_off = patch_mean(&off_pixels, width, width / 2, height / 3, 6);
+        let ceiling_on = patch_mean(&on_pixels, width, width / 2, height / 3, 6);
+        write_light_grid_capture("coloured-room.png", &on_pixels, width, height);
+        assert!(
+            ceiling_on[0] > ceiling_off[0] + 4.0,
+            "the grid must add red fill to the ceiling: off {ceiling_off:?} on {ceiling_on:?}"
+        );
+        assert!(
+            ceiling_on[0] > ceiling_on[1] + 10.0 && ceiling_on[0] > ceiling_on[2] + 10.0,
+            "the fill must carry the light's colour: {ceiling_on:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; writes target/headless/lightgrid/window-wall.png"]
+    fn light_grid_makes_the_window_wall_brighter() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the skylight capture");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 320_u32;
+        let height = 180_u32;
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 2.0, 0.0), Vector3::new(0.0, 2.0, 24.0)),
+            ..Camera::with_viewport(Vector2::new(width as f32, height as f32))
+        };
+        let lighting = Lighting {
+            ambient: Color3::new(0.0, 0.0, 0.0),
+            outdoor_ambient: Color3::new(1.0, 1.0, 1.0),
+            brightness: 0.0,
+            global_shadows: true,
+            environment_diffuse_scale: 0.0,
+            environment_specular_scale: 0.0,
+            technology: Technology::Future,
+            ..Lighting::default()
+        };
+        let scene = Scene {
+            parts: light_grid_room(64.0, 48.0, 16.0, true),
+            ..Scene::default()
+        };
+        let base = FrameInput {
+            camera: Some(camera),
+            scene,
+            lighting,
+            quality: QualityLevel(21),
+            ..FrameInput::default()
+        };
+        let on = FrameInput {
+            light_grid: crate::LightGridSettings {
+                enabled: true,
+                ..crate::LightGridSettings::default()
+            },
+            ..base.clone()
+        }
+        .build()
+        .expect("camera present");
+        let on_pixels = renderer
+            .render_to_rgba(&on, width, height)
+            .expect("grid-on render");
+        let off = FrameInput {
+            light_grid: crate::LightGridSettings::default(),
+            ..base
+        }
+        .build()
+        .expect("camera present");
+        let off_pixels = renderer
+            .render_to_rgba(&off, width, height)
+            .expect("grid-off render");
+        let near = patch_mean(
+            &on_pixels,
+            width,
+            (width as f32 * 0.38) as u32,
+            (height as f32 * 0.70) as u32,
+            4,
+        );
+        let far = patch_mean(
+            &on_pixels,
+            width,
+            (width as f32 * 0.08) as u32,
+            (height as f32 * 0.70) as u32,
+            4,
+        );
+        let near_flat = patch_mean(
+            &off_pixels,
+            width,
+            (width as f32 * 0.38) as u32,
+            (height as f32 * 0.70) as u32,
+            4,
+        );
+        write_light_grid_capture("window-wall.png", &on_pixels, width, height);
+        assert!(
+            near[0] > far[0] + 4.0,
+            "the window-side wall must be brighter: near {near:?} far {far:?}"
+        );
+        assert!(
+            (near_flat[0] - far[0]).abs() < 40.0,
+            "without the grid the wall is flat: near {near_flat:?} far {far:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; writes target/headless/lightgrid/ninth-light.png"]
+    fn froxel_clusters_draw_the_ninth_light() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ninth-light capture");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 320_u32;
+        let height = 180_u32;
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 2.0, 0.0), Vector3::new(0.0, 2.0, 24.0)),
+            ..Camera::with_viewport(Vector2::new(width as f32, height as f32))
+        };
+        let mut lights = Vec::new();
+        for index in 0..8_u64 {
+            lights.push(crate::LocalLight {
+                id: RenderId(200 + index),
+                kind: crate::LocalLightKind::Point,
+                cframe: CFrame::from_position(Vector3::new(-26.0 + index as f32 * 2.0, 2.0, 14.0)),
+                color: Color3::new(1.0, 0.0, 0.0),
+                brightness: 0.05,
+                range: 10.0,
+                ..crate::LocalLight::default()
+            });
+        }
+        lights.push(crate::LocalLight {
+            id: RenderId(300),
+            kind: crate::LocalLightKind::Point,
+            cframe: CFrame::from_position(Vector3::new(15.0, 2.0, 18.0)),
+            color: Color3::new(0.0, 0.2, 1.0),
+            brightness: 20.0,
+            range: 16.0,
+            ..crate::LocalLight::default()
+        });
+        let scene = Scene {
+            parts: light_grid_room(64.0, 48.0, 16.0, false),
+            lights,
+            ..Scene::default()
+        };
+        let base = FrameInput {
+            camera: Some(camera),
+            scene,
+            lighting: black_room_lighting(),
+            quality: QualityLevel(7),
+            ..FrameInput::default()
+        };
+        let off = base.build().expect("camera present");
+        assert_eq!(off.lights.len(), 4, "quality 7 caps the fallback list");
+        let off_pixels = renderer
+            .render_to_rgba(&off, width, height)
+            .expect("capped render");
+        let on = FrameInput {
+            light_grid: crate::LightGridSettings {
+                enabled: true,
+                ..crate::LightGridSettings::default()
+            },
+            ..base
+        }
+        .build()
+        .expect("camera present");
+        assert_eq!(on.lights.len(), 9, "the froxel lists keep all nine");
+        let on_pixels = renderer
+            .render_to_rgba(&on, width, height)
+            .expect("cluster render");
+        // The camera's right axis points at world -X, so the blue light at
+        // world +X appears on the left of the screen.
+        let x = (width as f32 * 0.25) as u32;
+        let y = (height as f32 * 0.65) as u32;
+        let patch_off = patch_mean(&off_pixels, width, x, y, 5);
+        let patch_on = patch_mean(&on_pixels, width, x, y, 5);
+        write_light_grid_capture("ninth-light.png", &on_pixels, width, height);
+        assert!(
+            patch_on[2] > patch_off[2] + 15.0,
+            "the ninth light must reach the wall: off {patch_off:?} on {patch_on:?}"
+        );
     }
 
     fn pixel_luminance(pixels: &[u8], width: usize, x: usize, y: usize) -> f32 {

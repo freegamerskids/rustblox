@@ -16,8 +16,11 @@ use crate::scene::{DrawItem, Geometry, RenderSnapshot, TerrainDraw};
 
 use super::math::{Mat4, sun_light_matrix, view_projection};
 
-/// The maximum number of local lights a frame uploads.
-pub(crate) const MAX_LIGHTS: usize = 32;
+/// The capacity of the local-light storage buffer.
+///
+/// With froxel clusters enabled the snapshot may carry more lights than the
+/// fallback loop shades; every one is addressable by a cluster index.
+pub(crate) const MAX_UPLOAD_LIGHTS: usize = crate::light_grid::LIGHT_GRID_MAX_LIGHTS;
 /// The maximum number of depth-of-field effects a frame uploads.
 pub(crate) const MAX_DOF_EFFECTS: usize = 8;
 /// The half-angle size of the default sun sprite, in degrees.
@@ -69,6 +72,12 @@ pub(crate) struct FrameUniforms {
     pub water_params: [f32; 4],
     pub sky_orientation: [[f32; 4]; 3],
     pub sky_celestial: [f32; 4],
+    pub light_grid_origin: [f32; 4],
+    pub light_grid_dims: [f32; 4],
+    pub light_grid_params: [f32; 4],
+    pub cluster_params: [f32; 4],
+    pub cluster_depth: [f32; 4],
+    pub screen_size: [f32; 4],
 }
 
 /// Per-frame uniforms for the grass pass, mirroring `GrassUniforms` in
@@ -377,6 +386,8 @@ pub(crate) fn frame_uniforms(
     snapshot: &RenderSnapshot,
     shadow: ShadowState,
     water_time: f32,
+    width: u32,
+    height: u32,
 ) -> FrameUniforms {
     let view_proj = view_projection(
         snapshot.render_cframe,
@@ -477,6 +488,44 @@ pub(crate) fn frame_uniforms(
                 )
             },
         );
+    let (light_grid_origin, light_grid_dims, light_grid_params) =
+        if let Some(grid) = snapshot.light_grid.as_ref() {
+            (
+                [
+                    grid.origin.x,
+                    grid.origin.y,
+                    grid.origin.z,
+                    1.0 / grid.cell_size.max(1.0e-3),
+                ],
+                [
+                    grid.dimensions[0] as f32,
+                    grid.dimensions[1] as f32,
+                    grid.dimensions[2] as f32,
+                    1.0,
+                ],
+                [grid.local_light_bounce, grid.sample_offset, 0.0, 0.0],
+            )
+        } else {
+            ([0.0; 4], [0.0; 4], [0.0; 4])
+        };
+    let (cluster_params, cluster_depth) = if let Some(clusters) = snapshot.clusters.as_ref() {
+        (
+            [
+                clusters.tiles_x as f32,
+                clusters.tiles_y as f32,
+                clusters.slices as f32,
+                1.0,
+            ],
+            [
+                clusters.near,
+                clusters.far,
+                (clusters.far / clusters.near.max(1.0e-3)).ln(),
+                crate::light_grid::FROXEL_MAX_LIGHTS_PER_TILE as f32,
+            ],
+        )
+    } else {
+        ([0.0; 4], [0.0; 4])
+    };
     FrameUniforms {
         view_proj: view_proj.columns,
         inv_view_proj: inv_view_proj.columns,
@@ -520,7 +569,7 @@ pub(crate) fn frame_uniforms(
             0.05,
         ],
         light_view_proj: shadow.matrix.columns,
-        light_count: [snapshot.lights.len().min(MAX_LIGHTS) as u32, 0, 0, 0],
+        light_count: [snapshot.lights.len().min(MAX_UPLOAD_LIGHTS) as u32, 0, 0, 0],
         lighting_params: [
             lighting.attenuation.enum_value() as f32,
             finite_or(lighting.brightness, 0.0).max(0.0),
@@ -541,6 +590,17 @@ pub(crate) fn frame_uniforms(
         ],
         sky_orientation,
         sky_celestial,
+        light_grid_origin,
+        light_grid_dims,
+        light_grid_params,
+        cluster_params,
+        cluster_depth,
+        screen_size: [
+            width as f32,
+            height as f32,
+            1.0 / width.max(1) as f32,
+            1.0 / height.max(1) as f32,
+        ],
     }
 }
 

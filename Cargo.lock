@@ -2644,6 +2644,7 @@ dependencies = [
  "ab_glyph",
  "bytemuck",
  "fontdb",
+ "half",
  "png",
  "pollster",
  "rbx-math",

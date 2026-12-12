@@ -320,6 +320,7 @@ impl FrameDriver {
             frame_delta,
             viewport: Viewport::new(self.viewport),
             quality: QualityLevel::AUTOMATIC,
+            ..SceneSettings::default()
         };
         let scene_start = profile.as_ref().map(|_| std::time::Instant::now());
         let input = host.engine_mut().build_frame_input(&settings);

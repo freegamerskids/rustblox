@@ -252,6 +252,7 @@ fn gpu_screenshots_the_roblox_topbar_and_escape_menu() {
         frame_delta: DT as f32,
         viewport: Viewport::new(size),
         quality: QualityLevel::AUTOMATIC,
+        light_grid: false,
     };
     let snapshot = client
         .build_snapshot(&settings)

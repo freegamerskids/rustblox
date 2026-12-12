@@ -101,6 +101,10 @@ const SCENE_BINDINGS: &[BindingSpec] = &[
     binding(0, 13, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
     binding(0, 14, BindingKind::Texture, ShaderStages::FRAGMENT),
     binding(0, 15, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+    binding(0, 19, BindingKind::StorageRead, ShaderStages::FRAGMENT),
+    binding(0, 20, BindingKind::StorageRead, ShaderStages::FRAGMENT),
+    binding(0, 21, BindingKind::Texture3d, ShaderStages::FRAGMENT),
+    binding(0, 22, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
     binding(2, 0, BindingKind::Texture, ShaderStages::FRAGMENT),
     binding(2, 1, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
@@ -134,6 +138,10 @@ const TERRAIN_BINDINGS: &[BindingSpec] = &[
     binding(0, 13, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
     binding(0, 14, BindingKind::Texture, ShaderStages::FRAGMENT),
     binding(0, 15, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+    binding(0, 19, BindingKind::StorageRead, ShaderStages::FRAGMENT),
+    binding(0, 20, BindingKind::StorageRead, ShaderStages::FRAGMENT),
+    binding(0, 21, BindingKind::Texture3d, ShaderStages::FRAGMENT),
+    binding(0, 22, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
     binding(2, 0, BindingKind::TextureArray, ShaderStages::FRAGMENT),
     binding(2, 1, BindingKind::TextureArray, ShaderStages::FRAGMENT),
@@ -723,7 +731,7 @@ mod tests {
 
     #[test]
     fn uniform_structs_match_the_wgsl_sizes() {
-        assert_eq!(std::mem::size_of::<FrameUniforms>(), 576);
+        assert_eq!(std::mem::size_of::<FrameUniforms>(), 672);
         assert_eq!(std::mem::size_of::<EffectUniforms>(), 160);
         assert_eq!(std::mem::size_of::<DrawUniforms>(), 208);
         assert_eq!(std::mem::size_of::<GrassUniforms>(), 64);

@@ -51,7 +51,7 @@ file maps it to the reference and lists the remaining gaps.
 | `DOFDownSample*`, `DOFResolveNearFS`, `DOFResolveFarFS`, `DOFFullscreen*CoC*`, `BokehNearCoCFS`, `BokehFarCoCFS`, `CheapBokehFS` | `shaders/blur.wgsl` depth-of-field mode | Partial | We blur by the per-pixel CoC with a separable Gaussian; no bokeh disc or near/far CoC dilation. |
 | `SSAOFS`, `SSAOVS`, `SSAOCompositFS`/`VS`, `SSAOBlurXFS`, `SSAOBlurYFS`, `SSAODepthDownFS` | `shaders/ssao_*.wgsl`, `gpu/ssao.rs` | Partial | The half-resolution minimum-depth pyramid, eight-direction pairwise kernel, separable depth-aware blur and depth-aware composite are implemented and multiply the ambient term (`§2.17`). The occlusion depth test is rustblox's plane-invariant pair mean because we have no packed geometry map; alpha-tested parts do not cast SSAO and the indoor/outdoor `occ` split is still `0`. |
 | `HighlightIdsFS_`, `HighlightDispatchIdsFS_`, `HighlightPostprocessFS_`, `HighlightInPlaceFS_`, `HighlightMarkDepthFS_`, `SelectionOutlineFS`, `SelectionOutlineHoverFS`, `SelectionOutlineNegatedFS_New`, `AdornOutlineFS`, `AdornFS` | `shaders/highlight_mask.wgsl`, `highlight_dilate.wgsl`, `highlight_composite.wgsl` | Partial | Our silhouette mask, separable maximum dilation and fill/outline composite produce the documented `Highlight` behaviour. The reference's id-mask dispatch and four-tap outline shape are not reproduced; our `LineThickness` dilation is spec-defined. |
-| `LightGridPointSplatFS`/`VS`, `LightGridAvgLightCountCS`, `SmoothClusterTileGenVS_`, `SmoothClusterTileGenFS_`, `SmoothClusterDepthVS`, `SmoothClusterVTFSUnified`, froxel upload passes | local lights in `scene.wgsl` | Not implemented | We loop over at most 32 snapshot lights per fragment; no light grid, froxel or tile culling. |
+| `LightGridPointSplatFS`/`VS`, `LightGridAvgLightCountCS`, `SmoothClusterTileGenVS_`, `SmoothClusterTileGenFS_`, `SmoothClusterDepthVS`, `SmoothClusterVTFSUnified`, froxel upload passes | `light_grid.rs`, the 3D sampling in `scene.wgsl` and `terrain.wgsl`, `gpu/volumes.rs` | Partial | A CPU 4-stud light grid stores local-light fill and skylight per voxel; the shaders sample one packed RGBA16F volume at `world + normal*6`. A 16×16×16 froxel partition lists up to 256 local lights instead of the 32-light fallback cap. No GPU splat, tile-generation compute or ambient cube; the fallback path (grid disabled) is unchanged. |
 | `UIFS`, `UIFSAdvSDBox`, `UIFSMdrSDBox`, `UIFSRRectClip`, `ImGuiFS`, `ImGui2DFS`, `ImGui3DFS`, `UIFog*FS`, `UILitFog*` | `shaders/overlay.wgsl` (our chrome) | Not matched | The 2D overlay is rustblox's own renderer for its own UI design system; reference UI shading is out of scope. |
 | World-space GUI canvases (no single reference family; reference composites UI after the scene) | `shaders/overlay.wgsl` into per-layer textures, `shaders/world_gui.wgsl` quad composite | Partial | Canvases are display-referred and depth-tested against the scene; the reference's exact world-UI depth bias and spatial lightmap are not modelled. See `docs/spec/world-gui.md`. |
 | `DepthCaptureFS`, `OutputDepthFS`, `LinearizeDepthFS`, `SmoothClusterDepthFS`, `PassThroughFS`, `PassThroughClampedFS`, `PassThroughLodFS`, `SRGBToLinearFS`, `Lanczos*FS`, `TexComp*`, `ProfilerFS`/`VS`, `PerformanceOverlay*` | render targets, `fullscreen.wgsl`, mip and blit helpers | Not modelled | Utility passes; we use wgpu's blit/mip machinery and our own debug output. |
@@ -922,6 +922,95 @@ reference's sqrt-HDR target is unnecessary because our scene target is linear
 `Rgba16Float`. Particle, grass and surface shading do not yet read cloud
 shadows, so the layer does not darken the world below it.
 
+### 2.20 Light grid, skylight and froxel clusters — `LightGridPointSplatFS`/`VS`, `SmoothClusterFSUnified`, `AdornObjectFS`, `SmoothClusterTileGen*`
+
+**What the reference does (confidence labelled).**
+
+- Each lighting vertex samples two 3D volumes: `LightMapTexture` (local-light
+  radiance) and `LightGridSkylightTexture` (sky visibility). The sampling
+  coordinate is `VARYING4.yzx`, computed in the VS as
+  `((world_position + normal * 6.0).yxz * gridScale) + gridBias`, so the
+  volume is world-space, sampled six studs along the surface normal, with the
+  shader's volume axes ordered `x, z, y` in texture space. *High confidence:*
+  the arithmetic is visible in `SmoothClusterVSUnified` and `AdornObjectVS`.
+- An out-of-volume coordinate is detected with
+  `step(boundsMax, abs(coordinate - boundsMin))`; the shader then substitutes
+  lightmap `0` and skylight `1`. *High confidence:*
+  `SmoothClusterFSUnified` and `AdornObjectFS` show both branches inline.
+- The light map contribution is `rgb * (a * 120.0)`; the skylight `x` channel
+  scales the sky ambient in `min(AmbientColorNoIBL + SkyAmbientNoIBL * sky,
+  LightConfigMax)`, and `y` multiplies the sun/sky shadow term.
+  *High confidence* for the composition and the `120` decode
+  (`AdornObjectFS`); the exact range of `LightMapTexture`'s alpha is not
+  observable.
+- `LightGridPointSplatVS` transforms a point primitive into one of 16 NDC
+  tiles (`CB2[16]`) and `LightGridPointSplatFS` writes the vertex colour at
+  one-pixel size, which reads as a splat into a 16-slice volume atlas.
+  *Medium confidence* for the 16-slice layout; **low confidence** for the
+  volume resolution, the world extent and the splat kernel. The extracted
+  pack has no CPU or compute source, and `LightGridAvgLightCountCS` appears in
+  the index only as a name.
+- `FroxelTransform` is a `Globals` member, and `SmoothClusterTileGenVS_` /
+  `SmoothClusterTileGenFS_` / `SmoothClusterDepthVS` / `SmoothClusterVTFSUnified`
+  appear in the index, so the reference culls local lights through a froxel or
+  tiled list. **Low confidence** on tile counts, depth distribution and list
+  encoding: those pass bodies are not in the shader pack.
+
+**rustblox implementation (`light_grid.rs`, `gpu/volumes.rs`, the 3D sample in
+`scene.wgsl` and `terrain.wgsl`).** The reference parameters that are not
+observable are replaced by these canonical rustblox choices:
+
+| Parameter | Value | Rationale |
+|:--|:--|:--|
+| Voxel size | 4 studs | matches the `Voxel` tier's 4×4×4-stud map |
+| Grid extent | 160 studs per axis, 40 cells maximum | bounds the CPU build; a window around the camera re-centres a larger scene |
+| Skylight sweep | 6 axis directions, strongest-axis combine | coarse hemisphere sampling; a mean would hide a single window |
+| Skylight diffusion | 3 seven-tap passes through empty cells | turns the window column into a room gradient |
+| Grid sample offset | 6 studs along the normal | same offset as the reference shaders |
+| Indirect gain | 0.5 | rustblox shades local lights per pixel already; the grid adds the directionless bounce |
+| Packed volume | `Rgba16Float`, `rgb` = light map, `a` = skylight | one texture instead of the reference's two |
+| Froxel partition | 16×16 screen tiles × 16 radial slices | 16 matches the splat atlas slice count; tiles are square-ish at 16:9 |
+| Froxel depth | radial, `near = 0.1`, `far = 512` studs | four times the longest light reach |
+| Froxel list | 64 lights per cell, 65 536 indices, 256 snapshot lights | removes the 32-light fallback cap where lights are dense |
+| Splat budget | 1 000 000 cell visits, nearest light first | bounds many long-range lights; the rest still shade through the froxel list |
+
+The light grid is rebuilt on the CPU each frame from the sorted scene bounds,
+solid part and terrain bounds and the enabled lights. A cell stores the sum of
+`LocalLight::contribution` radiance over the enabled lights (one
+`SurfaceLight` sample per cell), and the six-direction sky visibility. The
+splat visits lights nearest the camera first and stops after a million cell
+visits, which bounds a place with many long-range lights; omitted lights keep
+their direct per-pixel shading. The
+skylight scalar multiplies only the outdoor ambient and the sky-diffuse term;
+the indoor `Ambient` is untouched, matching
+`AmbientColorNoIBL + SkyAmbientNoIBL * skylight`.
+
+The fragment shader selects a froxel from `@builtin(position)` (screen tile)
+and the radial distance to the camera, then walks that froxel's index list.
+The library default is off so a bare `FrameInput` keeps the fallback; the
+player enables the grid for `Voxel` and higher tiers, and
+`RUSTBLOX_LIGHT_GRID=0` forces the fallback for comparison.
+Every frame uploads a bigger light buffer (256 entries) only when the feature
+is enabled; with the grid disabled the uniform flag is `0`, the shader takes
+the old `min(light_count, 32)` loop and the old outdoor/indoor ambient
+expression, and the CPU snapshot keeps the quality-capped list, so the render
+is unchanged.
+
+Evidence: `light_grid` unit tests cover the colour splat, the window gradient,
+open-air skylight, the out-of-bounds fallback, froxel membership for nine
+lights and the tile/slice index; the ignored GPU tests
+`light_grid_bleeds_a_coloured_light_onto_ceiling`,
+`light_grid_makes_the_window_wall_brighter` and
+`froxel_clusters_draw_the_ninth_light` write
+`target/headless/lightgrid/{coloured-room,window-wall,ninth-light}.png` and
+assert the pixel deltas.
+
+Differs by: no ambient cube (a scalar skylight), no per-voxel occlusion of the
+local-light splat, no sun-visibility channel, no GPU splat or tile-generation
+compute pass, no temporal cache, local shadows do not attenuate the grid's
+indirect fill, and particles (`effects.wgsl`) still shade the light list
+directly rather than the grid.
+
 ## 3. Reference parameters adopted
 
 | Parameter | Value | Where |
@@ -965,6 +1054,11 @@ shadows, so the layer does not darken the world below it.
 | SSAO depth LOD | `log2(0.1 * radius_texels) - 2`, three pyramid levels | `ssao_occlusion.wgsl` |
 | SSAO blur | 7 taps, `exp(-2 i² / 9)`, depth gate `clamp(depth * 0.064, 0.00008, 0.008)` | `ssao_blur.wgsl` |
 | SSAO composite | ±2 half-resolution texels, match `0.0008`, disagreement `0.00004` | `ssao_composite.wgsl` |
+| Light-grid voxel | 4 studs, 40-cell axis cap | `light_grid.rs` |
+| Light-grid sample offset | 6 studs along the normal | `light_grid.rs`, `scene.wgsl` |
+| Light-grid indirect gain | 0.5 | `LightGridSettings::local_light_bounce` |
+| Froxel partition | 16×16 tiles × 16 radial slices, 0.1..512 studs | `light_grid.rs` |
+| Splat budget | 1 000 000 cell visits, nearest light first | `light_grid.rs` |
 
 ## 4. Before/after evidence
 
@@ -1104,14 +1198,19 @@ point and a spot light together while keeping the worst case to twelve faces.
    per-light transmittance for transparent casters; the slot bound, map size
    and blur radius are the quality knobs that bound its cost (§3.9.6 of
    `rendering.md` and the measurements in §4.2).
-5. **Light grid.** The reference's 3D lightmap, skylight volume, ambient cube
-   and froxel/cluster culling have no counterpart yet; our ambient is a flat
-   colour plus the procedural sky, and local lights are a capped list.
-6. **Sky-occlusion split.** The screen-space chain supplies `ao` (`§2.17`),
-   but `occ` — the sky-occlusion factor that selects the indoor `Ambient`
-   colour — is still `0`, so every fragment uses the outdoor ambient. The
-   reference derives it from its voxel/shadow-map coverage, which is part of
-   the missing light grid (§5.5).
+5. **Light grid.** A CPU light grid and froxel clusters now supply per-point
+   local-light fill, skylight and up to 256 local lights (see §2.20). What
+   remains: the reference's directional ambient cube, per-voxel occlusion of
+   the local-light splat, its sun-visibility channel, a GPU splat /
+   tile-generation path (our grid is rebuilt on the CPU every frame), local
+   shadows attenuating the grid's indirect fill (they attenuate the direct
+   term), and grid lighting for particles. The fallback path (grid disabled)
+   keeps the flat ambient and the quality-capped light list.
+6. **Sky-occlusion split.** The screen-space chain supplies `ao` (§2.17), and
+   with the light grid enabled the skylight volume supplies the indoor/outdoor
+   blend (§2.20). The fallback path still leaves `occ` at 0, so every fragment
+   uses the outdoor ambient. The reference derives `occ` from its
+   voxel/shadow-map coverage.
 7. **Glass, ForceField, decals and terrain detail.** Refraction, the
    ForceField pattern and detiling remain our approximations. Terrain now
    projects top/side/bottom maps with a height blend (section 2.16) and grows

@@ -44,6 +44,12 @@ struct FrameUniforms {
     water_params: vec4<f32>,  // wave size, wave speed per minute, reflectance, time
     sky_orientation: mat3x3<f32>,
     sky_celestial: vec4<f32>,        // star count, celestial bodies, sky faces, sprite mask
+    light_grid_origin: vec4<f32>,    // xyz grid origin, w inverse cell size
+    light_grid_dims: vec4<f32>,      // xyz cell counts, w grid present
+    light_grid_params: vec4<f32>,    // indirect bounce, sample offset
+    cluster_params: vec4<f32>,       // tiles x, tiles y, depth slices, clusters present
+    cluster_depth: vec4<f32>,        // near, far, log(far/near), max lights per froxel
+    screen_size: vec4<f32>,          // width, height, inverse width, inverse height
 };
 
 struct DrawUniforms {
@@ -71,6 +77,10 @@ struct DrawUniforms {
 @group(0) @binding(13) var material_sampler: sampler;
 @group(0) @binding(14) var ambient_occlusion: texture_2d<f32>;
 @group(0) @binding(15) var ambient_occlusion_sampler: sampler;
+@group(0) @binding(19) var<storage, read> cluster_ranges: array<vec2<u32>>;
+@group(0) @binding(20) var<storage, read> cluster_indices: array<u32>;
+@group(0) @binding(21) var light_grid: texture_3d<f32>;
+@group(0) @binding(22) var light_grid_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: DrawUniforms;
 // The side and bottom terrain projections. Until an axis map loads, the host
 // binds the diffuse atlas here, so every axis projects the same tile.
@@ -218,21 +228,80 @@ fn local_shadow_factor(
     return local_evsm_visibility(moments.x, moments.y, receiver);
 }
 
-fn ambient_irradiance(normal: vec3<f32>, ao: f32) -> vec3<f32> {
+// Samples the CPU light grid: rgb is the local-light fill, a is the sky
+// visibility. Positions outside the volume fall back to no fill and open sky.
+fn sample_light_grid(world: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
+    if frame.light_grid_dims.w < 0.5 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let point = world + normal * frame.light_grid_params.y;
+    let coordinate = (point - frame.light_grid_origin.xyz) * frame.light_grid_origin.w;
+    let dimensions = frame.light_grid_dims.xyz;
+    if coordinate.x < 0.0 || coordinate.y < 0.0 || coordinate.z < 0.0 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    if coordinate.x > dimensions.x || coordinate.y > dimensions.y || coordinate.z > dimensions.z {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    return textureSampleLevel(light_grid, light_grid_sampler, coordinate / dimensions, 0.0);
+}
+
+fn froxel_index(pixel: vec2<f32>, world: vec3<f32>) -> u32 {
+    let tiles_x = max(u32(frame.cluster_params.x + 0.5), 1u);
+    let tiles_y = max(u32(frame.cluster_params.y + 0.5), 1u);
+    let slices = max(u32(frame.cluster_params.z + 0.5), 1u);
+    let tile_x = clamp(
+        u32(pixel.x * frame.screen_size.z * f32(tiles_x)),
+        0u,
+        tiles_x - 1u,
+    );
+    let tile_y = clamp(
+        u32(pixel.y * frame.screen_size.w * f32(tiles_y)),
+        0u,
+        tiles_y - 1u,
+    );
+    let distance = max(length(world - frame.camera_position.xyz), frame.cluster_depth.x);
+    let ratio = clamp(
+        log(distance / frame.cluster_depth.x) / frame.cluster_depth.z,
+        0.0,
+        1.0,
+    );
+    let slice = min(u32(ratio * f32(slices)), slices - 1u);
+    return tile_x + tiles_x * (tile_y + tiles_y * slice);
+}
+
+fn ambient_irradiance(normal: vec3<f32>, ao: f32, skylight: f32) -> vec3<f32> {
     let technology = i32(frame.lighting_params.z + 0.5);
     let shift = frame.lighting_params.y
         * (frame.color_shift_top.rgb * max(normal.y, 0.0)
             + frame.color_shift_bottom.rgb * max(-normal.y, 0.0))
         * 0.25;
     var ambient: vec3<f32>;
-    // Every lighting tier uses the same indoor/outdoor ambient split.
-    let base = select(
-        max(frame.outdoor_ambient.rgb, frame.ambient.rgb),
-        frame.ambient.rgb,
-        frame.outdoor_ambient.w < 0.5,
-    );
-    ambient = base * frame.ambient.w * ao;
-    ambient = ambient + sky_irradiance(normal) * frame.atmosphere_params.y;
+    // Every lighting tier uses the same indoor/outdoor ambient split. With a
+    // light grid the sky visibility scales only the outdoor part.
+    if frame.light_grid_dims.w < 0.5 {
+        let base = select(
+            max(frame.outdoor_ambient.rgb, frame.ambient.rgb),
+            frame.ambient.rgb,
+            frame.outdoor_ambient.w < 0.5,
+        );
+        ambient = base * frame.ambient.w * ao;
+    } else {
+        let indoor = frame.ambient.rgb;
+        let outdoor = select(
+            max(frame.outdoor_ambient.rgb, indoor),
+            indoor,
+            frame.outdoor_ambient.w < 0.5,
+        );
+        let sky = clamp(skylight, 0.0, 1.0);
+        ambient = (indoor + max(outdoor - indoor, vec3<f32>(0.0)) * sky)
+            * frame.ambient.w * ao;
+    }
+    var sky_scale = 1.0;
+    if frame.light_grid_dims.w >= 0.5 {
+        sky_scale = clamp(skylight, 0.0, 1.0);
+    }
+    ambient = ambient + sky_irradiance(normal) * frame.atmosphere_params.y * sky_scale;
     return min(ambient, vec3<f32>(frame.lighting_params.w)) + shift;
 }
 
@@ -421,26 +490,61 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
     diffuse_energy = diffuse_energy + frame.sun_radiance.rgb * sun_n_dot_l * sun_shadow;
     let moon_direction = normalize(frame.moon_direction.xyz);
     diffuse_energy = diffuse_energy + frame.moon_radiance.rgb * max(dot(n, moon_direction), 0.0);
-    let count = min(frame.light_count.x, 32u);
-    for (var i = 0u; i < count; i = i + 1u) {
-        let light = lights[i];
-        let radiance = local_radiance(light, input.world_position);
-        if radiance <= 0.0 {
-            continue;
-        }
-        // The surface term needs the direction towards the light.
-        let direction = normalize(light.position.xyz - input.world_position + vec3<f32>(0.0, 0.0, 1.0e-6));
-        var local_visibility = 1.0;
-        if light.padding.x >= 0.0 {
-            local_visibility = local_shadow_factor(
-                u32(light.padding.x + 0.5),
-                input.world_position,
-                n,
-                light.position.xyz,
+    if frame.cluster_params.w >= 0.5 {
+        let froxel = froxel_index(input.clip_position.xy, input.world_position);
+        let range = cluster_ranges[froxel];
+        let first = range.x;
+        let count = min(range.y, u32(frame.cluster_depth.w + 0.5));
+        for (var k = 0u; k < count; k = k + 1u) {
+            let light = lights[cluster_indices[first + k]];
+            let radiance = local_radiance(light, input.world_position);
+            if radiance <= 0.0 {
+                continue;
+            }
+            // The surface term needs the direction towards the light.
+            let direction = normalize(
+                light.position.xyz - input.world_position + vec3<f32>(0.0, 0.0, 1.0e-6)
             );
+            var local_visibility = 1.0;
+            if light.padding.x >= 0.0 {
+                local_visibility = local_shadow_factor(
+                    u32(light.padding.x + 0.5),
+                    input.world_position,
+                    n,
+                    light.position.xyz,
+                );
+            }
+            diffuse_energy = diffuse_energy
+                + light.color.rgb * radiance * max(dot(n, direction), 0.0) * local_visibility;
         }
-        diffuse_energy = diffuse_energy
-            + light.color.rgb * radiance * max(dot(n, direction), 0.0) * local_visibility;
+    } else {
+        let count = min(frame.light_count.x, 32u);
+        for (var i = 0u; i < count; i = i + 1u) {
+            let light = lights[i];
+            let radiance = local_radiance(light, input.world_position);
+            if radiance <= 0.0 {
+                continue;
+            }
+            // The surface term needs the direction towards the light.
+            let direction = normalize(
+                light.position.xyz - input.world_position + vec3<f32>(0.0, 0.0, 1.0e-6)
+            );
+            var local_visibility = 1.0;
+            if light.padding.x >= 0.0 {
+                local_visibility = local_shadow_factor(
+                    u32(light.padding.x + 0.5),
+                    input.world_position,
+                    n,
+                    light.position.xyz,
+                );
+            }
+            diffuse_energy = diffuse_energy
+                + light.color.rgb * radiance * max(dot(n, direction), 0.0) * local_visibility;
+        }
+    }
+    let grid = sample_light_grid(input.world_position, n);
+    if frame.light_grid_dims.w >= 0.5 {
+        diffuse_energy = diffuse_energy + grid.rgb * frame.light_grid_params.x;
     }
     let diffuse = albedo * (1.0 - metalness) * diffuse_energy;
     // Water is not in the depth prepass (and is transparent), so it keeps
@@ -454,7 +558,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
             0.0,
         ).r;
     }
-    var shaded = diffuse + albedo * (1.0 - metalness) * ambient_irradiance(n, ao);
+    var shaded = diffuse + albedo * (1.0 - metalness) * ambient_irradiance(n, ao, grid.a);
     if water {
         // The reference water Fresnel: strong reflection at grazing angles,
         // about 0.3 looking straight down, scaled by WaterReflectance.

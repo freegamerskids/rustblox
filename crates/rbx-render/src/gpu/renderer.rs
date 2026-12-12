@@ -29,9 +29,10 @@ use super::targets::{Samplers, ShadowTargets, Targets, placeholder_shadow, shado
 use super::texture_cache::TextureCache;
 use super::uniforms::{
     self, CloudUniforms, EffectUniforms, FrameUniforms, FullscreenUniforms,
-    HighlightCompositeUniforms, HighlightDilateUniforms, LightUniform, MAX_LIGHTS, ShadowUniforms,
-    SunRaysUniforms,
+    HighlightCompositeUniforms, HighlightDilateUniforms, LightUniform, MAX_UPLOAD_LIGHTS,
+    ShadowUniforms, SunRaysUniforms,
 };
+use super::volumes::Volumes;
 use super::world_gui::{WorldGuiPass, WorldGuiSubmission};
 
 const BLACK: wgpu::Color = wgpu::Color {
@@ -142,9 +143,10 @@ pub struct GpuRenderer {
     cloud_bind_group: wgpu::BindGroup,
     materials: MaterialImages,
     default_materials: Option<Arc<MaterialTextures>>,
-    frame_key: (u32, u64, usize, u64, u64),
+    frame_key: (u32, u64, usize, u64, u64, u64),
     frame_buffer: wgpu::Buffer,
     light_buffer: wgpu::Buffer,
+    volumes: Volumes,
     frame_bind_group: wgpu::BindGroup,
     shadow: ShadowTargets,
     shadow_size: u32,
@@ -171,10 +173,11 @@ impl GpuRenderer {
         });
         let light_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rbx-render local lights"),
-            size: (MAX_LIGHTS * std::mem::size_of::<LightUniform>()) as u64,
+            size: (MAX_UPLOAD_LIGHTS * std::mem::size_of::<LightUniform>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let volumes = Volumes::new(&device);
         let shadow = placeholder_shadow(&device);
         let ssao = SsaoChain::new(&device, &queue);
         let local_shadow = LocalShadowPass::new(&device, &layouts);
@@ -236,6 +239,7 @@ impl GpuRenderer {
             ssao.output_view(),
             local_shadow.uniform_buffer(),
             local_shadow.texture_view(),
+            &volumes,
         );
         Self {
             device,
@@ -250,9 +254,10 @@ impl GpuRenderer {
             cloud_bind_group,
             materials,
             default_materials: None,
-            frame_key: (0, 0, 0, 0, 0),
+            frame_key: (0, 0, 0, 0, 0, 0),
             frame_buffer,
             light_buffer,
+            volumes,
             frame_bind_group,
             shadow,
             shadow_size: 0,
@@ -528,9 +533,15 @@ impl GpuRenderer {
         self.ssao.prepare(&self.device, snapshot, width, height);
         self.local_shadow
             .prepare(&self.device, &self.queue, snapshot, &self.layouts);
+        self.volumes
+            .light_grid
+            .upload(&self.device, &self.queue, snapshot.light_grid.as_deref());
+        self.volumes
+            .clusters
+            .upload(&self.queue, snapshot.clusters.as_deref());
         self.refresh_frame_bind_group();
         let shadow = uniforms::shadow_state(snapshot, shadow_size);
-        let frame = uniforms::frame_uniforms(snapshot, shadow, self.elapsed_time);
+        let frame = uniforms::frame_uniforms(snapshot, shadow, self.elapsed_time, width, height);
         self.queue
             .write_buffer(&self.frame_buffer, 0, bytes_of(&frame));
         let mut shadow_slots = vec![-1_i32; snapshot.lights.len()];
@@ -542,7 +553,7 @@ impl GpuRenderer {
         let lights: Vec<LightUniform> = snapshot
             .lights
             .iter()
-            .take(MAX_LIGHTS)
+            .take(MAX_UPLOAD_LIGHTS)
             .enumerate()
             .map(|(index, light)| {
                 uniforms::light_uniform(
@@ -784,8 +795,8 @@ impl GpuRenderer {
         );
     }
 
-    /// Recreates the frame bind group when the shadow map, sky, material or
-    /// SSAO output resources changed.
+    /// Recreates the frame bind group when the shadow map, sky, material,
+    /// SSAO output or lighting-volume resources changed.
     fn refresh_frame_bind_group(&mut self) {
         let key = (
             self.shadow_size,
@@ -793,6 +804,7 @@ impl GpuRenderer {
             self.materials.key,
             self.ssao.generation(),
             self.local_shadow.generation(),
+            self.volumes.generation(),
         );
         if key == self.frame_key {
             return;
@@ -813,6 +825,7 @@ impl GpuRenderer {
             self.ssao.output_view(),
             self.local_shadow.uniform_buffer(),
             self.local_shadow.texture_view(),
+            &self.volumes,
         );
     }
 
@@ -1968,6 +1981,7 @@ fn create_frame_bind_group(
     ambient_occlusion: &wgpu::TextureView,
     local_shadow_uniforms: &wgpu::Buffer,
     local_shadow_moments: &wgpu::TextureView,
+    volumes: &Volumes,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("rbx-render frame"),
@@ -2047,6 +2061,22 @@ fn create_frame_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 18,
+                resource: wgpu::BindingResource::Sampler(color_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 19,
+                resource: volumes.clusters.ranges.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 20,
+                resource: volumes.clusters.indices.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 21,
+                resource: wgpu::BindingResource::TextureView(volumes.light_grid.view()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 22,
                 resource: wgpu::BindingResource::Sampler(color_sampler),
             },
         ],

@@ -72,6 +72,8 @@ pub struct SceneSettings {
     pub viewport: Viewport,
     /// The active render quality level.
     pub quality: QualityLevel,
+    /// Whether the light grid and froxel clusters shade the frame.
+    pub light_grid: bool,
 }
 
 impl Default for SceneSettings {
@@ -81,6 +83,7 @@ impl Default for SceneSettings {
             frame_delta: 0.0,
             viewport: Viewport::new(Vector2::new(1.0, 1.0)),
             quality: QualityLevel::AUTOMATIC,
+            light_grid: std::env::var_os("RUSTBLOX_LIGHT_GRID").is_none_or(|value| value != "0"),
         }
     }
 }
@@ -171,6 +174,16 @@ pub fn build_frame_input_with_content_terrain_effects(
         collect_post_effects(camera_instance, &mut post_effects);
     }
 
+    let lighting = lighting_from(lighting_instance.as_ref());
+    let grid_supported = settings.light_grid
+        && !matches!(
+            lighting.resolved(settings.quality).tier,
+            rbx_render::Technology::Compatibility | rbx_render::Technology::Legacy
+        );
+    let light_grid = rbx_render::LightGridSettings {
+        enabled: grid_supported,
+        ..rbx_render::LightGridSettings::default()
+    };
     FrameInput {
         frame_index: settings.frame_index,
         frame_delta: settings.frame_delta,
@@ -178,9 +191,10 @@ pub fn build_frame_input_with_content_terrain_effects(
         scene,
         water: water_from(workspace.as_ref()),
         decoration: decoration_from(workspace.as_ref()),
-        lighting: lighting_from(lighting_instance.as_ref()),
+        lighting,
         quality: settings.quality,
         post_effects,
+        light_grid,
     }
 }
 

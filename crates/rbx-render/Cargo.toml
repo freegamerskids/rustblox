@@ -15,12 +15,13 @@ rbx-math.workspace = true
 ab_glyph.workspace = true
 fontdb.workspace = true
 bytemuck = { workspace = true, optional = true }
+half = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 
 [features]
 default = ["gpu"]
-gpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster"]
+gpu = ["dep:wgpu", "dep:bytemuck", "dep:half", "dep:pollster"]
 
 [dev-dependencies]
 png.workspace = true
