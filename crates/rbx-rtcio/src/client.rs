@@ -5,11 +5,14 @@
 //! handshake with the certificate pinned by `cert_hashes`, and derives the
 //! directional RtcIo session keys with the TLS exporter (§4.5).
 //!
-//! The QUIC endpoint and all of its timers run on a dedicated thread with its
-//! own current-thread Tokio runtime. The public API is synchronous: reliable
+//! There is no application handshake frame: once the TLS handshake completes,
+//! the first application bytes are a channel stream (rtcio-app §1). The QUIC
+//! endpoint and all of its timers run on a dedicated thread with its own
+//! current-thread Tokio runtime. The public API is synchronous: reliable
 //! writes are queued to that thread, unreliable datagrams go through Quinn's
-//! thread-safe connection handle, and inbound data is delivered by
-//! [`RtcioConnection::recv`].
+//! thread-safe connection handle, and inbound messages are delivered by
+//! [`RtcioConnection::recv`] already deframed from the stream size prefix
+//! (rtcio-app §4).
 
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
@@ -23,7 +26,7 @@ use quinn::{Endpoint, EndpointConfig, TokioRuntime};
 use rustls::pki_types::ServerName;
 use tokio::sync::mpsc as tokio_mpsc;
 
-use crate::channel::{CHANNEL_HEADER_LEN, ChannelHeader};
+use crate::channel::{CHANNEL_HEADER_LEN, ChannelHeader, MessageFramer, write_message};
 use crate::config::ClientConfig;
 use crate::envelope::EdgeEnvelope;
 use crate::error::RtcioError;
@@ -46,11 +49,14 @@ const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 /// Size of the buffer used to receive reliable-stream payload.
 const READ_CHUNK: usize = 64 * 1024;
 
-/// Directional 32-byte keys exported from the TLS 1.3 session (spec §4.5).
+/// Directional 32-byte keys exported from the TLS 1.3 session
+/// (quic-transport §4.5, rtcio-app §9.1).
 ///
-/// `c2s` keys the client-to-server direction and `s2c` the server-to-client
-/// direction. The RtcIo layer above this transport installs them as session
-/// crypto. Neither key is ever printed.
+/// The exporter is called twice on the same TLS session with an empty context:
+/// `c2s` first, then `s2c`. The RtcIo layer installs them in that order into
+/// its session crypto, which selects AES-256-GCM with key mode 0 on the client
+/// (rtcio-app §9.2). Neither key is ever printed, and `SSLKEYLOGFILE` does not
+/// capture the QUIC/TLS session (rtcio-app §10).
 #[derive(Clone)]
 pub struct ExporterKeys {
     /// `TLS-Exporter("EXPORTER-RBX-session-crypto-c2s", "", 32)`.
@@ -83,16 +89,20 @@ pub enum RtcioEvent {
         /// Bytes after the channel header.
         payload: Vec<u8>,
     },
-    /// Bytes read from a reliable bidirectional stream.
+    /// One complete message from a reliable bidirectional stream.
     ///
-    /// Boundaries follow QUIC stream reads, not application messages; the
-    /// seven-byte channel header has already been consumed.
+    /// The seven-byte channel header and the message's size prefix have
+    /// already been consumed (rtcio-app §3, §4), so `data` is exactly the
+    /// payload that was sent with
+    /// [`ReliableChannel::send`](crate::ReliableChannel::send). The control
+    /// channel's id is normalised to
+    /// [`CONTROL_CHANNEL_SLOT`](crate::CONTROL_CHANNEL_SLOT).
     ReliableData {
         /// Application id from the channel header.
         app: u8,
         /// Channel id from the channel header.
         channel: u32,
-        /// Bytes read from the stream.
+        /// Message payload, without its size prefix.
         data: Vec<u8>,
     },
     /// A reliable stream finished (the peer sent FIN or the stream errored).
@@ -109,26 +119,30 @@ pub enum RtcioEvent {
     },
 }
 
-/// A reliable RtcIo application channel (spec §6.1).
+/// A reliable RtcIo application channel (rtcio-app §3–§4).
 ///
 /// Created by [`RtcioConnection::open_reliable`]. The seven-byte channel
-/// header is written before any payload. Writes are queued to the transport
-/// thread; inbound bytes arrive through [`RtcioConnection::recv`].
+/// header is written before any payload, and every [`ReliableChannel::send`]
+/// is framed with the stream size prefix. Writes are queued to the transport
+/// thread; inbound messages arrive through [`RtcioConnection::recv`].
 #[derive(Debug)]
 pub struct ReliableChannel {
     tx: tokio_mpsc::Sender<StreamMsg>,
 }
 
 impl ReliableChannel {
-    /// Queue `payload` for this channel's stream.
+    /// Frame `payload` with the stream size prefix and queue it.
     ///
-    /// This never blocks: the payload is copied into a bounded queue of 1024
-    /// messages and written by the transport thread. It
-    /// returns [`RtcioError::Backpressure`] when that queue is full and
+    /// The smallest 1/2/4/8-byte prefix is used (rtcio-app §4). This never
+    /// blocks: the framed message is copied into a bounded queue of 1024
+    /// messages and written by the transport thread. It returns
+    /// [`RtcioError::Backpressure`] when that queue is full and
     /// [`RtcioError::ConnectionClosed`] once the stream is gone.
     pub fn send(&self, payload: &[u8]) -> Result<(), RtcioError> {
+        let mut message = Vec::with_capacity(payload.len() + 8);
+        write_message(payload, &mut message);
         self.tx
-            .try_send(StreamMsg::Data(payload.to_vec()))
+            .try_send(StreamMsg::Data(message))
             .map_err(send_error)
     }
 
@@ -242,12 +256,16 @@ impl fmt::Debug for RtcioConnection {
 }
 
 impl RtcioConnection {
-    /// Open a reliable bidirectional stream and send its channel header
-    /// (spec §6.1).
+    /// Open a reliable bidirectional stream and write its seven-byte channel
+    /// header (rtcio-app §3).
     ///
-    /// `app` is the application id (the edge parser accepts `0..=8`) and
-    /// `channel` the channel id. The returned handle only writes; inbound
-    /// bytes surface through [`RtcioConnection::recv`].
+    /// `app` is the application id (see the `APP_*` constants; the edge parser
+    /// accepts `0..=8`) and `channel` the channel id. The control channel may
+    /// be requested as [`CONTROL_CHANNEL_ID`](crate::CONTROL_CHANNEL_ID) or
+    /// [`CONTROL_CHANNEL_SLOT`](crate::CONTROL_CHANNEL_SLOT); the wire header
+    /// carries the `"ctrl"` id and inbound events report the internal slot.
+    /// The returned handle only writes framed messages; inbound messages
+    /// surface through [`RtcioConnection::recv`].
     pub fn open_reliable(&self, app: u8, channel: u32) -> Result<ReliableChannel, RtcioError> {
         let (response, answer) = mpsc::channel();
         self.shared
@@ -272,9 +290,10 @@ impl RtcioConnection {
 
     /// Send an unreliable-channel message as one QUIC DATAGRAM.
     ///
-    /// The seven-byte channel header precedes `payload` on the wire
-    /// (spec §6.3 leaves the datagram prefix OPEN; this transport uses the
-    /// reliable-channel header shape until a live capture says otherwise).
+    /// The seven-byte channel header precedes `payload` on the wire. The
+    /// datagram prefix is still OPEN in the specs (quic-transport §6.3,
+    /// rtcio-app §13), so this transport uses the confirmed channel-header
+    /// shape until a live capture says otherwise.
     pub fn send_datagram(&self, app: u8, channel: u32, payload: &[u8]) -> Result<(), RtcioError> {
         let header = ChannelHeader::new(app, channel).encode();
         let mut datagram = Vec::with_capacity(header.len() + payload.len());
@@ -325,14 +344,17 @@ impl RtcioConnection {
     ///
     /// The handshake has already completed when [`RtcioClient::connect`]
     /// returns, so this call does not wait; `timeout` is validated but only
-    /// rejects non-positive or non-finite values. The exporter is always run
-    /// with an empty context and 32-byte outputs.
+    /// rejects non-positive or non-finite values. The exporter runs twice with
+    /// an empty context and 32-byte outputs, `c2s` first and `s2c` second
+    /// (rtcio-app §9.1); install them in that order with AES-256-GCM and key
+    /// mode 0 (rtcio-app §9.2).
     pub fn exporter(&self, timeout: f64) -> Result<ExporterKeys, RtcioError> {
         if !timeout.is_finite() || timeout <= 0.0 {
             return Err(RtcioError::InvalidConfig(
                 "exporter timeout must be finite and positive".to_owned(),
             ));
         }
+        // rtcio-app.md §9.1: c2s first, then s2c, empty context, 32 bytes each.
         let mut c2s = [0u8; 32];
         let mut s2c = [0u8; 32];
         self.shared
@@ -571,16 +593,25 @@ async fn read_stream(
     channel: u32,
     events: Sender<RtcioEvent>,
 ) {
-    let mut buffer = vec![0u8; READ_CHUNK];
+    let mut framer = MessageFramer::new();
+    let mut chunk = vec![0u8; READ_CHUNK];
     loop {
-        match recv.read(&mut buffer).await {
+        match recv.read(&mut chunk).await {
             Ok(Some(count)) if count > 0 => {
-                let data = buffer[..count].to_vec();
-                if events
-                    .send(RtcioEvent::ReliableData { app, channel, data })
-                    .is_err()
-                {
-                    return;
+                framer.push(&chunk[..count]);
+                while let Some(message) = framer.next_message() {
+                    let data = message.to_vec();
+                    if events
+                        .send(RtcioEvent::ReliableData { app, channel, data })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                if framer.overflowed() {
+                    log::debug!("rbx-rtcio: reliable-stream message exceeds the framing limit");
+                    let _ = recv.stop(0u32.into());
+                    break;
                 }
             }
             Ok(_) => break,
@@ -722,9 +753,16 @@ mod tests {
     enum ServerEvent {
         Addr(SocketAddr),
         Alpn(Option<Vec<u8>>),
-        Exporter { c2s: [u8; 32], s2c: [u8; 32] },
+        Exporter {
+            c2s: [u8; 32],
+            s2c: [u8; 32],
+        },
         Datagram(Vec<u8>),
-        Stream { header: [u8; 7], payload: Vec<u8> },
+        Stream {
+            header: [u8; 7],
+            stream_bytes: Vec<u8>,
+            messages: Vec<Vec<u8>>,
+        },
         HandshakeFailed(String),
     }
 
@@ -816,20 +854,36 @@ mod tests {
 
                 if let Ok((mut send, mut recv)) = connection.accept_bi().await {
                     let mut header = [0u8; CHANNEL_HEADER_LEN];
-                    let mut payload = Vec::new();
+                    let mut stream_bytes = Vec::new();
+                    let mut messages = Vec::new();
                     if recv.read_exact(&mut header).await.is_ok() {
-                        let mut chunk = [0u8; 64];
-                        while payload.len() < 5 {
+                        let mut buffered = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        while messages.len() < 4 {
                             match recv.read(&mut chunk).await {
                                 Ok(Some(count)) if count > 0 => {
-                                    payload.extend_from_slice(&chunk[..count]);
+                                    stream_bytes.extend_from_slice(&chunk[..count]);
+                                    buffered.extend_from_slice(&chunk[..count]);
+                                    while let Some((message, consumed)) =
+                                        crate::channel::read_message(&buffered)
+                                    {
+                                        let message = message.to_vec();
+                                        buffered.drain(..consumed);
+                                        messages.push(message);
+                                    }
                                 }
                                 _ => break,
                             }
                         }
                     }
-                    let _ = events.send(ServerEvent::Stream { header, payload });
-                    let _ = send.write_all(b"pong").await;
+                    let _ = events.send(ServerEvent::Stream {
+                        header,
+                        stream_bytes,
+                        messages,
+                    });
+                    let mut reply = Vec::new();
+                    write_message(b"pong", &mut reply);
+                    let _ = send.write_all(&reply).await;
                     let _ = send.finish();
                 }
 
@@ -890,23 +944,24 @@ mod tests {
         assert_eq!(keys.s2c, server_s2c, "s2c exporter disagreement");
         assert!(format!("{keys:?}").contains("<redacted>"));
 
+        let datagram_header = ChannelHeader::new(crate::APP_REPLICATION, 7);
         connection
-            .send_datagram(1, 42, b"ping")
+            .send_datagram(datagram_header.app, datagram_header.channel, b"ping")
             .expect("send datagram");
         let echoed = wait_for_event(&connection, |event| {
             matches!(
                 event,
                 RtcioEvent::Datagram {
-                    app: 1,
-                    channel: 42,
+                    app,
+                    channel: 7,
                     payload,
-                } if payload == b"ping"
+                } if *app == crate::APP_REPLICATION && payload == b"ping"
             )
         });
         assert!(matches!(echoed, RtcioEvent::Datagram { .. }));
         match next_server_event(&events) {
             ServerEvent::Datagram(datagram) => {
-                let mut expected = vec![0x06, 0x01, 0x01, 0, 0, 0, 42];
+                let mut expected = datagram_header.encode().to_vec();
                 expected.extend_from_slice(b"ping");
                 assert_eq!(datagram, expected, "server saw the wrong datagram bytes");
             }
@@ -914,13 +969,35 @@ mod tests {
         }
 
         let channel = connection
-            .open_reliable(0, 0xffff_ffff)
+            .open_reliable(crate::APP_REPLICATION, 0)
             .expect("open reliable channel");
-        channel.send(b"hello").expect("queue payload");
+        let payloads: [&[u8]; 4] = [b"hello", &[0xaa; 63], &[0xbb; 64], &[0xcc; 16_384]];
+        for payload in payloads {
+            channel.send(payload).expect("queue payload");
+        }
+        let mut expected_bytes = Vec::new();
+        for payload in payloads {
+            write_message(payload, &mut expected_bytes);
+        }
         match next_server_event(&events) {
-            ServerEvent::Stream { header, payload } => {
-                assert_eq!(header, [0x06, 0x01, 0x00, 0xff, 0xff, 0xff, 0xff]);
-                assert_eq!(payload, b"hello");
+            ServerEvent::Stream {
+                header,
+                stream_bytes,
+                messages,
+            } => {
+                assert_eq!(header, [0x06, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00]);
+                assert_eq!(
+                    stream_bytes, expected_bytes,
+                    "wire bytes must be the 7-byte header followed by framed messages"
+                );
+                assert_eq!(
+                    &stream_bytes[..6],
+                    &[0x05, b'h', b'e', b'l', b'l', b'o'],
+                    "the first message uses the one-byte length form"
+                );
+                let expected_messages: Vec<Vec<u8>> =
+                    payloads.iter().map(|payload| payload.to_vec()).collect();
+                assert_eq!(messages, expected_messages);
             }
             other => panic!("expected stream report, got {other:?}"),
         }
