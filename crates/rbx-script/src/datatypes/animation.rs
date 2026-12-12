@@ -116,6 +116,143 @@ impl UserData for TrackData {
         methods.add_method("GetTimeOfKeyframe", |_, this, name: String| {
             anim_api::track_marker_time(&this.host, this.handle, &name)
         });
+        // Animation-graph parameters and targets. The values are host state
+        // keyed by track handle; nothing in this host builds an animation
+        // graph, so `GetParameterDefaults` reads the attributes of an
+        // `AnimationGraphDefinition` child when a place supplies one.
+        methods.add_method(
+            "SetParameter",
+            |lua, this, (key, value): (String, Value)| {
+                let converted = crate::convert::lua_to_variant(lua, &this.host, &value, None)
+                    .map_err(mlua::Error::from)?;
+                let converted = match converted {
+                    rbx_variant::Variant::Float32(value) if !value.is_finite() => {
+                        rbx_variant::Variant::Float32(0.0)
+                    }
+                    rbx_variant::Variant::Float64(value) if !value.is_finite() => {
+                        rbx_variant::Variant::Float64(0.0)
+                    }
+                    value => value,
+                };
+                this.host
+                    .borrow_mut()
+                    .track_parameters
+                    .entry(this.handle)
+                    .or_default()
+                    .insert(key, converted);
+                Ok(())
+            },
+        );
+        methods.add_method("GetParameter", |lua, this, key: String| {
+            let value = this
+                .host
+                .borrow()
+                .track_parameters
+                .get(&this.handle)
+                .and_then(|parameters| parameters.get(&key).cloned());
+            match value {
+                Some(value) => crate::convert::variant_to_lua(lua, &this.host, &value)
+                    .map_err(mlua::Error::from),
+                None => Ok(Value::Nil),
+            }
+        });
+        methods.add_method("GetParameterDefaults", |lua, this, ()| {
+            let table = lua.create_table()?;
+            let animation = anim_api::track_info(&this.host, this.handle)
+                .ok()
+                .and_then(|info| this.host.borrow().instance(info.animation));
+            let Some(animation) = animation else {
+                return Ok(table);
+            };
+            for child in animation.descendants() {
+                if child.class_name() != "AnimationGraphDefinition" {
+                    continue;
+                }
+                if let Some(rbx_variant::Variant::Attributes(attributes)) =
+                    child.get_property("Attributes")
+                {
+                    for (name, value) in attributes {
+                        table.set(
+                            name,
+                            crate::convert::variant_to_lua(lua, &this.host, &value)
+                                .map_err(mlua::Error::from)?,
+                        )?;
+                    }
+                }
+            }
+            Ok(table)
+        });
+        methods.add_method("SetTargetInstance", |_, this, (name, target): (String, Value)| {
+            let referent = match target {
+                Value::Nil => None,
+                Value::UserData(userdata) => Some(
+                    userdata
+                        .borrow::<crate::instance_api::InstanceData>()
+                        .map_err(|_| {
+                            mlua::Error::RuntimeError(
+                                "invalid argument #2 to 'SetTargetInstance' (Instance expected)"
+                                    .to_owned(),
+                            )
+                        })?
+                        .instance
+                        .referent(),
+                ),
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #2 to 'SetTargetInstance' (Instance expected, got {})",
+                        other.type_name()
+                    )));
+                }
+            };
+            this.host
+                .borrow_mut()
+                .track_targets
+                .insert((this.handle, name), referent);
+            Ok(())
+        });
+        methods.add_method("GetTargetInstance", |lua, this, name: String| {
+            let referent = this
+                .host
+                .borrow()
+                .track_targets
+                .get(&(this.handle, name))
+                .copied()
+                .flatten();
+            let target = referent.and_then(|referent| this.host.borrow().instance(referent));
+            match target {
+                Some(target) => Ok(Value::UserData(crate::instance_api::instance_value(
+                    lua, &this.host, &target,
+                )?)),
+                None => Ok(Value::Nil),
+            }
+        });
+        methods.add_method("GetTargetNames", |lua, this, ()| {
+            let names: Vec<String> = this
+                .host
+                .borrow()
+                .track_targets
+                .keys()
+                .filter(|(handle, _)| *handle == this.handle)
+                .map(|(_, name)| name.clone())
+                .collect();
+            let table = lua.create_table()?;
+            for (index, name) in names.iter().enumerate() {
+                table.raw_set(index + 1, lua.create_string(name)?)?;
+            }
+            Ok(Value::Table(table))
+        });
+        methods.add_method("GetInternalDebugData", |lua, this, ()| {
+            let info = anim_api::track_info(&this.host, this.handle)?;
+            let table = lua.create_table()?;
+            table.set("Length", info.length)?;
+            table.set("TimePosition", info.time_position)?;
+            table.set("Speed", info.speed)?;
+            table.set("WeightCurrent", info.weight_current)?;
+            table.set("WeightTarget", info.weight_target)?;
+            table.set("IsPlaying", info.is_playing)?;
+            let _ = lua;
+            Ok(table)
+        });
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
             let info = anim_api::track_info(&this.host, this.handle)?;
             Ok(format!(

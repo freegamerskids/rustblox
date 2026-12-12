@@ -172,6 +172,15 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     if let Some(function) = crate::textchat::member_function(&this.host, &this.instance, key) {
         return Ok(Value::Function(function));
     }
+    if let Some(function) = crate::curve_api::member_function(lua, &this.host, &this.instance, key)
+    {
+        return Ok(Value::Function(function));
+    }
+    if let Some(function) =
+        crate::content_api::member_function(lua, &this.host, &this.instance, key)
+    {
+        return Ok(Value::Function(function));
+    }
     if let Some(function) = crate::tool_api::member_function(&this.host, &this.instance, key) {
         return Ok(Value::Function(function));
     }
@@ -345,6 +354,11 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
     }
     if let Some(value) = crate::camera_api::special_property(lua, host, instance, class, key)
         .map_err(mlua::Error::from)?
+    {
+        return Ok(Some(value));
+    }
+    if let Some(value) =
+        crate::curve_api::special_property(lua, host, instance, key).map_err(mlua::Error::from)?
     {
         return Ok(Some(value));
     }

@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use mlua::{AnyUserData, Function, Lua, Table, Value};
+use mlua::{AnyUserData, Function, Lua, Table, Value, Variadic};
 use rbx_math::Color3;
 use rbx_variant::{Ref, Variant};
 
@@ -56,6 +56,31 @@ const HUMANOID_METHODS: [&str; 14] = [
     "RemoveAccessories",
     "RemoveAccessoriesAsync",
     "RemoveDescription",
+];
+
+/// The legacy status, rig-query and animation-query `Humanoid` methods.
+///
+/// `AddStatus`/`HasStatus`/`RemoveStatus`/`GetStatuses` and the custom-status
+/// forms are the documented `Status` folder bookkeeping
+/// (`docs/spec/humanoid-character.md` 3.8.3); `GetBodyPartR15`, `GetLimb` and
+/// `ReplaceBodyPartR15` read and rewrite the R15 rig topology of 3.3.2;
+/// `GetCanCollideOnDeath` answers the documented no-avatar-rules case;
+/// `ApplyAvatarRulesAsync` type-checks its argument and applies nothing;
+/// `GetPlayingAnimationTracks` forwards to the character's `Animator`.
+const HUMANOID_STATUS_METHODS: [&str; 13] = [
+    "AddCustomStatus",
+    "AddStatus",
+    "ApplyAvatarRulesAsync",
+    "GetBodyPartR15",
+    "GetCanCollideOnDeath",
+    "GetLimb",
+    "GetPlayingAnimationTracks",
+    "GetStatuses",
+    "HasCustomStatus",
+    "HasStatus",
+    "RemoveCustomStatus",
+    "RemoveStatus",
+    "ReplaceBodyPartR15",
 ];
 
 /// The avatar-related `Players` methods implemented here.
@@ -657,6 +682,267 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         );
     }
 
+    // Legacy status bookkeeping, the R15 rig queries and the deprecated
+    // animation query. `docs/spec/humanoid-character.md` 3.8.3 and 3.3.2 own
+    // the folder layout and the name tables.
+    methods.insert(
+        "AddStatus",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            let (this, args) = humanoid_args(args, "AddStatus")?;
+            let (humanoid, host) = instance_self(&this, "AddStatus")?;
+            let status = status_arg(&host, args.first(), "AddStatus")?;
+            add_status(lua, &host, &humanoid, &status.0, false, Some(status.1))
+        })?,
+    );
+    methods.insert(
+        "AddCustomStatus",
+        lua.create_function(|lua, (this, name): (AnyUserData, String)| {
+            let (humanoid, host) = instance_self(&this, "AddCustomStatus")?;
+            add_status(lua, &host, &humanoid, &name, true, None)
+        })?,
+    );
+    methods.insert(
+        "HasStatus",
+        lua.create_function(|_, args: Variadic<Value>| {
+            let (this, args) = humanoid_args(args, "HasStatus")?;
+            let (humanoid, host) = instance_self(&this, "HasStatus")?;
+            let status = status_arg(&host, args.first(), "HasStatus")?;
+            Ok(status_folder(&humanoid)
+                .is_some_and(|folder| status_child(&folder, &status.0).is_some()))
+        })?,
+    );
+    methods.insert(
+        "HasCustomStatus",
+        lua.create_function(|_, (this, name): (AnyUserData, String)| {
+            let (humanoid, _) = instance_self(&this, "HasCustomStatus")?;
+            Ok(status_folder(&humanoid)
+                .is_some_and(|folder| status_child(&folder, &name).is_some()))
+        })?,
+    );
+    methods.insert(
+        "RemoveStatus",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            let (this, args) = humanoid_args(args, "RemoveStatus")?;
+            let (humanoid, host) = instance_self(&this, "RemoveStatus")?;
+            let status = status_arg(&host, args.first(), "RemoveStatus")?;
+            remove_status(lua, &host, &humanoid, &status.0, false, Some(status.1))
+        })?,
+    );
+    methods.insert(
+        "RemoveCustomStatus",
+        lua.create_function(|lua, (this, name): (AnyUserData, String)| {
+            let (humanoid, host) = instance_self(&this, "RemoveCustomStatus")?;
+            remove_status(lua, &host, &humanoid, &name, true, None)
+        })?,
+    );
+    methods.insert(
+        "GetStatuses",
+        lua.create_function(|lua, this: AnyUserData| {
+            let (humanoid, _) = instance_self(&this, "GetStatuses")?;
+            let table = lua.create_table()?;
+            if let Some(folder) = status_folder(&humanoid) {
+                let mut index = 1;
+                for child in folder.children() {
+                    if child.class_name() != "BoolValue" {
+                        continue;
+                    }
+                    table.raw_set(index, lua.create_string(child.name())?)?;
+                    index += 1;
+                }
+            }
+            Ok(Value::Table(table))
+        })?,
+    );
+    methods.insert(
+        "GetBodyPartR15",
+        lua.create_function(|lua, (this, part): (AnyUserData, Value)| {
+            let (humanoid, host) = instance_self(&this, "GetBodyPartR15")?;
+            let body_part = match part {
+                Value::UserData(userdata) => {
+                    let part = userdata.borrow::<InstanceData>().map_err(|_| {
+                        mlua::Error::RuntimeError(
+                            "invalid argument #1 to 'GetBodyPartR15' (Instance expected)"
+                                .to_owned(),
+                        )
+                    })?;
+                    let is_model_part = part
+                        .instance
+                        .parent()
+                        .zip(humanoid.parent())
+                        .is_some_and(|(parent, model)| parent.referent() == model.referent());
+                    if is_model_part && part.instance.is_a("BasePart") {
+                        body_part_value(&part.instance.name())
+                    } else {
+                        "Unknown"
+                    }
+                }
+                _ => "Unknown",
+            };
+            Ok(Value::UserData(enum_api::item_value(
+                lua,
+                &host,
+                "BodyPartR15",
+                body_part,
+            )?))
+        })?,
+    );
+    methods.insert(
+        "GetLimb",
+        lua.create_function(|lua, (this, part): (AnyUserData, Value)| {
+            let (humanoid, host) = instance_self(&this, "GetLimb")?;
+            let Value::UserData(userdata) = part else {
+                return Err(mlua::Error::RuntimeError(
+                    "invalid argument #1 to 'GetLimb' (Instance expected)".to_owned(),
+                ));
+            };
+            let part = userdata
+                .borrow::<InstanceData>()
+                .map_err(|_| {
+                    mlua::Error::RuntimeError(
+                        "invalid argument #1 to 'GetLimb' (Instance expected)".to_owned(),
+                    )
+                })?
+                .instance
+                .clone();
+            let model = humanoid.parent().ok_or_else(|| {
+                mlua::Error::RuntimeError(
+                    "GetLimb requires the Humanoid to be parented inside a character model"
+                        .to_owned(),
+                )
+            })?;
+            if part.parent().map(|parent| parent.referent()) != Some(model.referent()) {
+                return Err(mlua::Error::RuntimeError(
+                    "GetLimb requires the part to be parented to the Humanoid's parent".to_owned(),
+                ));
+            }
+            Ok(Value::UserData(enum_api::item_value(
+                lua,
+                &host,
+                "Limb",
+                limb_value(&part.name()),
+            )?))
+        })?,
+    );
+    methods.insert(
+        "ReplaceBodyPartR15",
+        lua.create_function(
+            |lua, (this, body_part, part): (AnyUserData, Value, Value)| {
+                let (humanoid, host) = instance_self(&this, "ReplaceBodyPartR15")?;
+                let body_part = enum_number(&body_part).ok_or_else(|| {
+                    mlua::Error::RuntimeError(
+                        "invalid argument #1 to 'ReplaceBodyPartR15' (BodyPartR15 expected)"
+                            .to_owned(),
+                    )
+                })?;
+                let Some(name) = body_part_name(body_part) else {
+                    return Ok(false);
+                };
+                let Value::UserData(userdata) = part else {
+                    return Err(mlua::Error::RuntimeError(
+                        "invalid argument #2 to 'ReplaceBodyPartR15' (BasePart expected)"
+                            .to_owned(),
+                    ));
+                };
+                let part = userdata
+                    .borrow::<InstanceData>()
+                    .map_err(|_| {
+                        mlua::Error::RuntimeError(
+                            "invalid argument #2 to 'ReplaceBodyPartR15' (BasePart expected)"
+                                .to_owned(),
+                        )
+                    })?
+                    .instance
+                    .clone();
+                if !part.is_a("BasePart") {
+                    return Err(mlua::Error::RuntimeError(
+                        "invalid argument #2 to 'ReplaceBodyPartR15' (BasePart expected)"
+                            .to_owned(),
+                    ));
+                }
+                let Some(model) = humanoid.parent() else {
+                    return Ok(false);
+                };
+                let existing = model
+                    .descendants()
+                    .into_iter()
+                    .find(|descendant| descendant.name() == name && descendant.is_a("BasePart"));
+                let Some(existing) = existing else {
+                    return Ok(false);
+                };
+                if existing.referent() != part.referent() {
+                    let _ = existing.destroy();
+                    part.set_name(name)
+                        .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
+                    part.set_parent(Some(&model))
+                        .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
+                }
+                let humanoid_ref = humanoid.referent();
+                let emissions = call_service_emissions(&host, move |service| {
+                    service.humanoid_build_rig_from_attachments(humanoid_ref)
+                })?;
+                crate::character_api::fire_emissions(lua, &host, &emissions)?;
+                Ok(true)
+            },
+        )?,
+    );
+    methods.insert(
+        "GetCanCollideOnDeath",
+        lua.create_function(|_, (this, part, fallback): (AnyUserData, Value, Value)| {
+            let (humanoid, host) = instance_self(&this, "GetCanCollideOnDeath")?;
+            let _ = &humanoid;
+            let Value::UserData(userdata) = part else {
+                return Err(mlua::Error::RuntimeError(
+                    "invalid argument #1 to 'GetCanCollideOnDeath' (BasePart expected, got nil)"
+                        .to_owned(),
+                ));
+            };
+            let part = userdata
+                .borrow::<InstanceData>()
+                .map_err(|_| {
+                    mlua::Error::RuntimeError(
+                        "invalid argument #1 to 'GetCanCollideOnDeath' (BasePart expected)"
+                            .to_owned(),
+                    )
+                })?
+                .instance
+                .clone();
+            let fallback = match fallback {
+                Value::Boolean(value) => value,
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #2 to 'GetCanCollideOnDeath' (boolean expected, got {})",
+                        other.type_name()
+                    )));
+                }
+            };
+            // This client installs no avatar collision rules, so every part
+            // answers its fallback; the reference documents that as the
+            // "rules leave the normal Dead state in control" case.
+            let _ = (&part, &host);
+            Ok(fallback)
+        })?,
+    );
+    methods.insert(
+        "ApplyAvatarRulesAsync",
+        lua.create_function(|_, (this, rules): (AnyUserData, Value)| {
+            let (_humanoid, host) = instance_self(&this, "ApplyAvatarRulesAsync")?;
+            validate_avatar_rules(&host, &rules, 0)?;
+            // rustblox has no avatar asset pipeline or Avatar Settings store;
+            // the documented contract is a validated no-op.
+            Ok(())
+        })?,
+    );
+    methods.insert(
+        "GetPlayingAnimationTracks",
+        lua.create_function(|lua, this: AnyUserData| {
+            let (humanoid, host) = instance_self(&this, "GetPlayingAnimationTracks")?;
+            let Some(animator) = humanoid.find_first_child_of_class("Animator") else {
+                return Ok(Value::Table(lua.create_table()?));
+            };
+            crate::anim_api::playing_tracks_value(lua, &host, &animator)
+        })?,
+    );
+
     {
         let mut state = host.borrow_mut();
         state.functions.character_methods.extend(methods);
@@ -674,7 +960,7 @@ pub(crate) fn member_function(
     let metadata = host.borrow().metadata.clone();
     let allowed = match class {
         "HumanoidDescription" => DESCRIPTION_METHODS.contains(&key),
-        "Humanoid" => HUMANOID_METHODS.contains(&key),
+        "Humanoid" => HUMANOID_METHODS.contains(&key) || HUMANOID_STATUS_METHODS.contains(&key),
         "Players" => PLAYERS_METHODS.contains(&key),
         "Player" => PLAYER_METHODS.contains(&key),
         _ => {
@@ -682,7 +968,8 @@ pub(crate) fn member_function(
             let description = crate::host::is_a(metadata.as_ref(), class, "HumanoidDescription");
             let players = crate::host::is_a(metadata.as_ref(), class, "Players");
             let player = crate::host::is_a(metadata.as_ref(), class, "Player");
-            (humanoid && HUMANOID_METHODS.contains(&key))
+            (humanoid
+                && (HUMANOID_METHODS.contains(&key) || HUMANOID_STATUS_METHODS.contains(&key)))
                 || (description && DESCRIPTION_METHODS.contains(&key))
                 || (players && PLAYERS_METHODS.contains(&key))
                 || (player && PLAYER_METHODS.contains(&key))
@@ -692,6 +979,288 @@ pub(crate) fn member_function(
         return None;
     }
     host.borrow().functions.character_methods.get(key).cloned()
+}
+
+/// Splits a method call into its receiver and remaining arguments.
+fn humanoid_args(args: Variadic<Value>, member: &str) -> mlua::Result<(AnyUserData, Vec<Value>)> {
+    let mut values = args.to_vec();
+    if values.is_empty() {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{member} expects an Instance receiver"
+        )));
+    }
+    let this = match values.remove(0) {
+        Value::UserData(userdata) => userdata,
+        other => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "{member} expects an Instance receiver, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    Ok((this, values))
+}
+
+/// Reads an optional `Status` argument, defaulting to `Poison`.
+fn status_arg(
+    host: &Rc<RefCell<HostState>>,
+    value: Option<&Value>,
+    member: &str,
+) -> mlua::Result<(String, u32)> {
+    let number = match value {
+        None | Some(Value::Nil) => 0,
+        Some(value) => enum_number(value).ok_or_else(|| {
+            mlua::Error::RuntimeError(format!(
+                "invalid argument #1 to '{member}' (Status expected)"
+            ))
+        })?,
+    };
+    let items = host
+        .borrow()
+        .metadata
+        .enum_items("Status")
+        .unwrap_or_default();
+    let Some((name, _)) = items.iter().find(|(_, item)| *item == number) else {
+        return Err(mlua::Error::RuntimeError(format!(
+            "invalid argument #1 to '{member}' (Status expected)"
+        )));
+    };
+    Ok((name.clone(), number))
+}
+
+/// The `Status` folder child of a Humanoid, when it exists.
+fn status_folder(humanoid: &rbx_dom::Instance) -> Option<rbx_dom::Instance> {
+    humanoid
+        .children()
+        .into_iter()
+        .find(|child| child.class_name() == "Folder" && child.name() == "Status")
+}
+
+/// The named `BoolValue` inside the `Status` folder.
+fn status_child(folder: &rbx_dom::Instance, name: &str) -> Option<rbx_dom::Instance> {
+    folder
+        .children()
+        .into_iter()
+        .find(|child| child.class_name() == "BoolValue" && child.name() == name)
+}
+
+/// The `Status` folder, created and parented on demand.
+fn ensure_status_folder(
+    host: &Rc<RefCell<HostState>>,
+    humanoid: &rbx_dom::Instance,
+) -> mlua::Result<rbx_dom::Instance> {
+    if let Some(folder) = status_folder(humanoid) {
+        return Ok(folder);
+    }
+    let dom = host.borrow().dom.clone();
+    let folder = dom
+        .new_instance_with_parent("Folder", Some(humanoid))
+        .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
+    folder
+        .set_name("Status")
+        .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
+    Ok(folder)
+}
+
+/// Adds one status entry and fires the matching event.
+fn add_status(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    humanoid: &rbx_dom::Instance,
+    name: &str,
+    custom: bool,
+    status_value: Option<u32>,
+) -> mlua::Result<bool> {
+    let folder = ensure_status_folder(host, humanoid)?;
+    if status_child(&folder, name).is_some() {
+        return Ok(false);
+    }
+    let dom = host.borrow().dom.clone();
+    let value = dom
+        .new_instance_with_parent("BoolValue", Some(&folder))
+        .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
+    value
+        .set_name(name)
+        .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
+    let (event, arg) = if custom {
+        (
+            "CustomStatusAdded",
+            EventArg::Value(Variant::String(name.to_owned())),
+        )
+    } else {
+        (
+            "StatusAdded",
+            EventArg::Enum {
+                enumeration: "Status".to_owned(),
+                value: status_value.unwrap_or(0),
+            },
+        )
+    };
+    crate::character_api::fire_emissions(
+        lua,
+        host,
+        &[SignalEmission {
+            instance: humanoid.referent(),
+            target: crate::world::SignalTarget::Named(event.to_owned()),
+            args: vec![arg],
+        }],
+    )?;
+    Ok(true)
+}
+
+/// Removes one status entry and fires the matching event.
+fn remove_status(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    humanoid: &rbx_dom::Instance,
+    name: &str,
+    custom: bool,
+    status_value: Option<u32>,
+) -> mlua::Result<bool> {
+    let Some(folder) = status_folder(humanoid) else {
+        return Ok(false);
+    };
+    let Some(child) = status_child(&folder, name) else {
+        return Ok(false);
+    };
+    child
+        .destroy()
+        .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
+    let (event, arg) = if custom {
+        (
+            "CustomStatusRemoved",
+            EventArg::Value(Variant::String(name.to_owned())),
+        )
+    } else {
+        (
+            "StatusRemoved",
+            EventArg::Enum {
+                enumeration: "Status".to_owned(),
+                value: status_value.unwrap_or(0),
+            },
+        )
+    };
+    crate::character_api::fire_emissions(
+        lua,
+        host,
+        &[SignalEmission {
+            instance: humanoid.referent(),
+            target: crate::world::SignalTarget::Named(event.to_owned()),
+            args: vec![arg],
+        }],
+    )?;
+    Ok(true)
+}
+
+/// The R15 part name of a `BodyPartR15` value.
+fn body_part_name(value: u32) -> Option<&'static str> {
+    Some(match value {
+        0 => "Head",
+        1 => "UpperTorso",
+        2 => "LowerTorso",
+        3 => "LeftFoot",
+        4 => "LeftLowerLeg",
+        5 => "LeftUpperLeg",
+        6 => "RightFoot",
+        7 => "RightLowerLeg",
+        8 => "RightUpperLeg",
+        9 => "LeftHand",
+        10 => "LeftLowerArm",
+        11 => "LeftUpperArm",
+        12 => "RightHand",
+        13 => "RightLowerArm",
+        14 => "RightUpperArm",
+        15 => "HumanoidRootPart",
+        _ => return None,
+    })
+}
+
+/// The `BodyPartR15` item name of a part name.
+fn body_part_value(name: &str) -> &'static str {
+    match name {
+        "Head" => "Head",
+        "UpperTorso" => "UpperTorso",
+        "LowerTorso" => "LowerTorso",
+        "LeftFoot" => "LeftFoot",
+        "LeftLowerLeg" => "LeftLowerLeg",
+        "LeftUpperLeg" => "LeftUpperLeg",
+        "RightFoot" => "RightFoot",
+        "RightLowerLeg" => "RightLowerLeg",
+        "RightUpperLeg" => "RightUpperLeg",
+        "LeftHand" => "LeftHand",
+        "LeftLowerArm" => "LeftLowerArm",
+        "LeftUpperArm" => "LeftUpperArm",
+        "RightHand" => "RightHand",
+        "RightLowerArm" => "RightLowerArm",
+        "RightUpperArm" => "RightUpperArm",
+        "HumanoidRootPart" => "RootPart",
+        _ => "Unknown",
+    }
+}
+
+/// The `Limb` item name of a part name, for R6 and R15 names.
+fn limb_value(name: &str) -> &'static str {
+    match name {
+        "Head" => "Head",
+        "Torso" | "UpperTorso" | "LowerTorso" => "Torso",
+        "Left Arm" | "LeftUpperArm" | "LeftLowerArm" | "LeftHand" => "LeftArm",
+        "Right Arm" | "RightUpperArm" | "RightLowerArm" | "RightHand" => "RightArm",
+        "Left Leg" | "LeftUpperLeg" | "LeftLowerLeg" | "LeftFoot" => "LeftLeg",
+        "Right Leg" | "RightUpperLeg" | "RightLowerLeg" | "RightFoot" => "RightLeg",
+        _ => "Unknown",
+    }
+}
+
+/// Validates the `ApplyAvatarRulesAsync` argument tree, which the reference
+/// says is checked in full before anything is applied.
+fn validate_avatar_rules(
+    host: &Rc<RefCell<HostState>>,
+    value: &Value,
+    depth: usize,
+) -> mlua::Result<()> {
+    if depth > 8 {
+        return Err(mlua::Error::RuntimeError(
+            "ApplyAvatarRulesAsync: the avatar rules table nests too deeply".to_owned(),
+        ));
+    }
+    match value {
+        Value::Nil => Ok(()),
+        Value::UserData(userdata) => {
+            let data = userdata.borrow::<InstanceData>().map_err(|_| {
+                mlua::Error::RuntimeError(
+                    "ApplyAvatarRulesAsync expects an AvatarRules instance, a table, or nil"
+                        .to_owned(),
+                )
+            })?;
+            let class = data.instance.class_name();
+            if class == "AvatarRules" {
+                Ok(())
+            } else {
+                Err(mlua::Error::RuntimeError(format!(
+                    "ApplyAvatarRulesAsync expects an AvatarRules instance, got {class}"
+                )))
+            }
+        }
+        Value::Table(table) => {
+            for pair in table.clone().pairs::<Value, Value>() {
+                let (key, entry) = pair?;
+                if !matches!(key, Value::String(_)) {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "ApplyAvatarRulesAsync: invalid avatar rules key ({})",
+                        key.type_name()
+                    )));
+                }
+                validate_avatar_rules(host, &entry, depth + 1)?;
+            }
+            let _ = host;
+            Ok(())
+        }
+        Value::Boolean(_) | Value::Integer(_) | Value::Number(_) | Value::String(_) => Ok(()),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "ApplyAvatarRulesAsync: invalid avatar rules value ({})",
+            other.type_name()
+        ))),
+    }
 }
 
 /// A parsed emote table entry.

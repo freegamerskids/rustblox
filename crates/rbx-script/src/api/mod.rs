@@ -1062,4 +1062,6 @@ pub(crate) fn instance_destroyed(host: &Rc<RefCell<HostState>>, referent: rbx_va
     host.borrow_mut()
         .collision_subscriptions
         .retain(|_, subscription| subscription.part != referent);
+    crate::curve_api::instance_destroyed(host, referent);
+    host.borrow_mut().content_state.forget(referent);
 }

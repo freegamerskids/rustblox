@@ -186,6 +186,7 @@ pub(crate) fn register(lua: &Lua) -> mlua::Result<()> {
     sequences::register(lua)?;
     font::register(lua)?;
     tween::register(lua)?;
+    crate::curve_api::register(lua)?;
     Ok(())
 }
 

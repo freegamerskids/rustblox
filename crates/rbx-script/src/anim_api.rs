@@ -33,10 +33,14 @@ pub(crate) const TRACK_DOMAIN: u16 = 1;
 const TWEEN_METHODS: [&str; 3] = ["Create", "GetValue", "GetValueFromTweenInfo"];
 
 /// The `Animator` functions answered by the provider.
-const ANIMATOR_METHODS: [&str; 3] = [
-    "LoadAnimation",
+const ANIMATOR_METHODS: [&str; 7] = [
+    "ApplyJointVelocities",
     "GetPlayingAnimationTracks",
     "GetPlayingAnimationTracksCoreScript",
+    "GetTrackByAnimationId",
+    "LoadAnimation",
+    "RegisterEvaluationParallelCallback",
+    "StepAnimations",
 ];
 
 /// Creates the tween and animation functions and stores them for member
@@ -151,25 +155,96 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         "GetPlayingAnimationTracks",
         lua.create_function(|lua, this: AnyUserData| {
             let (instance, host) = instance_self(&this)?;
-            let metadata = host.borrow().metadata.clone();
-            if !host::is_a(metadata.as_ref(), instance.class_name(), "Animator") {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "GetPlayingAnimationTracks is not a valid member of {}",
-                    instance.class_name()
-                )));
-            }
+            require_animator(&host, &instance, "GetPlayingAnimationTracks")?;
+            playing_tracks_value(lua, &host, &instance)
+        })?,
+    ));
+    functions.push((
+        "StepAnimations",
+        lua.create_function(|lua, (this, delta): (AnyUserData, Value)| {
+            let (instance, host) = instance_self(&this)?;
+            require_animator(&host, &instance, "StepAnimations")?;
+            let delta = match delta {
+                Value::Number(value) => value,
+                Value::Integer(value) => value as f64,
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #1 to 'StepAnimations' (number expected, got {})",
+                        other.type_name()
+                    )));
+                }
+            };
+            advance_animations(lua, &host, delta).map_err(script_to_lua)?;
+            apply_animation_transforms(&host).map_err(script_to_lua)?;
+            Ok(())
+        })?,
+    ));
+    functions.push((
+        "GetTrackByAnimationId",
+        lua.create_function(|lua, (this, id): (AnyUserData, Value)| {
+            let (instance, host) = instance_self(&this)?;
+            require_animator(&host, &instance, "GetTrackByAnimationId")?;
+            let id = match id {
+                Value::String(text) => text
+                    .to_str()
+                    .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?
+                    .to_string(),
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #1 to 'GetTrackByAnimationId' (ContentId expected, got {})",
+                        other.type_name()
+                    )));
+                }
+            };
             let handles = {
                 let provider = provider(&host)?;
                 provider.borrow_mut().playing_tracks(instance.referent())
             };
-            let tracks = lua.create_table()?;
-            for (index, handle) in handles.into_iter().enumerate() {
-                tracks.set(
-                    index + 1,
-                    crate::datatypes::animation::track_value(lua, &host, handle.0)?,
-                )?;
+            for handle in handles {
+                let info = {
+                    let provider = provider(&host)?;
+                    provider.borrow_mut().track_info(handle)
+                };
+                let Some(info) = info else { continue };
+                let animation = host.borrow().instance(info.animation);
+                let Some(animation) = animation else {
+                    continue;
+                };
+                let matches = matches!(
+                    animation.get_property("AnimationId"),
+                    Some(Variant::ContentId(content)) if content.0 == id
+                );
+                if matches {
+                    return Ok(Value::UserData(
+                        crate::datatypes::animation::track_value(lua, &host, handle.0)?,
+                    ));
+                }
             }
-            Ok(Value::Table(tracks))
+            Ok(Value::Nil)
+        })?,
+    ));
+    functions.push((
+        "ApplyJointVelocities",
+        lua.create_function(|_, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            require_animator(&host, &instance, "ApplyJointVelocities")?;
+            Err::<(), _>(mlua::Error::RuntimeError(
+                "Animator:ApplyJointVelocities requires the physics assembly velocities, \
+                 which this host does not compute; drive joints through AnimationTracks"
+                    .to_owned(),
+            ))
+        })?,
+    ));
+    functions.push((
+        "RegisterEvaluationParallelCallback",
+        lua.create_function(|_, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            require_animator(&host, &instance, "RegisterEvaluationParallelCallback")?;
+            Err::<(), _>(mlua::Error::RuntimeError(
+                "Animator:RegisterEvaluationParallelCallback requires parallel Luau animation \
+                 evaluation, which this host does not run"
+                    .to_owned(),
+            ))
         })?,
     ));
     // The core-facing spelling of the same read; the pinned AvatarMood
@@ -638,6 +713,43 @@ fn goal_table(
     }
     goals.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(goals)
+}
+
+/// Requires an `Animator` receiver for an animator-only method.
+fn require_animator(
+    host: &Rc<RefCell<HostState>>,
+    instance: &Instance,
+    member: &str,
+) -> mlua::Result<()> {
+    let metadata = host.borrow().metadata.clone();
+    if host::is_a(metadata.as_ref(), instance.class_name(), "Animator") {
+        Ok(())
+    } else {
+        Err(mlua::Error::RuntimeError(format!(
+            "{member} is not a valid member of {}",
+            instance.class_name()
+        )))
+    }
+}
+
+/// The array of playing `AnimationTrack` objects of an `Animator`.
+pub(crate) fn playing_tracks_value(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    animator: &Instance,
+) -> mlua::Result<Value> {
+    let handles = {
+        let provider = provider(host).map_err(script_to_lua)?;
+        provider.borrow_mut().playing_tracks(animator.referent())
+    };
+    let tracks = lua.create_table()?;
+    for (index, handle) in handles.into_iter().enumerate() {
+        tracks.set(
+            index + 1,
+            crate::datatypes::animation::track_value(lua, host, handle.0)?,
+        )?;
+    }
+    Ok(Value::Table(tracks))
 }
 
 fn provider(host: &Rc<RefCell<HostState>>) -> Result<Rc<RefCell<dyn AnimProvider>>, ScriptError> {

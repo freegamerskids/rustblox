@@ -156,7 +156,7 @@ pub(crate) fn fire_input(
             input,
             game_processed_event,
         } if !*game_processed_event => {
-            if is_activation_input(input) {
+            if is_activation_input(host, input) {
                 fire_activation(lua, host, "Activated")?;
             }
         }
@@ -164,7 +164,7 @@ pub(crate) fn fire_input(
             input,
             game_processed_event,
         } if !*game_processed_event => {
-            if is_activation_input(input) {
+            if is_activation_input(host, input) {
                 fire_activation(lua, host, "Deactivated")?;
             }
         }
@@ -292,8 +292,12 @@ fn is_character(instance: &Instance) -> bool {
             .any(|child| child.is_a("Humanoid"))
 }
 
-fn is_activation_input(input: &Rc<dyn InputObjectView>) -> bool {
-    input.user_input_type() == MOUSE_BUTTON_1
+fn is_activation_input(host: &Rc<RefCell<HostState>>, input: &Rc<dyn InputObjectView>) -> bool {
+    if input.user_input_type() == MOUSE_BUTTON_1 {
+        return true;
+    }
+    let binding = (input.user_input_type(), input.key_code());
+    host.borrow().activation_bindings.contains(&binding)
 }
 
 fn require_class(

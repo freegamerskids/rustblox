@@ -16,10 +16,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use mlua::{AnyUserData, Lua, MultiValue, Value};
+use mlua::{AnyUserData, Function, Lua, MultiValue, Value};
 use rbx_dom::Instance;
 use rbx_variant::{EnumValue, Ref, Variant};
 
+use crate::ScriptContextKind;
 use crate::error::ScriptError;
 use crate::host::{HostState, is_a};
 use crate::instance_api::{self, InstanceData};
@@ -205,6 +206,199 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         "CanUsersChatAsync",
         lua.create_function(|_, (_this, _from, _to): (AnyUserData, Value, Value)| Ok(true))?,
     );
+    // The legacy `Chat` service wrappers. `Chat`/`ChatLocal` fire `Chatted`
+    // and render the message through the native text-chat bubble surface;
+    // the filter wrappers return the input because this client has no remote
+    // text filter over its local loopback chat.
+    for name in ["Chat", "ChatLocal"] {
+        methods.insert(
+            name,
+            lua.create_function(
+                move |lua, (this, adornee, message, color): (AnyUserData, Value, Value, Value)| {
+                    let (_service, host) = instance_self(&this)?;
+                    let adornee = match adornee {
+                        Value::UserData(userdata) => userdata
+                            .borrow::<InstanceData>()
+                            .map_err(|_| {
+                                mlua::Error::RuntimeError(format!(
+                                    "invalid argument #1 to '{name}' (Instance expected)"
+                                ))
+                            })?
+                            .instance
+                            .clone(),
+                        other => {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "invalid argument #1 to '{name}' (Instance expected, got {})",
+                                other.type_name()
+                            )));
+                        }
+                    };
+                    let message = match message {
+                        Value::String(text) => text
+                            .to_str()
+                            .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?
+                            .to_string(),
+                        other => {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "invalid argument #2 to '{name}' (string expected, got {})",
+                                other.type_name()
+                            )));
+                        }
+                    };
+                    let color = match color {
+                        Value::Nil => 0,
+                        value => value
+                            .as_userdata()
+                            .and_then(|userdata| {
+                                userdata
+                                    .borrow::<crate::enum_api::EnumItemData>()
+                                    .ok()
+                                    .map(|item| item.value)
+                            })
+                            .ok_or_else(|| {
+                                mlua::Error::RuntimeError(format!(
+                                    "invalid argument #3 to '{name}' (ChatColor expected)"
+                                ))
+                            })?,
+                    };
+                    if let Some(service) = find_service(&host, "TextChatService") {
+                        display_bubble(lua, &host, &service, &adornee, message.clone())
+                            .map_err(mlua::Error::from)?;
+                    }
+                    crate::signal_api::fire_named(
+                        lua,
+                        &host,
+                        this.borrow::<InstanceData>()
+                            .map_err(|_| {
+                                mlua::Error::RuntimeError(format!(
+                                    "invalid argument to '{name}' (Chat expected)"
+                                ))
+                            })?
+                            .instance
+                            .referent(),
+                        "Chatted",
+                        vec![
+                            Value::UserData(crate::instance_api::instance_value(
+                                lua, &host, &adornee,
+                            )?),
+                            Value::String(lua.create_string(&message)?),
+                            crate::anim_api::enum_item_for_value(lua, &host, "ChatColor", color)?,
+                        ],
+                    )
+                    .map_err(mlua::Error::from)?;
+                    Ok(())
+                },
+            )?,
+        );
+    }
+    for name in [
+        "FilterStringAsync",
+        "FilterStringForBroadcast",
+        "FilterStringForPlayerAsync",
+    ] {
+        methods.insert(
+            name,
+            lua.create_function(move |_, args: MultiValue| {
+                let values = args.into_vec();
+                if values.is_empty() {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "{name} expects a Chat receiver"
+                    )));
+                }
+                let text = match values.get(1) {
+                    Some(Value::String(text)) => text.clone(),
+                    _ => {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "invalid argument #1 to '{name}' (string expected)"
+                        )));
+                    }
+                };
+                Ok(Value::String(text))
+            })?,
+        );
+    }
+    methods.insert(
+        "RegisterChatCallback",
+        lua.create_function(
+            |_, (this, callback_type, callback): (AnyUserData, Value, Function)| {
+                let (_, host) = instance_self(&this)?;
+                let kind = callback_type_value(&callback_type).ok_or_else(|| {
+                    mlua::Error::RuntimeError(
+                        "invalid argument #1 to 'RegisterChatCallback' (ChatCallbackType expected)"
+                            .to_owned(),
+                    )
+                })?;
+                if kind == 17 && host.borrow().kind == ScriptContextKind::Client {
+                    return Err(mlua::Error::RuntimeError(
+                        "OnServerReceivingMessage can only be registered on the server".to_owned(),
+                    ));
+                }
+                if kind != 17 && host.borrow().kind == ScriptContextKind::Server {
+                    return Err(mlua::Error::RuntimeError(
+                        "this chat callback can only be registered on the client".to_owned(),
+                    ));
+                }
+                host.borrow_mut().chat_callbacks.insert(kind, callback);
+                Ok(())
+            },
+        )?,
+    );
+    methods.insert(
+        "InvokeChatCallback",
+        lua.create_function(|_, args: MultiValue| {
+            let mut values = args.into_vec();
+            if values.is_empty() {
+                return Err(mlua::Error::RuntimeError(
+                    "InvokeChatCallback expects a Chat receiver".to_owned(),
+                ));
+            }
+            let this = match values.remove(0) {
+                Value::UserData(userdata) => userdata,
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "InvokeChatCallback expects a Chat receiver, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            let (_, host) = instance_self(&this)?;
+            let callback_type = values.first().cloned().unwrap_or(Value::Nil);
+            let kind = callback_type_value(&callback_type).ok_or_else(|| {
+                mlua::Error::RuntimeError(
+                    "invalid argument #1 to 'InvokeChatCallback' (ChatCallbackType expected)"
+                        .to_owned(),
+                )
+            })?;
+            let callback = host.borrow().chat_callbacks.get(&kind).cloned();
+            let Some(callback) = callback else {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "no chat callback is registered for ChatCallbackType {kind}"
+                )));
+            };
+            let arguments = MultiValue::from_vec(values.drain(1..).collect());
+            let result = callback.call::<MultiValue>(arguments)?;
+            Ok(result)
+        })?,
+    );
+    methods.insert(
+        "SetBubbleChatSettings",
+        lua.create_function(|_, (this, settings): (AnyUserData, Value)| {
+            let (_, host) = instance_self(&this)?;
+            if host.borrow().kind != ScriptContextKind::Client {
+                return Err(mlua::Error::RuntimeError(
+                    "SetBubbleChatSettings can only be called on the client".to_owned(),
+                ));
+            }
+            if !matches!(settings, Value::Table(_)) {
+                return Err(mlua::Error::RuntimeError(
+                    "invalid argument #1 to 'SetBubbleChatSettings' (table expected)".to_owned(),
+                ));
+            }
+            // The native bubble surface has no configurable settings, so a
+            // validated call changes nothing.
+            Ok(())
+        })?,
+    );
     methods.insert(
         "CanUsersDirectChatAsync",
         lua.create_function(|lua, (_this, _from, users): (AnyUserData, Value, Value)| {
@@ -306,6 +500,19 @@ pub(crate) fn member_function(
 ) -> Option<mlua::Function> {
     let class = instance.class_name();
     let allowed = match class {
+        "Chat" => matches!(
+            key,
+            "CanUserChatAsync"
+                | "CanUsersChatAsync"
+                | "Chat"
+                | "ChatLocal"
+                | "FilterStringAsync"
+                | "FilterStringForBroadcast"
+                | "FilterStringForPlayerAsync"
+                | "InvokeChatCallback"
+                | "RegisterChatCallback"
+                | "SetBubbleChatSettings"
+        ),
         "TextChannel" => matches!(
             key,
             "SendAsync"
@@ -1350,6 +1557,19 @@ fn number_argument(value: &Value) -> mlua::Result<i64> {
             "expected a user id number, got {}",
             other.type_name()
         ))),
+    }
+}
+
+/// The numeric `ChatCallbackType` of an enum item argument.
+fn callback_type_value(value: &Value) -> Option<u32> {
+    match value {
+        Value::UserData(userdata) if userdata.is::<crate::enum_api::EnumItemData>() => userdata
+            .borrow::<crate::enum_api::EnumItemData>()
+            .ok()
+            .map(|item| item.value),
+        Value::Integer(value) => u32::try_from(*value).ok(),
+        Value::Number(value) if value.is_finite() && *value >= 0.0 => Some(*value as u32),
+        _ => None,
     }
 }
 

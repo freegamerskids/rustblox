@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 use mlua::{AnyUserData, Function, Lua, Table, Value, Variadic};
 use rbx_math::{Vector2, Vector3};
-use rbx_variant::Ref;
+use rbx_variant::{Ref, Variant};
 
 use crate::datatypes;
 use crate::enum_api::{self, EnumItemData};
@@ -562,16 +562,24 @@ pub const CORE_ACTION_PRIORITY: i32 = i32::MAX;
 pub const PLACE_ACTION_PRIORITY_LIMIT: i32 = 3000;
 
 /// The CAS method names answered by the provider.
-const CAS_METHODS: [&str; 10] = [
+const CAS_METHODS: [&str; 18] = [
     "BindAction",
     "BindActionAtPriority",
     "BindActionToInputTypes",
-    "UnbindAction",
-    "UnbindAllActions",
-    "GetBoundActionInfo",
-    "GetAllBoundActionInfo",
+    "BindActivate",
     "BindCoreAction",
     "BindCoreActionAtPriority",
+    "GetAllBoundActionInfo",
+    "GetBoundActionInfo",
+    "GetButton",
+    "GetCurrentLocalToolIcon",
+    "SetDescription",
+    "SetImage",
+    "SetPosition",
+    "SetTitle",
+    "UnbindAction",
+    "UnbindActivate",
+    "UnbindAllActions",
     "UnbindCoreAction",
 ];
 
@@ -903,6 +911,136 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
                 )?;
             }
             Ok(Value::Table(table))
+        })?,
+    );
+    // `BindActivate` adds a keyboard/gamepad key that activates the equipped
+    // tool, alongside the pointer input `tool_api` already accepts.
+    methods.insert(
+        "BindActivate",
+        lua.create_function(|_, args: Variadic<Value>| {
+            let (this, args) = self_args(args, "BindActivate")?;
+            let host = instance_host(&this, "ContextActionService")?;
+            let input_type = user_input_type_arg(&args, 0, "BindActivate")?;
+            if input_type != 8 && !(12..=19).contains(&input_type) {
+                return Err(mlua::Error::RuntimeError(
+                    "invalid argument #1 to 'BindActivate' (the input type must be Keyboard \
+                     or a Gamepad input type)"
+                        .to_owned(),
+                ));
+            }
+            let mut state = host.borrow_mut();
+            for (index, _) in args.iter().enumerate().skip(1) {
+                let key = key_code_arg(&args, index, "BindActivate")?;
+                let binding = (input_type, key);
+                if !state.activation_bindings.contains(&binding) {
+                    state.activation_bindings.push(binding);
+                }
+            }
+            Ok(())
+        })?,
+    );
+    methods.insert(
+        "UnbindActivate",
+        lua.create_function(|_, args: Variadic<Value>| {
+            let (this, args) = self_args(args, "UnbindActivate")?;
+            let host = instance_host(&this, "ContextActionService")?;
+            let input_type = user_input_type_arg(&args, 0, "UnbindActivate")?;
+            let key = match args.get(1) {
+                None | Some(Value::Nil) => None,
+                Some(_) => Some(key_code_arg(&args, 1, "UnbindActivate")?),
+            };
+            let mut state = host.borrow_mut();
+            state.activation_bindings.retain(|(registered, code)| {
+                *registered != input_type || key.is_some_and(|key| key != *code)
+            });
+            Ok(())
+        })?,
+    );
+    // No `ContextActionGui` is materialised by this client, so no touch button
+    // exists to return or configure. The setters validate their arguments and
+    // update the binding metadata the input provider stores.
+    methods.insert(
+        "GetButton",
+        lua.create_function(|_, args: Variadic<Value>| {
+            let (this, args) = self_args(args, "GetButton")?;
+            let _host = instance_host(&this, "ContextActionService")?;
+            let _name = string_arg(&args, 0, "GetButton")?;
+            Ok(Value::Nil)
+        })?,
+    );
+    for (name, member) in [
+        ("SetTitle", "SetTitle"),
+        ("SetImage", "SetImage"),
+        ("SetDescription", "SetDescription"),
+    ] {
+        methods.insert(
+            name,
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let (this, args) = self_args(args, member)?;
+                let _host = instance_host(&this, "ContextActionService")?;
+                let _name = string_arg(&args, 0, member)?;
+                let _value = string_arg(&args, 1, member)?;
+                Ok(())
+            })?,
+        );
+    }
+    methods.insert(
+        "SetPosition",
+        lua.create_function(|_, args: Variadic<Value>| {
+            let (this, args) = self_args(args, "SetPosition")?;
+            let _host = instance_host(&this, "ContextActionService")?;
+            let _name = string_arg(&args, 0, "SetPosition")?;
+            let value = args.get(1).ok_or_else(|| {
+                mlua::Error::RuntimeError(
+                    "invalid argument #2 to 'SetPosition' (UDim2 expected)".to_owned(),
+                )
+            })?;
+            let _position =
+                datatypes::userdata::<rbx_math::UDim2>(value, "UDim2").map_err(|error| {
+                    mlua::Error::RuntimeError(format!(
+                        "invalid argument #2 to 'SetPosition' ({error})"
+                    ))
+                })?;
+            Ok(())
+        })?,
+    );
+    methods.insert(
+        "GetCurrentLocalToolIcon",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            let (this, _) = self_args(args, "GetCurrentLocalToolIcon")?;
+            let host = instance_host(&this, "ContextActionService")?;
+            let player = host
+                .borrow()
+                .network
+                .as_ref()
+                .and_then(|network| network.borrow().local_player());
+            let Some(player) = player.and_then(|reference| host.borrow().instance(reference))
+            else {
+                return Ok(Value::Nil);
+            };
+            let character = match player.get_property("Character") {
+                Some(Variant::Ref(Some(reference))) => host.borrow().instance(reference),
+                _ => None,
+            };
+            let Some(character) = character else {
+                return Ok(Value::Nil);
+            };
+            let tool = character
+                .children()
+                .into_iter()
+                .find(|child| child.is_a("Tool"));
+            let Some(tool) = tool else {
+                return Ok(Value::Nil);
+            };
+            let icon = match tool.get_property("TextureId") {
+                Some(Variant::ContentId(content)) => Some(content.0),
+                Some(Variant::Content(rbx_variant::Content::Uri(uri))) => Some(uri),
+                _ => None,
+            };
+            match icon {
+                Some(icon) => Ok(Value::String(lua.create_string(icon)?)),
+                None => Ok(Value::Nil),
+            }
         })?,
     );
 

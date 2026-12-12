@@ -395,3 +395,43 @@ fn locally_authored_sequence_drives_the_joint() {
         Some(Variant::CFrame(CFrame::IDENTITY))
     );
 }
+
+const TRACK_STATE_MACHINE: &str = r#"
+local track = workspace.Rig.Animator:LoadAnimation(workspace.Anim)
+local stopped, ended = false, false
+track.Stopped:Connect(function() stopped = true end)
+track.Ended:Connect(function() ended = true end)
+track:Play(0, 1, 1)
+local frame = 0
+game:GetService("RunService").Heartbeat:Connect(function()
+    frame += 1
+    if frame == 15 then
+        track:AdjustSpeed(0)
+        print("frozen", track.IsPlaying, math.abs(track.TimePosition - 0.25) < 0.03,
+            track.Speed == 0)
+    elseif frame == 30 then
+        track:AdjustWeight(0.5, 0)
+        print("weight", track.WeightTarget == 0.5, track.IsPlaying)
+    elseif frame == 45 then
+        track:Stop(0.5)
+        print("stop", not track.IsPlaying, stopped, not ended, track.WeightTarget == 0)
+    elseif frame == 90 then
+        print("ended", ended, not track.IsPlaying)
+    end
+end)
+"#;
+
+#[test]
+fn track_freezes_fades_and_ends_across_calls() {
+    let (dom, _, _) = animation_place(TRACK_STATE_MACHINE);
+    let (_, lines) = run_place(dom, 90);
+    assert_eq!(
+        lines,
+        [
+            "frozen true true true",
+            "weight true true",
+            "stop true true true true",
+            "ended true true"
+        ]
+    );
+}

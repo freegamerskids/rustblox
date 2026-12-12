@@ -383,6 +383,22 @@ pub(crate) struct HostState {
     pub(crate) content_asset_keys: std::collections::BTreeMap<i64, String>,
     /// The fallback decryption key registered through `ContentProvider`.
     pub(crate) content_default_key: Option<String>,
+    /// Key storage of the curve instances (`FloatCurve`, `ValueCurve`, ...).
+    pub(crate) curves: crate::curve_api::CurveStates,
+    /// Animation-graph parameters set through `AnimationTrack:SetParameter`.
+    pub(crate) track_parameters: HashMap<u64, HashMap<String, Variant>>,
+    /// Animation-graph targets set through `AnimationTrack:SetTargetInstance`.
+    pub(crate) track_targets: HashMap<(u64, String), Option<Ref>>,
+    /// `(UserInputType, KeyCode)` pairs registered by
+    /// `ContextActionService:BindActivate`; pressing one activates the
+    /// equipped tool, like mouse button 1.
+    pub(crate) activation_bindings: Vec<(u32, u32)>,
+    /// Functions registered through the legacy `Chat:RegisterChatCallback`,
+    /// keyed by `ChatCallbackType` value.
+    pub(crate) chat_callbacks: HashMap<u32, Function>,
+    /// Per-instance state of the content classes this host owns (rig
+    /// descriptions, feature-search parameters, camera roll, ...).
+    pub(crate) content_state: crate::content_state::ContentStates,
     /// Remote-function callbacks assigned on the server.
     pub(crate) on_server_invoke: HashMap<Ref, Function>,
     /// Remote-function callbacks assigned on the client.
@@ -609,6 +625,12 @@ impl HostState {
             content_waits: Vec::new(),
             content_asset_keys: std::collections::BTreeMap::new(),
             content_default_key: None,
+            curves: HashMap::new(),
+            track_parameters: HashMap::new(),
+            track_targets: HashMap::new(),
+            activation_bindings: Vec::new(),
+            chat_callbacks: HashMap::new(),
+            content_state: crate::content_state::ContentStates::default(),
             on_server_invoke: HashMap::new(),
             on_client_invoke: HashMap::new(),
             remote_calls: HashMap::new(),

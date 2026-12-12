@@ -13,7 +13,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use mlua::{AnyUserData, Function, Lua, MultiValue, Value, Variadic};
+use mlua::{AnyUserData, Function, Lua, MultiValue, Table, Value, Variadic};
 use rbx_math::{CFrame, Ray, Vector2, Vector3};
 use rbx_variant::{Ref, Variant};
 
@@ -167,14 +167,475 @@ pub(crate) fn member_function(
         "GetRenderCFrame" => lua
             .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<Value> {
                 let (this, _) = self_args(args, "GetRenderCFrame")?;
-                let (instance, _) = instance_self(&this)?;
-                let cframe = camera_cframe(&instance);
+                let (instance, host) = instance_self(&this)?;
+                let mut cframe = camera_cframe(&instance);
+                let roll = {
+                    let state = host.borrow();
+                    state
+                        .content_state
+                        .cameras
+                        .get(&instance.referent())
+                        .map(|camera| camera.roll)
+                        .unwrap_or(0.0)
+                };
+                if roll != 0.0 {
+                    cframe = cframe * CFrame::from_axis_angle(Vector3::Z_AXIS, roll);
+                }
                 let cframe = datatypes::create_userdata(lua, cframe)?;
                 Ok(Value::UserData(cframe))
             })
             .ok(),
+        // The deprecated pose helpers. Their documented arguments, units and
+        // return shapes are in the Creator Hub `Camera` reference; the two
+        // speed getters are documented as nonfunctional and answer zero.
+        "GetPanSpeed" | "GetTiltSpeed" => lua
+            .create_function(move |_, this: AnyUserData| {
+                let _ = instance_self(&this)?;
+                Ok(0.0_f32)
+            })
+            .ok(),
+        "GetRoll" => lua
+            .create_function(move |_, this: AnyUserData| {
+                let (instance, host) = instance_self(&this)?;
+                let roll = host
+                    .borrow()
+                    .content_state
+                    .cameras
+                    .get(&instance.referent())
+                    .map(|camera| camera.roll)
+                    .unwrap_or(0.0);
+                Ok(roll)
+            })
+            .ok(),
+        "SetRoll" => lua
+            .create_function(move |_, (this, roll): (AnyUserData, Value)| {
+                let (instance, host) = instance_self(&this)?;
+                let roll = number_arg(&roll, "SetRoll")?;
+                // The reference restricts the roll to `Scriptable` cameras and
+                // drops it when the camera leaves that type.
+                if camera_type_value(&instance) != 6 {
+                    return Ok(());
+                }
+                host.borrow_mut()
+                    .content_state
+                    .camera(instance.referent())
+                    .roll = roll;
+                Ok(())
+            })
+            .ok(),
+        "SetCameraPanMode" => lua
+            .create_function(move |_, args: Variadic<Value>| {
+                let (this, args) = self_args(args, "SetCameraPanMode")?;
+                let (instance, host) = instance_self(&this)?;
+                let mode = match args.first() {
+                    None | Some(Value::Nil) => 0,
+                    Some(value) => enum_number(value).ok_or_else(|| {
+                        mlua::Error::RuntimeError(
+                            "invalid argument #1 to 'SetCameraPanMode' (CameraPanMode expected)"
+                                .to_owned(),
+                        )
+                    })?,
+                };
+                if mode > 1 {
+                    return Err(mlua::Error::RuntimeError(
+                        "invalid argument #1 to 'SetCameraPanMode' (CameraPanMode expected)"
+                            .to_owned(),
+                    ));
+                }
+                host.borrow_mut()
+                    .content_state
+                    .camera(instance.referent())
+                    .pan_mode = mode;
+                Ok(())
+            })
+            .ok(),
+        "Interpolate" => lua
+            .create_function(
+                move |_,
+                      (this, end_cframe, end_focus, duration): (
+                    AnyUserData,
+                    Value,
+                    Value,
+                    Value,
+                )| {
+                    let (instance, host) = instance_self(&this)?;
+                    if camera_type_value(&instance) != 6 {
+                        return Err(mlua::Error::RuntimeError(
+                            "Interpolate is only available on a Scriptable camera".to_owned(),
+                        ));
+                    }
+                    let end_cframe =
+                        datatypes::userdata::<CFrame>(&end_cframe, "CFrame").map_err(|error| {
+                            mlua::Error::RuntimeError(format!(
+                                "invalid argument #1 to 'Interpolate' ({error})"
+                            ))
+                        })?;
+                    let end_focus =
+                        datatypes::userdata::<CFrame>(&end_focus, "CFrame").map_err(|error| {
+                            mlua::Error::RuntimeError(format!(
+                                "invalid argument #2 to 'Interpolate' ({error})"
+                            ))
+                        })?;
+                    let duration = number_arg(&duration, "Interpolate")?.max(0.0) as f64;
+                    let start_cframe = camera_cframe(&instance);
+                    let start_focus = match instance.get_property("Focus") {
+                        Some(Variant::CFrame(focus)) => focus,
+                        _ => CFrame::new(0.0, 0.0, -5.0),
+                    };
+                    let mut state = host.borrow_mut();
+                    let camera = state.content_state.camera(instance.referent());
+                    camera.interpolation = Some(crate::content_state::CameraInterpolation {
+                        start_cframe,
+                        end_cframe,
+                        start_focus,
+                        end_focus,
+                        elapsed: 0.0,
+                        duration,
+                    });
+                    Ok(())
+                },
+            )
+            .ok(),
+        "PanUnits" => lua
+            .create_function(move |_, (this, units): (AnyUserData, Value)| {
+                let (instance, host) = instance_self(&this)?;
+                let units = number_arg(&units, "PanUnits")?;
+                let angle = units * 45.0_f32.to_radians();
+                orbit_camera(&instance, &host, angle, None);
+                Ok(())
+            })
+            .ok(),
+        "TiltUnits" => lua
+            .create_function(move |_, (this, units): (AnyUserData, Value)| {
+                let (instance, host) = instance_self(&this)?;
+                let units = number_arg(&units, "TiltUnits")?;
+                let angle = units * 10.0_f32.to_radians();
+                let constrained = orbit_camera(&instance, &host, 0.0, Some(angle));
+                Ok(constrained)
+            })
+            .ok(),
+        "ZoomToExtents" => lua
+            .create_function(
+                move |_, (this, cframe, size): (AnyUserData, Value, Value)| {
+                    let (instance, _) = instance_self(&this)?;
+                    let bounding =
+                        datatypes::userdata::<CFrame>(&cframe, "CFrame").map_err(|error| {
+                            mlua::Error::RuntimeError(format!(
+                                "invalid argument #1 to 'ZoomToExtents' ({error})"
+                            ))
+                        })?;
+                    let size =
+                        datatypes::userdata::<Vector3>(&size, "Vector3").map_err(|error| {
+                            mlua::Error::RuntimeError(format!(
+                                "invalid argument #2 to 'ZoomToExtents' ({error})"
+                            ))
+                        })?;
+                    zoom_to_extents(&instance, bounding, size);
+                    Ok(())
+                },
+            )
+            .ok(),
+        "GetPartsObscuringTarget" => lua
+            .create_function(
+                move |lua, (this, points, ignore): (AnyUserData, Table, Value)| {
+                    let (instance, host) = instance_self(&this)?;
+                    let origin = camera_cframe(&instance).position();
+                    let ignore = ignore_list(&ignore, "GetPartsObscuringTarget")?;
+                    let mut hit_refs: Vec<Ref> = Vec::new();
+                    for point in points.sequence_values::<Value>() {
+                        let point = datatypes::userdata::<Vector3>(&point?, "Vector3").map_err(
+                            |error| {
+                                mlua::Error::RuntimeError(format!(
+                                    "invalid cast point in 'GetPartsObscuringTarget' ({error})"
+                                ))
+                            },
+                        )?;
+                        if let Some(hit) = raycast(&host, origin, point, &ignore)?
+                            && !hit_refs.contains(&hit)
+                        {
+                            hit_refs.push(hit);
+                        }
+                    }
+                    let table = lua.create_table()?;
+                    let mut index = 1;
+                    for referent in hit_refs {
+                        let Some(part) = host.borrow().instance(referent) else {
+                            continue;
+                        };
+                        if part.class_name() == "Terrain" {
+                            continue;
+                        }
+                        table.raw_set(
+                            index,
+                            Value::UserData(crate::instance_api::instance_value(
+                                lua, &host, &part,
+                            )?),
+                        )?;
+                        index += 1;
+                    }
+                    Ok(Value::Table(table))
+                },
+            )
+            .ok(),
+        "GetLargestCutoffDistance" => lua
+            .create_function(move |_, (this, ignore): (AnyUserData, Value)| {
+                let (instance, host) = instance_self(&this)?;
+                let ignore = ignore_list(&ignore, "GetLargestCutoffDistance")?;
+                let camera = camera_cframe(&instance).position();
+                let focus = match instance.get_property("Focus") {
+                    Some(Variant::CFrame(focus)) => focus.position(),
+                    _ => Vector3::new(0.0, 0.0, -5.0),
+                };
+                let distance = (camera - focus).magnitude();
+                let Some(hit) = raycast(&host, focus, camera, &ignore)? else {
+                    return Ok(0.0_f32);
+                };
+                let hit_distance = {
+                    let world = host.borrow().world.clone();
+                    let Some(world) = world else {
+                        return Ok(0.0_f32);
+                    };
+                    let result = world.borrow_mut().raycast(
+                        focus,
+                        camera - focus,
+                        &rbx_script_raycast_query(&ignore),
+                    );
+                    match result {
+                        Ok(Some(hit)) => hit.distance,
+                        _ => 0.0,
+                    }
+                };
+                let _ = hit;
+                Ok((distance - hit_distance).max(0.0))
+            })
+            .ok(),
         _ => None,
     }
+}
+
+/// Reads an enum item or number.
+fn enum_number(value: &Value) -> Option<u32> {
+    match value {
+        Value::UserData(userdata) if userdata.is::<crate::enum_api::EnumItemData>() => userdata
+            .borrow::<crate::enum_api::EnumItemData>()
+            .ok()
+            .map(|item| item.value),
+        Value::Integer(value) => u32::try_from(*value).ok(),
+        Value::Number(value) if value.is_finite() && *value >= 0.0 => Some(*value as u32),
+        _ => None,
+    }
+}
+
+/// Reads `Camera.CameraType` as its enum value.
+fn camera_type_value(instance: &rbx_dom::Instance) -> u32 {
+    match instance.get_property("CameraType") {
+        Some(Variant::Enum(value)) => value.0,
+        _ => 0,
+    }
+}
+
+/// Parses an `Instances` ignore list into referents.
+fn ignore_list(value: &Value, member: &str) -> mlua::Result<Vec<Ref>> {
+    let Value::Table(table) = value else {
+        return Err(mlua::Error::RuntimeError(format!(
+            "invalid argument to '{member}' (array of Instances expected)"
+        )));
+    };
+    let mut refs = Vec::new();
+    for instance in table.clone().sequence_values::<AnyUserData>() {
+        let instance = instance?;
+        refs.push(
+            instance
+                .borrow::<InstanceData>()
+                .map_err(|_| {
+                    mlua::Error::RuntimeError(format!(
+                        "invalid argument to '{member}' (array of Instances expected)"
+                    ))
+                })?
+                .instance
+                .referent(),
+        );
+    }
+    Ok(refs)
+}
+
+/// A raycast query excluding `ignore`.
+fn rbx_script_raycast_query(ignore: &[Ref]) -> crate::world::RaycastQuery {
+    let mut query = crate::world::RaycastQuery::default();
+    query.filter.exclude = ignore.to_vec();
+    query
+}
+
+/// Casts from `origin` toward `target`, returning the hit instance.
+fn raycast(
+    host: &Rc<RefCell<HostState>>,
+    origin: Vector3,
+    target: Vector3,
+    ignore: &[Ref],
+) -> mlua::Result<Option<Ref>> {
+    let direction = target - origin;
+    let length = direction.magnitude();
+    if length <= f32::EPSILON {
+        return Ok(None);
+    }
+    let world = host.borrow().world.clone().ok_or_else(|| {
+        mlua::Error::RuntimeError(
+            "camera obscuring queries need a physics provider, and this host has none".to_owned(),
+        )
+    })?;
+    // `WorldQueries::raycast` takes a direction whose magnitude is the cast
+    // distance, like `Workspace:Raycast`.
+    let result = world
+        .borrow_mut()
+        .raycast(origin, direction, &rbx_script_raycast_query(ignore))
+        .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
+    Ok(result
+        .filter(|hit| hit.distance <= length)
+        .map(|hit| hit.instance))
+}
+
+/// Orbits the camera around its `Focus`.
+///
+/// `yaw` rotates about the world Y axis (the documented `PanUnits` movement);
+/// `tilt` rotates about the camera's right vector and clamps the resulting
+/// pitch to ±81.05°. Returns whether the tilt was constrained.
+fn orbit_camera(
+    instance: &rbx_dom::Instance,
+    _host: &Rc<RefCell<HostState>>,
+    yaw: f32,
+    tilt: Option<f32>,
+) -> bool {
+    let camera = camera_cframe(instance);
+    let focus = match instance.get_property("Focus") {
+        Some(Variant::CFrame(focus)) => focus.position(),
+        _ => Vector3::new(0.0, 0.0, -5.0),
+    };
+    let pivot = CFrame::from_position(focus);
+    let mut rotated = if yaw != 0.0 {
+        pivot * CFrame::from_axis_angle(Vector3::Y_AXIS, yaw) * pivot.inverse() * camera
+    } else {
+        camera
+    };
+    let mut constrained = false;
+    if let Some(tilt) = tilt {
+        // The camera looks at `focus`; its elevation there is the tilt the
+        // clamp applies to. Rebuilding the orbit from the clamped elevation
+        // keeps the distance and the look-at relation.
+        let to_focus = focus - rotated.position();
+        let distance = to_focus.magnitude();
+        let horizontal = Vector3::new(to_focus.x, 0.0, to_focus.z);
+        let horizontal_length = horizontal.magnitude();
+        if distance > 1e-5 && horizontal_length > 1e-5 {
+            let elevation = (to_focus.y / distance).clamp(-1.0, 1.0).asin();
+            let limit = 81.05_f32.to_radians();
+            let mut candidate = elevation + tilt;
+            if candidate.abs() > limit {
+                candidate = candidate.clamp(-limit, limit);
+                constrained = true;
+            }
+            let horizontal_dir = horizontal * (1.0 / horizontal_length);
+            let direction = horizontal_dir * candidate.cos() + Vector3::Y_AXIS * candidate.sin();
+            let position = focus - direction * distance;
+            rotated = CFrame::look_at(position, focus);
+        }
+    }
+    let _ = instance.set_property("CFrame", Variant::CFrame(rotated));
+    constrained
+}
+
+/// Zooms the camera so an oriented box fits inside the viewport.
+///
+/// The fit uses the box's bounding sphere, which always keeps the box
+/// uncropped; the exact oriented-box solve the reference uses is not
+/// documented.
+fn zoom_to_extents(instance: &rbx_dom::Instance, bounding: CFrame, size: Vector3) {
+    let radius = size.magnitude() * 0.5;
+    let camera = camera_cframe(instance);
+    let viewport = match instance.get_property("ViewportSize") {
+        Some(Variant::Vector2(size)) if size.x > 0.0 && size.y > 0.0 => size,
+        _ => Vector2::new(1.0, 1.0),
+    };
+    let fov = match instance.get_property("FieldOfView") {
+        Some(Variant::Float32(value)) => value.clamp(MIN_FIELD_OF_VIEW, MAX_FIELD_OF_VIEW),
+        _ => 70.0,
+    };
+    let vertical = fov.to_radians() * 0.5;
+    let horizontal = (vertical.tan() * (viewport.x / viewport.y)).atan();
+    let half = vertical.min(horizontal);
+    let distance = if radius <= 0.0 {
+        0.0
+    } else {
+        radius / half.sin()
+    };
+    let position = bounding.position() - camera.look_vector() * distance;
+    let adjusted = CFrame::from_matrix(position, camera.right_vector(), camera.up_vector());
+    let _ = instance.set_property("CFrame", Variant::CFrame(adjusted));
+}
+
+/// Advances every running `Camera:Interpolate` tween by one frame.
+pub(crate) fn advance(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    frame_delta: f64,
+) -> Result<(), ScriptError> {
+    let running: Vec<(Ref, crate::content_state::CameraInterpolation)> = host
+        .borrow()
+        .content_state
+        .cameras
+        .iter()
+        .filter_map(|(referent, camera)| {
+            camera
+                .interpolation
+                .map(|interpolation| (*referent, interpolation))
+        })
+        .collect();
+    for (referent, interpolation) in running {
+        let elapsed = interpolation.elapsed + frame_delta;
+        let t = if interpolation.duration <= 0.0 {
+            1.0
+        } else {
+            (elapsed / interpolation.duration).clamp(0.0, 1.0)
+        };
+        if let Some(instance) = host.borrow().instance(referent) {
+            instance
+                .set_property(
+                    "CFrame",
+                    Variant::CFrame(
+                        interpolation
+                            .start_cframe
+                            .lerp(interpolation.end_cframe, t as f32),
+                    ),
+                )
+                .map_err(|error| ScriptError::Lua(error.to_string()))?;
+            instance
+                .set_property(
+                    "Focus",
+                    Variant::CFrame(
+                        interpolation
+                            .start_focus
+                            .lerp(interpolation.end_focus, t as f32),
+                    ),
+                )
+                .map_err(|error| ScriptError::Lua(error.to_string()))?;
+        }
+        if t >= 1.0 {
+            if let Some(camera) = host.borrow_mut().content_state.cameras.get_mut(&referent) {
+                camera.interpolation = None;
+            }
+            crate::signal_api::fire_named(
+                lua,
+                host,
+                referent,
+                "InterpolationFinished",
+                Vec::new(),
+            )?;
+        } else if let Some(camera) = host.borrow_mut().content_state.cameras.get_mut(&referent)
+            && let Some(running) = &mut camera.interpolation
+        {
+            running.elapsed = elapsed;
+        }
+    }
+    Ok(())
 }
 
 /// The default values of the `Camera` properties the renderer derives.

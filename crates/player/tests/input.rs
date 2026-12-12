@@ -105,6 +105,15 @@ local high = info["highPass"]
 print("info:" .. tostring(high.priorityLevel) .. ":" .. #high.inputTypes
     .. ":" .. tostring(high.createTouchButton) .. ":" .. tostring(high.stackOrder))
 
+CAS:BindActivate(Enum.UserInputType.Keyboard, Enum.KeyCode.Q)
+CAS:UnbindActivate(Enum.UserInputType.Keyboard, Enum.KeyCode.Q)
+print("button:" .. tostring(CAS:GetButton("mediumPass") == nil))
+CAS:SetTitle("mediumPass", "Go")
+CAS:SetImage("mediumPass", "rbxassetid://1")
+CAS:SetDescription("mediumPass", "desc")
+CAS:SetPosition("mediumPass", UDim2.new(0, 1, 0, 2))
+print("button:" .. tostring(CAS:GetButton("mediumPass") == nil))
+
 UIS.InputBegan:Connect(function(input, processed)
     print("began:" .. input.KeyCode.Name .. ":" .. tostring(processed))
 end)
@@ -113,7 +122,15 @@ UIS.InputEnded:Connect(function(input, processed)
 end)
 "#,
     );
-    assert_eq!(lines(&mut engine), ["bindings:7", "info:3000:1:false:2"]);
+    assert_eq!(
+        lines(&mut engine),
+        [
+            "bindings:7",
+            "info:3000:1:false:2",
+            "button:true",
+            "button:true"
+        ]
+    );
 
     engine.push_input(vec![key(HostKey::KeyF, true)]);
     engine.advance(DT);

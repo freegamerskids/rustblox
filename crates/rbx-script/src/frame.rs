@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use mlua::{AnyUserData, Lua, Value};
+use mlua::{AnyUserData, Lua, MultiValue, Value};
 use rbx_variant::{Ref, Variant};
 
 use crate::error::ScriptError;
@@ -249,6 +249,11 @@ pub(crate) fn run_frame(
     }
 
     if kind == ScriptContextKind::Client {
+        timed(
+            &mut profile,
+            |phases| &mut phases.animations,
+            || crate::camera_api::advance(lua, host, frame_delta),
+        )?;
         timed(
             &mut profile,
             |phases| &mut phases.signals,
@@ -567,6 +572,97 @@ pub(crate) fn install_run_service(
         // client; returning true here made them skip every client-only mount.
         Ok(false)
     })?;
+    // The server-authority prediction surface. This client enables no
+    // prediction, so it never replays simulation steps and every instance
+    // reports `PredictionStatus.None`; the fixed-step binding methods raise
+    // because the fixed-simulation scheduler is not enabled.
+    let is_resimulating = lua.create_function(|_, this: AnyUserData| {
+        run_service_receiver(&this, "IsResimulating")?;
+        Ok(false)
+    })?;
+    let get_prediction_status =
+        lua.create_function(|lua, (this, context): (AnyUserData, Value)| {
+            run_service_receiver(&this, "GetPredictionStatus")?;
+            let data = this
+                .borrow::<InstanceData>()
+                .map_err(|_| mlua::Error::RuntimeError("expected an Instance".to_owned()))?;
+            let host = Rc::clone(&data.host);
+            drop(data);
+            if !matches!(context, Value::UserData(_)) {
+                return Err(mlua::Error::RuntimeError(
+                    "invalid argument #1 to 'GetPredictionStatus' (Instance expected)".to_owned(),
+                ));
+            }
+            Ok(Value::UserData(crate::enum_api::item_value(
+                lua,
+                &host,
+                "PredictionStatus",
+                "None",
+            )?))
+        })?;
+    let set_prediction_mode =
+        lua.create_function(|_, (this, context, mode): (AnyUserData, Value, Value)| {
+            run_service_receiver(&this, "SetPredictionMode")?;
+            let data = this
+                .borrow::<InstanceData>()
+                .map_err(|_| mlua::Error::RuntimeError("expected an Instance".to_owned()))?;
+            let kind = data.host.borrow().kind;
+            drop(data);
+            if kind != ScriptContextKind::Client {
+                return Err(mlua::Error::RuntimeError(
+                    "SetPredictionMode can only be called on the client".to_owned(),
+                ));
+            }
+            if !matches!(context, Value::UserData(_)) {
+                return Err(mlua::Error::RuntimeError(
+                    "invalid argument #1 to 'SetPredictionMode' (Instance expected)".to_owned(),
+                ));
+            }
+            let mode = match mode {
+                Value::UserData(userdata) if userdata.is::<crate::enum_api::EnumItemData>() => {
+                    userdata
+                        .borrow::<crate::enum_api::EnumItemData>()
+                        .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?
+                        .value
+                }
+                Value::Integer(value) if (0..=2).contains(&value) => value as u32,
+                Value::Number(value) if (0.0..=2.0).contains(&value) => value as u32,
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #2 to 'SetPredictionMode' (PredictionMode expected, got {})",
+                        other.type_name()
+                    )));
+                }
+            };
+            if mode == 1 {
+                return Err(mlua::Error::RuntimeError(
+                    "RunService:SetPredictionMode(PredictionMode.On) requires server-authority \
+                     prediction, which this client does not implement"
+                        .to_owned(),
+                ));
+            }
+            // `Automatic` and `Off` describe the client's existing behaviour:
+            // no prediction is applied.
+            Ok(())
+        })?;
+    let mut fixed_bindings = Vec::new();
+    for name in [
+        "BindToAnimation",
+        "BindToAnimationParallel",
+        "BindToSimulation",
+        "BindToSimulationParallel",
+    ] {
+        let message = format!(
+            "RunService:{name} requires the fixed-simulation scheduler, which this client does \
+             not enable"
+        );
+        fixed_bindings.push((
+            name,
+            lua.create_function(move |_, _: MultiValue| {
+                Err::<(), _>(mlua::Error::RuntimeError(message.clone()))
+            })?,
+        ));
+    }
     let mut state = host.borrow_mut();
     for (name, function) in [
         ("BindToRenderStep", bind),
@@ -577,7 +673,13 @@ pub(crate) fn install_run_service(
         ("IsEdit", is_edit),
         ("IsRunning", is_running),
         ("IsRunMode", is_run_mode),
+        ("IsResimulating", is_resimulating),
+        ("GetPredictionStatus", get_prediction_status),
+        ("SetPredictionMode", set_prediction_mode),
     ] {
+        state.functions.instance_methods.insert(name, function);
+    }
+    for (name, function) in fixed_bindings {
         state.functions.instance_methods.insert(name, function);
     }
     Ok(())
