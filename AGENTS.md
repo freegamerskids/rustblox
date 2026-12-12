@@ -25,7 +25,8 @@ This project is an independent reimplementation. Roblox's code is proprietary.
 - **Credentials:** cookies and redeemed sessions live in memory for the run; never written to disk by rustblox, never logged, never committed (`.roblosecurity` is gitignored). Auth tickets are used once.
 - **Account safety:** agents never purchase, post, send friend requests or change account settings; live joins in tests are short and leave cleanly.
 
-- **Sources:** public protocol documentation and community write-ups, plus black-box observation. Never decompiled or disassembled client code, and never copied protocol-implementation source.
+- **Sources:** public protocol documentation and community write-ups, plus black-box observation. Never copy decompiled or disassembled client code or protocol-implementation source.
+- **Join security handshake (owner decision, 2026-12-12):** the owner authorizes reverse-engineering the live join's protected steps (encrypted Open Connection Request 2 tail and its key derivation, `0x8A` sealing, the `0x9B` challenge VM, spawn attestation), accepting the legal, ToS and account-ban risk. Method stays clean-room: binary analysis produces a behavioural/algorithmic spec in `docs/spec/` (algorithms named, constants and data layouts recorded with evidence); a separate implementation step writes our own Rust from that spec, never by transcribing pseudocode. Standard primitives come from audited crates (one workspace dependency line each). Never ship or commit Roblox key material beyond what the spec must record to interoperate.
 - **Migration:** complete. The interim protocol was deleted when the compatible transport became the default; no dual-protocol shims remain.
 
 ### Asset fetching (owner decision, 2026-12-11)
