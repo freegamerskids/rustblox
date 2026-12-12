@@ -138,7 +138,42 @@ pub struct App {
     content: SharedContentHost,
     web: Rc<AppWeb>,
     user: LocalUser,
+    session_check: SessionCheckResult,
     warnings: Vec<String>,
+}
+
+/// The native session-check result the app's authentication store consumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionCheckResult {
+    status: &'static str,
+    http_status: i32,
+    error_status: Option<&'static str>,
+}
+
+impl SessionCheckResult {
+    fn success() -> Self {
+        Self {
+            status: "Success",
+            http_status: 200,
+            error_status: None,
+        }
+    }
+
+    fn unauthorized() -> Self {
+        Self {
+            status: "Failed",
+            http_status: 401,
+            error_status: Some("SessionCheck-Failure-401-Unauthenticated"),
+        }
+    }
+
+    fn local_player_mismatch() -> Self {
+        Self {
+            status: "Failed",
+            http_status: 200,
+            error_status: Some("SessionCheckLocalPlayerMismatch"),
+        }
+    }
 }
 
 impl fmt::Debug for App {
@@ -254,6 +289,11 @@ impl App {
                 display_name: user.display_name.clone(),
             });
         }
+        let session_check = match &authenticated {
+            None => SessionCheckResult::unauthorized(),
+            Some(account) if account.id != user.id => SessionCheckResult::local_player_mismatch(),
+            Some(_) => SessionCheckResult::success(),
+        };
         let web = Rc::new(web);
 
         let warnings = patch.warnings().to_vec();
@@ -274,6 +314,13 @@ impl App {
             command_line: options.flag_overrides.clone(),
         });
         engine.context_mut().apply_client_settings(&settings);
+        engine
+            .context_mut()
+            .set_engine_feature("SessionCheckInEngineEnabled", true);
+        engine.context_mut().set_flag_override(
+            "EnableHandleEngineSessionCheckAtStartup",
+            Variant::Bool(true),
+        );
         engine.install_app_core_gui(&patch)?;
         let player = install_local_player(engine.context().dom().as_ref(), &user)?;
         engine.context_mut().set_local_user_id(Some(user.id));
@@ -316,6 +363,7 @@ impl App {
             content,
             web,
             user,
+            session_check,
             warnings,
         })
     }
@@ -654,11 +702,50 @@ impl NetworkService for AppNetwork {
 /// The app DataModel as a [`PlayHost`].
 struct AppHost {
     app: App,
+    session_check_subscribers: usize,
+    session_check_delivered: bool,
 }
 
 impl AppHost {
     fn new(app: App) -> Self {
-        Self { app }
+        Self {
+            app,
+            session_check_subscribers: 0,
+            session_check_delivered: false,
+        }
+    }
+
+    fn deliver_session_check(&mut self) {
+        let subscribers = self
+            .app
+            .engine()
+            .context()
+            .message_subscription_count("SessionCheckStatusChanged");
+        if subscribers == 0
+            || (self.session_check_delivered && subscribers <= self.session_check_subscribers)
+        {
+            self.session_check_subscribers = subscribers;
+            return;
+        }
+        let result = self.app.session_check;
+        let Ok(payload) = self.app.engine().context().create_table() else {
+            return;
+        };
+        let _ = payload.set("status", result.status);
+        let _ = payload.set("httpStatusCode", result.http_status);
+        if let Some(error) = result.error_status {
+            let _ = payload.set("errorStatus", error);
+        }
+        if self
+            .app
+            .engine_mut()
+            .context_mut()
+            .publish_message("SessionCheckStatusChanged", &payload)
+            .is_ok()
+        {
+            self.session_check_delivered = true;
+        }
+        self.session_check_subscribers = subscribers;
     }
 }
 
@@ -688,6 +775,7 @@ impl PlayHost for AppHost {
 
     fn advance(&mut self, delta: f64) {
         self.app.engine_mut().advance(delta);
+        self.deliver_session_check();
         if let Err(error) = self.app.answer_messages() {
             eprintln!("app message bus: {error}");
         }
@@ -843,6 +931,37 @@ mod tests {
             "{:?}",
             app.engine().errors()
         );
+    }
+
+    #[test]
+    fn the_host_delivers_the_session_check_to_a_late_subscriber() {
+        let starter = r#"
+            local bus = game:GetService("MessageBusService")
+            bus:Subscribe("SessionCheckStatusChanged", function(payload)
+                print(payload.status, tostring(payload.httpStatusCode))
+            end, false, false)
+        "#;
+        let patch = rbx_coregui::app::AppPatch::from_text_entries([(
+            "CoreScripts/LuaAppStarterScript".to_owned(),
+            "ModuleScript".to_owned(),
+            Some(starter.to_owned()),
+        )]);
+        let mut options = AppOptions::new();
+        options.fetch_assets = false;
+        options.content_packages = false;
+        let mut app = App::boot_with_patch(&options, &synthetic_place(), patch).expect("app boot");
+        app.session_check = SessionCheckResult::success();
+        let mut host = AppHost::new(app);
+        host.deliver_session_check();
+        let printed: Vec<String> = host
+            .app
+            .engine_mut()
+            .take_output()
+            .into_iter()
+            .map(|record| record.text)
+            .collect();
+        assert_eq!(printed, vec!["Success 200"]);
+        assert!(host.app.engine().errors().is_empty());
     }
 
     #[test]

@@ -1504,6 +1504,16 @@ impl ScriptContext {
         Ok(delivered)
     }
 
+    /// How many live subscribers one `MessageBusService` message has.
+    pub fn message_subscription_count(&self, message: &str) -> usize {
+        self.state
+            .borrow()
+            .message_subscriptions
+            .iter()
+            .filter(|subscription| subscription.message == message)
+            .count()
+    }
+
     /// Drains the messages Lua published through `MessageBusService`.
     ///
     /// The app's native shell answers these outside the VM: the embedding host
