@@ -559,6 +559,94 @@ fn relative_velocity(
     velocity
 }
 
+/// The impulse one constraint applied to its linked assemblies during one
+/// worldstep, in world space.
+///
+/// The linear fields accumulate every linear impulse the constraint applied
+/// to that assembly, including the moment of the impulses about the centre of
+/// mass in the angular fields. `delta` is the worldstep duration the impulses
+/// were applied over, so [`ConstraintImpulse::force`] recovers the average
+/// force of the step.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ConstraintImpulse {
+    /// The linear impulse applied to `Attachment0`'s assembly.
+    pub linear0: Vector3,
+    /// The angular impulse applied to `Attachment0`'s assembly about its
+    /// centre of mass.
+    pub angular0: Vector3,
+    /// The linear impulse applied to `Attachment1`'s assembly.
+    pub linear1: Vector3,
+    /// The angular impulse applied to `Attachment1`'s assembly about its
+    /// centre of mass.
+    pub angular1: Vector3,
+    /// The worldstep duration the impulses were applied over, in seconds.
+    pub delta: f32,
+}
+
+impl ConstraintImpulse {
+    /// The force applied to one of the constraint's assemblies, in newtons.
+    ///
+    /// `second` selects `Attachment1`'s assembly; `false` selects the one that
+    /// owns `Attachment0`. A zero-duration step reports the zero vector.
+    pub fn force(&self, second: bool) -> Vector3 {
+        if self.delta > 0.0 {
+            let impulse = if second { self.linear1 } else { self.linear0 };
+            impulse * (1.0 / self.delta)
+        } else {
+            Vector3::ZERO
+        }
+    }
+
+    /// The torque applied to one of the constraint's assemblies about its
+    /// centre of mass, in newton-metres.
+    pub fn torque(&self, second: bool) -> Vector3 {
+        if self.delta > 0.0 {
+            let impulse = if second { self.angular1 } else { self.angular0 };
+            impulse * (1.0 / self.delta)
+        } else {
+            Vector3::ZERO
+        }
+    }
+}
+
+/// Accumulates the impulse a single constraint applies to its two bodies.
+struct ImpulseRecorder<'a> {
+    record: &'a mut ConstraintImpulse,
+    first: usize,
+    second: Option<usize>,
+}
+
+impl<'a> ImpulseRecorder<'a> {
+    fn new(record: &'a mut ConstraintImpulse, constraint: &PreparedConstraint) -> Self {
+        Self {
+            record,
+            first: constraint.body0,
+            second: constraint.body1,
+        }
+    }
+
+    /// Records a linear impulse at a world point on `body`.
+    fn linear(&mut self, bodies: &[Body], body: usize, point: Vector3, impulse: Vector3) {
+        let moment = (point - bodies[body].com).cross(impulse);
+        if body == self.first {
+            self.record.linear0 = self.record.linear0 + impulse;
+            self.record.angular0 = self.record.angular0 + moment;
+        } else if Some(body) == self.second {
+            self.record.linear1 = self.record.linear1 + impulse;
+            self.record.angular1 = self.record.angular1 + moment;
+        }
+    }
+
+    /// Records an angular impulse on `body`.
+    fn angular(&mut self, body: usize, impulse: Vector3) {
+        if body == self.first {
+            self.record.angular0 = self.record.angular0 + impulse;
+        } else if Some(body) == self.second {
+            self.record.angular1 = self.record.angular1 + impulse;
+        }
+    }
+}
+
 fn apply_pair_impulse(
     bodies: &mut [Body],
     first: usize,
@@ -566,6 +654,7 @@ fn apply_pair_impulse(
     first_point: Vector3,
     second_point: Vector3,
     impulse: Vector3,
+    recorder: Option<&mut ImpulseRecorder<'_>>,
 ) {
     bodies[first].apply_impulse_at(impulse, first_point);
     if let Some(second) = second
@@ -573,10 +662,16 @@ fn apply_pair_impulse(
     {
         bodies[second].apply_impulse_at(-impulse, second_point);
     }
+    if let Some(recorder) = recorder {
+        recorder.linear(bodies, first, first_point, impulse);
+        if let Some(second) = second
+            && second != first
+        {
+            recorder.linear(bodies, second, second_point, -impulse);
+        }
+    }
 }
 
-/// The velocity coupling of an impulse along `applied` at a point with the
-/// velocity along `measured` at the same point.
 fn point_coupling(axis_measured: Vector3, axis_applied: Vector3, arm: Vector3, body: &Body) -> f32 {
     if !body.dynamic() {
         return 0.0;
@@ -592,6 +687,10 @@ fn point_coupling(axis_measured: Vector3, axis_applied: Vector3, arm: Vector3, b
 ///
 /// A point constraint couples its axes strongly through the body rotation, so
 /// the axes are solved as one small linear system rather than one by one.
+// The body pair, its two world points, the axis set and the impulse sink are
+// the natural parameters of this solver helper; grouping them would only add a
+// temporary at every call site.
+#[allow(clippy::too_many_arguments)]
 fn solve_point_axes(
     bodies: &mut [Body],
     first: usize,
@@ -600,6 +699,7 @@ fn solve_point_axes(
     second_point: Vector3,
     axes: &[Vector3],
     targets: &[f32],
+    recorder: &mut ImpulseRecorder<'_>,
 ) {
     let count = axes.len().min(4);
     if count == 0 {
@@ -627,10 +727,21 @@ fn solve_point_axes(
     for (axis, magnitude) in axes.iter().zip(solution.iter()) {
         impulse = impulse + *axis * *magnitude;
     }
-    apply_pair_impulse(bodies, first, second, first_point, second_point, impulse);
+    apply_pair_impulse(
+        bodies,
+        first,
+        second,
+        first_point,
+        second_point,
+        impulse,
+        Some(recorder),
+    );
 }
 
 /// Solves one scalar velocity constraint `axis · (v_first - v_second) = target`.
+// Same parameter shape as `solve_point_axes`: a body pair, its contact points,
+// the axis and the impulse sink.
+#[allow(clippy::too_many_arguments)]
 fn solve_velocity_axis(
     bodies: &mut [Body],
     first: usize,
@@ -639,6 +750,7 @@ fn solve_velocity_axis(
     second_point: Vector3,
     axis: Vector3,
     target: f32,
+    recorder: &mut ImpulseRecorder<'_>,
 ) {
     let velocity = relative_velocity(bodies, first, second, first_point, second_point).dot(axis);
     let error = target - velocity;
@@ -661,6 +773,7 @@ fn solve_velocity_axis(
         first_point,
         second_point,
         axis * (error / mass),
+        Some(recorder),
     );
 }
 
@@ -670,6 +783,7 @@ fn solve_angular_axis(
     second: Option<usize>,
     axis: Vector3,
     target: f32,
+    recorder: &mut ImpulseRecorder<'_>,
 ) {
     let mut velocity = bodies[first].angular.dot(axis);
     if let Some(second) = second {
@@ -682,10 +796,12 @@ fn solve_angular_axis(
     let mass = angular_effective_mass(&bodies[first], second.map(|index| &bodies[index]), axis);
     let impulse = axis * (error / mass);
     bodies[first].apply_angular_impulse(impulse);
+    recorder.angular(first, impulse);
     if let Some(second) = second
         && second != first
     {
         bodies[second].apply_angular_impulse(-impulse);
+        recorder.angular(second, -impulse);
     }
 }
 
@@ -1434,6 +1550,7 @@ fn solve_contact_normals(bodies: &mut [Body], contact: &mut ContactConstraint) {
                     point.position,
                     point.position,
                     normal * delta,
+                    None,
                 );
             }
         }
@@ -1450,6 +1567,7 @@ fn solve_contact_normals(bodies: &mut [Body], contact: &mut ContactConstraint) {
                 contact.points[index].position,
                 contact.points[index].position,
                 normal * delta,
+                None,
             );
         }
     }
@@ -1491,6 +1609,7 @@ fn solve_contact_friction(bodies: &mut [Body], contact: &mut ContactConstraint) 
                 point.position,
                 point.position,
                 tangent * delta,
+                None,
             );
         }
     }
@@ -1520,37 +1639,48 @@ pub(crate) fn solve_iterations(
     bodies: &mut [Body],
     contacts: &mut [ContactConstraint],
     constraints: &[PreparedConstraint],
+    impulses: &mut [ConstraintImpulse],
 ) {
     for _ in 0..SOLVER_ITERATIONS {
         solve_contacts(bodies, contacts);
-        solve_constraint_velocities(bodies, constraints);
+        solve_constraint_velocities(bodies, constraints, impulses);
     }
 }
 
 /// Solves the velocity-level part of the mechanical constraints.
-fn solve_constraint_velocities(bodies: &mut [Body], constraints: &[PreparedConstraint]) {
-    for constraint in constraints {
+fn solve_constraint_velocities(
+    bodies: &mut [Body],
+    constraints: &[PreparedConstraint],
+    impulses: &mut [ConstraintImpulse],
+) {
+    for (index, constraint) in constraints.iter().enumerate() {
+        let record = &mut impulses[index];
         match constraint.kind {
-            ConstraintKind::BallSocket(_) => solve_ball_socket(bodies, constraint),
-            ConstraintKind::Hinge(hinge) => solve_hinge(bodies, constraint, &hinge),
+            ConstraintKind::BallSocket(_) => solve_ball_socket(bodies, constraint, record),
+            ConstraintKind::Hinge(hinge) => solve_hinge(bodies, constraint, &hinge, record),
             ConstraintKind::Prismatic(prismatic) => {
-                solve_prismatic(bodies, constraint, &prismatic);
+                solve_prismatic(bodies, constraint, &prismatic, record);
             }
-            ConstraintKind::Rope(rope) => solve_rope(bodies, constraint, rope.length),
-            ConstraintKind::Rod(rod) => solve_rod(bodies, constraint, rod.length),
+            ConstraintKind::Rope(rope) => solve_rope(bodies, constraint, rope.length, record),
+            ConstraintKind::Rod(rod) => solve_rod(bodies, constraint, rod.length, record),
             ConstraintKind::Spring(spring) if spring.limits_enabled => {
-                solve_spring_limits(bodies, constraint, &spring);
+                solve_spring_limits(bodies, constraint, &spring, record);
             }
             _ => {}
         }
     }
 }
 
-fn solve_ball_socket(bodies: &mut [Body], constraint: &PreparedConstraint) {
+fn solve_ball_socket(
+    bodies: &mut [Body],
+    constraint: &PreparedConstraint,
+    record: &mut ConstraintImpulse,
+) {
     let (first, second) = constraint.anchors(bodies);
     let Some(second) = second else {
         return;
     };
+    let mut recorder = ImpulseRecorder::new(record, constraint);
     solve_point_axes(
         bodies,
         constraint.body0,
@@ -1559,6 +1689,7 @@ fn solve_ball_socket(bodies: &mut [Body], constraint: &PreparedConstraint) {
         second,
         &[Vector3::X_AXIS, Vector3::Y_AXIS, Vector3::Z_AXIS],
         &[0.0, 0.0, 0.0],
+        &mut recorder,
     );
 }
 
@@ -1566,7 +1697,9 @@ fn solve_hinge(
     bodies: &mut [Body],
     constraint: &PreparedConstraint,
     hinge: &crate::constraint::Hinge,
+    record: &mut ConstraintImpulse,
 ) {
+    let mut recorder = ImpulseRecorder::new(record, constraint);
     let first_frame = constraint.frame0(bodies);
     let Some(second_frame) = constraint.frame1(bodies) else {
         return;
@@ -1581,6 +1714,7 @@ fn solve_hinge(
         second,
         &[Vector3::X_AXIS, Vector3::Y_AXIS, Vector3::Z_AXIS],
         &[0.0, 0.0, 0.0],
+        &mut recorder,
     );
     let hinge_axis = first_frame.right_vector();
     let (first_perpendicular, second_perpendicular) = perpendicular_axes(hinge_axis);
@@ -1590,6 +1724,7 @@ fn solve_hinge(
         constraint.body1,
         first_perpendicular,
         0.0,
+        &mut recorder,
     );
     solve_angular_axis(
         bodies,
@@ -1597,6 +1732,7 @@ fn solve_hinge(
         constraint.body1,
         second_perpendicular,
         0.0,
+        &mut recorder,
     );
 
     if hinge.limits_enabled {
@@ -1621,6 +1757,7 @@ fn solve_hinge(
                 Some(constraint.body0),
                 hinge_axis,
                 target,
+                &mut recorder,
             );
         }
     }
@@ -1630,7 +1767,9 @@ fn solve_prismatic(
     bodies: &mut [Body],
     constraint: &PreparedConstraint,
     prismatic: &crate::constraint::Prismatic,
+    record: &mut ConstraintImpulse,
 ) {
+    let mut recorder = ImpulseRecorder::new(record, constraint);
     let first_frame = constraint.frame0(bodies);
     let Some(second_frame) = constraint.frame1(bodies) else {
         return;
@@ -1640,23 +1779,30 @@ fn solve_prismatic(
     let axis = first_frame.right_vector();
     let (first_perpendicular, second_perpendicular) = perpendicular_axes(axis);
     // Positive relative velocity is body1 minus body0.
+    let second_body = constraint.body1.expect("prismatic has two links");
     solve_point_axes(
         bodies,
-        constraint.body1.expect("prismatic has two links"),
+        second_body,
         Some(constraint.body0),
         second,
         first,
         &[first_perpendicular, second_perpendicular],
         &[0.0, 0.0],
+        &mut recorder,
     );
     for angular in [Vector3::X_AXIS, Vector3::Y_AXIS, Vector3::Z_AXIS] {
-        solve_angular_axis(bodies, constraint.body0, constraint.body1, angular, 0.0);
+        solve_angular_axis(
+            bodies,
+            constraint.body0,
+            constraint.body1,
+            angular,
+            0.0,
+            &mut recorder,
+        );
     }
     if prismatic.limits_enabled {
         let position = (second - first).dot(axis);
-        let relative_velocity = bodies[constraint.body1.expect("two links")]
-            .velocity_at(second)
-            .dot(axis)
+        let relative_velocity = bodies[second_body].velocity_at(second).dot(axis)
             - bodies[constraint.body0].velocity_at(first).dot(axis);
         let target = if (position < prismatic.lower_limit && relative_velocity <= 0.0)
             || (position > prismatic.upper_limit && relative_velocity >= 0.0)
@@ -1668,18 +1814,24 @@ fn solve_prismatic(
         if let Some(target) = target {
             solve_velocity_axis(
                 bodies,
-                constraint.body1.expect("two links"),
+                second_body,
                 Some(constraint.body0),
                 second,
                 first,
                 axis,
                 target,
+                &mut recorder,
             );
         }
     }
 }
 
-fn solve_rod(bodies: &mut [Body], constraint: &PreparedConstraint, length: f32) {
+fn solve_rod(
+    bodies: &mut [Body],
+    constraint: &PreparedConstraint,
+    length: f32,
+    record: &mut ConstraintImpulse,
+) {
     let (first, Some(second)) = constraint.anchors(bodies) else {
         return;
     };
@@ -1690,6 +1842,7 @@ fn solve_rod(bodies: &mut [Body], constraint: &PreparedConstraint, length: f32) 
     }
     let normal = delta / distance;
     let _ = length;
+    let mut recorder = ImpulseRecorder::new(record, constraint);
     solve_velocity_axis(
         bodies,
         constraint.body1.expect("two links"),
@@ -1698,10 +1851,16 @@ fn solve_rod(bodies: &mut [Body], constraint: &PreparedConstraint, length: f32) 
         first,
         normal,
         0.0,
+        &mut recorder,
     );
 }
 
-fn solve_rope(bodies: &mut [Body], constraint: &PreparedConstraint, length: f32) {
+fn solve_rope(
+    bodies: &mut [Body],
+    constraint: &PreparedConstraint,
+    length: f32,
+    record: &mut ConstraintImpulse,
+) {
     let (first, Some(second)) = constraint.anchors(bodies) else {
         return;
     };
@@ -1711,9 +1870,8 @@ fn solve_rope(bodies: &mut [Body], constraint: &PreparedConstraint, length: f32)
         return;
     }
     let normal = delta / distance;
-    let relative = bodies[constraint.body1.expect("two links")]
-        .velocity_at(second)
-        .dot(normal)
+    let second_body = constraint.body1.expect("two links");
+    let relative = bodies[second_body].velocity_at(second).dot(normal)
         - bodies[constraint.body0].velocity_at(first).dot(normal);
     let _ = length;
     let target = 0.0;
@@ -1721,9 +1879,9 @@ fn solve_rope(bodies: &mut [Body], constraint: &PreparedConstraint, length: f32)
         return;
     }
     let first_arm = first - bodies[constraint.body0].com;
-    let second_arm = second - bodies[constraint.body1.expect("two links")].com;
+    let second_arm = second - bodies[second_body].com;
     let mass = effective_mass(
-        &bodies[constraint.body1.expect("two links")],
+        &bodies[second_body],
         Some(&bodies[constraint.body0]),
         second_arm,
         first_arm,
@@ -1734,14 +1892,18 @@ fn solve_rope(bodies: &mut [Body], constraint: &PreparedConstraint, length: f32)
     if impulse >= 0.0 {
         return;
     }
-    bodies[constraint.body1.expect("two links")].apply_impulse_at(normal * impulse, second);
+    bodies[second_body].apply_impulse_at(normal * impulse, second);
     bodies[constraint.body0].apply_impulse_at(-normal * impulse, first);
+    let mut recorder = ImpulseRecorder::new(record, constraint);
+    recorder.linear(bodies, second_body, second, normal * impulse);
+    recorder.linear(bodies, constraint.body0, first, -normal * impulse);
 }
 
 fn solve_spring_limits(
     bodies: &mut [Body],
     constraint: &PreparedConstraint,
     spring: &crate::constraint::Spring,
+    record: &mut ConstraintImpulse,
 ) {
     let (first, Some(second)) = constraint.anchors(bodies) else {
         return;
@@ -1753,6 +1915,7 @@ fn solve_spring_limits(
     }
     let normal = delta / distance;
     if distance < spring.min_length || distance > spring.max_length {
+        let mut recorder = ImpulseRecorder::new(record, constraint);
         solve_velocity_axis(
             bodies,
             constraint.body1.expect("two links"),
@@ -1761,6 +1924,7 @@ fn solve_spring_limits(
             first,
             normal,
             0.0,
+            &mut recorder,
         );
     }
 }
@@ -2146,6 +2310,7 @@ pub(crate) fn apply_forces(
     constraints: &[PreparedConstraint],
     gravity: Vector3,
     delta: &[f32],
+    impulses: &mut [ConstraintImpulse],
 ) {
     for (index, body) in bodies.iter_mut().enumerate() {
         if body.dynamic() {
@@ -2162,44 +2327,46 @@ pub(crate) fn apply_forces(
             }
         }
     }
-    for constraint in constraints {
+    for (index, constraint) in constraints.iter().enumerate() {
         let dt = delta[constraint.body0];
         if dt <= 0.0 {
             continue;
         }
+        let record = &mut impulses[index];
         match constraint.kind {
-            ConstraintKind::Spring(spring) => apply_spring(bodies, constraint, &spring, dt),
+            ConstraintKind::Spring(spring) => apply_spring(bodies, constraint, &spring, dt, record),
             ConstraintKind::VectorForce(force) => {
-                apply_vector_force(bodies, constraint, &force, dt)
+                apply_vector_force(bodies, constraint, &force, dt, record)
             }
-            ConstraintKind::Torque(torque) => apply_torque(bodies, constraint, &torque, dt),
-            ConstraintKind::Rope(rope) => apply_rope_winch(bodies, constraint, &rope, dt),
+            ConstraintKind::Torque(torque) => apply_torque(bodies, constraint, &torque, dt, record),
+            ConstraintKind::Rope(rope) => apply_rope_winch(bodies, constraint, &rope, dt, record),
             _ => {}
         }
     }
-    for constraint in constraints {
+    for (index, constraint) in constraints.iter().enumerate() {
         let dt = delta[constraint.body0];
         if dt <= 0.0 {
             continue;
         }
+        let record = &mut impulses[index];
         match constraint.kind {
             ConstraintKind::AlignPosition(align) => {
-                apply_align_position(bodies, constraint, &align, dt);
+                apply_align_position(bodies, constraint, &align, dt, record);
             }
             ConstraintKind::AlignOrientation(align) => {
-                apply_align_orientation(bodies, constraint, &align, dt);
+                apply_align_orientation(bodies, constraint, &align, dt, record);
             }
             ConstraintKind::LinearVelocity(linear) => {
-                apply_linear_velocity(bodies, constraint, &linear, dt);
+                apply_linear_velocity(bodies, constraint, &linear, dt, record);
             }
             ConstraintKind::AngularVelocity(angular) => {
-                apply_angular_velocity(bodies, constraint, &angular, dt);
+                apply_angular_velocity(bodies, constraint, &angular, dt, record);
             }
             ConstraintKind::Hinge(hinge) => {
-                apply_hinge_actuator(bodies, constraint, &hinge, dt);
+                apply_hinge_actuator(bodies, constraint, &hinge, dt, record);
             }
             ConstraintKind::Prismatic(prismatic) => {
-                apply_prismatic_actuator(bodies, constraint, &prismatic, dt);
+                apply_prismatic_actuator(bodies, constraint, &prismatic, dt, record);
             }
             _ => {}
         }
@@ -2211,6 +2378,7 @@ fn apply_hinge_actuator(
     constraint: &PreparedConstraint,
     hinge: &crate::constraint::Hinge,
     dt: f32,
+    record: &mut ConstraintImpulse,
 ) {
     if hinge.actuator_type == ActuatorType::None {
         return;
@@ -2257,6 +2425,9 @@ fn apply_hinge_actuator(
     }
     bodies[second_body].apply_angular_impulse(axis * impulse);
     bodies[constraint.body0].apply_angular_impulse(-axis * impulse);
+    let mut recorder = ImpulseRecorder::new(record, constraint);
+    recorder.angular(second_body, axis * impulse);
+    recorder.angular(constraint.body0, -axis * impulse);
 }
 
 fn apply_prismatic_actuator(
@@ -2264,6 +2435,7 @@ fn apply_prismatic_actuator(
     constraint: &PreparedConstraint,
     prismatic: &crate::constraint::Prismatic,
     dt: f32,
+    record: &mut ConstraintImpulse,
 ) {
     if prismatic.actuator_type == ActuatorType::None {
         return;
@@ -2317,6 +2489,9 @@ fn apply_prismatic_actuator(
     }
     bodies[second_body].apply_impulse_at(axis * impulse, second);
     bodies[constraint.body0].apply_impulse_at(-axis * impulse, first);
+    let mut recorder = ImpulseRecorder::new(record, constraint);
+    recorder.linear(bodies, second_body, second, axis * impulse);
+    recorder.linear(bodies, constraint.body0, first, -axis * impulse);
 }
 
 fn reference_rotation(
@@ -2342,6 +2517,7 @@ fn apply_spring(
     constraint: &PreparedConstraint,
     spring: &crate::constraint::Spring,
     dt: f32,
+    record: &mut ConstraintImpulse,
 ) {
     let (first, Some(second)) = constraint.anchors(bodies) else {
         return;
@@ -2352,8 +2528,9 @@ fn apply_spring(
         return;
     }
     let normal = delta / distance;
+    let second_body = constraint.body1.expect("two links");
     let first_velocity = bodies[constraint.body0].velocity_at(first);
-    let second_velocity = bodies[constraint.body1.expect("two links")].velocity_at(second);
+    let second_velocity = bodies[second_body].velocity_at(second);
     let velocity = (second_velocity - first_velocity).dot(normal);
     let mut force = -spring.stiffness * (distance - spring.free_length) - spring.damping * velocity;
     if force.is_finite() && spring.max_force.is_finite() {
@@ -2363,8 +2540,11 @@ fn apply_spring(
         return;
     }
     let impulse = normal * (force * dt);
-    bodies[constraint.body1.expect("two links")].apply_impulse_at(impulse, second);
+    bodies[second_body].apply_impulse_at(impulse, second);
     bodies[constraint.body0].apply_impulse_at(-impulse, first);
+    let mut recorder = ImpulseRecorder::new(record, constraint);
+    recorder.linear(bodies, second_body, second, impulse);
+    recorder.linear(bodies, constraint.body0, first, -impulse);
 }
 
 fn apply_rope_winch(
@@ -2372,6 +2552,7 @@ fn apply_rope_winch(
     constraint: &PreparedConstraint,
     rope: &crate::constraint::Rope,
     dt: f32,
+    record: &mut ConstraintImpulse,
 ) {
     if !rope.winch_enabled || rope.winch_speed <= 0.0 {
         return;
@@ -2406,6 +2587,9 @@ fn apply_rope_winch(
     let impulse = ((target - current) / mass).clamp(-cap.abs(), 0.0);
     bodies[second_body].apply_impulse_at(normal * impulse, second);
     bodies[constraint.body0].apply_impulse_at(-normal * impulse, first);
+    let mut recorder = ImpulseRecorder::new(record, constraint);
+    recorder.linear(bodies, second_body, second, normal * impulse);
+    recorder.linear(bodies, constraint.body0, first, -normal * impulse);
 }
 
 fn apply_vector_force(
@@ -2413,6 +2597,7 @@ fn apply_vector_force(
     constraint: &PreparedConstraint,
     force: &crate::constraint::VectorForce,
     dt: f32,
+    record: &mut ConstraintImpulse,
 ) {
     let rotation = reference_rotation(bodies, constraint, force.relative_to);
     let world = rotation.vector_to_world_space(force.force);
@@ -2423,6 +2608,8 @@ fn apply_vector_force(
         reference_point(bodies, constraint)
     };
     bodies[constraint.body0].apply_impulse_at(impulse, point);
+    let mut recorder = ImpulseRecorder::new(record, constraint);
+    recorder.linear(bodies, constraint.body0, point, impulse);
     if force.reaction_force_enabled
         && let Some(second) = constraint.body1
     {
@@ -2430,6 +2617,7 @@ fn apply_vector_force(
             .frame1(bodies)
             .map_or(point, |frame| frame.position());
         bodies[second].apply_impulse_at(-impulse, reaction_point);
+        recorder.linear(bodies, second, reaction_point, -impulse);
     }
 }
 
@@ -2438,15 +2626,19 @@ fn apply_torque(
     constraint: &PreparedConstraint,
     torque: &crate::constraint::Torque,
     dt: f32,
+    record: &mut ConstraintImpulse,
 ) {
     let rotation = reference_rotation(bodies, constraint, torque.relative_to);
     let world = rotation.vector_to_world_space(torque.torque);
     let impulse = world * dt;
     bodies[constraint.body0].apply_angular_impulse(impulse);
+    let mut recorder = ImpulseRecorder::new(record, constraint);
+    recorder.angular(constraint.body0, impulse);
     if torque.reaction_torque_enabled
         && let Some(second) = constraint.body1
     {
         bodies[second].apply_angular_impulse(-impulse);
+        recorder.angular(second, -impulse);
     }
 }
 
@@ -2507,6 +2699,7 @@ fn servo_velocity(
     desired: Vector3,
     cap: ImpulseCap,
     apply_at_center: bool,
+    recorder: &mut ImpulseRecorder<'_>,
 ) -> Vector3 {
     let mut impulse = Vector3::ZERO;
     for axis in [Vector3::X_AXIS, Vector3::Y_AXIS, Vector3::Z_AXIS] {
@@ -2523,6 +2716,7 @@ fn servo_velocity(
         point
     };
     bodies[body].apply_impulse_at(impulse, target);
+    recorder.linear(bodies, body, target, impulse);
     impulse
 }
 
@@ -2531,6 +2725,7 @@ fn apply_align_position(
     constraint: &PreparedConstraint,
     align: &crate::constraint::AlignPosition,
     dt: f32,
+    record: &mut ConstraintImpulse,
 ) {
     let first_frame = constraint.frame0(bodies);
     let Some(target) = align_target_position(bodies, constraint, align) else {
@@ -2542,6 +2737,7 @@ fn apply_align_position(
         ForceLimitMode::Magnitude => ImpulseCap::Magnitude(align.max_force * dt),
         ForceLimitMode::PerAxis => ImpulseCap::PerAxis(align.max_axes_force * dt),
     };
+    let mut recorder = ImpulseRecorder::new(record, constraint);
     let impulse = servo_velocity(
         bodies,
         constraint.body0,
@@ -2549,6 +2745,7 @@ fn apply_align_position(
         desired,
         cap,
         align.apply_at_center_of_mass,
+        &mut recorder,
     );
     if align.reaction_force_enabled
         && let Some(second) = constraint.body1
@@ -2558,6 +2755,7 @@ fn apply_align_position(
             .frame1(bodies)
             .map_or(first_frame.position(), |frame| frame.position());
         bodies[second].apply_impulse_at(-impulse, point);
+        recorder.linear(bodies, second, point, -impulse);
     }
 }
 
@@ -2566,6 +2764,7 @@ fn apply_align_orientation(
     constraint: &PreparedConstraint,
     align: &crate::constraint::AlignOrientation,
     dt: f32,
+    record: &mut ConstraintImpulse,
 ) {
     let current = constraint.frame0(bodies).rotation();
     let Some(target) = align_target_rotation(bodies, constraint, align) else {
@@ -2584,10 +2783,13 @@ fn apply_align_orientation(
     let mut impulse = bodies[constraint.body0].inv_inertia * (desired - current_angular);
     impulse = clamp_vector(impulse, align.max_torque * dt);
     bodies[constraint.body0].apply_angular_impulse(impulse);
+    let mut recorder = ImpulseRecorder::new(record, constraint);
+    recorder.angular(constraint.body0, impulse);
     if align.reaction_torque_enabled
         && let Some(second) = constraint.body1
     {
         bodies[second].apply_angular_impulse(-impulse);
+        recorder.angular(second, -impulse);
     }
 }
 
@@ -2596,6 +2798,7 @@ fn apply_linear_velocity(
     constraint: &PreparedConstraint,
     linear: &crate::constraint::LinearVelocity,
     dt: f32,
+    record: &mut ConstraintImpulse,
 ) {
     let body = constraint.body0;
     let rotation = reference_rotation(bodies, constraint, linear.relative_to);
@@ -2641,11 +2844,16 @@ fn apply_linear_velocity(
             }
         };
     }
-    bodies[body].apply_impulse_at(impulse, bodies[body].com);
+    let point = bodies[body].com;
+    bodies[body].apply_impulse_at(impulse, point);
+    let mut recorder = ImpulseRecorder::new(record, constraint);
+    recorder.linear(bodies, body, point, impulse);
     if linear.reaction_force_enabled
         && let Some(second) = constraint.body1
     {
-        bodies[second].apply_impulse_at(-impulse, bodies[second].com);
+        let point = bodies[second].com;
+        bodies[second].apply_impulse_at(-impulse, point);
+        recorder.linear(bodies, second, point, -impulse);
     }
 }
 
@@ -2654,6 +2862,7 @@ fn apply_angular_velocity(
     constraint: &PreparedConstraint,
     angular: &crate::constraint::AngularVelocity,
     dt: f32,
+    record: &mut ConstraintImpulse,
 ) {
     let body = constraint.body0;
     let rotation = reference_rotation(bodies, constraint, angular.relative_to);
@@ -2661,10 +2870,13 @@ fn apply_angular_velocity(
     let mut impulse = bodies[body].inv_inertia * (target - bodies[body].angular);
     impulse = clamp_vector(impulse, angular.max_torque * dt);
     bodies[body].apply_angular_impulse(impulse);
+    let mut recorder = ImpulseRecorder::new(record, constraint);
+    recorder.angular(body, impulse);
     if angular.reaction_torque_enabled
         && let Some(second) = constraint.body1
     {
         bodies[second].apply_angular_impulse(-impulse);
+        recorder.angular(second, -impulse);
     }
 }
 

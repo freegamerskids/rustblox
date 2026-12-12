@@ -23,6 +23,7 @@ mod camera_api;
 mod character;
 mod character_api;
 mod client_settings;
+mod constraint_api;
 mod content;
 mod content_api;
 mod content_state;
@@ -143,7 +144,8 @@ pub use terrain::{
 pub use text::{MeasuredText, TextBoundsProvider, TextMeasure};
 pub use web_api::{WebApi, WebRequest, WebResponse};
 pub use world::{
-    AssemblyVelocity, CollisionSummary, EventArg, NetworkOwnershipCheck, OverlapQuery, PhysicsStep,
-    PhysicsStepOutput, PhysicsWrite, QueryFilter, RaycastQuery, SignalEmission, SignalTarget,
-    TouchKind, TouchTransition, WorldQueries, WorldQueryError, WorldRaycastResult,
+    AssemblyVelocity, CollisionSummary, ConstraintBody, EventArg, IkChain, IkGoal, IkKind, IkPose,
+    NetworkOwnershipCheck, OverlapQuery, PhysicsStep, PhysicsStepOutput, PhysicsWrite, QueryFilter,
+    RaycastQuery, SignalEmission, SignalTarget, TouchKind, TouchTransition, WorldQueries,
+    WorldQueryError, WorldRaycastResult,
 };

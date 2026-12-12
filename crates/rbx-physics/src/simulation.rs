@@ -16,7 +16,8 @@ use crate::constraint::{Constraint, ConstraintDesc, ConstraintId, ConstraintKind
 use crate::contact::CONTACT_TOLERANCE;
 use crate::part::{Part, PartId};
 use crate::solver::{
-    self, BASE_TIMESTEP, MAX_WORLDSTEPS_PER_FRAME, PreparedConstraint, SleepRecord, SleepState,
+    self, BASE_TIMESTEP, ConstraintImpulse, MAX_WORLDSTEPS_PER_FRAME, PreparedConstraint,
+    SleepRecord, SleepState,
 };
 use crate::world::World;
 
@@ -162,6 +163,9 @@ pub(crate) struct Simulation {
     pub woken: BTreeSet<PartId>,
     pub silent: BTreeSet<PartId>,
     pub island_rates: BTreeMap<PartId, SolverRate>,
+    /// The impulse each active constraint applied during the latest
+    /// worldstep, keyed by constraint id.
+    pub constraint_impulses: BTreeMap<ConstraintId, ConstraintImpulse>,
 }
 
 impl Default for Simulation {
@@ -183,6 +187,7 @@ impl Default for Simulation {
             woken: BTreeSet::new(),
             silent: BTreeSet::new(),
             island_rates: BTreeMap::new(),
+            constraint_impulses: BTreeMap::new(),
         }
     }
 }
@@ -439,8 +444,18 @@ impl World {
             for (body, dt) in bodies.iter_mut().zip(delta.iter()) {
                 body.active = *dt > 0.0;
             }
-            solver::apply_forces(&mut bodies, &prepared, gravity, &delta);
-            solver::solve_iterations(&mut bodies, &mut contacts, &prepared);
+            let mut impulses = vec![ConstraintImpulse::default(); prepared.len()];
+            for (record, constraint) in impulses.iter_mut().zip(prepared.iter()) {
+                record.delta = delta[constraint.body0];
+            }
+            solver::apply_forces(&mut bodies, &prepared, gravity, &delta, &mut impulses);
+            solver::solve_iterations(&mut bodies, &mut contacts, &prepared, &mut impulses);
+            self.simulation.constraint_impulses.clear();
+            for (constraint, record) in prepared.iter().zip(impulses.iter()) {
+                self.simulation
+                    .constraint_impulses
+                    .insert(constraint.id, *record);
+            }
             solver::integrate(&mut bodies, &delta);
             solver::project_constraints(&mut bodies, &prepared);
             solver::correct_contacts(&mut bodies, &contacts);
@@ -1133,6 +1148,16 @@ impl World {
             return true;
         }
         false
+    }
+
+    /// The impulse the constraint applied during the most recent worldstep.
+    ///
+    /// The record is rebuilt on every worldstep, so a constraint that was not
+    /// active, was disabled or has never been stepped reports `None`. The
+    /// position projection passes that remove penetration are not impulses
+    /// and are not included.
+    pub fn constraint_impulse(&self, id: ConstraintId) -> Option<ConstraintImpulse> {
+        self.simulation.constraint_impulses.get(&id).copied()
     }
 
     /// Whether a constraint would currently be active.

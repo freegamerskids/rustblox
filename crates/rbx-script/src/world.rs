@@ -305,6 +305,72 @@ pub struct CollisionSummary {
     pub area: f32,
 }
 
+/// Which assembly of a constraint a debug force is reported for.
+///
+/// `bodyId = 0` selects the assembly that owns `Attachment0`, `bodyId = 1`
+/// selects the assembly that owns `Attachment1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConstraintBody {
+    /// The assembly that owns the constraint's `Attachment0`.
+    Attachment0,
+    /// The assembly that owns the constraint's `Attachment1`.
+    Attachment1,
+}
+
+/// The inverse-kinematics chain an `IKControl` resolves to.
+///
+/// The provider builds this from the instance tree: the chain follows the
+/// rigid-joint graph from the control's `ChainRoot` to the node that owns its
+/// `EndEffector`; the host's `IKControl` members turn it into a solve request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IkChain {
+    /// The world frame of the chain root's own parent node, used for the
+    /// root's local frame. Identity when the root has no parent node.
+    pub parent: CFrame,
+    /// World frames from the chain root to the node that owns the end
+    /// effector.
+    pub nodes: Vec<CFrame>,
+    /// The end effector's pivot relative to the last node.
+    pub effector: CFrame,
+}
+
+/// What part of the target an inverse-kinematics solve matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IkKind {
+    /// Match the target's position and orientation.
+    Transform,
+    /// Match the target's position only.
+    Position,
+    /// Match the target's orientation only.
+    Rotation,
+    /// Reach toward the target and point the effector's look axis at it.
+    LookAt,
+}
+
+/// The goal of one inverse-kinematics solve, in world space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IkGoal {
+    /// The world frame the end effector reaches for.
+    pub target: CFrame,
+    /// What part of `target` is matched.
+    pub kind: IkKind,
+    /// An optional world point the intermediate joints bend toward.
+    pub pole: Option<Vector3>,
+    /// The blend between the current pose (`0`) and the solved pose (`1`).
+    pub weight: f32,
+}
+
+/// The outcome of one inverse-kinematics solve.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IkPose {
+    /// The solved world frames, one per chain node.
+    pub nodes: Vec<CFrame>,
+    /// The solver passes that ran.
+    pub iterations: u32,
+    /// The end-effector position error in studs.
+    pub error: f32,
+}
+
 /// The answer of `BasePart:CanSetNetworkOwnership()`.
 ///
 /// Roblox returns `true`, or `false` followed by a human-readable reason.
@@ -544,4 +610,40 @@ pub trait WorldQueries {
     /// A part outside the provider's world, a part with `CanCollide` false or
     /// a part with no contacts reports nothing.
     fn collision_summaries(&mut self, part: Ref, time: f64) -> Vec<CollisionSummary>;
+
+    /// `Constraint:GetDebugAppliedForce()`: the linear force the constraint
+    /// applied to one of its linked assemblies during the most recent
+    /// worldstep, in world space.
+    ///
+    /// A constraint the provider does not simulate, a disabled or inactive
+    /// constraint and a body the constraint does not link report the zero
+    /// vector.
+    fn constraint_force(&mut self, constraint: Ref, body: ConstraintBody) -> Vector3;
+
+    /// `Constraint:GetDebugAppliedTorque()`: the torque the constraint
+    /// applied to one of its linked assemblies about that assembly's centre of
+    /// mass during the most recent worldstep.
+    fn constraint_torque(&mut self, constraint: Ref, body: ConstraintBody) -> Vector3;
+
+    /// The world frame of an instance that has one: a `BasePart`, an
+    /// `Attachment`, a `Bone` (including its `Transform`), or the joint frame
+    /// of a `Motor6D`.
+    ///
+    /// The inverse-kinematics members use this for targets, poles and chain
+    /// nodes. An instance without a world frame reports `None`.
+    fn world_frame(&mut self, instance: Ref) -> Option<CFrame>;
+
+    /// The inverse-kinematics chain an `IKControl` resolves to, or `None` when
+    /// its `ChainRoot` and `EndEffector` do not form a chain.
+    fn ik_chain(&mut self, control: Ref) -> Option<IkChain>;
+
+    /// `IKControl:Solve()`: runs one inverse-kinematics solve for a resolved
+    /// chain.
+    fn solve_ik(&mut self, chain: &IkChain, goal: &IkGoal) -> IkPose;
+
+    /// The `IKControl` instances the provider holds, in ascending `Ref` order.
+    ///
+    /// The host solves each enabled control once per frame, which is how the
+    /// engine applies an `IKControl` to the rig it animates.
+    fn ik_controls(&mut self) -> Vec<Ref>;
 }

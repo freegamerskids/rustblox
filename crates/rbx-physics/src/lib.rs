@@ -38,6 +38,7 @@ mod constraint;
 mod contact;
 mod convex;
 mod hull;
+mod ik;
 mod joint;
 mod mass;
 mod mat3;
@@ -77,6 +78,7 @@ pub fn contact_manifold(
     contact::manifold(first, second, tolerance)
 }
 pub use hull::{ConvexHull, HullFace, MAX_HULL_VERTICES};
+pub use ik::{IK_MAX_ITERATIONS, IK_TOLERANCE, IkKind, IkRequest, IkSolution, solve as solve_ik};
 pub use joint::{Joint, JointDesc, JointId, JointKind};
 pub use mat3::Mat3;
 pub use material::{
@@ -102,10 +104,11 @@ pub use simulation::{
 };
 pub use solid::{CollisionShape, Solid};
 pub use solver::{
-    BASE_TIMESTEP, MAX_WORLDSTEPS_PER_FRAME, RESTITUTION_VELOCITY_THRESHOLD, SLEEP_DWELL_SECONDS,
-    SLEEP_LINEAR_ACCELERATION, SLEEP_LINEAR_VELOCITY, SLEEP_NEIGHBOUR_LINEAR_VELOCITY,
-    SLEEP_NEIGHBOUR_ROTATIONAL_VELOCITY, SLEEP_ROTATIONAL_ACCELERATION, SLEEP_ROTATIONAL_VELOCITY,
-    SleepState, WAKE_ACCELERATION, WAKE_CONTACT_SPEED,
+    BASE_TIMESTEP, ConstraintImpulse, MAX_WORLDSTEPS_PER_FRAME, RESTITUTION_VELOCITY_THRESHOLD,
+    SLEEP_DWELL_SECONDS, SLEEP_LINEAR_ACCELERATION, SLEEP_LINEAR_VELOCITY,
+    SLEEP_NEIGHBOUR_LINEAR_VELOCITY, SLEEP_NEIGHBOUR_ROTATIONAL_VELOCITY,
+    SLEEP_ROTATIONAL_ACCELERATION, SLEEP_ROTATIONAL_VELOCITY, SleepState, WAKE_ACCELERATION,
+    WAKE_CONTACT_SPEED,
 };
 pub use terrain::{TERRAIN_PART_ID, TerrainCollider, TerrainHit, TerrainTriangle};
 pub use world::World;
