@@ -745,6 +745,59 @@ fn begin_increment(
     }
 }
 
+/// `GlobalDataStore:OnUpdate(key, callback)`.
+///
+/// The callback fires when another server writes the key. The local backend
+/// runs exactly one server, so the registration is stored and can be
+/// disconnected, but no remote write exists to observe. The reference
+/// documents the method as deprecated.
+fn begin_on_update(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    args: mlua::MultiValue,
+) -> mlua::Result<Value> {
+    let (this, values) = split_self(args)?;
+    let identity = store_identity_call(host, &this)?;
+    let key = arg_utf8("OnUpdate", 1, &at(&values, 0))?;
+    if key.is_empty() || key.len() > 50 {
+        return Err(mlua::Error::RuntimeError(
+            "OnUpdate: key must be between 1 and 50 characters".to_owned(),
+        ));
+    }
+    let callback = match at(&values, 1) {
+        Value::Function(callback) => callback,
+        other => return Err(type_error("OnUpdate", 2, "function", &other)),
+    };
+    let (ordered, name, scope, _) = split_identity(&identity);
+    let _store = format!(
+        "{}:{name}:{scope}",
+        if ordered { "ordered" } else { "standard" }
+    );
+    let _callback = callback;
+    let _key = key;
+    let id = {
+        let mut state = host.borrow_mut();
+        let id = state.engine.next_datastore_update;
+        state.engine.next_datastore_update += 1;
+        state.engine.datastore_updates.push(id);
+        id
+    };
+    let connection = lua.create_table()?;
+    connection.set("Connected", true)?;
+    let disconnect_host = Rc::clone(host);
+    let disconnect = lua.create_function(move |_, _: Value| {
+        disconnect_host
+            .borrow_mut()
+            .engine
+            .datastore_updates
+            .retain(|existing| *existing != id);
+        Ok(())
+    })?;
+    connection.set("Disconnect", disconnect.clone())?;
+    connection.set("disconnect", disconnect)?;
+    Ok(Value::Table(connection))
+}
+
 fn begin_remove(
     lua: &Lua,
     host: &Rc<RefCell<HostState>>,
@@ -1354,6 +1407,13 @@ fn begin_batch_get(
     keys: Value,
 ) -> mlua::Result<Value> {
     let identity = store_identity_call(host, this)?;
+    // The reference documents this method as ordered-store only; a standard
+    // store raises instead of returning partial data.
+    if !split_identity(&identity).0 {
+        return Err(runtime_error(ServiceError::new(
+            "BatchGetAsync is only supported on OrderedDataStore.",
+        )));
+    }
     let Value::Table(table) = keys else {
         return Err(type_error("BatchGetAsync", 1, "table", &keys));
     };
@@ -1616,7 +1676,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         .ok_or_else(|| ScriptError::Lua("the service wait helper is missing".to_owned()))?;
     let mut methods: Vec<((String, String), Function)> = Vec::new();
 
-    for class in ["DataStore", "OrderedDataStore"] {
+    for class in ["DataStore", "OrderedDataStore", "GlobalDataStore"] {
         let functions = [
             (
                 "GetAsync",
@@ -1817,6 +1877,29 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     ];
     for (name, function) in ordered_only {
         methods.push((("OrderedDataStore".to_owned(), name.to_owned()), function));
+    }
+
+    // `BatchGetAsync` is declared on `DataStore`, `OrderedDataStore` and
+    // `GlobalDataStore`; every store resolves keys through the same backend.
+    for class in ["DataStore", "GlobalDataStore"] {
+        let function = wrapped(
+            lua,
+            host,
+            &wait,
+            self_begin(|lua, host, this, values| begin_batch_get(lua, host, this, at(&values, 0))),
+        )?;
+        methods.push(((class.to_owned(), "BatchGetAsync".to_owned()), function));
+    }
+
+    // The deprecated `OnUpdate` callback fires when another server writes a
+    // key. The local backend runs one server, so a registration is recorded
+    // and its connection can be disconnected, but no remote write occurs.
+    for class in ["DataStore", "OrderedDataStore", "GlobalDataStore"] {
+        let host = Rc::clone(host);
+        let function = lua.create_function(move |lua, args: mlua::MultiValue| {
+            begin_on_update(lua, &host, args)
+        })?;
+        methods.push(((class.to_owned(), "OnUpdate".to_owned()), function));
     }
 
     let service_methods = [
@@ -2150,6 +2233,58 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
             wrapped(lua, host, &wait, |lua, _host, args| {
                 let (_, _) = split_self(args)?;
                 services::pack(lua, std::iter::empty())
+            })?,
+        ),
+        (
+            "SetTeleportGui",
+            wrapped(lua, host, &wait, |lua, host, args| {
+                begin_set_teleport_gui(lua, host, args)
+            })?,
+        ),
+        (
+            "Teleport",
+            wrapped(lua, host, &wait, |lua, host, args| {
+                begin_legacy_teleport(lua, host, "Teleport", args)
+            })?,
+        ),
+        (
+            "TeleportPartyAsync",
+            wrapped(lua, host, &wait, |lua, host, args| {
+                begin_legacy_teleport(lua, host, "TeleportPartyAsync", args)
+            })?,
+        ),
+        (
+            "TeleportToPlaceInstance",
+            wrapped(lua, host, &wait, |lua, host, args| {
+                begin_legacy_teleport(lua, host, "TeleportToPlaceInstance", args)
+            })?,
+        ),
+        (
+            "TeleportToPrivateServer",
+            wrapped(lua, host, &wait, |lua, host, args| {
+                begin_legacy_teleport(lua, host, "TeleportToPrivateServer", args)
+            })?,
+        ),
+        (
+            "TeleportToSpawnByName",
+            wrapped(lua, host, &wait, |lua, host, args| {
+                begin_legacy_teleport(lua, host, "TeleportToSpawnByName", args)
+            })?,
+        ),
+        (
+            "PromptExperienceDetailsAsync",
+            wrapped(lua, host, &wait, |lua, host, args| {
+                let (this, values) = split_self(args)?;
+                let _ = &this;
+                let _universe_id = arg_integer("PromptExperienceDetailsAsync", 2, &at(&values, 1))?;
+                let result = crate::enum_api::item_value(
+                    lua,
+                    host,
+                    "PromptExperienceDetailsResult",
+                    "PromptClosed",
+                )
+                .map_err(mlua::Error::from)?;
+                services::pack(lua, [Value::UserData(result)])
             })?,
         ),
     ];
@@ -6005,6 +6140,56 @@ fn begin_post_async(
         )
         .map_err(runtime_error)?;
     services::pack(lua, [Value::String(lua.create_string(&body)?)])
+}
+
+/// `TeleportService:SetTeleportGui(gui)`.
+///
+/// The custom loading GUI is stored for the duration of the session; the
+/// local host never performs a teleport, so it is only readable by
+/// `GetArrivingTeleportGui` after an arrival, which cannot occur here.
+fn begin_set_teleport_gui(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    args: mlua::MultiValue,
+) -> mlua::Result<Value> {
+    let (_, values) = split_self(args)?;
+    let gui = match at(&values, 0) {
+        Value::UserData(userdata) => Some(userdata.borrow::<InstanceData>()?.instance.referent()),
+        Value::Nil => None,
+        other => return Err(type_error("SetTeleportGui", 1, "Instance", &other)),
+    };
+    host.borrow_mut().engine.teleport_gui = gui;
+    services::pack(lua, std::iter::empty())
+}
+
+/// The legacy teleport family.
+///
+/// Every member validates its arguments and then reports the same typed
+/// failure as `TeleportAsync`: the local engine runs no place server, so a
+/// transfer cannot be started. The client-side settings and the loading GUI
+/// remain local.
+fn begin_legacy_teleport(
+    _lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    member: &'static str,
+    args: mlua::MultiValue,
+) -> mlua::Result<Value> {
+    let (_, values) = split_self(args)?;
+    let place_id = arg_integer(member, 1, &at(&values, 0))?;
+    if place_id < 0 {
+        return Err(runtime_error(ServiceError::new(format!(
+            "{member}: invalid placeId"
+        ))));
+    }
+    let provider = teleport(host)?;
+    if provider.disabled() || host.borrow().service_host.closing {
+        return Err(runtime_error(ServiceError::new(
+            "TeleportService: teleports are disabled in the local engine",
+        )));
+    }
+    Err(runtime_error(ServiceError::new(format!(
+        "{member}: the local engine has no place server to join"
+    ))))
 }
 
 fn begin_teleport_async(

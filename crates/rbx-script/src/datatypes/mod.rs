@@ -12,7 +12,7 @@ mod datetime;
 mod font;
 mod geometry;
 pub(crate) mod input_object;
-mod path;
+pub(crate) mod path;
 pub(crate) mod query;
 mod random;
 mod sequences;

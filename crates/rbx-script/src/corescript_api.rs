@@ -184,6 +184,12 @@ pub(crate) fn member_function(
     key: &str,
 ) -> Option<Function> {
     let class = instance.class_name();
+    // `CloudLocalizationTable` inherits every `LocalizationTable` member.
+    let class = if class == "CloudLocalizationTable" {
+        "LocalizationTable"
+    } else {
+        class
+    };
     match (class, key) {
         ("Players", "GetUserId") => {
             let host = Rc::clone(host);
@@ -511,6 +517,172 @@ pub(crate) fn member_function(
                 require_core(&host, "SetIsExemptFromUGCAnalytics")?;
                 Ok(())
             })
+            .ok()
+        }
+        ("LocalizationTable", "RemoveEntry") => {
+            let host = Rc::clone(host);
+            lua.create_function(
+                move |_,
+                      (this, key, source, context): (
+                    AnyUserData,
+                    String,
+                    String,
+                    Option<String>,
+                )| {
+                    let instance = this.borrow::<InstanceData>()?.instance.clone();
+                    let mut entries = localization_entries_for(&host, &instance);
+                    entries.retain(|entry| {
+                        !(entry.key == key && entry.source == source && entry.context == context)
+                    });
+                    persist_entries(&host, &instance, &entries)?;
+                    Ok(())
+                },
+            )
+            .ok()
+        }
+        ("LocalizationTable", "RemoveEntryValue") => {
+            let host = Rc::clone(host);
+            lua.create_function(
+                move |_,
+                      (this, key, source, context, locale): (
+                    AnyUserData,
+                    String,
+                    String,
+                    Option<String>,
+                    String,
+                )| {
+                    let instance = this.borrow::<InstanceData>()?.instance.clone();
+                    let mut entries = localization_entries_for(&host, &instance);
+                    if let Some(entry) = entries.iter_mut().find(|entry| {
+                        entry.key == key && entry.source == source && entry.context == context
+                    }) {
+                        entry.values.remove(&normalize_locale(&locale));
+                    }
+                    persist_entries(&host, &instance, &entries)?;
+                    Ok(())
+                },
+            )
+            .ok()
+        }
+        ("LocalizationTable", "RemoveKey") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, (this, key): (AnyUserData, String)| {
+                let instance = this.borrow::<InstanceData>()?.instance.clone();
+                let mut entries = localization_entries_for(&host, &instance);
+                entries.retain(|entry| entry.key != key);
+                persist_entries(&host, &instance, &entries)?;
+                Ok(())
+            })
+            .ok()
+        }
+        ("LocalizationTable", "RemoveTargetLocale") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, (this, locale): (AnyUserData, String)| {
+                let instance = this.borrow::<InstanceData>()?.instance.clone();
+                let mut entries = localization_entries_for(&host, &instance);
+                let locale = normalize_locale(&locale);
+                for entry in &mut entries {
+                    entry.values.remove(&locale);
+                }
+                persist_entries(&host, &instance, &entries)?;
+                Ok(())
+            })
+            .ok()
+        }
+        ("LocalizationTable", "SetEntryContext") => {
+            let host = Rc::clone(host);
+            lua.create_function(
+                move |_,
+                      (this, key, source, context, new_context): (
+                    AnyUserData,
+                    String,
+                    String,
+                    Option<String>,
+                    String,
+                )| {
+                    let instance = this.borrow::<InstanceData>()?.instance.clone();
+                    let mut entries = localization_entries_for(&host, &instance);
+                    if let Some(entry) = entries.iter_mut().find(|entry| {
+                        entry.key == key && entry.source == source && entry.context == context
+                    }) {
+                        entry.context = (!new_context.is_empty()).then_some(new_context);
+                    }
+                    persist_entries(&host, &instance, &entries)?;
+                    Ok(())
+                },
+            )
+            .ok()
+        }
+        ("LocalizationTable", "SetEntryExample") => {
+            let host = Rc::clone(host);
+            lua.create_function(
+                move |_,
+                      (this, key, source, context, example): (
+                    AnyUserData,
+                    String,
+                    String,
+                    Option<String>,
+                    String,
+                )| {
+                    let instance = this.borrow::<InstanceData>()?.instance.clone();
+                    let mut entries = localization_entries_for(&host, &instance);
+                    if let Some(entry) = entries.iter_mut().find(|entry| {
+                        entry.key == key && entry.source == source && entry.context == context
+                    }) {
+                        entry.example = (!example.is_empty()).then_some(example);
+                    }
+                    persist_entries(&host, &instance, &entries)?;
+                    Ok(())
+                },
+            )
+            .ok()
+        }
+        ("LocalizationTable", "SetEntryKey") => {
+            let host = Rc::clone(host);
+            lua.create_function(
+                move |_,
+                      (this, key, source, context, new_key): (
+                    AnyUserData,
+                    String,
+                    String,
+                    Option<String>,
+                    String,
+                )| {
+                    let instance = this.borrow::<InstanceData>()?.instance.clone();
+                    let mut entries = localization_entries_for(&host, &instance);
+                    if let Some(entry) = entries.iter_mut().find(|entry| {
+                        entry.key == key && entry.source == source && entry.context == context
+                    }) {
+                        entry.key = new_key;
+                    }
+                    persist_entries(&host, &instance, &entries)?;
+                    Ok(())
+                },
+            )
+            .ok()
+        }
+        ("LocalizationTable", "SetEntrySource") => {
+            let host = Rc::clone(host);
+            lua.create_function(
+                move |_,
+                      (this, key, source, context, new_source): (
+                    AnyUserData,
+                    String,
+                    String,
+                    Option<String>,
+                    String,
+                )| {
+                    let instance = this.borrow::<InstanceData>()?.instance.clone();
+                    let mut entries = localization_entries_for(&host, &instance);
+                    if let Some(entry) = entries.iter_mut().find(|entry| {
+                        entry.key == key && entry.source == source && entry.context == context
+                    }) {
+                        entry.source = new_source;
+                    }
+                    persist_entries(&host, &instance, &entries)?;
+                    Ok(())
+                },
+            )
             .ok()
         }
         ("LocalizationTable", "SetEntry") => {
@@ -1912,6 +2084,11 @@ pub(crate) fn property(
     key: &str,
 ) -> Result<Option<Value>, ScriptError> {
     let class = instance.class_name();
+    let class = if class == "CloudLocalizationTable" {
+        "LocalizationTable"
+    } else {
+        class
+    };
     let metadata = host.borrow().metadata.clone();
     if is_a(metadata.as_ref(), class, "DataModel") && key == "IsSFFlagsLoaded" {
         if !host.borrow().is_core_script_current() {
@@ -1997,6 +2174,11 @@ pub(crate) fn write_property(
     value: &Value,
 ) -> Result<bool, ScriptError> {
     let class = instance.class_name();
+    let class = if class == "CloudLocalizationTable" {
+        "LocalizationTable"
+    } else {
+        class
+    };
     match (class, name) {
         (
             "LocalizationService",

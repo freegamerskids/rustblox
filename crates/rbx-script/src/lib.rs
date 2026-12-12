@@ -35,6 +35,7 @@ mod curve_api;
 mod datatypes;
 mod editable;
 mod effects;
+mod engine_service_api;
 mod enum_api;
 mod error;
 mod flags;

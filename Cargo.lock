@@ -2655,13 +2655,17 @@ dependencies = [
 name = "rbx-script"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "md5",
  "mlua",
  "rbx-dom",
  "rbx-math",
  "rbx-services",
  "rbx-variant",
+ "ruzstd",
  "serde",
  "serde_json",
+ "sha2",
  "unicode-normalization",
 ]
 

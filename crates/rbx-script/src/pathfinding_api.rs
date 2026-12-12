@@ -198,6 +198,44 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         )?
     };
 
+    // The deprecated compute family returns the same straight-line path.
+    let compute_path = {
+        let host = Rc::clone(host);
+        let next_id = Rc::clone(&next_id);
+        lua.create_function(
+            move |lua,
+                  (_this, start, finish, _max_distance): (
+                AnyUserData,
+                Value,
+                Value,
+                Option<f32>,
+            )| {
+                let start = vector(&start, "ComputeRawPathAsync")?;
+                let finish = vector(&finish, "ComputeRawPathAsync")?;
+                let mut id = next_id.borrow_mut();
+                *id += 1;
+                let path = PathData {
+                    host: Rc::clone(&host),
+                    id: *id,
+                    state: RefCell::new(PathState {
+                        status: 0,
+                        waypoints: vec![
+                            Waypoint {
+                                position: start,
+                                action: 0,
+                            },
+                            Waypoint {
+                                position: finish,
+                                action: 0,
+                            },
+                        ],
+                    }),
+                };
+                Ok(Value::UserData(lua.create_userdata(path)?))
+            },
+        )?
+    };
+
     {
         let mut state = host.borrow_mut();
         state.functions.service_methods.insert(
@@ -208,6 +246,12 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
             ("PathfindingService".to_owned(), "FindPathAsync".to_owned()),
             find_path,
         );
+        for member in ["ComputeRawPathAsync", "ComputeSmoothPathAsync"] {
+            state.functions.service_methods.insert(
+                ("PathfindingService".to_owned(), member.to_owned()),
+                compute_path.clone(),
+            );
+        }
     }
 
     let global = lua.create_table()?;

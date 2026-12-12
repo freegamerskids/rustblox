@@ -83,39 +83,39 @@ pub(crate) fn member_function(
     }
     let store = host.borrow().badge_store.clone();
     match key {
-        "GetBadgeInfoAsync" => {
-            let store = store?;
-            let _ = store;
-            lua.create_function(move |lua, (_this, badge_id): (AnyUserData, i64)| {
+        "GetBadgeInfoAsync" => lua
+            .create_function(move |lua, (_this, badge_id): (AnyUserData, i64)| {
                 badge_info(lua, badge_id)
             })
-            .ok()
-        }
+            .ok(),
         "AwardBadge" | "AwardBadgeAsync" => {
-            let store = store?;
             let server = host.borrow().kind == crate::ScriptContextKind::Server;
             lua.create_function(
                 move |_lua, (_this, user_id, badge_id): (AnyUserData, i64, i64)| {
                     if !server {
                         return Ok(false);
                     }
+                    let Some(store) = store.clone() else {
+                        return Err(mlua::Error::RuntimeError(
+                            "BadgeService is not installed in this host".to_owned(),
+                        ));
+                    };
                     Ok(store.borrow().award(user_id, badge_id))
                 },
             )
             .ok()
         }
-        "UserHasBadge" | "UserHasBadgeAsync" => {
-            let store = store?;
-            lua.create_function(
-                move |_lua, (_this, user_id, badge_id): (AnyUserData, i64, i64)| {
-                    Ok(store.borrow().has(user_id, badge_id))
+        "UserHasBadge" | "UserHasBadgeAsync" => lua
+            .create_function(
+                move |_lua, (_this, user_id, badge_id): (AnyUserData, i64, i64)| match store.clone()
+                {
+                    Some(store) => Ok(store.borrow().has(user_id, badge_id)),
+                    None => Ok(false),
                 },
             )
-            .ok()
-        }
-        "GetUserBadgesAsync" | "CheckUserBadgesAsync" => {
-            let store = store?;
-            lua.create_function(
+            .ok(),
+        "GetUserBadgesAsync" | "CheckUserBadgesAsync" => lua
+            .create_function(
                 move |_lua, (_this, user_id, badge_ids): (AnyUserData, i64, Option<Table>)| {
                     let mut wanted = Vec::new();
                     if let Some(badge_ids) = badge_ids {
@@ -123,11 +123,13 @@ pub(crate) fn member_function(
                             wanted.push(value?);
                         }
                     }
-                    Ok(store.borrow().owned(user_id, &wanted))
+                    Ok(match store.clone() {
+                        Some(store) => store.borrow().owned(user_id, &wanted),
+                        None => Vec::new(),
+                    })
                 },
             )
-            .ok()
-        }
+            .ok(),
         "IsDisabled" => lua
             .create_function(|_, (_this, _badge_id): (AnyUserData, i64)| Ok(false))
             .ok(),

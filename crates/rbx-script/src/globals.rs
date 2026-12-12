@@ -310,6 +310,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
 
     crate::content::install(lua, host)?;
     crate::services_api::install(lua, host)?;
+    crate::engine_service_api::install(lua, host)?;
     crate::place_settings_api::install(lua, host)?;
     crate::test_service_api::install(lua, host)?;
     crate::asset_service_api::install(lua, host)?;
@@ -787,15 +788,18 @@ fn make_output(
     kind: OutputKind,
 ) -> Result<Function, ScriptError> {
     let host = Rc::clone(host);
+    let lua_handle = lua.clone();
     Ok(lua.create_function(move |_, args: MultiValue| {
         let mut parts = Vec::new();
         for value in args {
             parts.push(value.to_string()?);
         }
+        let text = parts.join(" ");
         host.borrow_mut().output.push(OutputRecord {
             kind,
-            text: parts.join(" "),
+            text: text.clone(),
         });
+        crate::engine_service_api::record_print(&lua_handle, &host, kind, &text)?;
         Ok(())
     })?)
 }

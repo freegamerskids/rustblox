@@ -409,6 +409,9 @@ pub(crate) struct HostState {
     pub(crate) network_errors: Vec<crate::NetworkError>,
     /// The server data-service runtime installed by the integration layer.
     pub(crate) services: Option<Rc<dyn crate::ServiceRuntime>>,
+    /// Host-owned engine-service state (collision ids, capture sessions,
+    /// control-state fields, log history and the other local service state).
+    pub(crate) engine: crate::engine_service_api::EngineState,
     /// Host-owned server data-service state.
     pub(crate) service_host: crate::services::HostServices,
     /// The persisted user settings shared with the engine.
@@ -638,6 +641,7 @@ impl HostState {
             chat: crate::textchat::ChatRuntime::default(),
             equipped_tools: HashSet::new(),
             services: None,
+            engine: crate::engine_service_api::EngineState::default(),
             service_host: crate::services::HostServices::default(),
             settings_store: Rc::new(RefCell::new(rbx_services::settings::SettingsStore::new())),
             place_settings_store: Rc::new(RefCell::new(
