@@ -1,0 +1,965 @@
+//! QUIC client for the RbxTransport edge (spec `docs/spec/quic-transport.md`).
+//!
+//! [`RtcioClient::connect`] resolves the edge, binds a UDP socket, wraps every
+//! datagram in the caller's [`EdgeEnvelope`], performs a QUIC v1 / TLS 1.3
+//! handshake with the certificate pinned by `cert_hashes`, and derives the
+//! directional RtcIo session keys with the TLS exporter (§4.5).
+//!
+//! The QUIC endpoint and all of its timers run on a dedicated thread with its
+//! own current-thread Tokio runtime. The public API is synchronous: reliable
+//! writes are queued to that thread, unreliable datagrams go through Quinn's
+//! thread-safe connection handle, and inbound data is delivered by
+//! [`RtcioConnection::recv`].
+
+use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use quinn::crypto::rustls::QuicClientConfig;
+use quinn::{Endpoint, EndpointConfig, TokioRuntime};
+use rustls::pki_types::ServerName;
+use tokio::sync::mpsc as tokio_mpsc;
+
+use crate::channel::{CHANNEL_HEADER_LEN, ChannelHeader};
+use crate::config::ClientConfig;
+use crate::envelope::EdgeEnvelope;
+use crate::error::RtcioError;
+use crate::socket::EnvelopeSocket;
+use crate::tls::PinnedServerCertVerifier;
+
+/// TLS exporter label for the client-to-server RtcIo session key (spec §4.5).
+pub const EXPORTER_LABEL_C2S: &[u8] = b"EXPORTER-RBX-session-crypto-c2s";
+
+/// TLS exporter label for the server-to-client RtcIo session key (spec §4.5).
+pub const EXPORTER_LABEL_S2C: &[u8] = b"EXPORTER-RBX-session-crypto-s2c";
+
+/// Capacity of the per-channel outbound queue, in messages.
+const STREAM_QUEUE: usize = 1024;
+
+/// How long [`RtcioConnection::open_reliable`] waits for Quinn to grant a
+/// bidirectional stream.
+const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Size of the buffer used to receive reliable-stream payload.
+const READ_CHUNK: usize = 64 * 1024;
+
+/// Directional 32-byte keys exported from the TLS 1.3 session (spec §4.5).
+///
+/// `c2s` keys the client-to-server direction and `s2c` the server-to-client
+/// direction. The RtcIo layer above this transport installs them as session
+/// crypto. Neither key is ever printed.
+#[derive(Clone)]
+pub struct ExporterKeys {
+    /// `TLS-Exporter("EXPORTER-RBX-session-crypto-c2s", "", 32)`.
+    pub c2s: [u8; 32],
+    /// `TLS-Exporter("EXPORTER-RBX-session-crypto-s2c", "", 32)`.
+    pub s2c: [u8; 32],
+}
+
+impl fmt::Debug for ExporterKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExporterKeys")
+            .field("c2s", &"<redacted>")
+            .field("s2c", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Something the edge sent over the RtcIo connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RtcioEvent {
+    /// A QUIC DATAGRAM carrying an unreliable-channel message.
+    ///
+    /// The payload excludes the seven-byte channel header, which the
+    /// transport decoded into `app` and `channel`.
+    Datagram {
+        /// Application id from the channel header.
+        app: u8,
+        /// Channel id from the channel header.
+        channel: u32,
+        /// Bytes after the channel header.
+        payload: Vec<u8>,
+    },
+    /// Bytes read from a reliable bidirectional stream.
+    ///
+    /// Boundaries follow QUIC stream reads, not application messages; the
+    /// seven-byte channel header has already been consumed.
+    ReliableData {
+        /// Application id from the channel header.
+        app: u8,
+        /// Channel id from the channel header.
+        channel: u32,
+        /// Bytes read from the stream.
+        data: Vec<u8>,
+    },
+    /// A reliable stream finished (the peer sent FIN or the stream errored).
+    ReliableClosed {
+        /// Application id from the channel header.
+        app: u8,
+        /// Channel id from the channel header.
+        channel: u32,
+    },
+    /// The QUIC connection is gone; no further events will arrive.
+    ConnectionClosed {
+        /// Quinn's description of the close or transport error.
+        reason: String,
+    },
+}
+
+/// A reliable RtcIo application channel (spec §6.1).
+///
+/// Created by [`RtcioConnection::open_reliable`]. The seven-byte channel
+/// header is written before any payload. Writes are queued to the transport
+/// thread; inbound bytes arrive through [`RtcioConnection::recv`].
+#[derive(Debug)]
+pub struct ReliableChannel {
+    tx: tokio_mpsc::Sender<StreamMsg>,
+}
+
+impl ReliableChannel {
+    /// Queue `payload` for this channel's stream.
+    ///
+    /// This never blocks: the payload is copied into a bounded queue of 1024
+    /// messages and written by the transport thread. It
+    /// returns [`RtcioError::Backpressure`] when that queue is full and
+    /// [`RtcioError::ConnectionClosed`] once the stream is gone.
+    pub fn send(&self, payload: &[u8]) -> Result<(), RtcioError> {
+        self.tx
+            .try_send(StreamMsg::Data(payload.to_vec()))
+            .map_err(send_error)
+    }
+
+    /// Finish the stream after every queued payload has been written.
+    ///
+    /// Dropping the channel also finishes it once the queue drains.
+    pub fn finish(&self) -> Result<(), RtcioError> {
+        self.tx.try_send(StreamMsg::Finish).map_err(send_error)
+    }
+}
+
+fn send_error(error: tokio_mpsc::error::TrySendError<StreamMsg>) -> RtcioError {
+    match error {
+        tokio_mpsc::error::TrySendError::Full(_) => RtcioError::Backpressure,
+        tokio_mpsc::error::TrySendError::Closed(_) => {
+            RtcioError::ConnectionClosed("reliable channel writer stopped".to_owned())
+        }
+    }
+}
+
+/// Entry point for dialing an RbxTransport edge.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RtcioClient;
+
+impl RtcioClient {
+    /// Connect to the edge described by `config`, wrapping every datagram in
+    /// `envelope`.
+    ///
+    /// Returns once the QUIC/TLS 1.3 handshake has completed, so
+    /// [`RtcioConnection::exporter`] is immediately available. `timeout`
+    /// bounds endpoint any handshake stage that can stall (DNS resolution
+    /// happens before this function starts its own clock).
+    ///
+    /// The connection is pinned by `config.cert_hashes` (spec §4.4); a server
+    /// certificate whose SHA-256 is not listed is refused with
+    /// [`RtcioError::CertificatePinMismatch`].
+    pub fn connect(
+        config: &ClientConfig,
+        envelope: Arc<dyn EdgeEnvelope>,
+        timeout: Duration,
+    ) -> Result<RtcioConnection, RtcioError> {
+        validate_config(config)?;
+        if timeout.is_zero() {
+            return Err(RtcioError::InvalidConfig(
+                "connect timeout must be non-zero".to_owned(),
+            ));
+        }
+        let remote = resolve(config)?;
+        let rejection = Arc::new(Mutex::new(None));
+        let params = RuntimeParams {
+            config: config.clone(),
+            envelope,
+            remote,
+            timeout,
+            rejection,
+        };
+
+        let (commands, command_rx) = tokio_mpsc::unbounded_channel();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<Arc<Shared>, RtcioError>>();
+        let thread_commands = commands.clone();
+        let thread = std::thread::Builder::new()
+            .name("rbx-rtcio".to_owned())
+            .spawn(move || {
+                let result = run(params, command_rx, ready_tx.clone(), thread_commands);
+                if let Err(error) = result {
+                    let _ = ready_tx.send(Err(error));
+                }
+            })
+            .map_err(RtcioError::Io)?;
+
+        match ready_rx.recv_timeout(timeout) {
+            Ok(Ok(shared)) => Ok(RtcioConnection {
+                shared,
+                thread: Some(thread),
+            }),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(error)
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = commands.send(Command::Shutdown);
+                let _ = thread.join();
+                Err(RtcioError::Timeout)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = thread.join();
+                Err(RtcioError::ConnectionClosed(
+                    "transport thread exited before the handshake completed".to_owned(),
+                ))
+            }
+        }
+    }
+}
+
+/// A live RtcIo connection to the RbxTransport edge.
+///
+/// Dropping it shuts the transport thread down and closes the QUIC
+/// connection. Use [`RtcioConnection::recv`] from a single consumer; methods
+/// are otherwise safe to call from any thread.
+pub struct RtcioConnection {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for RtcioConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RtcioConnection")
+            .field("remote_address", &self.shared.connection.remote_address())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RtcioConnection {
+    /// Open a reliable bidirectional stream and send its channel header
+    /// (spec §6.1).
+    ///
+    /// `app` is the application id (the edge parser accepts `0..=8`) and
+    /// `channel` the channel id. The returned handle only writes; inbound
+    /// bytes surface through [`RtcioConnection::recv`].
+    pub fn open_reliable(&self, app: u8, channel: u32) -> Result<ReliableChannel, RtcioError> {
+        let (response, answer) = mpsc::channel();
+        self.shared
+            .commands
+            .send(Command::OpenReliable {
+                app,
+                channel,
+                response,
+            })
+            .map_err(|_| {
+                RtcioError::ConnectionClosed("the transport thread is not running".to_owned())
+            })?;
+        match answer.recv_timeout(OPEN_STREAM_TIMEOUT) {
+            Ok(Ok(tx)) => Ok(ReliableChannel { tx }),
+            Ok(Err(error)) => Err(error),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(RtcioError::Timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RtcioError::ConnectionClosed(
+                "the transport thread stopped while opening a stream".to_owned(),
+            )),
+        }
+    }
+
+    /// Send an unreliable-channel message as one QUIC DATAGRAM.
+    ///
+    /// The seven-byte channel header precedes `payload` on the wire
+    /// (spec §6.3 leaves the datagram prefix OPEN; this transport uses the
+    /// reliable-channel header shape until a live capture says otherwise).
+    pub fn send_datagram(&self, app: u8, channel: u32, payload: &[u8]) -> Result<(), RtcioError> {
+        let header = ChannelHeader::new(app, channel).encode();
+        let mut datagram = Vec::with_capacity(header.len() + payload.len());
+        datagram.extend_from_slice(&header);
+        datagram.extend_from_slice(payload);
+        let len = datagram.len();
+        let Some(max) = self.shared.connection.max_datagram_size() else {
+            return Err(RtcioError::DatagramsUnsupported);
+        };
+        if len > max {
+            return Err(RtcioError::DatagramTooLarge { len, max });
+        }
+        match self.shared.connection.send_datagram(datagram.into()) {
+            Ok(()) => Ok(()),
+            Err(quinn::SendDatagramError::UnsupportedByPeer)
+            | Err(quinn::SendDatagramError::Disabled) => Err(RtcioError::DatagramsUnsupported),
+            Err(quinn::SendDatagramError::TooLarge) => {
+                Err(RtcioError::DatagramTooLarge { len, max })
+            }
+            Err(quinn::SendDatagramError::ConnectionLost(error)) => {
+                Err(RtcioError::ConnectionClosed(error.to_string()))
+            }
+        }
+    }
+
+    /// Wait up to `timeout` for the next event.
+    ///
+    /// Returns `Ok(None)` when the timeout elapses and an error only when the
+    /// event stream itself is gone. Only one consumer may call this at a
+    /// time; the lock is held while waiting.
+    pub fn recv(&self, timeout: Duration) -> Result<Option<RtcioEvent>, RtcioError> {
+        let events = self
+            .shared
+            .events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match events.recv_timeout(timeout) {
+            Ok(event) => Ok(Some(event)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RtcioError::ConnectionClosed(
+                "the transport event stream ended".to_owned(),
+            )),
+        }
+    }
+
+    /// Derive the directional RtcIo session keys from the TLS session
+    /// (spec §4.5).
+    ///
+    /// The handshake has already completed when [`RtcioClient::connect`]
+    /// returns, so this call does not wait; `timeout` is validated but only
+    /// rejects non-positive or non-finite values. The exporter is always run
+    /// with an empty context and 32-byte outputs.
+    pub fn exporter(&self, timeout: f64) -> Result<ExporterKeys, RtcioError> {
+        if !timeout.is_finite() || timeout <= 0.0 {
+            return Err(RtcioError::InvalidConfig(
+                "exporter timeout must be finite and positive".to_owned(),
+            ));
+        }
+        let mut c2s = [0u8; 32];
+        let mut s2c = [0u8; 32];
+        self.shared
+            .connection
+            .export_keying_material(&mut c2s, EXPORTER_LABEL_C2S, &[])
+            .map_err(|error| RtcioError::Tls(format!("c2s exporter failed: {error:?}")))?;
+        self.shared
+            .connection
+            .export_keying_material(&mut s2c, EXPORTER_LABEL_S2C, &[])
+            .map_err(|error| RtcioError::Tls(format!("s2c exporter failed: {error:?}")))?;
+        Ok(ExporterKeys { c2s, s2c })
+    }
+}
+
+impl Drop for RtcioConnection {
+    fn drop(&mut self) {
+        let _ = self.shared.commands.send(Command::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Shared state between the public handle and the transport thread.
+struct Shared {
+    commands: tokio_mpsc::UnboundedSender<Command>,
+    connection: quinn::Connection,
+    events: Mutex<Receiver<RtcioEvent>>,
+}
+
+/// Work for the transport thread's command loop.
+enum Command {
+    OpenReliable {
+        app: u8,
+        channel: u32,
+        response: Sender<Result<tokio_mpsc::Sender<StreamMsg>, RtcioError>>,
+    },
+    Shutdown,
+}
+
+/// A queued reliable-stream write.
+#[derive(Debug)]
+enum StreamMsg {
+    Data(Vec<u8>),
+    Finish,
+}
+
+/// Everything the transport thread needs to build the endpoint.
+struct RuntimeParams {
+    config: ClientConfig,
+    envelope: Arc<dyn EdgeEnvelope>,
+    remote: SocketAddr,
+    timeout: Duration,
+    rejection: Arc<Mutex<Option<[u8; 32]>>>,
+}
+
+/// Body of the dedicated transport thread: build the endpoint, handshake,
+/// publish the shared handle, then serve commands until shutdown.
+fn run(
+    params: RuntimeParams,
+    mut commands: tokio_mpsc::UnboundedReceiver<Command>,
+    ready: Sender<Result<Arc<Shared>, RtcioError>>,
+    command_sender: tokio_mpsc::UnboundedSender<Command>,
+) -> Result<(), RtcioError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(RtcioError::Io)?;
+    runtime.block_on(async move {
+        let endpoint = build_endpoint(&params)?;
+        let client_config = build_client_config(&params)?;
+        let connecting = endpoint
+            .connect_with(client_config, params.remote, &params.config.sni)
+            .map_err(|error| RtcioError::Handshake(format!("QUIC connect: {error}")))?;
+        let connection = match tokio::time::timeout(params.timeout, connecting).await {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(error)) => {
+                if let Ok(mut slot) = params.rejection.lock()
+                    && let Some(presented_sha256) = slot.take()
+                {
+                    return Err(RtcioError::CertificatePinMismatch { presented_sha256 });
+                }
+                return Err(RtcioError::Handshake(error.to_string()));
+            }
+            Err(_elapsed) => return Err(RtcioError::Timeout),
+        };
+
+        let (events, event_rx) = mpsc::channel();
+        tokio::spawn(read_datagrams(connection.clone(), events.clone()));
+        tokio::spawn(accept_streams(connection.clone(), events.clone()));
+        tokio::spawn(watch_closed(connection.clone(), events.clone()));
+
+        let shared = Arc::new(Shared {
+            commands: command_sender,
+            connection: connection.clone(),
+            events: Mutex::new(event_rx),
+        });
+        if ready.send(Ok(shared)).is_err() {
+            return Ok(());
+        }
+
+        while let Some(command) = commands.recv().await {
+            match command {
+                Command::Shutdown => break,
+                Command::OpenReliable {
+                    app,
+                    channel,
+                    response,
+                } => {
+                    let connection = connection.clone();
+                    let events = events.clone();
+                    tokio::spawn(async move {
+                        let result = open_stream(connection, app, channel, events).await;
+                        let _ = response.send(result);
+                    });
+                }
+            }
+        }
+        drop(endpoint);
+        Ok(())
+    })
+}
+
+/// Build the UDP endpoint with its socket wrapped in the edge envelope.
+fn build_endpoint(params: &RuntimeParams) -> Result<Endpoint, RtcioError> {
+    let runtime: Arc<dyn quinn::Runtime> = Arc::new(TokioRuntime);
+    let bind = if params.remote.is_ipv4() {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    };
+    let socket = UdpSocket::bind(bind).map_err(RtcioError::Io)?;
+    socket.set_nonblocking(true).map_err(RtcioError::Io)?;
+    let inner = runtime.wrap_udp_socket(socket).map_err(RtcioError::Io)?;
+    let socket = Arc::new(EnvelopeSocket::new(inner, params.envelope.clone()));
+    Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, socket, runtime)
+        .map_err(RtcioError::Io)
+}
+
+/// Build the QUIC client configuration: TLS 1.3, pinned leaf, configured ALPN.
+fn build_client_config(params: &RuntimeParams) -> Result<quinn::ClientConfig, RtcioError> {
+    // The ring provider's classical TLS 1.3 suites match the pinned client; the
+    // post-quantum hybrid provider is not part of the RbxTransport edge.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(PinnedServerCertVerifier::new(
+        params.config.cert_hashes.clone(),
+        provider.clone(),
+        params.rejection.clone(),
+    ));
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| RtcioError::Tls(format!("TLS 1.3 is unavailable: {error}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![params.config.alpn.clone()];
+    tls.enable_sni = true;
+    let crypto = QuicClientConfig::try_from(tls)
+        .map_err(|error| RtcioError::Tls(format!("QUIC client crypto: {error}")))?;
+    Ok(quinn::ClientConfig::new(Arc::new(crypto)))
+}
+
+fn validate_config(config: &ClientConfig) -> Result<(), RtcioError> {
+    if config.edge_host.is_empty() {
+        return Err(RtcioError::InvalidConfig("edge_host is empty".to_owned()));
+    }
+    if config.edge_port == 0 {
+        return Err(RtcioError::InvalidConfig("edge_port is zero".to_owned()));
+    }
+    if config.sni.is_empty() {
+        return Err(RtcioError::InvalidConfig("sni is empty".to_owned()));
+    }
+    // The SNI is the qdmux hostname; never echo it, because its first label is
+    // a token (spec §2.3).
+    if ServerName::try_from(config.sni.clone()).is_err() {
+        return Err(RtcioError::InvalidConfig(
+            "sni is not a valid TLS server name".to_owned(),
+        ));
+    }
+    if config.cert_hashes.is_empty() {
+        return Err(RtcioError::InvalidConfig(
+            "cert_hashes is empty; the edge certificate cannot be pinned".to_owned(),
+        ));
+    }
+    if config.alpn.is_empty() {
+        return Err(RtcioError::InvalidConfig("alpn is empty".to_owned()));
+    }
+    Ok(())
+}
+
+fn resolve(config: &ClientConfig) -> Result<SocketAddr, RtcioError> {
+    (config.edge_host.as_str(), config.edge_port)
+        .to_socket_addrs()
+        .map_err(RtcioError::Io)?
+        .next()
+        .ok_or_else(|| RtcioError::InvalidConfig("edge host resolved to no address".to_owned()))
+}
+
+async fn open_stream(
+    connection: quinn::Connection,
+    app: u8,
+    channel: u32,
+    events: Sender<RtcioEvent>,
+) -> Result<tokio_mpsc::Sender<StreamMsg>, RtcioError> {
+    let (mut send, recv) = connection
+        .open_bi()
+        .await
+        .map_err(|error| RtcioError::Stream(format!("opening a stream: {error}")))?;
+    send.write_all(&ChannelHeader::new(app, channel).encode())
+        .await
+        .map_err(|error| RtcioError::Stream(format!("writing the channel header: {error}")))?;
+    let (payload_tx, payload_rx) = tokio_mpsc::channel(STREAM_QUEUE);
+    tokio::spawn(write_stream(send, payload_rx));
+    tokio::spawn(read_stream(recv, app, channel, events));
+    Ok(payload_tx)
+}
+
+async fn write_stream(mut send: quinn::SendStream, mut payloads: tokio_mpsc::Receiver<StreamMsg>) {
+    while let Some(message) = payloads.recv().await {
+        match message {
+            StreamMsg::Data(data) => {
+                if send.write_all(&data).await.is_err() {
+                    return;
+                }
+            }
+            StreamMsg::Finish => break,
+        }
+    }
+    let _ = send.finish();
+}
+
+async fn read_stream(
+    mut recv: quinn::RecvStream,
+    app: u8,
+    channel: u32,
+    events: Sender<RtcioEvent>,
+) {
+    let mut buffer = vec![0u8; READ_CHUNK];
+    loop {
+        match recv.read(&mut buffer).await {
+            Ok(Some(count)) if count > 0 => {
+                let data = buffer[..count].to_vec();
+                if events
+                    .send(RtcioEvent::ReliableData { app, channel, data })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Ok(_) => break,
+            Err(_) => break,
+        }
+    }
+    let _ = events.send(RtcioEvent::ReliableClosed { app, channel });
+}
+
+async fn read_datagrams(connection: quinn::Connection, events: Sender<RtcioEvent>) {
+    while let Ok(datagram) = connection.read_datagram().await {
+        match ChannelHeader::decode_prefix(datagram.as_ref()) {
+            Some((header, payload)) => {
+                let event = RtcioEvent::Datagram {
+                    app: header.app,
+                    channel: header.channel,
+                    payload: payload.to_vec(),
+                };
+                if events.send(event).is_err() {
+                    break;
+                }
+            }
+            None => log::debug!(
+                "rbx-rtcio: ignoring a {} byte DATAGRAM without an RtcIo channel header",
+                datagram.len()
+            ),
+        }
+    }
+}
+
+async fn accept_streams(connection: quinn::Connection, events: Sender<RtcioEvent>) {
+    while let Ok((send, mut recv)) = connection.accept_bi().await {
+        let events = events.clone();
+        tokio::spawn(async move {
+            let mut header = [0u8; CHANNEL_HEADER_LEN];
+            if recv.read_exact(&mut header).await.is_err() {
+                return;
+            }
+            let Some(header) = ChannelHeader::decode(&header) else {
+                log::debug!("rbx-rtcio: peer stream without a valid RtcIo channel header");
+                return;
+            };
+            read_stream(recv, header.app, header.channel, events).await;
+            drop(send);
+        });
+    }
+}
+
+async fn watch_closed(connection: quinn::Connection, events: Sender<RtcioEvent>) {
+    let error = connection.closed().await;
+    let _ = events.send(RtcioEvent::ConnectionClosed {
+        reason: error.to_string(),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+
+    /// Self-signed P-256 test certificate generated for this crate only (not
+    /// Roblox material), valid 2026-12-12 to 2036-12-09.
+    const TEST_CERT_DER: &[u8] = &[
+        0x30, 0x82, 0x01, 0x95, 0x30, 0x82, 0x01, 0x3c, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14,
+        0x50, 0x91, 0x07, 0x68, 0x8f, 0x4f, 0x72, 0xa8, 0x16, 0x6f, 0xae, 0x87, 0x12, 0xb5, 0x54,
+        0x80, 0x5c, 0xbd, 0x57, 0xe3, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04,
+        0x03, 0x02, 0x30, 0x22, 0x31, 0x20, 0x30, 0x1e, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x17,
+        0x72, 0x62, 0x78, 0x2d, 0x72, 0x74, 0x63, 0x69, 0x6f, 0x20, 0x6c, 0x6f, 0x6f, 0x70, 0x62,
+        0x61, 0x63, 0x6b, 0x20, 0x74, 0x65, 0x73, 0x74, 0x30, 0x1e, 0x17, 0x0d, 0x32, 0x36, 0x31,
+        0x32, 0x31, 0x32, 0x31, 0x39, 0x33, 0x34, 0x33, 0x33, 0x5a, 0x17, 0x0d, 0x33, 0x36, 0x31,
+        0x32, 0x30, 0x39, 0x31, 0x39, 0x33, 0x34, 0x33, 0x33, 0x5a, 0x30, 0x22, 0x31, 0x20, 0x30,
+        0x1e, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x17, 0x72, 0x62, 0x78, 0x2d, 0x72, 0x74, 0x63,
+        0x69, 0x6f, 0x20, 0x6c, 0x6f, 0x6f, 0x70, 0x62, 0x61, 0x63, 0x6b, 0x20, 0x74, 0x65, 0x73,
+        0x74, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+        0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0xd9, 0xf4,
+        0x13, 0xe0, 0x0c, 0x63, 0x0a, 0x5a, 0x34, 0xbb, 0x3f, 0x26, 0x5f, 0x0b, 0x1b, 0x97, 0x89,
+        0x68, 0x06, 0xb6, 0x2f, 0x4b, 0x5a, 0xcf, 0x16, 0x85, 0x85, 0x39, 0x99, 0x0d, 0x2a, 0x7e,
+        0x73, 0xa6, 0xff, 0x59, 0x7e, 0x18, 0xbb, 0xdd, 0x30, 0xb9, 0x0a, 0x47, 0x84, 0x7b, 0x4e,
+        0x3c, 0x55, 0x1d, 0x8e, 0x6a, 0xe4, 0xc5, 0x71, 0x72, 0xeb, 0x1e, 0x5f, 0x57, 0xdc, 0xc8,
+        0x53, 0x1c, 0xa3, 0x50, 0x30, 0x4e, 0x30, 0x1d, 0x06, 0x03, 0x55, 0x1d, 0x0e, 0x04, 0x16,
+        0x04, 0x14, 0x14, 0x8e, 0xa0, 0x3d, 0x73, 0x1f, 0xce, 0xed, 0x76, 0x48, 0x30, 0x26, 0xdc,
+        0xf2, 0x90, 0xbf, 0x73, 0xba, 0xae, 0x90, 0x30, 0x1f, 0x06, 0x03, 0x55, 0x1d, 0x23, 0x04,
+        0x18, 0x30, 0x16, 0x80, 0x14, 0x14, 0x8e, 0xa0, 0x3d, 0x73, 0x1f, 0xce, 0xed, 0x76, 0x48,
+        0x30, 0x26, 0xdc, 0xf2, 0x90, 0xbf, 0x73, 0xba, 0xae, 0x90, 0x30, 0x0c, 0x06, 0x03, 0x55,
+        0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x02, 0x30, 0x00, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86,
+        0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x47, 0x00, 0x30, 0x44, 0x02, 0x20, 0x35, 0x15,
+        0x5a, 0x1d, 0x83, 0x29, 0x30, 0xf3, 0x95, 0xc0, 0x67, 0x1b, 0xf6, 0x26, 0xad, 0xd9, 0x99,
+        0xce, 0x07, 0xa1, 0xa1, 0x82, 0x3a, 0x20, 0xe8, 0x92, 0xc5, 0x32, 0xfd, 0x85, 0xe1, 0x53,
+        0x02, 0x20, 0x0b, 0xb7, 0x27, 0xbc, 0x00, 0xad, 0xc8, 0x33, 0x5b, 0x32, 0x80, 0xcd, 0x96,
+        0x21, 0x25, 0x36, 0xb1, 0x00, 0x26, 0xe4, 0xe8, 0xee, 0x03, 0xa4, 0x13, 0x4e, 0x1f, 0xab,
+        0xab, 0xcd, 0x26, 0xb4,
+    ];
+
+    /// PKCS#8 private key for [`TEST_CERT_DER`].
+    const TEST_KEY_DER: &[u8] = &[
+        0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+        0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30,
+        0x6b, 0x02, 0x01, 0x01, 0x04, 0x20, 0x08, 0x0e, 0x5f, 0xd4, 0x53, 0x19, 0xa0, 0xcd, 0x96,
+        0xcc, 0x7e, 0xd8, 0xa9, 0x75, 0x75, 0x21, 0x25, 0xd8, 0x40, 0xba, 0xc0, 0x5d, 0x82, 0xfa,
+        0xe3, 0x34, 0x48, 0xfd, 0xa6, 0xea, 0xdb, 0x09, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0xd9,
+        0xf4, 0x13, 0xe0, 0x0c, 0x63, 0x0a, 0x5a, 0x34, 0xbb, 0x3f, 0x26, 0x5f, 0x0b, 0x1b, 0x97,
+        0x89, 0x68, 0x06, 0xb6, 0x2f, 0x4b, 0x5a, 0xcf, 0x16, 0x85, 0x85, 0x39, 0x99, 0x0d, 0x2a,
+        0x7e, 0x73, 0xa6, 0xff, 0x59, 0x7e, 0x18, 0xbb, 0xdd, 0x30, 0xb9, 0x0a, 0x47, 0x84, 0x7b,
+        0x4e, 0x3c, 0x55, 0x1d, 0x8e, 0x6a, 0xe4, 0xc5, 0x71, 0x72, 0xeb, 0x1e, 0x5f, 0x57, 0xdc,
+        0xc8, 0x53, 0x1c,
+    ];
+
+    /// RUPP test double (spec §3 layout, fixed token and endpoint). Only the
+    /// prefix is modelled; token acceptance is the live edge's job.
+    struct TestEnvelope;
+
+    impl EdgeEnvelope for TestEnvelope {
+        fn wrap(&self, inner: &[u8], out: &mut Vec<u8>) {
+            out.clear();
+            out.extend_from_slice(&[0x01, 0x00, 0x00, 0x1f]);
+            out.extend_from_slice(&[0x01, 0x11, 0x01]);
+            out.extend_from_slice(&[0x42; 16]);
+            out.extend_from_slice(&[0x02, 0x06]);
+            out.extend_from_slice(&[10, 206, 17, 140, 0xcc, 0x20]);
+            out.extend_from_slice(inner);
+        }
+
+        fn unwrap<'q>(&self, datagram: &'q [u8]) -> Option<&'q [u8]> {
+            let len = u16::from_be_bytes([*datagram.get(2)?, *datagram.get(3)?]) as usize;
+            if datagram.len() > len && len >= 4 && datagram.starts_with(&[0x01, 0x00]) {
+                Some(&datagram[len..])
+            } else {
+                None
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    enum ServerEvent {
+        Addr(SocketAddr),
+        Alpn(Option<Vec<u8>>),
+        Exporter { c2s: [u8; 32], s2c: [u8; 32] },
+        Datagram(Vec<u8>),
+        Stream { header: [u8; 7], payload: Vec<u8> },
+        HandshakeFailed(String),
+    }
+
+    fn test_server_config() -> quinn::ServerConfig {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(TEST_CERT_DER.to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_KEY_DER.to_vec())),
+            )
+            .expect("test certificate");
+        tls.alpn_protocols = vec![b"rbx-rtcio".to_vec()];
+        quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+                .expect("QUIC server configuration"),
+        ))
+    }
+
+    fn test_endpoint(server: Option<quinn::ServerConfig>) -> Endpoint {
+        let runtime: Arc<dyn quinn::Runtime> = Arc::new(TokioRuntime);
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
+        socket.set_nonblocking(true).expect("nonblocking socket");
+        let inner = runtime.wrap_udp_socket(socket).expect("wrap UDP socket");
+        let socket = Arc::new(EnvelopeSocket::new(inner, Arc::new(TestEnvelope)));
+        Endpoint::new_with_abstract_socket(EndpointConfig::default(), server, socket, runtime)
+            .expect("loopback endpoint")
+    }
+
+    fn test_client_config(addr: SocketAddr, cert_hash: [u8; 32]) -> ClientConfig {
+        let mut config = ClientConfig::new(addr.ip().to_string(), addr.port());
+        config.token = [0x42; 16];
+        config.machine_address = [10, 206, 17, 140];
+        config.server_port = 0xcc20;
+        config.sni = "localhost".to_owned();
+        config.cert_hashes = vec![cert_hash];
+        config
+    }
+
+    fn spawn_server() -> (
+        SocketAddr,
+        mpsc::Receiver<ServerEvent>,
+        JoinHandle<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (events, event_rx) = mpsc::channel();
+        let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("server runtime");
+            runtime.block_on(async move {
+                let endpoint = test_endpoint(Some(test_server_config()));
+                let addr = endpoint.local_addr().expect("server address");
+                let _ = events.send(ServerEvent::Addr(addr));
+                let Some(incoming) = endpoint.accept().await else {
+                    return;
+                };
+                let connection = match incoming.await {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        let _ = events.send(ServerEvent::HandshakeFailed(error.to_string()));
+                        return;
+                    }
+                };
+                let alpn = connection
+                    .handshake_data()
+                    .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+                    .and_then(|data| data.protocol);
+                let _ = events.send(ServerEvent::Alpn(alpn));
+                let mut c2s = [0u8; 32];
+                let mut s2c = [0u8; 32];
+                connection
+                    .export_keying_material(&mut c2s, EXPORTER_LABEL_C2S, &[])
+                    .expect("server c2s exporter");
+                connection
+                    .export_keying_material(&mut s2c, EXPORTER_LABEL_S2C, &[])
+                    .expect("server s2c exporter");
+                let _ = events.send(ServerEvent::Exporter { c2s, s2c });
+
+                if let Ok(datagram) = connection.read_datagram().await {
+                    let _ = events.send(ServerEvent::Datagram(datagram.to_vec()));
+                    let _ = connection.send_datagram(datagram);
+                }
+
+                if let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    let mut header = [0u8; CHANNEL_HEADER_LEN];
+                    let mut payload = Vec::new();
+                    if recv.read_exact(&mut header).await.is_ok() {
+                        let mut chunk = [0u8; 64];
+                        while payload.len() < 5 {
+                            match recv.read(&mut chunk).await {
+                                Ok(Some(count)) if count > 0 => {
+                                    payload.extend_from_slice(&chunk[..count]);
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                    let _ = events.send(ServerEvent::Stream { header, payload });
+                    let _ = send.write_all(b"pong").await;
+                    let _ = send.finish();
+                }
+
+                let _ = stop_rx.await;
+                connection.close(0u32.into(), b"done");
+            });
+        });
+        let addr = match event_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(ServerEvent::Addr(addr)) => addr,
+            other => panic!("loopback server did not start: {other:?}"),
+        };
+        (addr, event_rx, handle, stop)
+    }
+
+    fn wait_for_event(
+        connection: &RtcioConnection,
+        predicate: impl Fn(&RtcioEvent) -> bool,
+    ) -> RtcioEvent {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for an event");
+            let event = connection
+                .recv(remaining)
+                .expect("recv failed")
+                .expect("recv timed out");
+            if predicate(&event) {
+                return event;
+            }
+        }
+    }
+
+    fn next_server_event(events: &mpsc::Receiver<ServerEvent>) -> ServerEvent {
+        events
+            .recv_timeout(Duration::from_secs(10))
+            .expect("server event")
+    }
+
+    #[test]
+    fn loopback_handshake_channels_datagram_and_exporter() {
+        let cert_hash: [u8; 32] = Sha256::digest(TEST_CERT_DER).into();
+        let (addr, events, server, stop) = spawn_server();
+        let config = test_client_config(addr, cert_hash);
+        let connection =
+            RtcioClient::connect(&config, Arc::new(TestEnvelope), Duration::from_secs(10))
+                .expect("loopback handshake");
+
+        match next_server_event(&events) {
+            ServerEvent::Alpn(alpn) => assert_eq!(alpn.as_deref(), Some(&b"rbx-rtcio"[..])),
+            other => panic!("expected ALPN report, got {other:?}"),
+        }
+        let (server_c2s, server_s2c) = match next_server_event(&events) {
+            ServerEvent::Exporter { c2s, s2c } => (c2s, s2c),
+            other => panic!("expected exporter report, got {other:?}"),
+        };
+        let keys = connection.exporter(2.0).expect("client exporter");
+        assert_eq!(keys.c2s, server_c2s, "c2s exporter disagreement");
+        assert_eq!(keys.s2c, server_s2c, "s2c exporter disagreement");
+        assert!(format!("{keys:?}").contains("<redacted>"));
+
+        connection
+            .send_datagram(1, 42, b"ping")
+            .expect("send datagram");
+        let echoed = wait_for_event(&connection, |event| {
+            matches!(
+                event,
+                RtcioEvent::Datagram {
+                    app: 1,
+                    channel: 42,
+                    payload,
+                } if payload == b"ping"
+            )
+        });
+        assert!(matches!(echoed, RtcioEvent::Datagram { .. }));
+        match next_server_event(&events) {
+            ServerEvent::Datagram(datagram) => {
+                let mut expected = vec![0x06, 0x01, 0x01, 0, 0, 0, 42];
+                expected.extend_from_slice(b"ping");
+                assert_eq!(datagram, expected, "server saw the wrong datagram bytes");
+            }
+            other => panic!("expected datagram report, got {other:?}"),
+        }
+
+        let channel = connection
+            .open_reliable(0, 0xffff_ffff)
+            .expect("open reliable channel");
+        channel.send(b"hello").expect("queue payload");
+        match next_server_event(&events) {
+            ServerEvent::Stream { header, payload } => {
+                assert_eq!(header, [0x06, 0x01, 0x00, 0xff, 0xff, 0xff, 0xff]);
+                assert_eq!(payload, b"hello");
+            }
+            other => panic!("expected stream report, got {other:?}"),
+        }
+
+        wait_for_event(
+            &connection,
+            |event| matches!(event, RtcioEvent::ReliableData { data, .. } if data == b"pong"),
+        );
+        channel.finish().expect("finish channel");
+
+        drop(channel);
+        drop(connection);
+        stop.send(()).expect("stop server");
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn wrong_pin_fails_handshake() {
+        let actual: [u8; 32] = Sha256::digest(TEST_CERT_DER).into();
+        let (addr, events, server, _stop) = spawn_server();
+        let config = test_client_config(addr, [0x5a; 32]);
+        let error = RtcioClient::connect(&config, Arc::new(TestEnvelope), Duration::from_secs(10))
+            .expect_err("a wrong pin must refuse the handshake");
+        match &error {
+            RtcioError::CertificatePinMismatch { presented_sha256 } => {
+                assert_eq!(*presented_sha256, actual);
+            }
+            other => panic!("expected a pin mismatch, got {other:?}"),
+        }
+        assert!(
+            error.to_string().to_lowercase().contains("pin"),
+            "error must name the pin failure: {error}"
+        );
+        match next_server_event(&events) {
+            ServerEvent::HandshakeFailed(reason) => {
+                assert!(!reason.is_empty(), "server close reason should be recorded");
+            }
+            other => panic!("expected the server handshake to fail, got {other:?}"),
+        }
+        server.join().expect("server thread");
+    }
+}

@@ -48,6 +48,7 @@ fs2 = "0.4"
 gltf = { version = "1.4", default-features = false, features = ["utils"] }
 jpeg-decoder = { version = "0.3", default-features = false }
 lz4_flex = { version = "0.14", features = ["safe-decode"] }
+log = "0.4"
 md5 = "0.8"
 mlua = { version = "0.12.3", features = ["luau", "vendored"] }
 png = "0.18"
