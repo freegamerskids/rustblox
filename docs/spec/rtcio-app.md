@@ -258,22 +258,63 @@ Consequences:
 * The `0x8A` body remains the classic join message from
   `docs/spec/join-security.md` §2.3. Its bytes are carried verbatim inside the
   channel message.
-* Whether the body's own session-crypto seal (§3.2 of that document) is still
-  applied when the transport is RtcIo is **OPEN**: the transport neither adds
-  nor removes a seal; the join builder decides. TLS already protects the
-  channel, so a Rust client should first try the same sealed body it would
-  send over RakNet, and if the server rejects it, try the unsealed form
-  (MED).
+* The body is **not sealed** on RtcIo. The join builder skips the AES-128 body
+  cipher when the RbxTransport predicate is true
+  (`docs/spec/join-ticket-encryption.md` §6.2); the transport itself neither
+  adds nor removes a seal. Send the plaintext §6.1 layout. (This supersedes
+  the earlier OPEN note derived from `join-security.md` §3.2.)
 * No RtcIo-layer AEAD is applied by the stream send/recv path that was
   recovered: the receive path parses the size prefix and hands the payload to
   the channel context unchanged, and the framing/serialiser code contains no
   seal/open call. The only AEAD primitive found for session crypto
   (0x430b163) is called exclusively from the RakNet steady seal/open
   (0x43077d1, 0x4307944), not from the RtcIo stream code. Treat the RtcIo
-  channel payload as **TLS-protected only** (MED–HIGH). The exporter-derived
+  channel payload as **TLS-protected only** (HIGH). The exporter-derived
   `QuicSessionCrypto` object exists and is filled (§9); its consumer was not
   located in the native-rbx-rtcio path, so do not build a second AEAD layer
   for the first interop attempt.
+
+### 8.1 Live candidate matrix (2026-12-12)
+
+Each row used a fresh Game Join, keep-join-token, the drain-mode receive fix,
+and the gate on both `00 00` control acks. Every row reached TLS 1.3, ALPN,
+the exporter and both control acks. Every row was then closed with
+`APPLICATION_CLOSE` error code 0 and an empty reason **2–14 ms after the
+first join data**, except one transient `0x8F`-first run that timed out before
+the acks and did not reproduce. No row received `0x93`/`0x81`/`0x97` or any
+app-4 data packet.
+
+| Row | Change | Close after first data |
+|---|---|---:|
+| baseline | current join | 6–10 ms |
+| `ClientVersion` | `0.750.0.7502040` (the join's `RccVersion`) | 8 ms |
+| platform | `Windows`/`Client` in both `0x90` and `0x8A` | 2 ms |
+| platform | `Android`/`Client` in both | 8 ms |
+| platform | `rustblox`/`rustblox` in both | 4 ms |
+| `0x90` keys | omit `ClientPublicKeyData` and `EphemeralEarlyPubKey` | 12 ms |
+| `0x90` `joinData` | absent | 7 ms |
+| `0x92` nonce | 0 bytes (message omitted) | 2 ms |
+| `0x92` nonce | 6-byte varint | 2 ms |
+| `0x8A` `SessionId` | empty | 8–12 ms |
+| `0x8A` `SessionId` | synthetic 36-byte value | 3 ms |
+| order | `0x90 → 0x92 → 0x8F → 0x8A` | 2 ms |
+| channel | all join packets on channel 1 | 2 ms |
+| channel | all join packets on channel 13 | 8 ms |
+| channels | split: `0x90`→0, `0x92`→1, `0x8A`→13 | 2 ms |
+
+Session-id provenance: the live join script's top-level `SessionId` is
+1092–1093 bytes; it is the value `PlaceJoin::session_id()` feeds to the
+`0x8A` (and the `0x90` document). Empty and synthetic values both close, so
+the server is not merely checking presence or length. Whether the merged
+`[peer+0xef8]` SessionId is this same top-level value or the decrypted
+server-field value remains OPEN and is the leading candidate for the close.
+
+`0x8A` field order in our encoder matches
+`docs/spec/join-ticket-encryption.md` §6.1 exactly: `8A`, `UserId`, ticket,
+protocol version, 58-byte `security_key`, platform, product, ticket hash,
+ticket hash xor `0xF4520FF3`, empty `crypto_hash`, `SessionId`,
+`0xC001CAFE`. The build constants from that spec are already wired in; they
+are not the cause.
 
 ## 9. Keys: exporter labels, install and use
 
