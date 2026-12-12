@@ -506,6 +506,11 @@ fn run_harness(database: &'static ReflectionDatabase) -> CoverageRun {
     let mut implemented = 0;
     let mut total_methods = 0;
     let mut unique_implemented = std::collections::BTreeSet::new();
+    // `RUSTBLOX_SCRIPT_API_WORKLIST=<path>` writes every member that still
+    // answers with the generic placeholder, one `class<TAB>member<TAB>kind`
+    // row per line. The worklist drives the API-completion batches; it is not
+    // committed because it is derived from the reflection database.
+    let mut worklist = Vec::new();
     for class in database.classes() {
         let members = class_members(database, &class.name);
         let mut class_implemented = 0;
@@ -515,9 +520,25 @@ fn run_harness(database: &'static ReflectionDatabase) -> CoverageRun {
                 class_implemented += 1;
                 implemented += 1;
                 unique_implemented.insert(name.clone());
+            } else {
+                let kind = if members.functions.iter().any(|entry| entry == name) {
+                    "function"
+                } else {
+                    "callback"
+                };
+                worklist.push(format!("{}\t{name}\t{kind}", class.name));
             }
         }
         implemented_by_class.insert(class.name.clone(), class_implemented);
+    }
+    if let Some(path) = std::env::var_os("RUSTBLOX_SCRIPT_API_WORKLIST") {
+        let mut text = String::from("class\tmember\tkind\n");
+        for row in &worklist {
+            text.push_str(row);
+            text.push('\n');
+        }
+        std::fs::write(&path, text)
+            .unwrap_or_else(|error| panic!("write {}: {error}", path.to_string_lossy()));
     }
 
     CoverageRun {
