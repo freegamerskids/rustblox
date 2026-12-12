@@ -747,7 +747,21 @@ Observed from `player app --headless --frames 300`, the deep-link run with
    missing piece is the native startup/auth entry that runs the app's auth
    controller; session-result delivery alone cannot wake it.
 
-Confidence: High for items 1–5 (captured GUI tree, request log, message-bus
-trace); item 6 is untested on the current shell.
+8. **Native startup sequence.** The official Android 2.748 log
+   (`2.748.0.1527_…_last.log`) shows the order: `initializeWithAppStarter`,
+   `initializeLuaAppWithLoggedInUser`, `nativeAppBridgeV2StartApp` →
+   `startLuaApp`/`returnToLuaApp`, the `CorePackages.LuauForgeChunks.bundled`
+   chunk starting, `SurfaceController::start dataModel`, `userDidLogin`,
+   `applyLocale`, then `[_UniversalAppPatch] Update OTA config` and
+   `[_InExperiencePatch] Load configs`. The native
+   `LuaAppExperienceController` receives DataModel notifications
+   (`onDataModelNotificationLogin`, `onDataModelNotificationAppReady`,
+   `onDataModelNotificationLogout`); these are native controller callbacks,
+   not a named Lua API in the shell. The host starts the starter but never
+   performs the `startLuaApp`/`userDidLogin` notification and never loads the
+   deferred login/auth chunk, so the app's auth controller and
+   PageSessionManager do not run. This is the native app-startup entry still
+   to model.
+
 Confidence: High for items 1–5 (captured GUI tree, request log, message-bus
 trace); item 6 is untested on the current shell.
