@@ -184,6 +184,13 @@ Rules proven live:
   server token, and no TLV2. The client keeps its own join `TokenValue`
   (version `0x01`) in subsequent datagrams. Adopting the server token
   immediately after Retry causes the edge to stop answering. HIGH (live A/B).
+  **Conflicting observation (2026-12-12, capture analysis):** in a full
+  official-client capture the client does adopt the server's `kind 0x02` token
+  from the third Initial onward and the edge keeps answering; see
+  `rtcio-prefix.md` §6. The two observations differ in *when* adoption starts
+  (immediately vs. after the server's first response). Treat "keep the join
+  token until the server's first reply" as HIGH and later adoption as MED;
+  `RtcioNet`'s live probe must A/B both timings before this is settled.
 * Every QUIC reply observed from the edge was RUPP-wrapped. A receiver should
   still accept a bare QUIC packet defensively, but no such reply was seen on
   this transport. HIGH for the observed direction; the bare form is only a
