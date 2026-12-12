@@ -143,6 +143,24 @@ core layers a numeric `DisplayOrder`, only the guarantee that core UI is in
 front of place layers. Core layers do not appear as children of `PlayerGui`, so
 a place script can neither enumerate nor reorder them.
 
+**Measured, 2026-12-12 (with the real CoreScripts).** A place `ScreenGui`
+(`DisplayOrder = 100`) holding an opaque `Frame` painted `255,0,0` at the centre
+of the screen was captured twice, headless at 1280x720, with `--corescripts
+roblox`: once plain, once with the escape menu open through a scripted Escape.
+
+| Sample | Plain | Menu open |
+|:-------|:------|:----------|
+| centre of the red frame (640,360) | `255,0,0` | `39,0,0` |
+| (520,240), inside the frame | `255,0,0` | `39,0,0` |
+| (760,480), inside the frame | `255,0,0` | `39,0,0` |
+
+The band holds: the place layer cannot reach its own colour where the core UI
+covers it. What remains is the escape menu's `Scrim`/sheet alpha, which lets
+**15%** of the place colour through (`255 → 39`). That is the menu's authored
+transparency, not a paint-order defect — a place label therefore stays faintly
+visible *through* the sheet, never above it. Do not "fix" this by making the
+sheet opaque; match the reference's scrim alpha instead.
+
 The embedded modules use these display orders (rustblox choice):
 
 | Module | `ScreenGui` name | `DisplayOrder` |
