@@ -80,6 +80,7 @@ Run options:
   --corescripts <MODE>  Core UI source: roblox, rustblox or auto (default auto)
   --corescripts-source <MODE>  Modules the Studio package omits: studio, compiled or auto
                      (default auto: compiled when the player patch is present)
+  --playerscripts <MODE>  Default player scripts: roblox, rustblox or auto (default auto)
   --locale <ID>      Client locale for LocalizationService (default en-us)
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
@@ -132,6 +133,7 @@ Session options:
   --corescripts <MODE>  Core UI source: roblox, rustblox or auto (default auto)
   --corescripts-source <MODE>  Modules the Studio package omits: studio, compiled or auto
                      (default auto: compiled when the player patch is present)
+  --playerscripts <MODE>  Default player scripts: roblox, rustblox or auto (default auto)
   --locale <ID>      Client locale for LocalizationService (default en-us)
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
@@ -179,6 +181,7 @@ Play options:
   --corescripts <MODE>  Core UI source: roblox, rustblox or auto (default auto)
   --corescripts-source <MODE>  Modules the Studio package omits: studio, compiled or auto
                      (default auto: compiled when the player patch is present)
+  --playerscripts <MODE>  Default player scripts: roblox, rustblox or auto (default auto)
   --locale <ID>      Client locale for LocalizationService (default en-us)
   --data-dir <DIR>   Root of persistent service state (default ./rbx-data)
   --data-reset       Delete rustblox-owned service state before start
@@ -614,6 +617,8 @@ fn execute_join_headless(
         fetch: options.play.fetch_assets,
         command_line: options.play.flag_overrides.clone(),
     });
+    let (player_scripts_source, character_scripts) =
+        client::default_scripts(&options.play).map_err(CliError::Play)?;
     let boot = engine::live::LiveBootConfig {
         corescripts_dir: options.play.corescripts_dir.clone(),
         corescripts_source: options.play.corescripts_source.clone(),
@@ -628,6 +633,8 @@ fn execute_join_headless(
             .map(|_| engine::bytecode_cache_dir(&options.play.content_cache_dir, &version)),
         touchscreen: options.play.touch,
         scripted_player_module: true,
+        player_scripts_source,
+        character_scripts,
     };
     let mut client =
         engine::live::LiveClient::connect_with_content_and_boot_config(&ticket, content, boot)
@@ -1215,6 +1222,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut corescripts_dir: Option<PathBuf> = None;
     let mut corescripts_mode: Option<String> = None;
     let mut corescripts_origin: Option<CoreScriptOrigin> = None;
+    let mut playerscripts = player::engine::PlayerScriptsMode::default();
     let mut locale = "en-us".to_owned();
     let mut flag_overrides: Vec<(String, String)> = Vec::new();
     let mut services = ServiceOptions::default();
@@ -1560,6 +1568,15 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                             }
                         });
                     }
+                    "playerscripts" => {
+                        let value = option_value(&mut args, inline, "--playerscripts")?;
+                        playerscripts =
+                            player::engine::PlayerScriptsMode::parse(&value).ok_or_else(|| {
+                                format!(
+                                    "--playerscripts expects roblox, rustblox or auto, got `{value}`"
+                                )
+                            })?;
+                    }
                     "locale" => {
                         let value = option_value(&mut args, inline, "--locale")?;
                         let valid = !value.is_empty()
@@ -1834,6 +1851,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 corescripts_dir: None,
                 corescripts_source: None,
                 corescripts_origin: CoreScriptOrigin::default(),
+                playerscripts,
                 flag_overrides: Vec::new(),
                 touch: false,
                 max_frames: frames,
@@ -1943,6 +1961,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 content_cache_dir: headless_content_cache_dir,
                 client_version,
                 locale,
+                playerscripts,
                 mute,
                 corescripts_dir,
                 corescripts_source,
@@ -2027,6 +2046,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             corescripts_dir,
             corescripts_source,
             corescripts_origin,
+            playerscripts,
             flag_overrides: flag_overrides.clone(),
             touch,
             max_frames: None,
@@ -2124,6 +2144,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 corescripts_dir,
                 corescripts_source,
                 corescripts_origin,
+                playerscripts,
                 locale: locale.clone(),
                 flag_overrides: flag_overrides.clone(),
                 touch,
@@ -2343,6 +2364,47 @@ mod tests {
         let error = parse_args(&["play", "--join", "123", "--corescripts-source", "auto"])
             .expect_err("--join refuses an origin");
         assert!(error.contains("--corescripts-source"), "{error}");
+    }
+
+    #[test]
+    fn playerscripts_option_selects_the_default_source() {
+        let Invocation::Play(options, _) =
+            parse_args(&["play", "place.rbxl", "--playerscripts", "roblox"]).expect("parse")
+        else {
+            panic!("expected a windowed play");
+        };
+        assert_eq!(
+            options.playerscripts,
+            player::engine::PlayerScriptsMode::Roblox
+        );
+
+        let Invocation::PlayHeadless(options, _, _) = parse_args(&[
+            "play",
+            "place.rbxl",
+            "--headless",
+            "--playerscripts=rustblox",
+        ])
+        .expect("parse") else {
+            panic!("expected a headless play");
+        };
+        assert_eq!(
+            options.playerscripts,
+            player::engine::PlayerScriptsMode::Rustblox
+        );
+
+        let Invocation::PlayJoin(options) =
+            parse_args(&["play", "--join", "123", "--playerscripts", "auto"]).expect("parse")
+        else {
+            panic!("expected a live play");
+        };
+        assert_eq!(
+            options.play.playerscripts,
+            player::engine::PlayerScriptsMode::Auto
+        );
+
+        let error = parse_args(&["play", "place.rbxl", "--playerscripts", "nope"])
+            .expect_err("unknown mode");
+        assert!(error.contains("--playerscripts"), "{error}");
     }
 
     #[test]

@@ -1192,7 +1192,13 @@ impl UserInputService {
                 self.mouse_wheel = Some(input.clone());
                 input
             };
-            self.dispatch_input(&input);
+            let processed = self.dispatch_input(&input);
+            self.events.push(InputEvent::PointerAction {
+                wheel: direction,
+                pan: Vector2::ZERO,
+                pinch: 0.0,
+                game_processed_event: processed,
+            });
         }
     }
 

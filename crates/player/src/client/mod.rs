@@ -42,6 +42,6 @@ pub use headless::{
 };
 pub use host::{HostOutput, PlayHost, SessionClientView};
 pub use runner::{
-    PlayError, PlayOptions, run_play, run_play_live, run_play_live_with_event_loop,
-    run_play_with_image_resolver, run_play_with_services,
+    PlayError, PlayOptions, default_scripts, run_play, run_play_live,
+    run_play_live_with_event_loop, run_play_with_image_resolver, run_play_with_services,
 };

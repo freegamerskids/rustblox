@@ -431,7 +431,7 @@ fn filter_type_value(lua: &Lua, value: u32) -> mlua::Result<Value> {
     Ok(Value::Integer(item_value))
 }
 
-fn material_value(lua: &Lua, value: u32) -> mlua::Result<Value> {
+pub(crate) fn material_value(lua: &Lua, value: u32) -> mlua::Result<Value> {
     if let Ok(host) = instance_api::host_from_lua(lua) {
         let name = host
             .borrow()

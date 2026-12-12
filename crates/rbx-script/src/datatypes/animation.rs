@@ -98,6 +98,9 @@ impl UserData for TrackData {
             let fade_time = optional_number(&args, 0, 0.1, "Stop")?;
             anim_api::stop_track(lua, &this.host, this.handle, fade_time)
         });
+        methods.add_method("Destroy", |lua, this, _: ()| {
+            anim_api::stop_track(lua, &this.host, this.handle, 0.0)
+        });
         methods.add_method("AdjustSpeed", |_, this, args: Variadic<Value>| {
             let speed = optional_number(&args, 0, 1.0, "AdjustSpeed")? as f32;
             anim_api::adjust_track_speed(&this.host, this.handle, speed)

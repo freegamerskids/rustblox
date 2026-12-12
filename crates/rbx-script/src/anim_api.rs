@@ -107,17 +107,40 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         lua.create_function(|lua, (this, animation): (AnyUserData, Value)| {
             let (instance, host) = instance_self(&this)?;
             let metadata = host.borrow().metadata.clone();
-            if !host::is_a(metadata.as_ref(), instance.class_name(), "Animator") {
+            // The legacy `Humanoid:LoadAnimation` is still what the default
+            // `Animate` script calls. It forwards to the character's
+            // `Animator`, creating one on demand.
+            let animator = if host::is_a(metadata.as_ref(), instance.class_name(), "Animator") {
+                instance
+            } else if host::is_a(metadata.as_ref(), instance.class_name(), "Humanoid") {
+                match instance.find_first_child_of_class("Animator") {
+                    Some(animator) => animator,
+                    None => {
+                        let dom = host.borrow().dom.clone();
+                        let animator = dom.new_instance("Animator").map_err(|error| {
+                            mlua::Error::RuntimeError(format!(
+                                "LoadAnimation could not create an Animator: {error}"
+                            ))
+                        })?;
+                        animator.set_parent(Some(&instance)).map_err(|error| {
+                            mlua::Error::RuntimeError(format!(
+                                "LoadAnimation could not parent the Animator: {error}"
+                            ))
+                        })?;
+                        animator
+                    }
+                }
+            } else {
                 return Err(mlua::Error::RuntimeError(format!(
                     "LoadAnimation is not a valid member of {}",
                     instance.class_name()
                 )));
-            }
+            };
             let animation_instance = expect_instance(&animation, "LoadAnimation")?;
             let provider = provider(&host)?;
             let handle = provider
                 .borrow_mut()
-                .load_animation(instance.referent(), animation_instance.referent())
+                .load_animation(animator.referent(), animation_instance.referent())
                 .map_err(to_lua)?;
             Ok(Value::UserData(crate::datatypes::animation::track_value(
                 lua, &host, handle.0,
@@ -183,6 +206,7 @@ pub(crate) fn member_function(
         host::is_a(metadata.as_ref(), class, "TweenService")
     } else if ANIMATOR_METHODS.contains(&key) {
         host::is_a(metadata.as_ref(), class, "Animator")
+            || (key == "LoadAnimation" && host::is_a(metadata.as_ref(), class, "Humanoid"))
     } else {
         false
     };

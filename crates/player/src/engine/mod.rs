@@ -15,6 +15,7 @@ mod audio;
 pub mod auth;
 mod camera;
 mod character;
+mod character_scripts;
 mod client_flags;
 mod controls;
 mod effects;
@@ -44,6 +45,7 @@ pub use audio::{
 };
 pub use camera::{CameraBounds, CameraConfig, CameraController};
 pub use character::{CharacterConfig, build_default_character, build_default_character_at};
+pub use character_scripts::CharacterScriptsSource;
 pub use client_flags::{ClientFlagOptions, bytecode_cache_dir, load_client_flags};
 pub use controls::{ControlConfig, PlayerController};
 pub use effects::EffectsHost;
@@ -59,7 +61,38 @@ pub use live::{LiveClient, LiveError, PendingJoin};
 pub use metadata::ReflectionMetadata;
 pub use net::{Session, SessionError, SessionErrorRecord, SessionOutput};
 pub use physics::PhysicsWorldProvider;
-pub use player_module::install_player_module_template;
+pub use player_module::{install_player_module_template, install_player_scripts_template};
+
+/// Where the default player scripts come from for a client boot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PlayerScriptsMode {
+    /// Roblox's Studio `PlayerScripts` source when the version cache has it,
+    /// otherwise the original rustblox `PlayerModule`.
+    #[default]
+    Auto,
+    /// Roblox's Studio `PlayerScripts` source; a missing cache is an error.
+    Roblox,
+    /// The original rustblox `PlayerModule` in `rbx-corescripts`.
+    Rustblox,
+}
+
+/// Reads the default `Animate`/`Health` models below a content
+/// `avatar/scripts` root.
+pub fn load_character_scripts(root: &std::path::Path) -> Option<CharacterScriptsSource> {
+    character_scripts::load(root)
+}
+
+impl PlayerScriptsMode {
+    /// Parses the `--playerscripts` value.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "roblox" => Some(Self::Roblox),
+            "rustblox" => Some(Self::Rustblox),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
 pub use procedural_anim::{AnimationConfig, CharacterPose, ProceduralAnimator};
 pub use scene::{
     SceneSettings, build_frame_input, build_frame_input_with_content,
@@ -246,6 +279,8 @@ pub enum EngineError {
     PlayerModule(String),
     /// The host configuration or a host-owned tree operation is invalid.
     Config(String),
+    /// The default character scripts could not be loaded or installed.
+    CharacterScripts(String),
 }
 
 impl fmt::Display for EngineError {
@@ -266,6 +301,9 @@ impl fmt::Display for EngineError {
             Self::CoreGui(error) => write!(formatter, "core UI error: {error}"),
             Self::PlayerModule(message) => write!(formatter, "player module error: {message}"),
             Self::Config(message) => formatter.write_str(message),
+            Self::CharacterScripts(message) => {
+                write!(formatter, "character scripts error: {message}")
+            }
         }
     }
 }
@@ -283,7 +321,7 @@ impl std::error::Error for EngineError {
             Self::Content(error) => Some(error),
             Self::Service(error) => Some(error),
             Self::CoreGui(error) => Some(error),
-            Self::PlayerModule(_) => None,
+            Self::PlayerModule(_) | Self::CharacterScripts(_) => None,
             Self::Config(_) => None,
             Self::UnrecognizedFormat => None,
         }
@@ -651,6 +689,9 @@ pub struct Engine {
     core_localizations: Vec<rbx_services::localization::LocalizationTableData>,
     core_scripts_bytecode_cache: Option<std::path::PathBuf>,
     scripted_player_module: bool,
+    player_scripts_source: Option<Rc<rbx_coregui::player_scripts::PlayerScriptsSource>>,
+    character_scripts: Option<Rc<character_scripts::CharacterScriptsSource>>,
+    character_script_characters: std::collections::HashSet<Ref>,
     player_module: Option<player_module::PlayerModuleInstall>,
     player_module_error: Option<EngineError>,
     native_player_controls: bool,
@@ -849,6 +890,9 @@ impl Engine {
             core_localizations: Vec::new(),
             core_scripts_bytecode_cache: None,
             scripted_player_module: false,
+            player_scripts_source: None,
+            character_scripts: None,
+            character_script_characters: std::collections::HashSet::new(),
             player_module: None,
             player_module_error: None,
             native_player_controls: true,
@@ -986,6 +1030,7 @@ impl Engine {
             }
         }
         self.install_player_module();
+        self.ensure_character_scripts();
         if let (Some(phases), Some(start)) = (phases.as_deref_mut(), start) {
             phases.player_module += start.elapsed();
         }
@@ -1122,6 +1167,45 @@ impl Engine {
         self.scripted_player_module = enabled;
     }
 
+    /// Supplies Roblox's default player scripts for this client boot.
+    ///
+    /// The tree comes from [`rbx_coregui::player_scripts::load`] over the
+    /// Studio `PlayerScripts` source package. When set, the boot installs this
+    /// tree instead of the embedded rustblox pair. A client with the pair
+    /// already in `PlayerScripts` still marks it as its default player scripts.
+    pub fn set_player_scripts_source(
+        &mut self,
+        source: Option<rbx_coregui::player_scripts::PlayerScriptsSource>,
+    ) {
+        self.player_scripts_source = source.map(Rc::new);
+    }
+
+    /// The Roblox default player scripts supplied to this boot, if any.
+    pub fn player_scripts_source(
+        &self,
+    ) -> Option<&rbx_coregui::player_scripts::PlayerScriptsSource> {
+        self.player_scripts_source.as_deref()
+    }
+
+    /// Supplies the default `Animate`/`Health` models for new characters.
+    ///
+    /// The server inserts them on spawn when the place's
+    /// `StarterCharacterScripts` does not provide a script of the same name.
+    pub fn set_character_scripts(
+        &mut self,
+        source: Option<character_scripts::CharacterScriptsSource>,
+    ) {
+        self.characters
+            .borrow_mut()
+            .set_character_scripts(source.clone());
+        self.character_scripts = source.map(Rc::new);
+    }
+
+    /// The default character scripts supplied to this host, if any.
+    pub fn character_scripts(&self) -> Option<&character_scripts::CharacterScriptsSource> {
+        self.character_scripts.as_deref()
+    }
+
     /// Whether a scripted `PlayerModule` was requested for this boot.
     pub fn scripted_player_module(&self) -> bool {
         self.scripted_player_module
@@ -1178,13 +1262,146 @@ impl Engine {
         }
         let dom = self.context.dom();
         let local_player = self.local_player.or_else(|| self.context.local_player());
-        match player_module::install_client(&dom, local_player, self.scripted_player_module) {
+        let source = self.player_scripts_source.clone();
+        match player_module::install_client(
+            &dom,
+            local_player,
+            self.scripted_player_module,
+            source.as_deref(),
+        ) {
             Ok(Some(install)) => {
                 self.player_module = Some(install);
                 self.native_player_controls = false;
+                // The default player scripts run with core-script privilege:
+                // the controller registers camera/movement modes and binds
+                // actions above the public priority band.
+                if let Some(player) = local_player.and_then(|referent| dom.instance(referent))
+                    && let Some(container) = player.find_first_child_of_class("PlayerScripts")
+                {
+                    for script in player_module::core_scripts(&container) {
+                        self.context.mark_core_script(&script);
+                    }
+                }
             }
             Ok(None) => {}
             Err(error) => self.player_module_error = Some(error),
+        }
+    }
+
+    /// Points the current camera at the local character's Humanoid.
+    ///
+    /// The official client claims the camera when the local character is
+    /// assigned, before the default camera controller reads
+    /// `Camera.CameraSubject`. The native controller does this itself; this
+    /// path covers a scripted `PlayerModule`, which only consumes the subject.
+    fn ensure_camera_subject(&self) {
+        if self.context.kind() != ScriptContextKind::Client {
+            return;
+        }
+        let dom = self.context.dom();
+        let local_player = self.local_player.or_else(|| self.context.local_player());
+        let Some(player) = local_player.and_then(|referent| dom.instance(referent)) else {
+            return;
+        };
+        let Some(Variant::Ref(Some(character))) = player.get_property("Character") else {
+            return;
+        };
+        let Some(character) = dom.instance(character) else {
+            return;
+        };
+        let Some(humanoid) = character.find_first_child_of_class("Humanoid") else {
+            return;
+        };
+        let Some(workspace) = dom.root().find_service("Workspace").ok().flatten() else {
+            return;
+        };
+        let Some(Variant::Ref(Some(camera_referent))) = workspace.get_property("CurrentCamera")
+        else {
+            return;
+        };
+        let Some(camera) = dom.instance(camera_referent) else {
+            return;
+        };
+        let current = match camera.get_property("CameraSubject") {
+            Some(Variant::Ref(value)) => value,
+            _ => None,
+        };
+        let stale = current.is_none_or(|referent| dom.instance(referent).is_none());
+        if stale {
+            dom.without_event_observer(|| {
+                let _ =
+                    camera.load_property("CameraSubject", Variant::Ref(Some(humanoid.referent())));
+            });
+        }
+    }
+
+    /// Ensures every player character carries the client-side default
+    /// character scripts.
+    ///
+    /// `Animate` and the place's `StarterCharacterScripts` `LocalScript`s are
+    /// client-only: the server-side copies do not replicate. Each client
+    /// inserts them into every player character, local and remote, so all
+    /// characters animate. Running this per frame is cheap and picks up a
+    /// character that spawns after boot.
+    fn ensure_character_scripts(&mut self) {
+        if self.context.kind() != ScriptContextKind::Client {
+            return;
+        }
+        let source = self.character_scripts.clone();
+        let dom = self.context.dom();
+        let Ok(Some(players)) = dom.root().find_service("Players") else {
+            return;
+        };
+        let starter_player = dom.root().find_service("StarterPlayer").ok().flatten();
+        let mut characters = Vec::new();
+        for player in players.children() {
+            if !player.is_a("Player") {
+                continue;
+            }
+            if let Some(Variant::Ref(Some(referent))) = player.get_property("Character")
+                && let Some(character) = dom.instance(referent)
+            {
+                characters.push(character);
+            }
+        }
+        for character in characters {
+            if !self
+                .character_script_characters
+                .insert(character.referent())
+            {
+                continue;
+            }
+            let Some(humanoid) = character.find_first_child_of_class("Humanoid") else {
+                continue;
+            };
+            let rig_type = match humanoid.get_property("RigType") {
+                Some(Variant::Enum(value)) => value.0,
+                Some(Variant::Int32(value)) if value >= 0 => value as u32,
+                _ => 0,
+            };
+            let mut inserted = Vec::new();
+            if let Some(source) = source.as_deref() {
+                let _ = character_scripts::copy_starter_character_scripts(
+                    &dom,
+                    &character,
+                    starter_player.as_ref(),
+                    true,
+                );
+                inserted = source.install_starter_local_scripts(&dom, &character);
+                if let Some(animate) = source.install_animate(&dom, &character, rig_type) {
+                    inserted.push(animate);
+                }
+            }
+            for script in inserted {
+                self.context.start_script(&script);
+            }
+            // A character that arrives after boot may already carry the
+            // replicated `LocalScript`s; start any that have no thread yet.
+            for descendant in character.descendants() {
+                if descendant.is_a("LocalScript") && !self.context.script_started(&descendant) {
+                    self.context.start_script(&descendant);
+                }
+            }
         }
     }
 
@@ -1242,6 +1459,7 @@ impl Engine {
     /// Profiling only reads clocks when `phases` is `Some`; an unprofiled
     /// frame pays one option check per phase.
     pub fn advance_profiled(&mut self, seconds: f64, mut phases: Option<&mut EngineFramePhases>) {
+        self.ensure_character_scripts();
         let total_start = phases.as_ref().map(|_| std::time::Instant::now());
         time_into(phases.as_deref_mut().map(|p| &mut p.content), || {
             if let Some(content) = &self.content {
@@ -1299,6 +1517,7 @@ impl Engine {
         time_into(phases.as_deref_mut().map(|p| &mut p.characters), || {
             let actions = self.characters.borrow_mut().take_finish_actions();
             self.apply_character_finish(actions);
+            self.ensure_camera_subject();
         });
         time_into(phases.as_deref_mut().map(|p| &mut p.controller), || {
             self.update_player_controller(seconds);
@@ -1550,8 +1769,11 @@ impl Engine {
         };
         if !self.native_player_controls {
             // A scripted PlayerModule owns the camera and the movement
-            // mapping. The procedural animator is not part of the default
-            // PlayerModule, so it keeps running.
+            // mapping. It raycasts against the physics mirror from
+            // `RenderStepped`, so the replica must be reconciled here. The
+            // procedural animator is not part of the default PlayerModule, so
+            // it keeps running.
+            self.physics.borrow_mut().sync_tree();
             let dom = self.context.dom();
             let time = self.context.time();
             if let Some(controller) = self.controller.as_mut() {

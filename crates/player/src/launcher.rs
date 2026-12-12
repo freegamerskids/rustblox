@@ -2008,6 +2008,7 @@ fn execute_join(
         corescripts_dir: None,
         corescripts_source: None,
         corescripts_origin: rbx_coregui::CoreScriptOrigin::default(),
+        playerscripts: crate::engine::PlayerScriptsMode::default(),
         locale,
         flag_overrides: options.flags.clone(),
         touch: false,

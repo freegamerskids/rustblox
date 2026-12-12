@@ -449,6 +449,7 @@ fn a_windowed_live_play_presents_frames() {
         corescripts_dir: None,
         corescripts_source: None,
         corescripts_origin: rbx_coregui::CoreScriptOrigin::default(),
+        playerscripts: player::engine::PlayerScriptsMode::default(),
         locale: "en-us".to_owned(),
         flag_overrides: Vec::new(),
         touch: false,

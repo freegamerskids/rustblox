@@ -130,6 +130,10 @@ impl Default for HumanoidRuntime {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ReplicatedHumanoid {
     state: u32,
+    reported_state: u32,
+    reported_running: f32,
+    reported_swimming: f32,
+    reported_climbing: f32,
     last_root: Option<Vector3>,
     velocity: Vector3,
 }
@@ -261,6 +265,7 @@ pub struct CharacterSystem {
     intent_jump: bool,
     intent_camera_relative: bool,
     intent_root_yaw: Option<f32>,
+    character_scripts: Option<Rc<super::character_scripts::CharacterScriptsSource>>,
 }
 
 impl std::fmt::Debug for CharacterSystem {
@@ -277,6 +282,14 @@ impl std::fmt::Debug for CharacterSystem {
 }
 
 impl CharacterSystem {
+    /// Supplies the default `Animate`/`Health` models for new characters.
+    pub fn set_character_scripts(
+        &mut self,
+        source: Option<super::character_scripts::CharacterScriptsSource>,
+    ) {
+        self.character_scripts = source.map(Rc::new);
+    }
+
     /// Creates the controller over a tree and its physics mirror.
     pub fn new(
         dom: Rc<Dom>,
@@ -306,6 +319,7 @@ impl CharacterSystem {
             intent_jump: false,
             intent_camera_relative: false,
             intent_root_yaw: None,
+            character_scripts: None,
         }
     }
 
@@ -454,8 +468,10 @@ impl CharacterSystem {
     /// replica's authoritative `NetworkHumanoidState` and root velocity for
     /// the procedural animator.
     pub fn resolve_client_characters(&mut self, output: &mut PhysicsStepOutput, sim_delta: f64) {
-        self.sync_replicated_humanoids(sim_delta);
+        let mut signals = Vec::new();
+        self.sync_replicated_humanoids(sim_delta, &mut signals);
         let (Some(players), Some(workspace)) = (self.players_service(), self.workspace()) else {
+            output.signals.extend(signals);
             return;
         };
         let models: Vec<Instance> = workspace
@@ -464,7 +480,6 @@ impl CharacterSystem {
             .filter(|child| child.is_a("Model"))
             .filter(|child| character::find_humanoid(child).is_some())
             .collect();
-        let mut signals = Vec::new();
         for player in players.children() {
             if !player.is_a("Player") {
                 continue;
@@ -492,6 +507,17 @@ impl CharacterSystem {
             self.dom.without_event_observer(|| {
                 let _ = player.load_property("Character", Variant::Ref(Some(model.referent())));
             });
+            if let Some(humanoid) = character::find_humanoid(&model)
+                && !matches!(
+                    humanoid.get_property("RootPart"),
+                    Some(Variant::Ref(Some(_)))
+                )
+                && let Some(root) = character::find_root(&model)
+            {
+                self.dom.without_event_observer(|| {
+                    let _ = humanoid.load_property("RootPart", Variant::Ref(Some(root.referent())));
+                });
+            }
             signals.push(state_signal(
                 referent,
                 "CharacterAdded",
@@ -510,7 +536,7 @@ impl CharacterSystem {
     /// only source for remote characters. Root motion is measured from the
     /// replicated `CFrame` so the procedural animator can pick an idle or walk
     /// pose with the same state.
-    fn sync_replicated_humanoids(&mut self, sim_delta: f64) {
+    fn sync_replicated_humanoids(&mut self, sim_delta: f64, signals: &mut Vec<SignalEmission>) {
         if self.kind != ScriptContextKind::Client {
             return;
         }
@@ -547,9 +573,14 @@ impl CharacterSystem {
                 .entry(referent)
                 .or_insert(ReplicatedHumanoid {
                     state,
+                    reported_state: state,
+                    reported_running: 0.0,
+                    reported_swimming: 0.0,
+                    reported_climbing: 0.0,
                     last_root: None,
                     velocity: Vector3::ZERO,
                 });
+            let previous_state = known.state;
             known.state = state;
             if let (Some(previous), Some(current), true) =
                 (known.last_root, root_position, delta > 0.0)
@@ -558,6 +589,65 @@ impl CharacterSystem {
                 known.velocity = Vector3::new(difference.x, 0.0, difference.z) * (1.0 / delta);
             }
             known.last_root = root_position;
+            if state != previous_state || known.reported_state != state {
+                known.reported_state = state;
+                // The client receives the state transition but not the
+                // server's named state event, so it re-emits the documented
+                // per-state signal for scripts such as the default Animate.
+                let event = match state {
+                    state::JUMPING => Some("Jumping"),
+                    state::FREEFALL => Some("FreeFalling"),
+                    state::GETTING_UP => Some("GettingUp"),
+                    state::FALLING_DOWN => Some("FallingDown"),
+                    state::SEATED => Some("Seated"),
+                    state::PLATFORM_STANDING => Some("PlatformStanding"),
+                    state::DEAD => Some("Died"),
+                    _ => None,
+                };
+                if let Some(event) = event {
+                    signals.push(state_signal(referent, event, Vec::new()));
+                }
+            }
+            let walk_speed = Self::float_property(&descendant, "WalkSpeed", 16.0).max(0.0);
+            let running = if matches!(state, state::RUNNING | state::LANDED) {
+                known.velocity.magnitude()
+            } else {
+                0.0
+            };
+            if (running - known.reported_running).abs() >= 0.01 {
+                known.reported_running = running;
+                signals.push(state_signal(
+                    referent,
+                    "Running",
+                    vec![EventArg::Value(Variant::Float32(running))],
+                ));
+            }
+            let swimming = if state == state::SWIMMING {
+                walk_speed * self.config.swim_speed_factor
+            } else {
+                0.0
+            };
+            if (swimming - known.reported_swimming).abs() >= 0.01 {
+                known.reported_swimming = swimming;
+                signals.push(state_signal(
+                    referent,
+                    "Swimming",
+                    vec![EventArg::Value(Variant::Float32(swimming))],
+                ));
+            }
+            let climbing = if state == state::CLIMBING {
+                walk_speed * self.config.climb_speed_factor
+            } else {
+                0.0
+            };
+            if (climbing - known.reported_climbing).abs() >= 0.01 {
+                known.reported_climbing = climbing;
+                signals.push(state_signal(
+                    referent,
+                    "Climbing",
+                    vec![EventArg::Value(Variant::Float32(climbing))],
+                ));
+            }
         }
         self.replicated
             .retain(|referent, _| alive.contains(referent));
@@ -2384,6 +2474,22 @@ impl CharacterSystem {
             CharacterError::Rejected("the character has no HumanoidRootPart".to_owned())
         })?;
         let humanoid_ref = humanoid.referent();
+        let rig_type = Self::enum_property(&humanoid, "RigType", 0);
+
+        // Scripts the place supplies in `StarterCharacterScripts` are cloned
+        // into the character before the default avatar scripts are considered.
+        super::character_scripts::copy_starter_character_scripts(
+            &dom,
+            &model,
+            starter_player.as_ref(),
+            false,
+        )
+        .map_err(|error| CharacterError::Rejected(error.to_string()))?;
+        if let Some(scripts) = self.character_scripts.clone() {
+            scripts
+                .install_defaults(&dom, &model, rig_type)
+                .map_err(|error| CharacterError::Rejected(error.to_string()))?;
+        }
 
         // Spawn-time defaults from StarterPlayer and the Player.
         if !custom {
@@ -2399,7 +2505,6 @@ impl CharacterSystem {
         }
         let max_health = self.max_health(&humanoid);
         self.quiet_set(&humanoid, "Health", Variant::Float32(max_health));
-        let rig_type = Self::enum_property(&humanoid, "RigType", 0);
         if humanoid.get_property("HipHeight").is_none() {
             let hip_height = if rig_type == 1 { 2.0 } else { 0.0 };
             self.quiet_set(&humanoid, "HipHeight", Variant::Float32(hip_height));

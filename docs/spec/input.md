@@ -644,7 +644,7 @@ they do not fire on the server.
 | `TextBoxFocusReleased` | `textboxReleased: TextBox` | A `TextBox` loses focus, after `TextBox.FocusLost`. |
 | `WindowFocused` | none | The client window gains focus. |
 | `WindowFocusReleased` | none | The client window loses focus, after active inputs were cancelled. |
-| `PointerAction` | `wheel: float`, `pan: Vector2`, `pinch: float`, `gameProcessedEvent: boolean` | Optional aggregated trackpad gesture; this spec maps the wheel and leaves trackpad pan/pinch optional. |
+| `PointerAction` | `wheel: float`, `pan: Vector2`, `pinch: float`, `gameProcessedEvent: boolean` | Pointer gesture. One wheel detent fires one event with `wheel = ±1`, `pan = Vector2.zero`, `pinch = 0`; trackpad pan/pinch aggregation is not implemented. |
 
 The exact argument names and types are those of the pinned API dump [T1].
 `SwipeDirection` values are `Up`, `Down`, `Left` and `Right`; the dominant
@@ -1518,7 +1518,12 @@ is not used as a bitmask; each argument is matched by category:
 | `UserInputType.Touch` | Every touch contact low-level input; gesture events are not delivered to CAS |
 | `UserInputType.GamepadN` | Every input from that pad |
 | `UserInputType.None` | Nothing |
-| `PlayerActions.*` | The corresponding core character action; matching is defined by the core controls, not by raw keys |
+| `PlayerActions.*` | The default core character keys: `CharacterForward` = `W`/`Up`, `CharacterBackward` = `S`/`Down`, `CharacterLeft` = `A`/`Left`, `CharacterRight` = `D`/`Right`, `CharacterJump` = `Space` |
+
+A `PlayerActions` binding expands to the default key set of that action before
+matching, so the handler receives the real `InputObject` (for example
+`KeyCode.W`). The default `PlayerModule` keyboard controller binds movement and
+jump this way. Actions without a default key match nothing.
 
 A gamepad `KeyCode` does not match a keyboard key with the same enum name, and
 vice versa; the `UserInputType` of the event also has to be compatible. A
@@ -3022,8 +3027,8 @@ Each item records the canonical decision made above and the source gap.
     do not discuss deferred handlers.
 35. **`PointerAction` and trackpad gestures.** The event exists in the pinned
     dump but its `wheel`/`pan`/`pinch` aggregation rules are not documented in
-    the pages used here. Canonical leaves trackpad pan/pinch optional and
-    maps only the wheel. The rest is out of scope.
+    the pages used here. Canonical maps one wheel detent to one event and
+    leaves trackpad pan/pinch zero. The rest is out of scope.
 36. **Touch when `TouchEnabled` is false.** Canonical delivers touch events
     only when `TouchEnabled` is true and uses `TouchScreenEnabled` for the
     hardware capability. The desktop profile boots with both false; a host

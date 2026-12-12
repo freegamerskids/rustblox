@@ -798,6 +798,7 @@ fn resolved_sequence(
     if reference.is_empty() {
         return Err(AnimError::AnimationNotResolved);
     }
+    let reference = legacy_asset_reference(&reference);
     let mut content = content.borrow_mut();
     let container = content
         .animation_container(&reference)
@@ -827,6 +828,28 @@ fn resolved_sequence(
         .set_parent(None)
         .map_err(|_| AnimError::AnimationNotResolved)?;
     Ok(sequence)
+}
+
+/// Rewrites the legacy `http://www.roblox.com/asset/?id=N` form to
+/// `rbxassetid://N`.
+///
+/// The default avatar animation values use that form. Asset delivery keys
+/// model and animation content by id, and the legacy URL is the same asset.
+fn legacy_asset_reference(reference: &str) -> String {
+    for prefix in [
+        "http://www.roblox.com/asset/?id=",
+        "https://www.roblox.com/asset/?id=",
+        "http://roblox.com/asset/?id=",
+        "https://roblox.com/asset/?id=",
+    ] {
+        if let Some(id) = reference.strip_prefix(prefix) {
+            let id = id.split('&').next().unwrap_or(id);
+            if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) {
+                return format!("rbxassetid://{id}");
+            }
+        }
+    }
+    reference.to_owned()
 }
 
 fn content_string(instance: &Instance, property: &str) -> String {

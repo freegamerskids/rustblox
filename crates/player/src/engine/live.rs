@@ -207,6 +207,10 @@ pub struct LiveBootConfig {
     pub touchscreen: bool,
     /// Install the Luau `PlayerModule` before boot.
     pub scripted_player_module: bool,
+    /// Roblox's default player scripts, when a live host resolved them.
+    pub player_scripts_source: Option<rbx_coregui::player_scripts::PlayerScriptsSource>,
+    /// Default `Animate`/`Health` models, when a live host resolved them.
+    pub character_scripts: Option<super::CharacterScriptsSource>,
 }
 
 /// A client session that has been created but has not finished joining.
@@ -222,6 +226,8 @@ pub struct PendingJoin {
     join_data_end: Rc<Cell<bool>>,
     now_ms: u64,
     failure: Option<LiveError>,
+    player_scripts: Option<rbx_coregui::player_scripts::PlayerScriptsSource>,
+    character_scripts: Option<super::CharacterScriptsSource>,
 }
 
 impl fmt::Debug for PendingJoin {
@@ -238,6 +244,18 @@ impl fmt::Debug for PendingJoin {
 }
 
 impl PendingJoin {
+    /// Supplies the default player and character scripts for a windowed live
+    /// join.
+    pub fn with_default_scripts(
+        mut self,
+        player_scripts: Option<rbx_coregui::player_scripts::PlayerScriptsSource>,
+        character_scripts: Option<super::CharacterScriptsSource>,
+    ) -> Self {
+        self.player_scripts = player_scripts;
+        self.character_scripts = character_scripts;
+        self
+    }
+
     /// Opens the UDP transport and sends the join request.
     ///
     /// The ticket bytes are copied once into the session configuration, which
@@ -298,6 +316,8 @@ impl PendingJoin {
             join_data_end,
             now_ms: 0,
             failure: None,
+            player_scripts: None,
+            character_scripts: None,
         })
     }
 
@@ -513,6 +533,16 @@ impl PendingJoin {
         engine.set_core_scripts_bytecode_cache(boot.bytecode_cache.clone());
         engine.set_touchscreen_capability(boot.touchscreen);
         engine.set_scripted_player_module(boot.scripted_player_module);
+        engine.set_player_scripts_source(
+            self.player_scripts
+                .clone()
+                .or_else(|| boot.player_scripts_source.clone()),
+        );
+        engine.set_character_scripts(
+            self.character_scripts
+                .clone()
+                .or_else(|| boot.character_scripts.clone()),
+        );
         let intent = network.borrow().intent_flag();
         engine
             .characters()
@@ -611,6 +641,26 @@ impl LiveClient {
         boot: LiveBootConfig,
     ) -> Result<Self, LiveError> {
         Self::connect_with_boot(ticket, Some(content), boot)
+    }
+
+    /// Performs a wall-clock join with Roblox's default player and character
+    /// scripts selected by the caller.
+    pub fn connect_with_content_and_default_scripts(
+        ticket: &PlaceTicket,
+        content: SharedContentHost,
+        player_scripts: Option<rbx_coregui::player_scripts::PlayerScriptsSource>,
+        character_scripts: Option<super::CharacterScriptsSource>,
+    ) -> Result<Self, LiveError> {
+        Self::connect_with_boot(
+            ticket,
+            Some(content),
+            LiveBootConfig {
+                scripted_player_module: true,
+                player_scripts_source: player_scripts,
+                character_scripts,
+                ..LiveBootConfig::default()
+            },
+        )
     }
 
     fn connect_with(

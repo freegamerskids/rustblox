@@ -1803,6 +1803,47 @@ impl ScriptContext {
         let _ = drain_workpoint(&self.lua, &self.state);
     }
 
+    /// Whether a script has a live thread.
+    ///
+    /// A script is started once; a host that inserts a `LocalScript` into a
+    /// character after boot uses this to avoid restarting a running script.
+    pub fn script_started(&self, script: &Instance) -> bool {
+        self.state
+            .borrow()
+            .script_states
+            .get(&script.referent())
+            .is_some_and(|runtime| runtime.thread.is_some())
+    }
+
+    /// Queues a start job for one script added after [`Self::boot`] and
+    /// drains the runnable work.
+    ///
+    /// A script created later in the session, for example a character
+    /// `LocalScript` inserted by the engine, starts with its current enabled
+    /// state. Calling this again for an already running script restarts it and
+    /// is the caller's responsibility to avoid.
+    pub fn start_script(&mut self, script: &Instance) {
+        {
+            let mut host = self.state.borrow_mut();
+            if !host.booted {
+                return;
+            }
+            let referent = script.referent();
+            if !host.script_enabled(referent) {
+                return;
+            }
+            let epoch = host
+                .script_states
+                .get(&referent)
+                .map_or(0, |runtime| runtime.epoch);
+            host.deferred.push_back(DeferredJob::StartScript {
+                script: referent,
+                epoch,
+            });
+        }
+        let _ = drain_workpoint(&self.lua, &self.state);
+    }
+
     /// Advances simulated time by `seconds` and runs one scheduler frame.
     ///
     /// Negative or non-finite deltas are treated as zero. The frame fires the
@@ -1949,6 +1990,14 @@ pub(crate) fn is_eligible(host: &HostState, instance: &Instance) -> bool {
                 node_name.as_str(),
                 "PlayerScripts" | "PlayerGui" | "Backpack" | "Character"
             ) {
+                return true;
+            }
+            // A character model is named after its player (or a place
+            // script may rename it), so the container check is structural:
+            // any `Model` with a `Humanoid` is a character.
+            if is_a(host.metadata.as_ref(), node_class, "Model")
+                && node.find_first_child_of_class("Humanoid").is_some()
+            {
                 return true;
             }
             current = node.parent();

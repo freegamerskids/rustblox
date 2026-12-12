@@ -96,12 +96,35 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
             |lua, (this, direction, relative_to_camera): (AnyUserData, Value, Option<bool>)| {
                 let (instance, host) = instance_self(&this)?;
                 let direction = vector(&host, &direction, "Move", 1)?;
+                let humanoid = if instance.is_a("Humanoid") {
+                    instance.referent()
+                } else {
+                    // `Player:Move` drives the Humanoid of the player's
+                    // current character. The default control module binds it
+                    // as its move function.
+                    let character = match instance.get_property("Character") {
+                        Some(rbx_variant::Variant::Ref(Some(referent))) => {
+                            host.borrow().instance(referent)
+                        }
+                        _ => None,
+                    }
+                    .ok_or_else(|| {
+                        mlua::Error::RuntimeError(
+                            "Player.Move: the player has no character".to_owned(),
+                        )
+                    })?;
+                    let humanoid =
+                        character
+                            .find_first_child_of_class("Humanoid")
+                            .ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "Player.Move: the character has no Humanoid".to_owned(),
+                                )
+                            })?;
+                    humanoid.referent()
+                };
                 call_service(lua, &host, move |service| {
-                    service.humanoid_move(
-                        instance.referent(),
-                        direction,
-                        relative_to_camera.unwrap_or(false),
-                    )
+                    service.humanoid_move(humanoid, direction, relative_to_camera.unwrap_or(false))
                 })?;
                 Ok(())
             },
@@ -202,7 +225,7 @@ pub(crate) fn member_function(
     let humanoid = is_a(metadata.as_ref(), class, "Humanoid") || class == "Humanoid";
     let player = is_a(metadata.as_ref(), class, "Player") || class == "Player";
     let allowed = (humanoid && HUMANOID_METHODS.contains(&key))
-        || (player && matches!(key, "LoadCharacter" | "LoadCharacterAsync"));
+        || (player && matches!(key, "LoadCharacter" | "LoadCharacterAsync" | "Move"));
     if !allowed {
         return None;
     }
@@ -231,7 +254,14 @@ pub(crate) fn write_member(
         return Ok(false);
     };
     let expected = metadata.property_type(class, name);
-    let variant = lua_to_variant(lua, host, value, expected)?;
+    // `Humanoid.Jump` treats a nil assignment as false. The default control
+    // module computes `GetIsJumping() or (touchJumpController and ...)`, which
+    // is nil on a desktop with no touch jump button.
+    let variant = if matches!(value, Value::Nil) && humanoid && name == "Jump" {
+        rbx_variant::Variant::Bool(false)
+    } else {
+        lua_to_variant(lua, host, value, expected)?
+    };
     let referent = instance.referent();
     let outcome = {
         let mut service = service.borrow_mut();

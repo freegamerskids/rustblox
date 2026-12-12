@@ -24,7 +24,7 @@ use crate::world::{
 };
 
 /// The `Workspace` query functions and the `BasePart:GetMass` method.
-const WORLD_METHODS: [&str; 9] = [
+const WORLD_METHODS: [&str; 12] = [
     "Raycast",
     "Blockcast",
     "Spherecast",
@@ -34,6 +34,9 @@ const WORLD_METHODS: [&str; 9] = [
     "GetPartBoundsInRadius",
     "GetMass",
     "GetServerTimeNow",
+    "FindPartOnRay",
+    "FindPartOnRayWithIgnoreList",
+    "FindPartOnRayWithWhitelist",
 ];
 
 /// The `BasePart` methods answered by the provider.
@@ -264,6 +267,91 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
             Ok(host.borrow().sim_time)
         })?,
     ));
+    functions.push((
+        "FindPartOnRay",
+        lua.create_function(
+            |lua,
+             (this, ray, ignore_water, _terrain_cells): (
+                AnyUserData,
+                Value,
+                Option<bool>,
+                Option<bool>,
+            )| {
+                let (instance, host) = instance_self(&this)?;
+                require_world_root(&host, &instance, "FindPartOnRay")?;
+                let ray = ray_value(&ray, "FindPartOnRay")?;
+                let params = RaycastQuery {
+                    ignore_water: ignore_water.unwrap_or(false),
+                    ..RaycastQuery::default()
+                };
+                let result = run_raycast(&host, |provider| {
+                    provider.raycast(ray.origin, ray.direction, &params)
+                })?;
+                legacy_ray_value(lua, &host, result)
+            },
+        )?,
+    ));
+    functions.push((
+        "FindPartOnRayWithIgnoreList",
+        lua.create_function(
+            |lua,
+             (this, ray, ignore_list, ignore_water, _terrain_cells): (
+                AnyUserData,
+                Value,
+                Value,
+                Option<bool>,
+                Option<bool>,
+            )| {
+                let (instance, host) = instance_self(&this)?;
+                require_world_root(&host, &instance, "FindPartOnRayWithIgnoreList")?;
+                let ray = ray_value(&ray, "FindPartOnRayWithIgnoreList")?;
+                let exclude = instance_list(&ignore_list, "FindPartOnRayWithIgnoreList")?;
+                let params = RaycastQuery {
+                    filter: crate::world::QueryFilter {
+                        exclude,
+                        ..crate::world::QueryFilter::default()
+                    },
+                    ignore_water: ignore_water.unwrap_or(false),
+                    ..RaycastQuery::default()
+                };
+                let result = run_raycast(&host, |provider| {
+                    provider.raycast(ray.origin, ray.direction, &params)
+                })?;
+                legacy_ray_value(lua, &host, result)
+            },
+        )?,
+    ));
+    functions.push(
+        (
+            "FindPartOnRayWithWhitelist",
+            lua.create_function(
+                |lua,
+                 (this, ray, whitelist, ignore_water): (
+                    AnyUserData,
+                    Value,
+                    Value,
+                    Option<bool>,
+                )| {
+                    let (instance, host) = instance_self(&this)?;
+                    require_world_root(&host, &instance, "FindPartOnRayWithWhitelist")?;
+                    let ray = ray_value(&ray, "FindPartOnRayWithWhitelist")?;
+                    let include = instance_list(&whitelist, "FindPartOnRayWithWhitelist")?;
+                    let params = RaycastQuery {
+                        filter: crate::world::QueryFilter {
+                            include: Some(include),
+                            ..crate::world::QueryFilter::default()
+                        },
+                        ignore_water: ignore_water.unwrap_or(false),
+                        ..RaycastQuery::default()
+                    };
+                    let result = run_raycast(&host, |provider| {
+                        provider.raycast(ray.origin, ray.direction, &params)
+                    })?;
+                    legacy_ray_value(lua, &host, result)
+                },
+            )?,
+        ),
+    );
     let mut state = host.borrow_mut();
     for (name, function) in functions {
         state.functions.world_methods.insert(name, function);
@@ -432,6 +520,48 @@ pub(crate) fn parts_value(
         )?;
     }
     Ok(Value::Table(table))
+}
+
+fn ray_value(value: &Value, member: &str) -> mlua::Result<rbx_math::Ray> {
+    datatypes::userdata::<rbx_math::Ray>(value, "Ray")
+        .map_err(|error| mlua::Error::RuntimeError(format!("{member} expects a Ray: {error}")))
+}
+
+fn instance_list(value: &Value, member: &str) -> mlua::Result<Vec<Ref>> {
+    let Value::Table(table) = value else {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{member} expects an instance array, got {}",
+            datatypes::describe(value)
+        )));
+    };
+    let mut list = Vec::new();
+    for entry in table.sequence_values::<Value>() {
+        list.push(instance_ref(&entry?, member)?);
+    }
+    Ok(list)
+}
+
+fn legacy_ray_value(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    result: Option<WorldRaycastResult>,
+) -> mlua::Result<(Value, Value, Value, Value)> {
+    let Some(result) = result else {
+        return Ok((Value::Nil, Value::Nil, Value::Nil, Value::Nil));
+    };
+    let Some(instance) = host.borrow().instance(result.instance) else {
+        return Ok((Value::Nil, Value::Nil, Value::Nil, Value::Nil));
+    };
+    let object = instance_api::instance_value(lua, host, &instance)?;
+    let position = datatypes::create_userdata(lua, result.position)?;
+    let normal = datatypes::create_userdata(lua, result.normal)?;
+    let material = crate::datatypes::query::material_value(lua, result.material)?;
+    Ok((
+        Value::UserData(object),
+        Value::UserData(position),
+        Value::UserData(normal),
+        material,
+    ))
 }
 
 fn raycast_params(value: Option<Value>) -> mlua::Result<RaycastQuery> {

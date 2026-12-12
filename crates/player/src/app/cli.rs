@@ -131,6 +131,7 @@ pub fn run(
         corescripts_dir: None,
         corescripts_source: None,
         corescripts_origin: CoreScriptOrigin::default(),
+        playerscripts: crate::engine::PlayerScriptsMode::default(),
         locale: options.locale.clone(),
         flag_overrides: options.flags.clone(),
         touch: false,

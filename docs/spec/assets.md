@@ -268,6 +268,13 @@ common authoring use of id zero as a deliberately silent asset.
 `rbxassetid://12a`, `rbxassetid://`, `rbxassetid://12/` and
 `rbxassetid://12?x=1` are invalid.
 
+The legacy default-avatar animation values use
+`http://www.roblox.com/asset/?id=<id>`. The animation loader rewrites exactly
+that form (and its `https://` and `roblox.com` spellings) to
+`rbxassetid://<id>` before resolving it; the generic content-reference parser
+keeps treating other `http(s)` strings as remote URLs. This is a runtime
+compatibility rule, not a second manifest key.
+
 ### 4.4 `rbxasset`, `rbxlocal` and `file`
 
 The rest of the string is a path. For `rbxasset` and `rbxlocal` a leading

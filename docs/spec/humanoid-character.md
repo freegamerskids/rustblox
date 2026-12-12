@@ -1801,20 +1801,31 @@ replaces `PlayerModule` is not supported by this native controller.
 
 #### 3.13.8 Native implementation, no injected scripts
 
-**rustblox choice.** The native camera, controls and procedural animation
-run in the host (Rust), not as Roblox `LocalScript`s. This section describes
-that native controller, which is what a headless session and a client with
-`CreateDefaultPlayerModule = false` run. A windowed client with the default
-setting instead installs the Luau `PlayerModule` described in
-`docs/spec/client-app.md`; its controls, camera and click-to-move are ordinary
-`PlayerScripts` scripts and the native camera/control mapping is disabled.
-Consequently, in the native configuration:
+**Native fallback.** The native camera, controls and procedural animation run
+in the host (Rust), not as Roblox `LocalScript`s. This section describes that
+native controller, which is what `--playerscripts rustblox`, a client with
+`CreateDefaultPlayerModule = false` and an embedding `Session` without a
+default-script source run. With `--playerscripts auto` or `roblox` the client
+instead installs Roblox's own `PlayerModule` and `PlayerScriptsLoader` (or the
+original fallback when no source exists), as `docs/spec/client-app.md`
+specifies; the native camera/control mapping is then disabled.
+
+The default character scripts are a separate switch and source:
+
+- with a content `avatar/scripts` tree the client inserts Roblox's `Animate`
+  `LocalScript` into every player character and the server inserts the `Health`
+  `Script`, unless the place supplies an instance of that name in
+  `StarterCharacterScripts`;
+- `StarterCharacterScripts` content is cloned into every character on the
+  server; its `LocalScript`s are inserted again on each client because a
+  `LocalScript` does not replicate;
+- without an `Animate` script, the procedural animator remains the fallback,
+  so a build with no Roblox content still has a playable character.
+
+Consequently, in the native-only configuration:
 
 - `Player.PlayerScripts` does not contain a `PlayerModule` or `ControlModule`;
 - a character does not contain an `Animate` script;
-- `StarterPlayerScripts`/`StarterCharacterScripts` content is cloned only if
-  the place provides it; the default behaviour does not depend on those
-  folders;
 - scripts that require the Roblox `PlayerModule` by name, or that read the
   default `Animate` script's child `StringValue`s, do not find them. This is
   a compatibility gap; see open question 18.
@@ -1824,10 +1835,11 @@ contract; the absence of the script instances is a packaging rule.
 
 ### 3.14 Default character animation
 
-The original default `Animate` script is a Roblox asset. It is not shipped.
-This section first states the observable behaviour a player sees, then defines
-the rustblox procedural replacement. The replacement is **rustblox choice**:
-it uses joint angles and timing, not Roblox animation assets.
+The original default `Animate` script is a Roblox asset. It is never stored in
+this repository; when a content `avatar/scripts` tree is available the host
+loads the model at runtime and inserts it into each player character. The
+procedural model below is the fallback when no `Animate` script exists, and it
+stops writing joints while a script `AnimationTrack` is playing.
 
 #### 3.14.1 Observable behaviour of the original default animation
 
@@ -1847,7 +1859,10 @@ For a player character, before any custom script replaces the behaviour:
   animate.
 
 These are behavioural statements; no clip name, asset ID, keyframe or curve
-from the Roblox animation is used.
+from the Roblox animation is used by the procedural fallback. The runtime
+`Animate` model may reference Roblox animation assets through ordinary
+`Animation` children; those are fetched through asset delivery like any other
+public asset.
 
 #### 3.14.2 Procedural pose model
 
@@ -2235,12 +2250,13 @@ at yaw 0.
     `StarterHumanoid` instance, and whether `StarterHumanoid` may add parts,
     are not public. rustblox copies the serializable properties and leaves
     the rest of the custom model intact.
-18. **Native controller packaging.** rustblox does not create
-    `PlayerModule`, `ControlModule` or `Animate` instances. Places that
-    `require` the default PlayerModule by name, or that read the Animate
-    script's child values, will not find them. The original exposes those
-    instances; this is a deliberate clean-room replacement, but the
-    compatibility surface is open.
+18. **Native controller packaging.** The native fallback does not create
+    `PlayerModule`, `ControlModule` or `Animate` instances. With
+    `--playerscripts roblox|auto` and a content `avatar/scripts` tree the
+    instances are installed from the official sources, so a place that
+    `require`s the default module or reads the Animate script's child values
+    sees them. The native-only path keeps the packaging gap; the observable
+    movement/camera contract is identical.
 19. **Camera focus, collision and occlusion.** The `0.005 rad/px`,
     `2 rad/s`, `1.1` zoom, `12.5` initial distance, `0.25` collision margin
     and `2.0` occlusion distance are rustblox choices. The original's
@@ -2272,12 +2288,14 @@ at yaw 0.
   procedural poses. It does not include a Roblox mesh, texture, face,
   clothing, accessory, sound or animation. A build with no Roblox asset
   server still has a playable default character.
-- **No Roblox scripts.** The default camera, controls and animation are
-  native. The `PlayerModule`, `ControlModule` and `Animate` instances do not
-  exist in a rustblox player's tree. This is a deliberate clean-room
-  replacement, not a request to reproduce those scripts.
-- **No asset fetching.** `HumanoidDescription` IDs and `Animation` IDs are
-  stored data. rustblox does not contact `roblox.com` or any asset CDN.
+- **No vendored Roblox scripts or assets.** The default camera, controls and
+  animation are native unless the selected runtime source provides Roblox's
+  own scripts; those are loaded from a client install or the git-ignored
+  cache, never committed. The runtime `Animate` model's animation IDs are
+  fetched through asset delivery under the normal public-asset policy.
+- **Asset fetching is runtime-only.** `HumanoidDescription` IDs and
+  `Animation` IDs are stored data; default animation content is requested only
+  when the asset-delivery host is enabled. No fetched bytes are committed.
 - **Physics boundary.** The Humanoid sets velocities and consumes contacts;
   the solver remains authoritative for collisions, friction and gravity. A
   custom `Workspace.Gravity` changes the jump apex and the fall time exactly
@@ -2395,14 +2413,20 @@ write-back pass; the solver and its data structures are unchanged.
 
 ### 8.5 Native camera, controls and procedural animation
 
-`player::engine` now carries the native default player experience described by
+`player::engine` carries the native default player experience described by
 sections 3.12-3.14. It is host code, not a `PlayerModule`, `ControlModule` or
 `Animate` script. `Engine::player_controller` exposes it for a front end and
-for tests. A windowed client with the default `CreateDefaultPlayerModule`
-hands its camera and control mapping to the Luau `PlayerModule`
-(`docs/spec/client-app.md`) and keeps only this controller's procedural
-animator; a headless session, and any client with the property `false`, keeps
-the whole native controller.
+for tests. A client with the default `CreateDefaultPlayerModule` and the
+Roblox (or original Luau) `PlayerModule` handles its camera and control mapping
+through those scripts (`docs/spec/client-app.md`); the native controller then
+only reconciles the physics mirror and runs the procedural animator until a
+script `AnimationTrack` takes over. A client with the property `false`, or a
+`--playerscripts rustblox` build without the fallback modules, keeps the whole
+native controller. `engine/character_scripts.rs` loads the default
+`Animate`/`Health` models from a content `avatar/scripts` tree, copies
+`StarterCharacterScripts` into each character, and inserts the client-only
+`Animate` and the place's `LocalScript`s into every player character after
+replication.
 
 - `engine/camera.rs` owns the `CameraType.Custom` follow camera. It writes
   `Workspace.CurrentCamera`'s `CFrame` and `Focus` after the frame's physics

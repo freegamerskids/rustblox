@@ -1,21 +1,27 @@
 # Client application layer: `PlayerModule`
 
-Behavioural specification for the rustblox default client application scripts:
-the `PlayerModule` ModuleScript, its `PlayerScriptsLoader` LocalScript and the
-camera, control and click-to-move controllers they expose. The sources are
-original Luau in `crates/rbx-corescripts`; Roblox's own Lua is never used.
+Behavioural specification for the default client application scripts: the
+`PlayerModule` ModuleScript, its `PlayerScriptsLoader` LocalScript and the
+camera, control and click-to-move controllers they expose. The primary source
+is Roblox's own `PlayerScripts` package from the pinned Studio build, loaded at
+runtime from the git-ignored cache or an installed client. rustblox's original
+Luau in `crates/rbx-corescripts` is the fallback when no Roblox source is
+available. Neither copy is vendored.
 
 ## 1. Scope
 
 This document covers:
 
-- how the host installs the default player scripts and how
+- how the host selects and installs the default player scripts, and how
   `StarterPlayer.CreateDefaultPlayerModule` selects between them and the native
   controller;
-- the script-visible `PlayerModule` surface: `GetControls`, `GetCameras` and
-  `GetClickToMoveController`, and the methods of each returned controller;
-- how the controllers use `UserInputService`, `ContextActionService`,
-  `RunService`, `Humanoid`, `Camera` and `WorldRoot:Raycast`;
+- the Studio `PlayerScripts` project layout (`default.rbxp`,
+  `PlayerScriptsLoader.rbxp`, `PlayerScriptsCommon.rbxp`) and the instance
+  classes/properties it maps;
+- the script-visible surface the default scripts rely on: `Player`,
+  `UserGameSettings`, `UserInputService` (`PointerAction`), `ContextActionService`
+  (`PlayerActions`), `RunService`, `Humanoid`, `Animator`, `Camera`,
+  `PathfindingService` and `WorldRoot` casts;
 - the headless policy, the live-join path and the failure behaviour;
 - which documented methods are thin or missing, with the exact gaps.
 
@@ -54,29 +60,74 @@ not publicly fixed it is labelled **Decision**.
 
 ## 3. Installation
 
+### 3.0 Source selection (`--playerscripts`)
+
+`player play` (windowed and headless) and `player play --join` accept
+`--playerscripts roblox|rustblox|auto` (default `auto`):
+
+| Value | Behaviour |
+|---|---|
+| `roblox` | Read `<content-cache-dir>/<version>/source/PlayerScripts`. A missing or unreadable package is an error. |
+| `rustblox` | Use the original modules in `crates/rbx-corescripts` and the native character animation path. |
+| `auto` | Use the Roblox source when `default.rbxp` exists; fall back to the original modules with a warning when the package is absent or unreadable. |
+
+The Roblox source is a Studio package, never the compiled patch: the compiled
+`InExperience` patch contains the core UI but not the `StarterPlayer` default
+scripts. The loader in `rbx-coregui::player_scripts` reads exactly the project
+files that map the shipped default set:
+
+| Project | Maps |
+|---|---|
+| `default.rbxp` | `StarterPlayerScripts/PlayerModule` with `CameraModule`, `ControlModule` and `CommonUtils` |
+| `PlayerScriptsLoader.rbxp` | `StarterPlayerScripts/PlayerScriptsLoader` |
+| `PlayerScriptsCommon.rbxp` | `StarterPlayerScripts/RbxCharacterSounds` and its `AtomicBinding` child |
+
+The obsolete `CameraScript`/`ControlScript` projects and the package's lint
+layout are not installed. The project format is Rojo-style JSON with comments
+and trailing commas: `$className` fixes the class, `$path` names a file, a
+directory (whose `init.lua`/`init.luau` is the node's source) or a
+`[file, directory]` pair, and `$properties` are serialized property values. A
+node whose path does not exist is skipped with a warning. Relative names,
+classes and `Source` are preserved; `LocalScript` instances get
+`Disabled = false`.
+
+The installed default player scripts run with core-script privilege: the
+control module registers camera/movement modes and binds actions above the
+public priority band. A client that finds the pair in `PlayerScripts` marks
+`PlayerModule`, `PlayerScriptsLoader` and `RbxCharacterSounds` as core scripts
+before the first resumption point, whether the pair was copied from the
+template or created directly.
+
 ### 3.1 Template path (`player play`)
 
-A windowed `player play` loads the place, then calls
-`engine::install_player_module_template` before constructing the session. When
+A windowed or headless `player play` loads the place, resolves the source, then
+injects the `StarterPlayerScripts` tree before constructing the session. When
 `StarterPlayer.CreateDefaultPlayerModule` is `true` (the documented default)
 and the place's `StarterPlayer.StarterPlayerScripts` does not already contain
-a `PlayerModule`, the host adds two ordinary instances to that template:
+a `PlayerModule`, the host adds:
 
 | Instance | Class | Purpose |
 |---|---|---|
-| `PlayerModule` | `ModuleScript` | the three controllers |
+| `PlayerModule` | `ModuleScript` | the camera/control/click-to-move controllers |
 | `PlayerScriptsLoader` | `LocalScript` | requires the sibling and starts the controllers |
+| `RbxCharacterSounds` | `LocalScript` | default Humanoid state sounds (with `AtomicBinding`) |
 
-The normal starter-script copy then places both in every client's
+With `--playerscripts rustblox` the first two are the original modules and the
+sound script is absent. A place-supplied instance of the same name wins; the
+sound script is still added when the place did not supply one, because
+`CreateDefaultPlayerModule` does not govern it.
+
+The normal starter-script copy then places them in every client's
 `Players.<LocalPlayer>.PlayerScripts` before the client script host boots.
 The client boot sees the pair in `PlayerScripts` and disables the native
-camera/control mapping. The pair is not marked `Archivable = false`, because
-that is the import rule that removes an instance from the starter-script copy.
+camera/control mapping. The instances are not marked `Archivable = false`,
+because that is the import rule that removes an instance from the
+starter-script copy.
 
-`StarterPlayer.CreateDefaultPlayerModule = false` skips the injection. No
-module is created, no loader runs, and the native controller remains in charge.
-A place that already has a `PlayerModule` in `StarterPlayerScripts` is left
-alone; the host does not overwrite it.
+`StarterPlayer.CreateDefaultPlayerModule = false` skips the module and loader,
+so the native controller remains in charge; the default sound script may still
+be installed. A place that already has a `PlayerModule` in
+`StarterPlayerScripts` is left alone; the host does not overwrite it.
 
 **Decision:** the injection is evaluated once, before the session boots.
 Writing `CreateDefaultPlayerModule` during play does not add or remove scripts.
@@ -86,15 +137,18 @@ Writing `CreateDefaultPlayerModule` during play does not add or remove scripts.
 
 ### 3.2 Direct client path (live join)
 
-A windowed `player play --join` cannot edit the remote server's starter
-template. The live client therefore sets the client-side opt-in flag before
-its first script line. The boot creates the same pair directly in the local
-`PlayerScripts`. It reads `StarterPlayer.CreateDefaultPlayerModule` when the
-replica carries the service and otherwise treats the documented default
-(`true`) as the value.
+A `player play --join` cannot edit the remote server's starter template. The
+live client resolves `--playerscripts` from the local content cache and creates
+the same tree directly in its local `PlayerScripts` before its first script
+line. It reads `StarterPlayer.CreateDefaultPlayerModule` when the replica
+carries the service and otherwise treats the documented default (`true`) as the
+value. The place's `StarterCharacterScripts` is not visible to a live client;
+the default `Animate` and `Health` models come from the local content host and
+are installed like the offline client's.
 
-The headless `join` command and every headless `Session` keep the native
-controller: they do not request the scripted module.
+The headless `join` command uses the same path. A headless in-process `Session`
+uses whatever its embedding host supplies; `player play --headless` supplies
+the selected source.
 
 ### 3.3 Detection and precedence
 
@@ -104,8 +158,12 @@ At client boot, in order:
    `PlayerScriptsLoader` LocalScript, use them and disable the native
    controller;
 2. otherwise, when the host requested the scripted module and the property is
-   not `false`, create the embedded pair and disable the native controller;
+   not `false`, create the selected pair (Roblox source or original modules)
+   and disable the native controller;
 3. otherwise leave the native controller active.
+
+The default character sound script is installed independently when the Roblox
+source is selected and the place did not supply one.
 
 **Decision:** a place-supplied `PlayerModule` without a `PlayerScriptsLoader`
 is not started by rustblox; the native controller remains active. A fork is
@@ -117,33 +175,41 @@ the native controller active. It never leaves a half-installed pair in charge.
 ### 3.4 Module identity and boot order
 
 `PlayerScriptsLoader` is a normal eligible `LocalScript` under
-`PlayerScripts`. `require` caches the module table per script host, so a place
-LocalScript that requires the same instance receives the same three controller
-tables the loader started. The getters construct each controller lazily and
-return the singleton on later calls; calling `GetControls` again does not
-re-enable a controller a script disabled.
+`PlayerScripts`; it calls `require(script.Parent:WaitForChild("PlayerModule"))`.
+With the original rustblox modules, `require` caches the module table per
+script host, so a place LocalScript that requires the same instance receives
+the same three controller tables the loader started; the getters construct each
+controller lazily and return the singleton on later calls.
 
-The loader calls all three getters, so a place with no client scripts still
-gets the default camera and controls. If a place script requires the module
-before the loader runs, its getter call constructs the controllers; the loader
-then returns the same singletons.
+The pinned Roblox 0.750 modules construct `CameraModule` and `ControlModule`
+during their own module bodies and return an empty table from each. The public
+`GetCameras()`/`GetControls()` getters therefore return empty tables, and the
+controllers are internal singletons. rustblox matches that observable surface:
+it runs Roblox's scripts unchanged. The richer method list in section 4 is the
+original fallback's surface and the historical public `PlayerModule` API, not
+the 0.750 Roblox copy's.
 
-**Decision:** module construction does not itself call `Enable`. The getter
-that constructs a controller starts it; `GetClickToMoveController` constructs
-the controller and enables it only when `Player.DevComputerMovementMode` is
-`ClickToMove`.
+**Decision:** the original fallback's module construction does not itself call
+`Enable`. The getter that constructs a controller starts it;
+`GetClickToMoveController` constructs the controller and enables it only when
+`Player.DevComputerMovementMode` is `ClickToMove`.
 
 ### 3.5 Native split while the module runs
 
 The native `PlayerController` stops its camera, movement, jump and zoom
-mapping. It keeps running its procedural animator, because the default
-character animation has no script equivalent in this release. Consequently:
+mapping, and still reconciles the client's physics mirror for the scripted
+controller's raycasts. The procedural animator runs only until a script
+`AnimationTrack` is playing on the character. Consequently:
 
 - `Engine::player_module_installed()` is `true`;
 - `Engine::native_player_controls_active()` is `false`;
-- `Humanoid.Motor6D.Transform` animation continues;
+- `Humanoid.Motor6D.Transform` is written by the character's `Animate`
+  `Animator` when that script is installed, and by the native fallback poses
+  otherwise;
 - `Camera.CFrame` is written only by the Luau camera controller (or by a
-  script, in `Scriptable`).
+  script, in `Scriptable`);
+- `Camera.CameraSubject` is set to the local Humanoid when the character is
+  assigned, as the official client does, before the camera module reads it.
 
 ### 3.6 Headless run path (`player play --headless`)
 
@@ -278,6 +344,12 @@ This remains an offscreen-harness addendum: the `--headless` path is still
 the deterministic route for captures.
 
 ## 4. `PlayerModule` surface
+
+This section specifies the original rustblox fallback module, which is also the
+historical public `PlayerModule` surface. The pinned Roblox 0.750 modules
+return empty `GetCameras()`/`GetControls()` tables and keep their controllers
+internal; see section 3.4. Games that only need the default behaviour are
+unaffected either way.
 
 `require(player.PlayerScripts:WaitForChild("PlayerModule"))` returns a table
 with:

@@ -2388,6 +2388,7 @@ dependencies = [
  "rbx-script",
  "rbx-variant",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

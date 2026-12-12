@@ -134,6 +134,19 @@ pub enum InputEvent {
         /// Whether a GUI gesture handler under the gesture consumed it.
         game_processed_event: bool,
     },
+    /// `UserInputService.PointerAction`.
+    ///
+    /// A pointer gesture, such as a wheel detent or a trackpad pan/pinch.
+    PointerAction {
+        /// Wheel motion in notches; positive is away from the user.
+        wheel: f32,
+        /// Pan translation in pixels.
+        pan: Vector2,
+        /// Pinch scale change.
+        pinch: f32,
+        /// Whether the GUI layer consumed the gesture.
+        game_processed_event: bool,
+    },
     /// `UserInputService.TouchRotate`.
     TouchRotate {
         /// The participating positions, in GUI space.

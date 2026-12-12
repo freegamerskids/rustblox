@@ -308,6 +308,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
 
     crate::content::install(lua, host)?;
     crate::services_api::install(lua, host)?;
+    crate::pathfinding_api::install(lua, host)?;
     legacy_globals(lua, host)?;
     // Roblox's Luau adds `utf8.nfcnormalize`; the linked stdlib does not.
     let utf8: Table = globals.get("utf8")?;
@@ -823,12 +824,26 @@ fn fill_game_settings(
     service.set("ChatVisible", Value::Boolean(true))?;
     service.set("ChatTranslationFTUXShown", Value::Boolean(true))?;
     service.set("ChatTranslationEnabled", Value::Boolean(false))?;
-    service.set("ControlMode", Value::Integer(0))?;
-    service.set("ComputerCameraMovementMode", Value::Integer(0))?;
-    service.set("ComputerMovementMode", Value::Integer(0))?;
-    service.set("TouchCameraMovementMode", Value::Integer(0))?;
-    service.set("TouchMovementMode", Value::Integer(0))?;
-    service.set("RotationType", Value::Integer(0))?;
+    // The desktop default enables the Shift Lock Switch; the default camera
+    // module only binds LeftShift/RightShift in `MouseLockSwitch` mode.
+    service.set("ControlMode", enum_default(lua, host, "ControlMode", 1))?;
+    service.set(
+        "ComputerCameraMovementMode",
+        enum_default(lua, host, "ComputerCameraMovementMode", 0),
+    )?;
+    service.set(
+        "ComputerMovementMode",
+        enum_default(lua, host, "ComputerMovementMode", 0),
+    )?;
+    service.set(
+        "TouchCameraMovementMode",
+        enum_default(lua, host, "TouchCameraMovementMode", 0),
+    )?;
+    service.set(
+        "TouchMovementMode",
+        enum_default(lua, host, "TouchMovementMode", 0),
+    )?;
+    service.set("RotationType", enum_default(lua, host, "RotationType", 0))?;
     service.set("GraphicsQualityLevel", Value::Integer(10))?;
     service.set("FramerateCap", Value::Integer(60))?;
     let event: Value = lua
@@ -869,6 +884,21 @@ fn fill_game_settings(
     // changes the setting, but CoreScripts connect to it while installing
     // the screenshots/capture notifications.
     service.set("VideoRecordingChangeRequest", signal)?;
+    // The in-game settings menu asks the host to show or hide the camera
+    // inversion and gamepad sensitivity rows. The offline defaults keep both
+    // visible; the default player scripts call the toggles during start-up.
+    service.set(
+        "GetCameraYInvertValue",
+        lua.create_function(|_, _: Value| Ok(1.0))?,
+    )?;
+    service.set(
+        "SetCameraYInvertVisible",
+        lua.create_function(|_, _: Value| Ok(()))?,
+    )?;
+    service.set(
+        "SetGamepadCameraSensitivityVisible",
+        lua.create_function(|_, _: Value| Ok(()))?,
+    )?;
     Ok(())
 }
 

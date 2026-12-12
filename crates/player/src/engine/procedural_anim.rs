@@ -191,7 +191,7 @@ impl ProceduralAnimator {
         for (model, humanoid) in characters {
             let key = model.referent().get();
             alive.push(key);
-            if disabled(model) {
+            if disabled(model) || has_playing_script_animation(model, anim) {
                 continue;
             }
             let humanoid_ref = humanoid.referent();
@@ -430,6 +430,27 @@ fn select_pose(
 }
 
 /// Whether the place or the character disabled the native animator.
+/// Whether a script animation track is playing on any `Animator` below the
+/// character.
+///
+/// The default `Animate` LocalScript owns the joints while it plays; the
+/// procedural fallback must not overwrite its `Motor6D.Transform` writes.
+fn has_playing_script_animation(model: &Instance, anim: &RefCell<dyn AnimProvider>) -> bool {
+    for descendant in model.descendants() {
+        if !descendant.is_a("Animator") {
+            continue;
+        }
+        if !anim
+            .borrow_mut()
+            .playing_tracks(descendant.referent())
+            .is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn disabled(model: &Instance) -> bool {
     matches!(
         model.get_attribute("RustbloxDisableDefaultAnimation"),

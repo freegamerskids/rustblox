@@ -92,6 +92,9 @@ pub enum ActionInputView {
     Key(u32),
     /// A `UserInputType` value.
     UserInput(u32),
+    /// An `Enum.PlayerActions` value. The host expands it to the default
+    /// core-character bindings.
+    PlayerAction(u32),
 }
 
 /// The arguments of one `ContextActionService` handler call.
@@ -153,6 +156,17 @@ pub enum InputEventView {
         /// The live object.
         input: Rc<dyn InputObjectView>,
         /// Whether an earlier layer consumed the input.
+        game_processed_event: bool,
+    },
+    /// `UserInputService.PointerAction`.
+    PointerAction {
+        /// Wheel motion in notches.
+        wheel: f32,
+        /// Pan translation in pixels.
+        pan: Vector2,
+        /// Pinch scale change.
+        pinch: f32,
+        /// Whether an earlier layer consumed the gesture.
         game_processed_event: bool,
     },
     /// `UserInputService.TouchStarted`.
@@ -1309,6 +1323,9 @@ fn bound_action_table(
             ActionInputView::UserInput(value) => {
                 enum_item_value(lua, host, "UserInputType", *value)?
             }
+            ActionInputView::PlayerAction(value) => {
+                enum_item_value(lua, host, "PlayerActions", *value)?
+            }
         };
         inputs.raw_set(index + 1, value)?;
     }
@@ -1360,6 +1377,23 @@ impl SignalSink<'_> {
                 input,
                 game_processed_event,
             } => self.deliver_phase("InputEnded", input, game_processed_event)?,
+            InputEventView::PointerAction {
+                wheel,
+                pan,
+                pinch,
+                game_processed_event,
+            } => {
+                let pan = datatypes::create_userdata(self.lua, pan)?;
+                self.fire(
+                    "PointerAction",
+                    vec![
+                        Value::Number(f64::from(wheel)),
+                        Value::UserData(pan),
+                        Value::Number(f64::from(pinch)),
+                        Value::Boolean(game_processed_event),
+                    ],
+                )?;
+            }
             InputEventView::TouchStarted {
                 touch,
                 game_processed_event,
@@ -1726,7 +1760,7 @@ fn bool_value(value: &Value) -> Option<bool> {
     }
 }
 
-fn enum_item(value: &Value) -> Option<(String, u32)> {
+pub(crate) fn enum_item(value: &Value) -> Option<(String, u32)> {
     let Value::UserData(userdata) = value else {
         return None;
     };
@@ -1768,9 +1802,9 @@ fn action_inputs(args: &[Value], member: &'static str) -> mlua::Result<Vec<Actio
             Some((enum_name, value)) if enum_name == "UserInputType" => {
                 inputs.push(ActionInputView::UserInput(value));
             }
-            // `PlayerActions` items are accepted for compatibility; the core
-            // default-binding layer owns their matching.
-            Some((enum_name, _)) if enum_name == "PlayerActions" => {}
+            Some((enum_name, value)) if enum_name == "PlayerActions" => {
+                inputs.push(ActionInputView::PlayerAction(value));
+            }
             _ => return Err(invalid_argument(member, 1, "an input enum item")),
         }
     }

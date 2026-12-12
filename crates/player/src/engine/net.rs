@@ -542,6 +542,7 @@ impl Session {
                 content.clone(),
             )
             .map_err(SessionError::Engine)?;
+            engine.set_local_player(local_player.as_ref().map(Instance::referent));
             let client_network = Rc::new(RefCell::new(ClientNetwork::new(
                 join.client,
                 engine.context().dom(),
@@ -751,6 +752,28 @@ fn player_id_of(index: usize) -> i64 {
     i64::try_from(index).unwrap_or(i64::MAX).saturating_add(1)
 }
 
+/// Seeds the documented `Player` defaults the reflection database does not
+/// carry.
+///
+/// The camera zoom bounds, the device mode choices and mouse lock are readable
+/// by the default player scripts before any place script runs. The official
+/// client reports `0.5`/`400` for the zoom bounds, `UserChoice` for every
+/// device mode and mouse lock enabled.
+fn seed_player_defaults(player: &Instance) -> Result<(), SessionError> {
+    player.load_property("CameraMinZoomDistance", Variant::Float32(0.5))?;
+    player.load_property("CameraMaxZoomDistance", Variant::Float32(400.0))?;
+    player.load_property("DevEnableMouseLock", Variant::Bool(true))?;
+    for property in [
+        "DevComputerCameraMode",
+        "DevTouchCameraMode",
+        "DevComputerMovementMode",
+        "DevTouchMovementMode",
+    ] {
+        player.load_property(property, Variant::Enum(rbx_variant::EnumValue(0)))?;
+    }
+    Ok(())
+}
+
 /// Creates one player on the server and parents it to `Players`.
 fn create_player(dom: &Dom, players: &Instance, index: usize) -> Result<Instance, SessionError> {
     let player = dom.create_for_load("Player")?;
@@ -763,6 +786,7 @@ fn create_player(dom: &Dom, players: &Instance, index: usize) -> Result<Instance
         "TeamColor",
         Variant::BrickColor(BrickColor::from_name("White").unwrap_or(BrickColor::DEFAULT)),
     )?;
+    seed_player_defaults(&player)?;
     player.set_parent(Some(players))?;
     super::gui::copy_starter_gui(dom, &player)?;
     Ok(player)
@@ -2438,6 +2462,7 @@ impl ClientNetwork {
                     .children()
                     .into_iter()
                     .filter(|child| child.is_a("Player"))
+                    .filter(|child| Some(child.referent()) != local_player)
                     .map(|player| player.referent())
                     .collect()
             })

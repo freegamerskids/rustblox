@@ -733,6 +733,14 @@ impl InputRuntime {
                     )?;
                     mapped.push(ActionInput::UserInput(input_type));
                 }
+                ActionInputView::PlayerAction(value) => {
+                    mapped.extend(
+                        player_action_keys(value)
+                            .iter()
+                            .copied()
+                            .map(ActionInput::Key),
+                    );
+                }
             }
         }
         let objects = Rc::clone(&self.shared.objects);
@@ -1364,6 +1372,17 @@ impl InputRuntime {
                 state: state.value(),
                 game_processed_event,
             },
+            InputEvent::PointerAction {
+                wheel,
+                pan,
+                pinch,
+                game_processed_event,
+            } => InputEventView::PointerAction {
+                wheel,
+                pan,
+                pinch,
+                game_processed_event,
+            },
             InputEvent::GamepadConnected { gamepad } => InputEventView::GamepadConnected {
                 gamepad: gamepad.value(),
             },
@@ -1546,6 +1565,23 @@ fn map_property(property: InputObjectProperty) -> InputProperty {
         InputObjectProperty::UserInputState => InputProperty::UserInputState,
         InputObjectProperty::Position => InputProperty::Position,
         InputObjectProperty::Delta => InputProperty::Delta,
+    }
+}
+
+/// The default keyboard keys for one `Enum.PlayerActions` item.
+///
+/// The core character actions are what `ContextActionService` binds in the
+/// default control module; a binding on an action fires for every key in its
+/// default set. Items without a default (for example a future action) match
+/// nothing.
+fn player_action_keys(value: u32) -> &'static [KeyCode] {
+    match value {
+        0 => &[KeyCode::W, KeyCode::Up],    // CharacterForward
+        1 => &[KeyCode::S, KeyCode::Down],  // CharacterBackward
+        2 => &[KeyCode::A, KeyCode::Left],  // CharacterLeft
+        3 => &[KeyCode::D, KeyCode::Right], // CharacterRight
+        4 => &[KeyCode::Space],             // CharacterJump
+        _ => &[],
     }
 }
 

@@ -38,6 +38,7 @@ use rbx_script::{CoreGuiService, CoreGuiType, CoreNotification, ScriptContext, S
 use rbx_variant::{ProtectedString, Variant};
 
 pub mod app;
+pub mod player_scripts;
 pub mod source;
 
 /// The `DisplayOrder` offset applied to every `ScreenGui` under `CoreGui`.

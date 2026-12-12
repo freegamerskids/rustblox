@@ -66,6 +66,116 @@ use crate::engine::{
 /// This value only satisfies the session constructor.
 const SESSION_DELTA: f64 = 1.0 / 60.0;
 
+/// Loads the default player scripts selected by `--playerscripts`.
+///
+/// `auto` uses the Studio source package when the version cache has its
+/// default project file and otherwise falls back to the original rustblox
+/// module. A source that exists but fails to load also falls back in `auto`;
+/// an explicit `roblox` selection reports the failure.
+pub(crate) fn load_player_scripts(
+    options: &PlayOptions,
+) -> Result<Option<rbx_coregui::player_scripts::PlayerScriptsSource>, PlayError> {
+    if options.playerscripts == engine::PlayerScriptsMode::Rustblox {
+        return Ok(None);
+    }
+    let version = options
+        .client_version
+        .clone()
+        .unwrap_or_else(rbx_assets::ClientVersion::pinned);
+    let root = options
+        .content_cache_dir
+        .join(version.cache_key())
+        .join("source")
+        .join("PlayerScripts");
+    let automatic = options.playerscripts == engine::PlayerScriptsMode::Auto;
+    if automatic
+        && !root
+            .join(rbx_coregui::player_scripts::DEFAULT_PROJECT)
+            .is_file()
+    {
+        return Ok(None);
+    }
+    match rbx_coregui::player_scripts::load(&root) {
+        Ok(source) => {
+            for warning in source.warnings() {
+                eprintln!("warning: player scripts: {warning}");
+            }
+            Ok(Some(source))
+        }
+        Err(error) if automatic => {
+            eprintln!("warning: player scripts unavailable ({error}); using the embedded module");
+            Ok(None)
+        }
+        Err(error) => Err(PlayError::Engine(EngineError::PlayerModule(
+            error.to_string(),
+        ))),
+    }
+}
+
+/// Reads the default `Animate`/`Health` models for new characters.
+///
+/// Candidates are an explicit content directory, the place's default
+/// `content` directory and the version cache's unpacked content. A source
+/// with no models is ignored so the native procedural animator keeps running.
+pub(crate) fn load_character_scripts(
+    options: &PlayOptions,
+) -> Option<engine::CharacterScriptsSource> {
+    if options.playerscripts == engine::PlayerScriptsMode::Rustblox {
+        return None;
+    }
+    let version = options
+        .client_version
+        .clone()
+        .unwrap_or_else(rbx_assets::ClientVersion::pinned);
+    let mut roots = Vec::new();
+    if let Some(directory) = &options.content_dir {
+        roots.push(directory.join("avatar").join("scripts"));
+    }
+    if let Some(parent) = options.place.parent() {
+        roots.push(parent.join("content").join("avatar").join("scripts"));
+    }
+    roots.push(
+        options
+            .content_cache_dir
+            .join(version.cache_key())
+            .join("content")
+            .join("avatar")
+            .join("scripts"),
+    );
+    for root in roots {
+        let Some(source) = engine::load_character_scripts(&root) else {
+            continue;
+        };
+        for warning in &source.warnings {
+            eprintln!("warning: character scripts: {warning}");
+        }
+        if !source.is_empty() {
+            return Some(source);
+        }
+    }
+    None
+}
+
+/// Resolves the default player and character scripts selected by a host.
+///
+/// The windowed offline path uses each value separately so it can capture the
+/// place's `StarterCharacterScripts` first; a live join has no local place and
+/// uses this pair directly.
+pub fn default_scripts(
+    options: &PlayOptions,
+) -> Result<
+    (
+        Option<rbx_coregui::player_scripts::PlayerScriptsSource>,
+        Option<engine::CharacterScriptsSource>,
+    ),
+    PlayError,
+> {
+    Ok((
+        load_player_scripts(options)?,
+        load_character_scripts(options),
+    ))
+}
+
 /// Options for the windowed `play` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayOptions {
@@ -105,6 +215,8 @@ pub struct PlayOptions {
     pub corescripts_source: Option<PathBuf>,
     /// Where the modules the Studio package omits come from.
     pub corescripts_origin: rbx_coregui::CoreScriptOrigin,
+    /// Where the default player scripts come from.
+    pub playerscripts: engine::PlayerScriptsMode,
     /// The client locale for `LocalizationService`, such as `en-us` or
     /// `pt-br`.
     pub locale: String,
@@ -329,7 +441,12 @@ pub(crate) fn build_play_session_profiled(
         boot.place_load += start.elapsed();
     }
     let start = boot.as_ref().map(|_| std::time::Instant::now());
-    engine::install_player_module_template(&loaded.dom)?;
+    let player_scripts = load_player_scripts(options)?;
+    engine::install_player_scripts_template(&loaded.dom, player_scripts.as_ref())?;
+    let mut character_scripts = load_character_scripts(options);
+    if let Some(scripts) = character_scripts.as_mut() {
+        scripts.capture_starter_scripts(&loaded.dom);
+    }
     if let (Some(boot), Some(start)) = (boot.as_deref_mut(), start) {
         boot.player_module += start.elapsed();
     }
@@ -397,6 +514,7 @@ pub(crate) fn build_play_session_profiled(
             }
             server.set_locale(locale.clone());
             server.set_core_localizations(core_localizations.clone());
+            server.set_character_scripts(character_scripts.clone());
         },
         |client| {
             if let Some(source) = corescripts_source.clone() {
@@ -411,6 +529,8 @@ pub(crate) fn build_play_session_profiled(
             if let Some(settings) = client_settings.as_ref() {
                 client.context_mut().apply_client_settings(settings);
             }
+            client.set_player_scripts_source(player_scripts.clone());
+            client.set_character_scripts(character_scripts.clone());
             client.set_touchscreen_capability(options.touch);
         },
         boot.as_deref_mut().map(|boot| &mut boot.session_detail),
@@ -438,7 +558,12 @@ pub fn run_play_with_image_resolver(
 ) -> Result<(), PlayError> {
     options.validate()?;
     let loaded = engine::load_place_file(&options.place)?;
-    engine::install_player_module_template(&loaded.dom)?;
+    let player_scripts = load_player_scripts(&options)?;
+    engine::install_player_scripts_template(&loaded.dom, player_scripts.as_ref())?;
+    let mut character_scripts = load_character_scripts(&options);
+    if let Some(scripts) = character_scripts.as_mut() {
+        scripts.capture_starter_scripts(&loaded.dom);
+    }
     let content = match &options.content_dir {
         Some(directory) => {
             let config = ContentConfig::resolve(&options.place, Some(directory.clone()))?
@@ -488,7 +613,7 @@ pub fn run_play_with_image_resolver(
         options.session_clients,
         SESSION_DELTA,
         content,
-        |_| {},
+        |server| server.set_character_scripts(character_scripts.clone()),
         |client| {
             if let Some(source) = corescripts_source.clone() {
                 client.set_core_scripts_source(Some(source));
@@ -502,6 +627,8 @@ pub fn run_play_with_image_resolver(
             if let Some(settings) = client_settings.as_ref() {
                 client.context_mut().apply_client_settings(settings);
             }
+            client.set_player_scripts_source(player_scripts.clone());
+            client.set_character_scripts(character_scripts.clone());
             client.set_touchscreen_capability(options.touch);
         },
     )?;
@@ -1827,6 +1954,7 @@ mod tests {
             corescripts_dir: None,
             corescripts_source: None,
             corescripts_origin: rbx_coregui::CoreScriptOrigin::default(),
+            playerscripts: crate::engine::PlayerScriptsMode::default(),
             locale: "en-us".to_owned(),
             flag_overrides: Vec::new(),
             touch: false,
@@ -1883,6 +2011,7 @@ mod tests {
             corescripts_dir: None,
             corescripts_source: None,
             corescripts_origin: rbx_coregui::CoreScriptOrigin::default(),
+            playerscripts: crate::engine::PlayerScriptsMode::default(),
             locale: "en-us".to_owned(),
             flag_overrides: Vec::new(),
             touch: false,

@@ -185,13 +185,21 @@ impl UserData for LuaType<CFrame> {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_meta_field(MetaMethod::Type, "CFrame");
         fields.add_field_method_get("Position", |_, frame| Ok(LuaType(frame.position())));
+        // Lower-case aliases the official `CFrame` datatype exposes.
+        fields.add_field_method_get("p", |_, frame| Ok(LuaType(frame.position())));
         fields.add_field_method_get("X", |_, frame| Ok(frame.x()));
         fields.add_field_method_get("Y", |_, frame| Ok(frame.y()));
         fields.add_field_method_get("Z", |_, frame| Ok(frame.z()));
+        fields.add_field_method_get("x", |_, frame| Ok(frame.x()));
+        fields.add_field_method_get("y", |_, frame| Ok(frame.y()));
+        fields.add_field_method_get("z", |_, frame| Ok(frame.z()));
         fields.add_field_method_get("Rotation", |_, frame| Ok(LuaType(frame.rotation())));
         fields.add_field_method_get("RightVector", |_, frame| Ok(LuaType(frame.right_vector())));
         fields.add_field_method_get("UpVector", |_, frame| Ok(LuaType(frame.up_vector())));
         fields.add_field_method_get("LookVector", |_, frame| Ok(LuaType(frame.look_vector())));
+        fields.add_field_method_get("rightVector", |_, frame| Ok(LuaType(frame.right_vector())));
+        fields.add_field_method_get("upVector", |_, frame| Ok(LuaType(frame.up_vector())));
+        fields.add_field_method_get("lookVector", |_, frame| Ok(LuaType(frame.look_vector())));
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
@@ -218,6 +226,80 @@ impl UserData for LuaType<CFrame> {
         });
 
         methods.add_method("Inverse", |_, frame, ()| Ok(LuaType(frame.inverse())));
+        // Lower-case aliases the official `CFrame` userdata exposes.
+        methods.add_method("inverse", |_, frame, ()| Ok(LuaType(frame.inverse())));
+        methods.add_method("lerp", |_, frame, args: Variadic<Value>| {
+            let goal = required_userdata::<CFrame>(&args, 0, "CFrame", "CFrame.lerp")?;
+            let alpha = required_number(&args, 1, "CFrame.lerp")?;
+            Ok(LuaType(frame.lerp(goal, alpha)))
+        });
+        methods.add_method("toWorldSpace", |_, frame, other: Value| {
+            Ok(LuaType(frame.to_world_space(super::userdata::<CFrame>(
+                &other, "CFrame",
+            )?)))
+        });
+        methods.add_method("toObjectSpace", |_, frame, other: Value| {
+            Ok(LuaType(frame.to_object_space(super::userdata::<CFrame>(
+                &other, "CFrame",
+            )?)))
+        });
+        methods.add_method("pointToWorldSpace", |_, frame, point: Value| {
+            Ok(LuaType(frame.point_to_world_space(super::userdata::<
+                Vector3,
+            >(
+                &point, "Vector3"
+            )?)))
+        });
+        methods.add_method("pointToObjectSpace", |_, frame, point: Value| {
+            Ok(LuaType(frame.point_to_object_space(super::userdata::<
+                Vector3,
+            >(
+                &point, "Vector3"
+            )?)))
+        });
+        methods.add_method("vectorToWorldSpace", |_, frame, vector: Value| {
+            Ok(LuaType(frame.vector_to_world_space(super::userdata::<
+                Vector3,
+            >(
+                &vector, "Vector3"
+            )?)))
+        });
+        methods.add_method("vectorToObjectSpace", |_, frame, vector: Value| {
+            Ok(LuaType(frame.vector_to_object_space(super::userdata::<
+                Vector3,
+            >(
+                &vector, "Vector3"
+            )?)))
+        });
+        methods.add_method("toEulerAnglesXYZ", |_, frame, ()| {
+            Ok(frame.to_euler_angles_xyz())
+        });
+        methods.add_method("toEulerAnglesYXZ", |_, frame, ()| {
+            Ok(frame.to_euler_angles_yxz())
+        });
+        methods.add_method("toOrientation", |_, frame, ()| Ok(frame.to_orientation()));
+        methods.add_method("toAxisAngle", |_, frame, ()| {
+            let (axis, angle) = frame.to_axis_angle();
+            Ok((LuaType(axis), angle))
+        });
+        methods.add_method("angleBetween", |_, frame, other: Value| {
+            Ok(frame.angle_between(super::userdata::<CFrame>(&other, "CFrame")?))
+        });
+        methods.add_method("fuzzyEq", |_, frame, args: Variadic<Value>| {
+            let other = required_userdata::<CFrame>(&args, 0, "CFrame", "CFrame.fuzzyEq")?;
+            let epsilon = number_at(&args, 1, CFrame::FUZZY_EPSILON)?;
+            Ok(frame.fuzzy_eq_with(other, epsilon))
+        });
+        methods.add_method("components", |_, frame, ()| {
+            let values = frame.get_components();
+            Ok((
+                values[0], values[1], values[2], values[3], values[4], values[5], values[6],
+                values[7], values[8], values[9], values[10], values[11],
+            ))
+        });
+        methods.add_method("orthonormalize", |_, frame, ()| {
+            Ok(LuaType(frame.orthonormalize()))
+        });
         methods.add_method("Lerp", |_, frame, args: Variadic<Value>| {
             let goal = required_userdata::<CFrame>(&args, 0, "CFrame", "CFrame.Lerp")?;
             let alpha = required_number(&args, 1, "CFrame.Lerp")?;

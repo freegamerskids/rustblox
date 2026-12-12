@@ -39,6 +39,7 @@ mod instance_api;
 mod metadata;
 mod mouse;
 mod net;
+mod pathfinding_api;
 mod require;
 mod services;
 mod services_api;
