@@ -233,6 +233,10 @@ pub(crate) struct RenderBinding {
 /// Prebuilt host functions returned by userdata member lookup.
 #[derive(Default)]
 pub(crate) struct HostFunctions {
+    /// The `EditableMesh` and `EditableImage` members a materialised
+    /// instance answers, keyed by member name; the live userdata shares the
+    /// same dispatch.
+    pub(crate) editable_methods: HashMap<&'static str, Function>,
     pub(crate) instance_methods: HashMap<&'static str, Function>,
     pub(crate) signal_methods: HashMap<&'static str, Function>,
     pub(crate) connection_methods: HashMap<&'static str, Function>,

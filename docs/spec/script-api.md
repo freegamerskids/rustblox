@@ -547,9 +547,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | Callbacks | 21 |
 | Events | 11133 |
 | Reflected function/callback members | 44573 |
-| Members with dedicated behaviour | 43366 |
-| Members with the not-implemented placeholder | 1207 |
-| Distinct implemented member names | 2525 |
+| Members with dedicated behaviour | 43469 |
+| Members with the not-implemented placeholder | 1104 |
+| Distinct implemented member names | 2623 |
 
 
 | Class | Properties | Readable | Gated | Refused | Functions | Callbacks | Events | Implemented |
@@ -833,8 +833,8 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `DraggerService` | 42 | 23 | 19 | 0 | 42 | 0 | 10 | 42 |
 | `DynamicRotate` | 31 | 16 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `EchoSoundEffect` | 29 | 14 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `EditableImage` | 6 | 3 | 3 | 0 | 14 | 0 | 1 | 5 |
-| `EditableMesh` | 6 | 3 | 3 | 0 | 98 | 0 | 1 | 4 |
+| `EditableImage` | 6 | 3 | 3 | 0 | 14 | 0 | 1 | 14 |
+| `EditableMesh` | 6 | 3 | 3 | 0 | 98 | 0 | 1 | 98 |
 | `EditableService` | 24 | 8 | 16 | 0 | 42 | 0 | 10 | 42 |
 | `EditorSourceService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `EncodingService` | 23 | 8 | 15 | 0 | 49 | 0 | 10 | 42 |

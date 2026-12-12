@@ -30,6 +30,7 @@ mod coregui_script;
 mod corescript;
 mod corescript_api;
 mod datatypes;
+mod editable;
 mod effects;
 mod enum_api;
 mod error;

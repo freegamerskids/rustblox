@@ -113,10 +113,18 @@ fn set_property(instance: &rbx_dom::Instance, name: &str, value: Variant) -> mlu
 }
 
 /// Reads the `.Size` option of an editable image's options table.
-fn editable_image_size(options: Option<&Table>, member: &str) -> mlua::Result<()> {
+///
+/// A blank image defaults to the documented 512×512. The pinned client's
+/// coarse validation rejects a component of 16384 or more; the documented
+/// `EditableImage.Size` maximum of 1024 is enforced here too.
+fn editable_image_size(
+    options: Option<&Table>,
+    member: &str,
+) -> mlua::Result<Option<rbx_math::Vector2>> {
     let Some(options) = options else {
-        return Ok(());
+        return Ok(None);
     };
+    let mut requested = None;
     for pair in options.clone().pairs::<Value, Value>() {
         let (key, value) = pair?;
         let Value::String(key) = key else {
@@ -150,6 +158,15 @@ fn editable_image_size(options: Option<&Table>, member: &str) -> mlua::Result<()
                             .to_owned(),
                     ));
                 }
+                if size.x > crate::editable::ImageState::MAX_DIMENSION as f32
+                    || size.y > crate::editable::ImageState::MAX_DIMENSION as f32
+                {
+                    return Err(mlua::Error::RuntimeError(
+                        "AssetService:CreateEditableImage expects size.X and size.Y to be at most 1024"
+                            .to_owned(),
+                    ));
+                }
+                requested = Some(size.0);
             }
             other => {
                 let _ = member;
@@ -159,14 +176,15 @@ fn editable_image_size(options: Option<&Table>, member: &str) -> mlua::Result<()
             }
         }
     }
-    Ok(())
+    Ok(requested)
 }
 
 /// Reads the `FixedSize` option of an editable mesh's options table.
-fn editable_mesh_options(options: Option<&Table>) -> mlua::Result<()> {
+fn editable_mesh_options(options: Option<&Table>) -> mlua::Result<Option<bool>> {
     let Some(options) = options else {
-        return Ok(());
+        return Ok(None);
     };
+    let mut fixed_size = None;
     for pair in options.clone().pairs::<Value, Value>() {
         let (key, value) = pair?;
         let Value::String(key) = key else {
@@ -175,12 +193,13 @@ fn editable_mesh_options(options: Option<&Table>) -> mlua::Result<()> {
         let key = key.to_str()?.to_string();
         match key.as_str() {
             "FixedSize" => {
-                if !matches!(value, Value::Boolean(_)) {
+                let Value::Boolean(value) = value else {
                     return Err(mlua::Error::RuntimeError(
                         "AssetService:CreateEditableMesh: FixedSize Val should be a bool"
                             .to_owned(),
                     ));
-                }
+                };
+                fixed_size = Some(value);
             }
             other => {
                 return Err(mlua::Error::RuntimeError(format!(
@@ -189,15 +208,20 @@ fn editable_mesh_options(options: Option<&Table>) -> mlua::Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(fixed_size)
 }
 
-/// The editable content classes are a separate host subsystem; until it is
-/// installed the creation members fail with a typed error instead of
-/// returning a non-functional object.
-fn editable_unavailable(member: &str, class: &str) -> mlua::Error {
+/// A typed failure for editable content this host cannot decode.
+///
+/// An `EditableMesh`/`EditableImage` object is the only supported source: a
+/// mesh or image asset URI needs the asset service's mesh and image decoders,
+/// which the script host does not run.
+fn editable_content_failure(member: &str, content: &Value, kind: &str) -> mlua::Error {
+    if matches!(content, Value::Nil) {
+        return mlua::Error::RuntimeError(format!("AssetService:{member} requires {kind} content"));
+    }
     mlua::Error::RuntimeError(format!(
-        "AssetService:{member} requires the {class} API, which this host does not install"
+        "AssetService:{member} requires a decoded {kind} asset, which this client's asset service does not provide for this content"
     ))
 }
 
@@ -211,13 +235,31 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         lua.create_function(
             move |lua, (this, mesh_content, options): (AnyUserData, Value, Option<Table>)| {
                 asset_service(&this, "CreateMeshPartAsync")?;
-                let mesh = content_argument(lua, &host, &mesh_content, "CreateMeshPartAsync")?;
-                if mesh.is_empty() {
-                    return Err(mlua::Error::RuntimeError(
-                        "AssetService:CreateMeshPartAsync meshContent is empty".to_owned(),
-                    ));
-                }
+                // An edited mesh is displayed through a new `MeshPart`: the
+                // part takes the mesh's axis-aligned bounds as its size. The
+                // mesh has no `Content` object representation here, so the
+                // part carries no mesh id and its triangles are not drawn.
+                let editable_mesh = crate::editable::mesh_state(&mesh_content);
+                let mesh = match &editable_mesh {
+                    Some(_) => String::new(),
+                    None => {
+                        let mesh =
+                            content_argument(lua, &host, &mesh_content, "CreateMeshPartAsync")?;
+                        if mesh.is_empty() {
+                            return Err(mlua::Error::RuntimeError(
+                                "AssetService:CreateMeshPartAsync meshContent is empty".to_owned(),
+                            ));
+                        }
+                        mesh
+                    }
+                };
                 let part = create_instance(&host, "MeshPart")?;
+                if let Some(state) = &editable_mesh {
+                    let (_, size) = crate::editable::mesh_bounds(&state.borrow());
+                    set_property(&part, "Size", Variant::Vector3(size))?;
+                    part.load_property("MeshSize", Variant::Vector3(size))
+                        .lua()?;
+                }
                 set_property(&part, "MeshId", Variant::ContentId(ContentId(mesh)))?;
                 if let Some(options) = options {
                     let value = options.get::<Value>("CollisionFidelity")?;
@@ -268,13 +310,17 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         })?
     };
 
-    // Editable-content creation validates its documented options and then
-    // reports the missing editable API.
+    // Editable-content creation validates its documented options and builds
+    // the CPU object. A blank image is 512×512 unless the options ask for a
+    // documented size; the async variants copy an existing editable object.
     let create_editable_image = {
-        lua.create_function(move |_, (this, options): (AnyUserData, Option<Table>)| {
+        let host = Rc::clone(host);
+        lua.create_function(move |lua, (this, options): (AnyUserData, Option<Table>)| {
             asset_service(&this, "CreateEditableImage")?;
-            editable_image_size(options.as_ref(), "CreateEditableImage")?;
-            Err::<Value, _>(editable_unavailable("CreateEditableImage", "EditableImage"))
+            let size = editable_image_size(options.as_ref(), "CreateEditableImage")?
+                .unwrap_or_else(|| rbx_math::Vector2::new(512.0, 512.0));
+            let image = crate::editable::blank_image(size.x as usize, size.y as usize);
+            crate::editable::create_image(lua, &host, image)
         })?
     };
     let create_editable_image_async = {
@@ -282,20 +328,41 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         lua.create_function(
             move |lua, (this, content, options): (AnyUserData, Value, Option<Table>)| {
                 asset_service(&this, "CreateEditableImageAsync")?;
-                let _ = content_argument(lua, &host, &content, "CreateEditableImageAsync")?;
-                editable_image_size(options.as_ref(), "CreateEditableImageAsync")?;
-                Err::<Value, _>(editable_unavailable(
-                    "CreateEditableImageAsync",
-                    "EditableImage",
-                ))
+                // `EditableImage` cannot be resized; the async creation has no
+                // options, so asking for a size is refused rather than
+                // silently producing a copy of the source's size.
+                if editable_image_size(options.as_ref(), "CreateEditableImageAsync")?.is_some() {
+                    return Err(mlua::Error::RuntimeError(
+                        "AssetService:CreateEditableImageAsync: Size is not a supported option"
+                            .to_owned(),
+                    ));
+                }
+                // The documented object source is `Content.fromObject`; the
+                // host has no `Content` datatype, so a script passes the
+                // editable image itself.
+                match crate::editable::image_state(&content) {
+                    Some(state) => {
+                        let image = crate::editable::cloned_image(&state.borrow());
+                        crate::editable::create_image(lua, &host, image)
+                    }
+                    None => Err(editable_content_failure(
+                        "CreateEditableImageAsync",
+                        &content,
+                        "image",
+                    )),
+                }
             },
         )?
     };
     let create_editable_mesh = {
-        lua.create_function(move |_, (this, options): (AnyUserData, Option<Table>)| {
+        let host = Rc::clone(host);
+        lua.create_function(move |lua, (this, options): (AnyUserData, Option<Table>)| {
             asset_service(&this, "CreateEditableMesh")?;
-            editable_mesh_options(options.as_ref())?;
-            Err::<Value, _>(editable_unavailable("CreateEditableMesh", "EditableMesh"))
+            // The reference always returns an empty, resizable mesh here;
+            // `FixedSize` is only an option of the async creation.
+            let _ = editable_mesh_options(options.as_ref())?;
+            let mesh = crate::editable::blank_mesh(false);
+            crate::editable::create_mesh(lua, &host, mesh)
         })?
     };
     let create_editable_mesh_async = {
@@ -303,12 +370,18 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         lua.create_function(
             move |lua, (this, content, options): (AnyUserData, Value, Option<Table>)| {
                 asset_service(&this, "CreateEditableMeshAsync")?;
-                let _ = content_argument(lua, &host, &content, "CreateEditableMeshAsync")?;
-                editable_mesh_options(options.as_ref())?;
-                Err::<Value, _>(editable_unavailable(
-                    "CreateEditableMeshAsync",
-                    "EditableMesh",
-                ))
+                let fixed_size = editable_mesh_options(options.as_ref())?.unwrap_or(true);
+                match crate::editable::mesh_state(&content) {
+                    Some(state) => {
+                        let mesh = crate::editable::cloned_mesh(&state.borrow(), fixed_size);
+                        crate::editable::create_mesh(lua, &host, mesh)
+                    }
+                    None => Err(editable_content_failure(
+                        "CreateEditableMeshAsync",
+                        &content,
+                        "mesh",
+                    )),
+                }
             },
         )?
     };
