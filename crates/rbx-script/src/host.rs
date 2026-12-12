@@ -279,6 +279,8 @@ pub(crate) struct MessageSubscription {
     pub(crate) message: String,
     /// The subscriber's callback.
     pub(crate) callback: Function,
+    /// Whether the subscription is removed after its first delivery.
+    pub(crate) once: bool,
 }
 
 /// Everything one script context owns besides the Luau state itself.
@@ -433,6 +435,10 @@ pub(crate) struct HostState {
     pub(crate) message_subscriptions: Vec<MessageSubscription>,
     /// The next host-assigned message subscription id.
     pub(crate) next_message_subscription: u64,
+    /// The latest payload seen for each message id, for `GetLast`.
+    pub(crate) last_messages: HashMap<String, Table>,
+    /// Protocol method handlers registered with `SetRequestHandler`.
+    pub(crate) protocol_handlers: HashMap<(String, String), Function>,
     /// Messages Lua published, for the host to answer or act on.
     pub(crate) published_messages: VecDeque<(String, Table)>,
     /// A Lua URL waiting for `LinkingService:StartLuaUrlDelivery`.
@@ -671,6 +677,8 @@ impl HostState {
             pending_web_callbacks: VecDeque::new(),
             message_subscriptions: Vec::new(),
             next_message_subscription: 0,
+            last_messages: HashMap::new(),
+            protocol_handlers: HashMap::new(),
             mem_storage_bindings: HashMap::new(),
             next_mem_storage_binding: 0,
             published_messages: VecDeque::new(),
@@ -1476,17 +1484,33 @@ impl ScriptContext {
         message: &str,
         payload: &Table,
     ) -> Result<usize, ScriptError> {
-        let subscriptions: Vec<Function> = {
+        self.state
+            .borrow_mut()
+            .last_messages
+            .insert(message.to_owned(), payload.clone());
+        let subscriptions: Vec<(u64, Function, bool)> = {
             let state = self.state.borrow();
             state
                 .message_subscriptions
                 .iter()
                 .filter(|subscription| subscription.message == message)
-                .map(|subscription| subscription.callback.clone())
+                .map(|subscription| {
+                    (
+                        subscription.id,
+                        subscription.callback.clone(),
+                        subscription.once,
+                    )
+                })
                 .collect()
         };
         let mut delivered = 0usize;
-        for callback in subscriptions {
+        for (id, callback, once) in subscriptions {
+            if once {
+                self.state
+                    .borrow_mut()
+                    .message_subscriptions
+                    .retain(|subscription| subscription.id != id);
+            }
             self.state.borrow_mut().callback_core = true;
             let result = callback.call::<()>(payload.clone());
             self.state.borrow_mut().callback_core = false;

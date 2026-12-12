@@ -21,6 +21,88 @@ use rbx_services::localization::{
 };
 use rbx_variant::Variant;
 
+/// The message id of one protocol method request or response.
+fn protocol_message_id(protocol: &str, method: &str, response: bool) -> String {
+    let suffix = if response { "Response" } else { "Request" };
+    format!("{protocol}.{method}.{suffix}")
+}
+
+/// Registers a MessageBus callback and returns its connection object.
+fn subscribe_message(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    message: &str,
+    callback: Function,
+    once: bool,
+    sticky: bool,
+) -> mlua::Result<mlua::Table> {
+    if sticky && let Some(payload) = host.borrow().last_messages.get(message).cloned() {
+        callback.call::<()>(payload)?;
+    }
+    let id = {
+        let mut state = host.borrow_mut();
+        let id = state.next_message_subscription;
+        state.next_message_subscription += 1;
+        state
+            .message_subscriptions
+            .push(crate::host::MessageSubscription {
+                id,
+                message: message.to_owned(),
+                callback,
+                once,
+            });
+        id
+    };
+    let connection = lua.create_table()?;
+    let remove = Rc::clone(host);
+    let disconnect = lua.create_function(move |_, _: Value| {
+        remove
+            .borrow_mut()
+            .message_subscriptions
+            .retain(|subscription| subscription.id != id);
+        Ok(())
+    })?;
+    connection.set("Disconnect", disconnect.clone())?;
+    connection.set("disconnect", disconnect)?;
+    Ok(connection)
+}
+
+/// Delivers one message to the current subscribers and records it for
+/// `GetLast`.
+fn deliver_message(
+    host: &Rc<RefCell<HostState>>,
+    message: &str,
+    payload: &mlua::Table,
+) -> mlua::Result<()> {
+    let subscriptions: Vec<(u64, Function, bool)> = {
+        let mut state = host.borrow_mut();
+        state
+            .last_messages
+            .insert(message.to_owned(), payload.clone());
+        state
+            .message_subscriptions
+            .iter()
+            .filter(|subscription| subscription.message == message)
+            .map(|subscription| {
+                (
+                    subscription.id,
+                    subscription.callback.clone(),
+                    subscription.once,
+                )
+            })
+            .collect()
+    };
+    for (id, callback, once) in subscriptions {
+        if once {
+            host.borrow_mut()
+                .message_subscriptions
+                .retain(|subscription| subscription.id != id);
+        }
+        callback.call::<()>(payload.clone())?;
+    }
+    Ok(())
+}
+
 /// The security decision for one core-only member.
 fn require_core(host: &Rc<RefCell<HostState>>, member: &str) -> Result<(), ScriptError> {
     if host.borrow().is_core_script_current() {
@@ -1467,37 +1549,26 @@ pub(crate) fn member_function(
             })
             .ok()
         }
-        ("MessageBusService", "Publish")
-        | ("MessageBusService", "Fire")
-        | ("MessageBusService", "SetRequestHandler")
-        | ("MessageBusService", "PublishProtocolMethodRequest")
-        | ("MessageBusService", "PublishProtocolMethodResponse") => {
+        ("MessageBusService", "Publish") | ("MessageBusService", "Fire") => {
             let host = Rc::clone(host);
             let member = key.to_owned();
             lua.create_function(move |lua, args: mlua::Variadic<Value>| {
                 require_core(&host, &member)?;
-                let mut message = None;
-                let mut payload = None;
-                for value in args.iter().skip(1) {
-                    match value {
-                        Value::String(text) if message.is_none() => {
-                            message = Some(text.to_string_lossy().to_owned());
-                        }
-                        Value::Table(table) if payload.is_none() => {
-                            payload = Some(table.clone());
-                        }
-                        _ => {}
-                    }
-                }
+                let message = args
+                    .get(1)
+                    .and_then(|value| value.as_string().map(|text| text.to_string_lossy()));
+                let payload = args
+                    .get(2)
+                    .and_then(|value| match value {
+                        Value::Table(table) => Some(table.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or(lua.create_table()?);
                 let message = message.ok_or_else(|| {
                     mlua::Error::RuntimeError(format!(
                         "MessageBusService:{member} expects a message id"
                     ))
                 })?;
-                let payload = match payload {
-                    Some(table) => table,
-                    None => lua.create_table()?,
-                };
                 host.borrow_mut()
                     .published_messages
                     .push_back((message, payload));
@@ -1505,73 +1576,299 @@ pub(crate) fn member_function(
             })
             .ok()
         }
-        ("MessageBusService", "Call")
-        | ("MessageBusService", "MakeRequest")
-        | ("MessageBusService", "GetLast") => {
+        ("MessageBusService", "SetRequestHandler") => {
             let host = Rc::clone(host);
-            let member = key.to_owned();
+            lua
+                .create_function(
+                    move |_,
+                          (_, protocol, method, callback): (
+                        AnyUserData,
+                        String,
+                        String,
+                        Function,
+                    )| {
+                        require_core(&host, "SetRequestHandler")?;
+                        host.borrow_mut()
+                            .protocol_handlers
+                            .insert((protocol, method), callback);
+                        Ok(())
+                    },
+                )
+                .ok()
+        }
+        ("MessageBusService", "PublishProtocolMethodRequest") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |lua, args: mlua::Variadic<Value>| {
+                require_core(&host, "PublishProtocolMethodRequest")?;
+                let protocol = args
+                    .get(1)
+                    .and_then(|value| value.as_string().map(|text| text.to_string_lossy()))
+                    .ok_or_else(|| {
+                        mlua::Error::RuntimeError(
+                        "MessageBusService:PublishProtocolMethodRequest expects a protocol name"
+                            .to_owned(),
+                    )
+                    })?;
+                let method = args
+                    .get(2)
+                    .and_then(|value| value.as_string().map(|text| text.to_string_lossy()))
+                    .ok_or_else(|| {
+                        mlua::Error::RuntimeError(
+                            "MessageBusService:PublishProtocolMethodRequest expects a method name"
+                                .to_owned(),
+                        )
+                    })?;
+                let payload = args
+                    .get(3)
+                    .and_then(|value| match value {
+                        Value::Table(table) => Some(table.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or(lua.create_table()?);
+                let message = protocol_message_id(&protocol, &method, false);
+                host.borrow_mut()
+                    .published_messages
+                    .push_back((message.clone(), payload.clone()));
+                deliver_message(&host, &message, &payload)?;
+                Ok(())
+            })
+            .ok()
+        }
+        ("MessageBusService", "PublishProtocolMethodResponse") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |lua, args: mlua::Variadic<Value>| {
+                require_core(&host, "PublishProtocolMethodResponse")?;
+                let protocol = args
+                    .get(1)
+                    .and_then(|value| value.as_string().map(|text| text.to_string_lossy()))
+                    .ok_or_else(|| {
+                        mlua::Error::RuntimeError(
+                        "MessageBusService:PublishProtocolMethodResponse expects a protocol name"
+                            .to_owned(),
+                    )
+                    })?;
+                let method = args
+                    .get(2)
+                    .and_then(|value| value.as_string().map(|text| text.to_string_lossy()))
+                    .ok_or_else(|| {
+                        mlua::Error::RuntimeError(
+                            "MessageBusService:PublishProtocolMethodResponse expects a method name"
+                                .to_owned(),
+                        )
+                    })?;
+                let payload = args
+                    .get(3)
+                    .and_then(|value| match value {
+                        Value::Table(table) => Some(table.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or(lua.create_table()?);
+                if let Some(code) = args.get(4).and_then(Value::as_integer) {
+                    let _ = payload.set("responseCode", code);
+                }
+                let message = protocol_message_id(&protocol, &method, true);
+                host.borrow_mut()
+                    .published_messages
+                    .push_back((message.clone(), payload.clone()));
+                deliver_message(&host, &message, &payload)?;
+                Ok(())
+            })
+            .ok()
+        }
+        ("MessageBusService", "MakeRequest") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |lua, args: mlua::Variadic<Value>| {
+                require_core(&host, "MakeRequest")?;
+                let protocol = args
+                    .get(1)
+                    .and_then(|value| value.as_string().map(|text| text.to_string_lossy()))
+                    .ok_or_else(|| {
+                        mlua::Error::RuntimeError(
+                            "MessageBusService:MakeRequest expects a protocol name".to_owned(),
+                        )
+                    })?;
+                let method = args
+                    .get(2)
+                    .and_then(|value| value.as_string().map(|text| text.to_string_lossy()))
+                    .ok_or_else(|| {
+                        mlua::Error::RuntimeError(
+                            "MessageBusService:MakeRequest expects a method name".to_owned(),
+                        )
+                    })?;
+                let payload = args
+                    .get(3)
+                    .and_then(|value| match value {
+                        Value::Table(table) => Some(table.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or(lua.create_table()?);
+                let callback = args.get(4).and_then(|value| match value {
+                    Value::Function(function) => Some(function.clone()),
+                    _ => None,
+                });
+                let response_id = protocol_message_id(&protocol, &method, true);
+                if let Some(callback) = callback {
+                    let connection =
+                        subscribe_message(lua, &host, &response_id, callback, true, false)?;
+                    drop(connection);
+                }
+                let request_id = protocol_message_id(&protocol, &method, false);
+                host.borrow_mut()
+                    .published_messages
+                    .push_back((request_id, payload));
+                Ok(())
+            })
+            .ok()
+        }
+        ("MessageBusService", "GetLast") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |lua, (_, mid): (AnyUserData, String)| {
+                require_core(&host, "GetLast")?;
+                let payload = host.borrow().last_messages.get(&mid).cloned();
+                Ok(match payload {
+                    Some(payload) => Value::Table(payload),
+                    None => Value::Table(lua.create_table()?),
+                })
+            })
+            .ok()
+        }
+        ("MessageBusService", "Call") => {
+            let host = Rc::clone(host);
             lua.create_function(move |lua, _args: mlua::Variadic<Value>| {
-                require_core(&host, &member)?;
+                require_core(&host, "Call")?;
                 Ok(Value::Table(lua.create_table()?))
             })
             .ok()
         }
-        ("MessageBusService", "Subscribe")
-        | ("MessageBusService", "SubscribeToProtocolMethodRequest")
-        | ("MessageBusService", "SubscribeToProtocolMethodResponse") => {
+        ("MessageBusService", "Subscribe") => {
             let host = Rc::clone(host);
-            let member = key.to_owned();
             lua.create_function(move |lua, args: mlua::Variadic<Value>| {
-                require_core(&host, &member)?;
-                let mut message = None;
-                let mut callback = None;
-                for value in args.iter().skip(1) {
-                    match value {
-                        Value::String(text) if message.is_none() => {
-                            message = Some(text.to_string_lossy().to_owned());
-                        }
-                        Value::Function(function) if callback.is_none() => {
-                            callback = Some(function.clone());
-                        }
-                        _ => {}
-                    }
-                }
-                let message = message.ok_or_else(|| {
-                    mlua::Error::RuntimeError(format!(
-                        "MessageBusService:{member} expects a message id"
-                    ))
-                })?;
+                require_core(&host, "Subscribe")?;
+                let message = args
+                    .get(1)
+                    .and_then(|value| value.as_string().map(|text| text.to_string_lossy()))
+                    .ok_or_else(|| {
+                        mlua::Error::RuntimeError(
+                            "MessageBusService:Subscribe expects a message id".to_owned(),
+                        )
+                    })?;
+                let callback = args.get(2).and_then(|value| match value {
+                    Value::Function(function) => Some(function.clone()),
+                    _ => None,
+                });
                 let callback = callback.ok_or_else(|| {
-                    mlua::Error::RuntimeError(format!(
-                        "MessageBusService:{member} expects a callback"
-                    ))
+                    mlua::Error::RuntimeError(
+                        "MessageBusService:Subscribe expects a callback".to_owned(),
+                    )
                 })?;
-                let id = {
-                    let mut state = host.borrow_mut();
-                    let id = state.next_message_subscription;
-                    state.next_message_subscription += 1;
-                    state
-                        .message_subscriptions
-                        .push(crate::host::MessageSubscription {
-                            id,
-                            message: message.clone(),
-                            callback,
-                        });
-                    id
-                };
-                let connection = lua.create_table()?;
-                let remove = Rc::clone(&host);
-                let disconnect = lua.create_function(move |_, _: Value| {
-                    remove
-                        .borrow_mut()
-                        .message_subscriptions
-                        .retain(|subscription| subscription.id != id);
-                    Ok(())
-                })?;
-                connection.set("Disconnect", disconnect.clone())?;
-                connection.set("disconnect", disconnect)?;
-                Ok(Value::Table(connection))
+                let once = args.get(3).and_then(Value::as_boolean).unwrap_or(false);
+                let sticky = args.get(4).and_then(Value::as_boolean).unwrap_or(false);
+                Ok(Value::Table(subscribe_message(
+                    lua, &host, &message, callback, once, sticky,
+                )?))
             })
+            .ok()
+        }
+        ("MessageBusService", "SubscribeToProtocolMethodRequest") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |lua, args: mlua::Variadic<Value>| {
+                require_core(&host, "SubscribeToProtocolMethodRequest")?;
+                let protocol = args
+                    .get(1)
+                    .and_then(|value| value.as_string().map(|text| text.to_string_lossy()))
+                    .ok_or_else(|| {
+                        mlua::Error::RuntimeError(
+                            "MessageBusService:SubscribeToProtocolMethodRequest expects a protocol"
+                                .to_owned(),
+                        )
+                    })?;
+                let method = args
+                    .get(2)
+                    .and_then(|value| value.as_string().map(|text| text.to_string_lossy()))
+                    .ok_or_else(|| {
+                        mlua::Error::RuntimeError(
+                            "MessageBusService:SubscribeToProtocolMethodRequest expects a method"
+                                .to_owned(),
+                        )
+                    })?;
+                let callback = args.get(3).and_then(|value| match value {
+                    Value::Function(function) => Some(function.clone()),
+                    _ => None,
+                });
+                let callback = callback.ok_or_else(|| {
+                    mlua::Error::RuntimeError(
+                        "MessageBusService:SubscribeToProtocolMethodRequest expects a callback"
+                            .to_owned(),
+                    )
+                })?;
+                let once = args.get(4).and_then(Value::as_boolean).unwrap_or(false);
+                let sticky = args.get(5).and_then(Value::as_boolean).unwrap_or(false);
+                let message = protocol_message_id(&protocol, &method, false);
+                Ok(Value::Table(subscribe_message(
+                    lua, &host, &message, callback, once, sticky,
+                )?))
+            })
+            .ok()
+        }
+        ("MessageBusService", "SubscribeToProtocolMethodResponse") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |lua, args: mlua::Variadic<Value>| {
+                require_core(&host, "SubscribeToProtocolMethodResponse")?;
+                let protocol = args
+                    .get(1)
+                    .and_then(|value| value.as_string().map(|text| text.to_string_lossy()))
+                    .ok_or_else(|| {
+                        mlua::Error::RuntimeError(
+                        "MessageBusService:SubscribeToProtocolMethodResponse expects a protocol"
+                            .to_owned(),
+                    )
+                    })?;
+                let method = args
+                    .get(2)
+                    .and_then(|value| value.as_string().map(|text| text.to_string_lossy()))
+                    .ok_or_else(|| {
+                        mlua::Error::RuntimeError(
+                            "MessageBusService:SubscribeToProtocolMethodResponse expects a method"
+                                .to_owned(),
+                        )
+                    })?;
+                let callback = args.get(3).and_then(|value| match value {
+                    Value::Function(function) => Some(function.clone()),
+                    _ => None,
+                });
+                let callback = callback.ok_or_else(|| {
+                    mlua::Error::RuntimeError(
+                        "MessageBusService:SubscribeToProtocolMethodResponse expects a callback"
+                            .to_owned(),
+                    )
+                })?;
+                let once = args.get(4).and_then(Value::as_boolean).unwrap_or(false);
+                let sticky = args.get(5).and_then(Value::as_boolean).unwrap_or(false);
+                let message = protocol_message_id(&protocol, &method, true);
+                Ok(Value::Table(subscribe_message(
+                    lua, &host, &message, callback, once, sticky,
+                )?))
+            })
+            .ok()
+        }
+        ("MessageBusService", "GetProtocolMethodRequestMessageId") => {
+            let host = Rc::clone(host);
+            lua.create_function(
+                move |_, (_, protocol, method): (AnyUserData, String, String)| {
+                    require_core(&host, "GetProtocolMethodRequestMessageId")?;
+                    Ok(protocol_message_id(&protocol, &method, false))
+                },
+            )
+            .ok()
+        }
+        ("MessageBusService", "GetProtocolMethodResponseMessageId") => {
+            let host = Rc::clone(host);
+            lua.create_function(
+                move |_, (_, protocol, method): (AnyUserData, String, String)| {
+                    require_core(&host, "GetProtocolMethodResponseMessageId")?;
+                    Ok(protocol_message_id(&protocol, &method, true))
+                },
+            )
             .ok()
         }
         ("MessageBusService", "GetMessageId") => {

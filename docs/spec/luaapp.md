@@ -763,5 +763,21 @@ Observed from `player app --headless --frames 300`, the deep-link run with
    PageSessionManager do not run. This is the native app-startup entry still
    to model.
 
+9. **MessageBus protocol RPC.** `MessageBusService` now implements the
+   protocol-method surface from the reflection dump:
+   `GetProtocolMethodRequestMessageId`/`ResponseMessageId`, the
+   request/response publish and subscribe pairs, `MakeRequest`,
+   `SetRequestHandler`, `GetLast` and `once`/`sticky` subscriptions. Request
+   and response ids are deterministic (`protocol.method.Request` /
+   `.Response`) and the host records the last payload per id. A startup trace
+   of the real app shows only normal subscriptions (`Game.*`, `Linking.*`,
+   `Realtime.*`, `ToastNotifications.*`, `Credentials.isAvailableRequest`);
+   it makes no protocol-method calls before the auth controller is loaded.
+   `LuaAppStarterScript`'s main chunk is variadic but does not consume its
+   arguments; it creates the container and loads `bundled`/`LUAUWEAVE_MAIN`.
+   The `deferred` chunk (which contains the login/auth entry) is only resolved
+   on demand, so the host must load it before the auth controller can
+   subscribe.
+
 Confidence: High for items 1–5 (captured GUI tree, request log, message-bus
 trace); item 6 is untested on the current shell.

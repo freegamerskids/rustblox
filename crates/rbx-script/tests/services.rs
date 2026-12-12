@@ -127,6 +127,49 @@ print(sessions:GetMetadata("L1", "Metadata.User.UserId"))
 }
 
 #[test]
+fn protocol_method_requests_and_responses_share_stable_ids() {
+    let mut context = new_context(ScriptContextKind::Client);
+    let core_gui = service(&mut context, "CoreGui");
+    let script = make_script(
+        &mut context,
+        &core_gui,
+        "ProtocolBus",
+        "LocalScript",
+        r#"
+local bus = game:GetService("MessageBusService")
+local request = bus:GetProtocolMethodRequestMessageId("Probe", "Ping")
+local response = bus:GetProtocolMethodResponseMessageId("Probe", "Ping")
+bus:SubscribeToProtocolMethodRequest("Probe", "Ping", function(payload)
+    print("request", payload.value)
+end, false, false)
+bus:SubscribeToProtocolMethodResponse("Probe", "Ping", function(payload)
+    print("response", payload.value, payload.responseCode)
+end, false, false)
+bus:PublishProtocolMethodRequest("Probe", "Ping", { value = "hello" })
+bus:PublishProtocolMethodResponse("Probe", "Ping", { value = "done" }, 7)
+bus:SubscribeToProtocolMethodRequest("Probe", "Once", function(payload)
+    print("once", payload.value)
+end, true, false)
+bus:PublishProtocolMethodRequest("Probe", "Once", { value = "first" })
+bus:PublishProtocolMethodRequest("Probe", "Once", { value = "second" })
+print(request ~= response, bus:GetLast(request).value, bus:GetLast(response).responseCode)
+"#,
+    );
+    context.mark_core_script(&script);
+    context.boot();
+    assert_eq!(
+        context.printed_lines(),
+        vec![
+            "request hello",
+            "response done 7",
+            "once first",
+            "true hello 7",
+        ]
+    );
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+}
+
+#[test]
 fn mem_storage_reads_a_missing_item_as_an_empty_string() {
     let mut context = new_context(ScriptContextKind::Client);
     let core_gui = service(&mut context, "CoreGui");
