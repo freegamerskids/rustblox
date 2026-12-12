@@ -993,6 +993,9 @@ pub struct ScreenGui {
     pub ignore_gui_inset: bool,
     /// Layer ordering key; higher paints in front.
     pub display_order: i32,
+    /// Cross-screen paint band. Every screen with a higher band paints after
+    /// every screen with a lower band, regardless of `DisplayOrder`.
+    pub paint_layer: u8,
     /// Paint-order model for all descendants.
     pub z_index_behavior: ZIndexBehavior,
     /// Explicit inset source. `IgnoreGuiInset` overrides this to
@@ -1010,6 +1013,7 @@ impl ScreenGui {
             enabled: true,
             ignore_gui_inset: false,
             display_order: 0,
+            paint_layer: 0,
             z_index_behavior: ZIndexBehavior::Sibling,
             screen_insets: ScreenInsets::CoreUISafeInsets,
             children: Vec::new(),

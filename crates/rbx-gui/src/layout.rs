@@ -578,9 +578,10 @@ impl<'a> Builder<'a> {
             .map(|(index, _)| index)
             .collect();
         indices.sort_by_key(|&index| match &self.gui.layers[index] {
-            Layer::Screen(layer) => (1, layer.display_order, 0, index),
-            Layer::Surface(_) => (0, 0, 0, index),
+            Layer::Screen(layer) => (1, layer.paint_layer, layer.display_order, 0, index),
+            Layer::Surface(_) => (0, 0, 0, 0, index),
             Layer::Billboard(layer) => (
+                0,
                 0,
                 layer.z_offset as i32,
                 i32::from(layer.always_on_top),
@@ -1817,9 +1818,8 @@ impl<'a> Builder<'a> {
                     .iter()
                     .map(|run| {
                         let mut style = run.style.clone();
-                        style.transparency = style
-                            .transparency
-                            .map(|value| compose_alpha(value, group));
+                        style.transparency =
+                            style.transparency.map(|value| compose_alpha(value, group));
                         if let Some(mark) = &mut style.mark {
                             mark.transparency = compose_alpha(mark.transparency, group);
                         }

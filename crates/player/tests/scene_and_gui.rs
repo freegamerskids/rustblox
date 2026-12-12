@@ -348,6 +348,81 @@ fn gui_scene_finds_player_gui_in_the_tree() {
 }
 
 #[test]
+fn core_gui_paints_above_player_gui_regardless_of_display_order() {
+    let dom = Dom::with_reflection();
+    let root = dom.root();
+    let player_gui = dom
+        .create_for_load("PlayerGui")
+        .expect("PlayerGui is loadable");
+    player_gui
+        .set_parent(Some(&root))
+        .expect("player gui is parentable");
+    let place = make(&dom, "ScreenGui", &player_gui, "PlaceHud");
+    place
+        .set_property("DisplayOrder", Variant::Int32(i32::MAX))
+        .expect("display order is writable");
+    make(&dom, "Frame", &place, "PlacePanel");
+
+    let core_gui = root
+        .get_service("CoreGui")
+        .expect("CoreGui service lookup")
+        .expect("CoreGui is a service");
+    let menu = make(&dom, "ScreenGui", &core_gui, "Menu");
+    menu.set_property("DisplayOrder", Variant::Int32(i32::MIN))
+        .expect("display order is writable");
+    make(&dom, "Frame", &menu, "MenuPanel");
+
+    let scene = GuiScene::from_roots(&[player_gui, core_gui]);
+    let layout = scene.layout(
+        &GuiViewport::new(Vector2::new(800.0, 600.0), GuiInsets::default()),
+        &MonospaceFontMetrics::default(),
+    );
+    assert_eq!(layout.layers.len(), 2);
+    assert_eq!(layout.layers[0].id.0, place.referent().get());
+    assert_eq!(layout.layers[1].id.0, menu.referent().get());
+}
+
+#[test]
+fn text_wrap_alias_wraps_text() {
+    let dom = Dom::with_reflection();
+    let root = dom.root();
+    let screen = make(&dom, "ScreenGui", &root, "Screen");
+    let label = make(&dom, "TextLabel", &screen, "Label");
+    label
+        .set_property("Size", Variant::UDim2(UDim2::from_offset(100.0, 100.0)))
+        .expect("size is writable");
+    label
+        .set_property("TextSize", Variant::Float32(20.0))
+        .expect("text size is writable");
+    label
+        .set_property(
+            "Text",
+            Variant::String("a long line that has to wrap inside one hundred pixels".to_owned()),
+        )
+        .expect("text is writable");
+    label
+        .set_property("TextWrapped", Variant::Bool(false))
+        .expect("wrapped is writable");
+    label
+        .set_property("TextWrap", Variant::Bool(true))
+        .expect("the legacy wrap alias is writable");
+
+    let scene = GuiScene::from_roots(std::slice::from_ref(&screen));
+    let layout = scene.layout(
+        &GuiViewport::new(Vector2::new(800.0, 600.0), GuiInsets::default()),
+        &MonospaceFontMetrics::default(),
+    );
+    let node = layout
+        .node(rbx_gui::NodeId(label.referent().get()))
+        .expect("the label is laid out");
+    let text = node.text.as_ref().expect("the label has text");
+    assert!(
+        text.lines.len() > 1,
+        "TextWrap = true must wrap even when TextWrapped keeps its false default"
+    );
+}
+
+#[test]
 fn missing_camera_builds_no_snapshot() {
     let dom = Dom::with_reflection();
     assert!(build_snapshot(&dom, &scene_settings()).is_none());

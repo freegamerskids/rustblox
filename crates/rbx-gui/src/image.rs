@@ -98,7 +98,7 @@ impl ImageLayout {
                 }]
             }
             ScaleType::Tile => tile(props, source, element, element_size),
-            ScaleType::Slice => slice(props, source, element),
+            ScaleType::Slice => slice(props, source, element, slice_center(props, source)),
         };
         Self { placements }
     }
@@ -145,30 +145,36 @@ fn tile(
     placements
 }
 
-fn slice(props: &ImageProps, source: Rect, element: Rect) -> Vec<ImagePlacement> {
+/// The nine-slice centre in texture pixels.
+///
+/// `SliceCenter` is relative to the selected source sub-rectangle, so an
+/// `ImageRectOffset` shifts it into texture space. Without an
+/// `ImageRectSize` the source is the whole texture and the value is already
+/// in texture pixels.
+fn slice_center(props: &ImageProps, source: Rect) -> Rect {
+    if props.rect_size.x > 0.0 && props.rect_size.y > 0.0 {
+        Rect::new(
+            props.slice_center.min() + source.min(),
+            props.slice_center.max() + source.min(),
+        )
+    } else {
+        props.slice_center
+    }
+}
+
+fn slice(
+    props: &ImageProps,
+    source: Rect,
+    element: Rect,
+    slice_center: Rect,
+) -> Vec<ImagePlacement> {
     let centre_min = Vector2::new(
-        props
-            .slice_center
-            .min()
-            .x
-            .clamp(source.min().x, source.max().x),
-        props
-            .slice_center
-            .min()
-            .y
-            .clamp(source.min().y, source.max().y),
+        slice_center.min().x.clamp(source.min().x, source.max().x),
+        slice_center.min().y.clamp(source.min().y, source.max().y),
     );
     let centre_max = Vector2::new(
-        props
-            .slice_center
-            .max()
-            .x
-            .clamp(source.min().x, source.max().x),
-        props
-            .slice_center
-            .max()
-            .y
-            .clamp(source.min().y, source.max().y),
+        slice_center.max().x.clamp(source.min().x, source.max().x),
+        slice_center.max().y.clamp(source.min().y, source.max().y),
     );
     let scale = props.slice_scale.max(0.0);
     let left = (centre_min.x - source.min().x) * scale;
@@ -302,6 +308,27 @@ mod tests {
         assert_eq!(layout.placements[3].dest.min(), Vector2::new(192.0, 0.0));
         assert_eq!(layout.placements[3].visible_dest().width(), 8.0);
         assert_eq!(layout.placements[12].visible_dest().height(), 6.0);
+    }
+
+    #[test]
+    fn nine_slice_center_is_relative_to_the_image_rect() {
+        let mut image = props(ScaleType::Slice);
+        image.image_size = Vector2::new(512.0, 512.0);
+        image.rect_offset = Vector2::new(83.0, 494.0);
+        image.rect_size = Vector2::new(17.0, 17.0);
+        image.slice_center = Rect::from_corners(8.0, 8.0, 9.0, 9.0);
+        let layout = ImageLayout::compute(&image, Vector2::new(100.0, 100.0));
+        assert_eq!(layout.placements.len(), 9);
+        for placement in &layout.placements {
+            assert!(placement.source.min().x >= 83.0);
+            assert!(placement.source.min().y >= 494.0);
+            assert!(placement.source.max().x <= 100.0);
+            assert!(placement.source.max().y <= 511.0);
+        }
+        let center = layout.placements[4];
+        assert_eq!(center.source, Rect::from_corners(91.0, 502.0, 92.0, 503.0));
+        assert_eq!(center.dest.width(), 84.0);
+        assert_eq!(center.dest.height(), 84.0);
     }
 
     #[test]

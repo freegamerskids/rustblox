@@ -53,8 +53,9 @@ use super::style::{EffectiveProperties, StyleResolver};
 /// The search prefers a `PlayerGui` anywhere below the root and falls back to
 /// the `StarterGui` service. Both are containers: their direct `ScreenGui`
 /// children become layers. The client-only `CoreGui` service is appended last;
-/// its layers receive a reserved display-order band so the core UI paints above
-/// place layers. A tree with none of the three returns an empty list.
+/// its layers use a higher paint band so the core UI paints above place layers
+/// regardless of the place's `DisplayOrder`. A tree with none of the three
+/// returns an empty list.
 pub fn player_gui_roots(dom: &Dom) -> Vec<Instance> {
     let root = dom.root();
     let mut roots = Vec::new();
@@ -332,17 +333,16 @@ impl GuiScene {
                 &mut scene.instances,
                 &mut scene.targets,
             );
-            let declared_order = props.i32("DisplayOrder").unwrap_or(0);
-            let display_order = if rbx_coregui::is_core_gui_layer(&layer) {
-                rbx_coregui::CORE_GUI_DISPLAY_ORDER_BASE.saturating_add(declared_order)
-            } else {
-                declared_order
-            };
             let screen = ScreenGui {
                 id,
                 enabled: props.bool("Enabled").unwrap_or(true),
                 ignore_gui_inset: props.bool("IgnoreGuiInset").unwrap_or(false),
-                display_order,
+                display_order: props.i32("DisplayOrder").unwrap_or(0),
+                paint_layer: if rbx_coregui::is_core_gui_layer(&layer) {
+                    1
+                } else {
+                    0
+                },
                 z_index_behavior: props
                     .enum_value("ZIndexBehavior")
                     .map(z_index_behavior)
@@ -1917,7 +1917,12 @@ fn text_props(props: &EffectiveProperties<'_>, kind: GuiKind) -> TextProps {
     text.text_size = props.f32("TextSize").unwrap_or(text.text_size);
     text.line_height = props.f32("LineHeight").unwrap_or(text.line_height);
     text.text_scaled = props.bool("TextScaled").unwrap_or(false);
-    text.wrapped = props.bool("TextWrapped").unwrap_or(false);
+    // `TextWrap` is the deprecated alias several core UI modules still set.
+    // It is an independent stored property whose default is false, so the
+    // canonical `TextWrapped` value cannot mask it: either one being true
+    // enables wrapping.
+    text.wrapped =
+        props.bool("TextWrapped").unwrap_or(false) || props.bool("TextWrap").unwrap_or(false);
     text.truncate = props
         .enum_value("TextTruncate")
         .map(text_truncate)

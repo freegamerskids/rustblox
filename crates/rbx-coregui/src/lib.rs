@@ -22,9 +22,10 @@
 //!
 //! # Draw order
 //!
-//! `CoreGui`'s `ScreenGui` children are ordinary layers. The player maps them
-//! with [`CORE_GUI_DISPLAY_ORDER_BASE`] added to their `DisplayOrder`, so they
-//! paint above `PlayerGui` layers while keeping their relative order.
+//! `CoreGui`'s `ScreenGui` children are ordinary layers. The player marks them
+//! with a higher paint band, so they paint above every `PlayerGui` layer
+//! regardless of either layer's `DisplayOrder`, while keeping their relative
+//! order inside the band.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -40,12 +41,6 @@ use rbx_variant::{ProtectedString, Variant};
 pub mod app;
 pub mod player_scripts;
 pub mod source;
-
-/// The `DisplayOrder` offset applied to every `ScreenGui` under `CoreGui`.
-///
-/// Place layers normally use small display orders. This reserved band keeps the
-/// core UI above them while preserving each core layer's relative order.
-pub const CORE_GUI_DISPLAY_ORDER_BASE: i32 = 1_000_000_000;
 
 /// The topbar height before the topbar module reports its own inset.
 ///

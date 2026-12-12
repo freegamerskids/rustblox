@@ -761,7 +761,11 @@ pub(crate) fn member_function(
         "RemoteFunction" => matches!(key, "InvokeServer" | "InvokeClient"),
         "Players" => matches!(
             key,
-            "GetPlayers" | "GetPlayerFromCharacter" | "GetPlayerByUserId"
+            "GetPlayers"
+                | "GetPlayerFromCharacter"
+                | "GetPlayerByUserId"
+                | "CreateHumanoidModelFromUserIdAsync"
+                | "CreateHumanoidModelFromDescriptionAsync"
         ),
         _ => false,
     };
@@ -1128,6 +1132,8 @@ pub(crate) fn install(
     let get_players = make_get_players(lua, host)?;
     let get_player_from_character = make_get_player_from_character(lua, host)?;
     let get_player_by_user_id = make_get_player_by_user_id(lua, host)?;
+    let create_from_user_id = make_create_humanoid_model(lua, host, false)?;
+    let create_from_description = make_create_humanoid_model(lua, host, true)?;
     {
         let mut state = host.borrow_mut();
         state
@@ -1154,6 +1160,14 @@ pub(crate) fn install(
             .functions
             .net_methods
             .insert("GetPlayerByUserId", get_player_by_user_id);
+        state
+            .functions
+            .net_methods
+            .insert("CreateHumanoidModelFromUserIdAsync", create_from_user_id);
+        state.functions.net_methods.insert(
+            "CreateHumanoidModelFromDescriptionAsync",
+            create_from_description,
+        );
     }
     Ok((invoke_server_begin, invoke_client_begin))
 }
@@ -1255,6 +1269,98 @@ fn make_get_player_by_user_id(
             Ok(Value::Nil)
         })?,
     )
+}
+
+/// Creates the detached rig behind `Players`' avatar model APIs.
+///
+/// The host's avatar layer resolves the user's appearance when it is
+/// available; the description form reads the supplied `HumanoidDescription`.
+fn make_create_humanoid_model(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    from_description: bool,
+) -> Result<Function, ScriptError> {
+    let host = Rc::clone(host);
+    Ok(lua.create_function(move |lua, args: MultiValue| {
+        let this = args
+            .get(0)
+            .ok_or_else(|| mlua::Error::RuntimeError("missing Players receiver".to_owned()))?;
+        let this = match this {
+            Value::UserData(userdata) => userdata.clone(),
+            _ => {
+                return Err(mlua::Error::RuntimeError(
+                    "avatar model API expects a Players receiver".to_owned(),
+                ));
+            }
+        };
+        let _players = players_of(&this, "CreateHumanoidModel")?;
+        let service = host.borrow().character.clone();
+        let Some(service) = service else {
+            return Ok(Value::Nil);
+        };
+        let created = if from_description {
+            let description = match args.get(1) {
+                Some(Value::UserData(userdata)) if userdata.is::<InstanceData>() => {
+                    userdata.borrow::<InstanceData>()?.instance.clone()
+                }
+                _ => {
+                    return Err(mlua::Error::RuntimeError(
+                        "CreateHumanoidModelFromDescriptionAsync expects a HumanoidDescription"
+                            .to_owned(),
+                    ));
+                }
+            };
+            if description.class_name() != "HumanoidDescription" {
+                return Err(mlua::Error::RuntimeError(
+                    "CreateHumanoidModelFromDescriptionAsync expects a HumanoidDescription"
+                        .to_owned(),
+                ));
+            }
+            let rig_type = match args.get(2) {
+                Some(Value::UserData(userdata)) if userdata.is::<enum_api::EnumItemData>() => {
+                    userdata.borrow::<enum_api::EnumItemData>()?.value
+                }
+                _ => 1,
+            };
+            let fields = crate::humanoid_api::read_fields(&description).map_err(|error| {
+                mlua::Error::RuntimeError(format!("CreateHumanoidModel failed: {error:?}"))
+            })?;
+            service
+                .borrow_mut()
+                .players_create_humanoid_model(&fields, rig_type)
+        } else {
+            let user_id = match args.get(1) {
+                Some(Value::Integer(value)) => *value,
+                Some(Value::Number(value)) if value.is_finite() && value.fract() == 0.0 => {
+                    *value as i64
+                }
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "CreateHumanoidModelFromUserIdAsync expects a user id, got {}",
+                        other.map_or("nil", |value| value.type_name())
+                    )));
+                }
+            };
+            service
+                .borrow_mut()
+                .players_create_humanoid_model_from_user_id(user_id)
+        };
+        let referent = match created {
+            Ok(Some(referent)) => referent,
+            Ok(None) => return Ok(Value::Nil),
+            Err(error) => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "CreateHumanoidModel failed: {error:?}"
+                )));
+            }
+        };
+        let Some(instance) = host.borrow().instance(referent) else {
+            return Ok(Value::Nil);
+        };
+        Ok(Value::UserData(instance_api::instance_value(
+            lua, &host, &instance,
+        )?))
+    })?)
 }
 
 fn remote_of(this: &AnyUserData, member: &str) -> mlua::Result<(Ref, String)> {

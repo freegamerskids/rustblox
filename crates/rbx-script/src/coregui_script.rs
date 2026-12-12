@@ -516,10 +516,9 @@ fn inspect_from_user_id(
     if !provider_of(host)?.inspect_menu_enabled() {
         return Ok(());
     }
-    let context = match ctx {
-        Some(ctx) => Value::String(lua.create_string(&ctx)?),
-        None => Value::Nil,
-    };
+    // The in-experience analytics reporter requires a string event context;
+    // the deprecated no-context form therefore supplies an empty one.
+    let context = Value::String(lua.create_string(ctx.as_deref().unwrap_or(""))?);
     fire_gui_event(
         lua,
         host,
