@@ -211,12 +211,13 @@ impl UserData for ConnectionData {
                 }
             };
             if key == "Connected" {
-                let connected = this
-                    .host
-                    .borrow()
+                let state = this.host.borrow();
+                let connected = state
                     .connection_records
                     .get(&this.id)
-                    .is_some_and(|record| record.live);
+                    .is_some_and(|record| record.live)
+                    || state.collision_subscriptions.contains_key(&this.id);
+                drop(state);
                 return Ok(Value::Boolean(connected));
             }
             if let Some(function) = this
@@ -689,6 +690,9 @@ fn register_connection(
 /// Removes a connection and its pending deferred invocations.
 fn disconnect(host: &Rc<RefCell<HostState>>, id: u64) {
     let mut state = host.borrow_mut();
+    if state.collision_subscriptions.remove(&id).is_some() {
+        return;
+    }
     let Some(record) = state.connection_records.get_mut(&id) else {
         return;
     };

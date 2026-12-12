@@ -44,6 +44,7 @@ mod instance_api;
 mod metadata;
 mod mouse;
 mod net;
+mod part_api;
 mod pathfinding_api;
 mod place_settings_api;
 mod require;

@@ -165,6 +165,13 @@ pub(crate) fn run_frame(
         |phases| &mut phases.physics,
         || run_physics(lua, host, sim_delta),
     )?;
+    // `BindToCollisionSummaries` callbacks run once per frame, after the step
+    // and its touch dispatch.
+    timed(
+        &mut profile,
+        |phases| &mut phases.signals,
+        || crate::part_api::fire_collision_summaries(lua, host, sim_time + sim_delta),
+    )?;
     // The audio row advances the mixer by the frame's wall-clock delta. The
     // mixer keeps its own monotonic clock and is not limited by the physics
     // step cap, so slow frames still play audio in real time.

@@ -1,7 +1,7 @@
 //! The script context: one Luau VM, its state and its deterministic scheduler.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use mlua::{AnyUserData, Function, Lua, MultiValue, Table, Thread, Value};
@@ -211,6 +211,16 @@ pub(crate) enum ModulePhase {
     },
 }
 
+/// One live `BasePart:BindToCollisionSummaries()` subscription.
+pub(crate) struct CollisionSummarySubscription {
+    /// The subscribed part.
+    pub(crate) part: Ref,
+    /// The callback receiving the per-frame summary array.
+    pub(crate) callback: Function,
+    /// The script that registered it, for error attribution.
+    pub(crate) script: Option<Ref>,
+}
+
 /// One render-step binding registered through `RunService`.
 pub(crate) struct RenderBinding {
     pub(crate) name: String,
@@ -229,6 +239,8 @@ pub(crate) struct HostFunctions {
     pub(crate) enum_methods: HashMap<&'static str, Function>,
     pub(crate) world_methods: HashMap<&'static str, Function>,
     pub(crate) spatial_methods: HashMap<&'static str, Function>,
+    /// `BasePart`, `MeshPart`, `PartOperation` and seat members.
+    pub(crate) part_methods: HashMap<&'static str, Function>,
     pub(crate) anim_methods: HashMap<&'static str, Function>,
     pub(crate) net_methods: HashMap<&'static str, Function>,
     /// Text-chat and tool members, keyed by the member name.
@@ -312,6 +324,8 @@ pub(crate) struct HostState {
     pub(crate) legacy_timers: Vec<Timer>,
     pub(crate) connections: HashMap<HostSignal, Vec<u64>>,
     pub(crate) connection_records: HashMap<u64, ConnectionRecord>,
+    /// Live `BindToCollisionSummaries` subscriptions, keyed by connection id.
+    pub(crate) collision_subscriptions: BTreeMap<u64, CollisionSummarySubscription>,
     /// Threads parked in `WaitForChild`/`WaitForDescendant`.
     pub(crate) child_waits: Vec<ChildWait>,
     pub(crate) output: Vec<OutputRecord>,
@@ -558,6 +572,7 @@ impl HostState {
             legacy_timers: Vec::new(),
             connections: HashMap::new(),
             connection_records: HashMap::new(),
+            collision_subscriptions: BTreeMap::new(),
             child_waits: Vec::new(),
             output: Vec::new(),
             errors: Vec::new(),

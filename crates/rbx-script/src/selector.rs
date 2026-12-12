@@ -249,8 +249,15 @@ fn parse_rule(text: &str) -> Result<Rule, String> {
             if steps.is_empty() {
                 return Err("the child combinator has no left selector".to_owned());
             }
-            pending = Some(Combinator::Child);
-            rest = after;
+            // `>>` is the descendant combinator; a single `>` is the child
+            // combinator.
+            if let Some(after) = after.strip_prefix('>') {
+                pending = Some(Combinator::Descendant);
+                rest = after;
+            } else {
+                pending = Some(Combinator::Child);
+                rest = after;
+            }
             continue;
         }
         let (compound, tail) = parse_compound(rest)?;
@@ -430,7 +437,10 @@ fn take_identifier(text: &str) -> Option<(&str, &str)> {
 
 /// Takes the text up to the matching close delimiter.
 fn take_balanced(text: &str, close: char) -> Result<(&str, &str), String> {
-    let mut depth = 0usize;
+    // The opener was consumed by the caller, so the first `close` at stack
+    // depth zero ends the body. Nested `[...]` and `(...)` must pair with
+    // their own closer or a bracket condition inside `:not(...)` would leak.
+    let mut closers: Vec<char> = Vec::new();
     let mut quote: Option<char> = None;
     let mut escaped = false;
     for (index, character) in text.char_indices() {
@@ -446,12 +456,13 @@ fn take_balanced(text: &str, close: char) -> Result<(&str, &str), String> {
         }
         match character {
             '"' | '\'' => quote = Some(character),
-            '[' | '(' => depth += 1,
-            character if character == close => {
-                if depth == 0 {
-                    return Ok((&text[..index], &text[index + close.len_utf8()..]));
-                }
-                depth -= 1;
+            '[' => closers.push(']'),
+            '(' => closers.push(')'),
+            character if closers.last() == Some(&character) => {
+                closers.pop();
+            }
+            character if character == close && closers.is_empty() => {
+                return Ok((&text[..index], &text[index + close.len_utf8()..]));
             }
             _ => {}
         }
@@ -480,6 +491,17 @@ mod tests {
         assert_eq!(selector.rules.len(), 2);
         assert_eq!(selector.rules[0].steps.len(), 2);
         assert_eq!(selector.rules[0].steps[1].0, Some(Combinator::Child));
+
+        let selector = Selector::parse("Frame >> Button").unwrap();
+        assert_eq!(selector.rules[0].steps[1].0, Some(Combinator::Descendant));
+    }
+
+    #[test]
+    fn parses_negated_bracket_conditions() {
+        let selector = Selector::parse(":not([$FuelCapacity])").unwrap();
+        assert_eq!(selector.rules.len(), 1);
+        assert!(Selector::parse(":not([$Fuel = 75])").is_ok());
+        assert!(Selector::parse(":not(Part.Apple)").is_ok());
     }
 
     #[test]

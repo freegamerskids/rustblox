@@ -58,8 +58,11 @@ const MODEL_METHODS: [&str; 17] = [
 ];
 
 /// The `BasePart`-only members answered here.
-const BASE_METHODS: [&str; 14] = [
-    "BreakJoints",
+///
+/// `MakeJoints`, `BreakJoints` and the solid-modeling operations are answered
+/// by `part_api` for `BasePart`s; the `Model` and `Workspace` joint members
+/// stay here because they operate on their own part sets.
+const BASE_METHODS: [&str; 9] = [
     "CanSetNetworkOwnership",
     "GetConnectedParts",
     "GetNetworkOwner",
@@ -67,12 +70,8 @@ const BASE_METHODS: [&str; 14] = [
     "GetRootPart",
     "GetTouchingParts",
     "GetVelocityAtPosition",
-    "IntersectAsync",
-    "MakeJoints",
     "SetNetworkOwner",
     "SetNetworkOwnershipAuto",
-    "SubtractAsync",
-    "UnionAsync",
 ];
 
 /// The `Workspace`-only joint members.
@@ -471,38 +470,6 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
             unjoin_listed_from_outsiders(lua, &host, &parts)
         })?,
     );
-
-    for name in ["UnionAsync", "SubtractAsync", "IntersectAsync"] {
-        methods.insert(
-            name,
-            lua.create_function(
-                move |_,
-                      (this, parts, _collision_fidelity, _render_fidelity): (
-                    AnyUserData,
-                    Value,
-                    Option<Value>,
-                    Option<Value>,
-                )|
-                      -> mlua::Result<()> {
-                    let (instance, host) = instance_self(&this)?;
-                    require_base_part(&host, &instance, name)?;
-                    // The documented preconditions are checked before the
-                    // capability gap is reported.
-                    let parts = instances_argument(&host, &parts, name)?;
-                    if instance.class_name() == "Terrain"
-                        || parts.iter().any(|part| part.class_name() == "Terrain")
-                    {
-                        return Err(mlua::Error::RuntimeError(format!(
-                            "{name} only supports Parts, not Terrain"
-                        )));
-                    }
-                    Err(mlua::Error::RuntimeError(format!(
-                        "{name} is not supported: CSG operations are not available in this engine"
-                    )))
-                },
-            )?,
-        );
-    }
 
     let mut state = host.borrow_mut();
     for (name, function) in methods {
@@ -1135,20 +1102,6 @@ fn require_model(
 ) -> mlua::Result<()> {
     let metadata = host.borrow().metadata.clone();
     if host::is_a(metadata.as_ref(), instance.class_name(), "Model") {
-        Ok(())
-    } else {
-        Err(not_a_member(instance, member))
-    }
-}
-
-/// The `BasePart` member guard.
-fn require_base_part(
-    host: &Rc<RefCell<HostState>>,
-    instance: &Instance,
-    member: &str,
-) -> mlua::Result<()> {
-    let metadata = host.borrow().metadata.clone();
-    if host::is_a(metadata.as_ref(), instance.class_name(), "BasePart") {
         Ok(())
     } else {
         Err(not_a_member(instance, member))

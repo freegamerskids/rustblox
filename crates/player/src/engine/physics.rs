@@ -2053,12 +2053,7 @@ fn patch_area(points: &[rbx_physics::ContactPoint], normal: Vector3) -> f32 {
     let bitangent = normal.cross(tangent);
     let projected: Vec<(f32, f32)> = points
         .iter()
-        .map(|point| {
-            (
-                point.position.dot(tangent),
-                point.position.dot(bitangent),
-            )
-        })
+        .map(|point| (point.position.dot(tangent), point.position.dot(bitangent)))
         .collect();
     let mut area = 0.0;
     for index in 1..projected.len() - 1 {
@@ -2591,9 +2586,11 @@ impl WorldQueries for PhysicsWorldProvider {
                 continue;
             }
             let second_shape = other_part.collision_shape();
-            let Some(manifold) =
-                rbx_physics::contact_manifold(&first_shape, &second_shape, rbx_physics::CONTACT_TOLERANCE)
-            else {
+            let Some(manifold) = rbx_physics::contact_manifold(
+                &first_shape,
+                &second_shape,
+                rbx_physics::CONTACT_TOLERANCE,
+            ) else {
                 continue;
             };
             let points = manifold.points();
@@ -2602,9 +2599,9 @@ impl WorldQueries for PhysicsWorldProvider {
             }
             let mut centre = Vector3::ZERO;
             for point in points {
-                centre += point.position;
+                centre = centre + point.position;
             }
-            centre /= points.len() as f32;
+            centre = centre / points.len() as f32;
             let relative = self
                 .world
                 .velocity_at_position(other, centre)
