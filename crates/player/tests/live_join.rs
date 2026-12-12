@@ -431,7 +431,11 @@ fn live_join_from_the_environment_prints_the_root_child_count() {
         .place_ticket(&credential, &PlaceTarget::matchmaking(place_id))
         .expect("acquire place ticket");
     let mut client = LiveClient::connect(&ticket).expect("join the live place");
-    client.run(30, DT);
+    let frames = std::env::var("RUSTBLOX_LIVE_FRAMES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(30);
+    client.run(frames, DT);
     for record in client.take_output() {
         println!("{}", record.text);
     }

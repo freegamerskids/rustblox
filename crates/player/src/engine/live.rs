@@ -829,13 +829,17 @@ impl LiveClient {
     ) -> Result<Self, LiveError> {
         let mut pending = PendingJoin::connect_with_transport(ticket, choice)?;
         let start = Instant::now();
+        let join_timeout_ms = std::env::var("RUSTBLOX_LIVE_JOIN_TIMEOUT_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(LIVE_JOIN_TIMEOUT_MS);
         loop {
             let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             let _ = pending.poll(now_ms)?;
             if pending.is_ready() {
                 return pending.finish_with_boot_config(content.clone(), boot.clone());
             }
-            if now_ms >= LIVE_JOIN_TIMEOUT_MS {
+            if now_ms >= join_timeout_ms {
                 return Err(LiveError::Timeout);
             }
             std::thread::sleep(LIVE_JOIN_POLL);
