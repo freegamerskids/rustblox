@@ -1943,10 +1943,7 @@ impl ScriptContext {
     }
 
     /// Installs the badge store shared with this context's peers.
-    pub fn set_badge_store(
-        &mut self,
-        store: Option<Rc<RefCell<crate::badge_api::BadgeStore>>>,
-    ) {
+    pub fn set_badge_store(&mut self, store: Option<Rc<RefCell<crate::badge_api::BadgeStore>>>) {
         self.state.borrow_mut().badge_store = store;
     }
 

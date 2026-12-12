@@ -353,12 +353,13 @@ pub(crate) fn member_function(
             .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<()> {
                 let (this, args) = self_args(args, "InspectPlayerFromHumanoidDescription")?;
                 let host = instance_host(&this, "GuiService")?;
-                let description = args
-                    .first()
-                    .cloned()
-                    .ok_or_else(|| {
-                        invalid_argument("InspectPlayerFromHumanoidDescription", 1, "HumanoidDescription")
-                    })?;
+                let description = args.first().cloned().ok_or_else(|| {
+                    invalid_argument(
+                        "InspectPlayerFromHumanoidDescription",
+                        1,
+                        "HumanoidDescription",
+                    )
+                })?;
                 let name = match args.get(1) {
                     Some(Value::String(text)) => Value::String(lua.create_string(text.as_bytes())?),
                     Some(Value::Nil) | None => Value::Nil,

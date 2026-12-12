@@ -1785,11 +1785,15 @@ fn canvas_group_transparency_composes_down_the_subtree() {
     // The group's own background and the nested content both flatten through
     // 0.5 and then 0.5 again: 1 - (1 - 0.5) * (1 - 0.5) = 0.75.
     assert!(
-        rects.iter().any(|transparency| (transparency - 0.5).abs() <= EPSILON),
+        rects
+            .iter()
+            .any(|transparency| (transparency - 0.5).abs() <= EPSILON),
         "{rects:?}"
     );
     assert!(
-        rects.iter().any(|transparency| (transparency - 0.75).abs() <= EPSILON),
+        rects
+            .iter()
+            .any(|transparency| (transparency - 0.75).abs() <= EPSILON),
         "{rects:?}"
     );
 }
@@ -1816,7 +1820,11 @@ fn ui_shadow_draws_layers_behind_its_owner() {
     let background = rects.last().expect("background");
     assert_eq!(background.color, Color3::new(1.0, 1.0, 1.0));
     for layer in &rects[..8] {
-        assert!(layer.transparency > 0.5, "one shadow layer: {}", layer.transparency);
+        assert!(
+            layer.transparency > 0.5,
+            "one shadow layer: {}",
+            layer.transparency
+        );
         assert!(
             layer.rect.half_size.x >= background.rect.half_size.x,
             "a shadow layer never sits inside the owner"

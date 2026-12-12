@@ -2616,15 +2616,11 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         ),
         (
             "GetMemoryUsageMbAllCategoriesFiltered",
-            lua.create_function(
-                |lua, (_this, _filter): (AnyUserData, Value)| lua.create_table(),
-            )?,
+            lua.create_function(|lua, (_this, _filter): (AnyUserData, Value)| lua.create_table())?,
         ),
         (
             "GetMemoryUsageMbFiltered",
-            lua.create_function(
-                |lua, (_this, _filter): (AnyUserData, Value)| lua.create_table(),
-            )?,
+            lua.create_function(|lua, (_this, _filter): (AnyUserData, Value)| lua.create_table())?,
         ),
         (
             "GetMemoryUsageMbForTag",
@@ -2646,14 +2642,12 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     for (name, function) in stats_methods {
         methods.push((("Stats".to_owned(), name.to_owned()), function));
     }
-    let paginated_memory = lua.create_function(
-        |lua, (_this, _cursor): (AnyUserData, Option<String>)| lua.create_table(),
-    )?;
+    let paginated_memory =
+        lua.create_function(|lua, (_this, _cursor): (AnyUserData, Option<String>)| {
+            lua.create_table()
+        })?;
     methods.push((
-        (
-            "Stats".to_owned(),
-            "GetPaginatedMemoryByTexture".to_owned(),
-        ),
+        ("Stats".to_owned(), "GetPaginatedMemoryByTexture".to_owned()),
         paginated_memory,
     ));
 
