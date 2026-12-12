@@ -274,8 +274,9 @@ impl ClientSession {
     /// Installs the `0x9B` challenge solver.
     ///
     /// Without a solver the session echoes
-    /// [`ClientConfig::challenge_answer`](Self::config) or fails the join. The
-    /// solver replaces that fixed answer with whatever message it builds.
+    /// [`ClientConfig::challenge_answer`](crate::roblox::ClientConfig::challenge_answer)
+    /// or fails the join. The solver replaces that fixed answer with whatever
+    /// message it builds.
     pub fn set_challenge_solver(&mut self, solver: Box<dyn ChallengeSolver>) {
         self.challenge_solver = Some(solver);
     }

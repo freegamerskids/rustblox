@@ -32,6 +32,8 @@
 
 use std::fmt;
 
+use zeroize::Zeroize as _;
+
 use rbx_raknet::roblox::{BatchData, SchemaFormat};
 use rbx_raknet::wire::{Reader, Writer};
 
@@ -436,6 +438,15 @@ pub struct CurrentTicket {
     pub session_id: Vec<u8>,
 }
 
+impl Drop for CurrentTicket {
+    fn drop(&mut self) {
+        self.client_ticket.zeroize();
+        self.security_key.zeroize();
+        self.crypto_hash.zeroize();
+        self.session_id.zeroize();
+    }
+}
+
 impl fmt::Debug for CurrentTicket {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -483,6 +494,16 @@ pub struct LegacyTicket {
     pub session_id: Vec<u8>,
     /// Format sentinel.
     pub golden_hash: u32,
+}
+
+impl Drop for LegacyTicket {
+    fn drop(&mut self) {
+        self.client_ticket.zeroize();
+        self.data_model_hash.zeroize();
+        self.security_key.zeroize();
+        self.crypto_hash.zeroize();
+        self.session_id.zeroize();
+    }
 }
 
 impl fmt::Debug for LegacyTicket {
