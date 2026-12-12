@@ -9,6 +9,8 @@
 //!
 //! # Layers
 //!
+//! - [`seal`] and [`challenge`] are the session-level seams for the sealed
+//!   `0x8A` body and the `0x9B` answer.
 //! - [`ocr2`] is transport plumbing the sealing scheme plugs into: it parses
 //!   the plaintext OCR2 fields, hands them to an [`Ocr2Protector`], and rewrites
 //!   the datagram before RUPP framing. It holds no cipher.
@@ -28,10 +30,14 @@
 //!   session with none of them configured behaves exactly as the plaintext
 //!   rustblox profile.
 
+pub mod challenge;
 pub mod error;
 pub mod ocr2;
+pub mod seal;
 pub mod secret;
 
+pub use challenge::ChallengeSolver;
 pub use error::SecurityError;
 pub use ocr2::{Ocr2Fields, Ocr2Protector, Ocr2TailTransport};
+pub use seal::TicketSealer;
 pub use secret::SecretBytes;

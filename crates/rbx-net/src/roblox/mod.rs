@@ -49,12 +49,13 @@ pub use application::{
     encode_chain,
 };
 pub use error::{DecodeError, Error, JoinRejection, TransportError};
-pub use join_security::{
-    Ocr2Fields, Ocr2Protector, Ocr2TailTransport, SecretBytes, SecurityError,
-};
 pub use join::{
     DeferredStrings, JoinData, JoinDataLimits, JoinError, JoinInstance, JoinSchema, NetworkValue,
     StringCache, WireType,
+};
+pub use join_security::{
+    ChallengeSolver, Ocr2Fields, Ocr2Protector, Ocr2TailTransport, SecretBytes, SecurityError,
+    TicketSealer,
 };
 pub use messages::{
     CLIENT_INFO_FLAGS, Challenge, ChallengeAnswer, ClientInfo, CurrentTicket, EarlyData,

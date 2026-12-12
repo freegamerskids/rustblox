@@ -90,13 +90,11 @@ impl Ocr2Fields {
     /// Parses a complete plaintext OCR2 datagram.
     pub fn parse(datagram: &[u8]) -> Result<Self, SecurityError> {
         let mut reader = Reader::new(datagram);
-        let id = reader
-            .u8()
-            .map_err(|_| SecurityError::Truncated {
-                what: "OCR2 id",
-                needed: 1,
-                available: datagram.len(),
-            })?;
+        let id = reader.u8().map_err(|_| SecurityError::Truncated {
+            what: "OCR2 id",
+            needed: 1,
+            available: datagram.len(),
+        })?;
         if id != ID_OCR2 && id != ID_OCR2_LEGACY {
             return Err(SecurityError::MalformedField {
                 field: "OCR2",
@@ -324,11 +322,7 @@ mod tests {
     }
 
     impl Ocr2Protector for PaddedPlaintext {
-        fn protect(
-            &mut self,
-            _to: Address,
-            fields: &Ocr2Fields,
-        ) -> Result<Vec<u8>, SecurityError> {
+        fn protect(&mut self, _to: Address, fields: &Ocr2Fields) -> Result<Vec<u8>, SecurityError> {
             let mut tail = fields.encode_tail();
             assert!(tail.len() <= self.tail_len, "tail does not fit");
             tail.resize(self.tail_len, 0);

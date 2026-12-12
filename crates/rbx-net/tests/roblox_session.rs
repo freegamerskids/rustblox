@@ -4,10 +4,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rbx_net::roblox::{
-    ApplicationHandler, ApplicationMessage, BatchCompression, ClientConfig, ClientEvent,
-    ClientInfo, ClientSession, EarlyData, Error, Globals, Impairment, JoinRejection,
-    MemoryTransport, PlaceNonce, Referent, ServerConfig, ServerEvent, ServerSession, ServiceEntry,
-    TicketRequest, TicketVerdict, TicketVerifier, Transport, VerifiedIdentity,
+    ApplicationHandler, ApplicationMessage, BatchCompression, Challenge, ChallengeSolver,
+    ClientConfig, ClientEvent, ClientInfo, ClientSession, EarlyData, Error, Globals, Impairment,
+    JoinRejection, MemoryTransport, PlaceNonce, Referent, SecurityError, ServerConfig, ServerEvent,
+    ServerSession, ServiceEntry, TicketRequest, TicketSealer, TicketVerdict, TicketVerifier,
+    Transport, VerifiedIdentity,
 };
 use rbx_raknet::Rejection;
 
@@ -540,6 +541,118 @@ fn challenge_is_optional_and_answers_are_checked() {
         server,
         accepting_verifier(),
     );
+    harness
+        .advance_until(10_000, |harness| harness.client.state().is_closed())
+        .expect("drive");
+    assert!(harness.client_events.iter().any(|event| matches!(
+        event,
+        ClientEvent::Rejected {
+            rejection: JoinRejection::ChallengeFailed,
+            ..
+        }
+    )));
+}
+
+struct RecordingSealer {
+    seen: Rc<RefCell<Vec<Vec<u8>>>>,
+}
+
+impl TicketSealer for RecordingSealer {
+    fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, SecurityError> {
+        self.seen.borrow_mut().push(plaintext.to_vec());
+        Ok(plaintext.to_vec())
+    }
+}
+
+struct FailingSealer;
+
+impl TicketSealer for FailingSealer {
+    fn seal(&mut self, _plaintext: &[u8]) -> Result<Vec<u8>, SecurityError> {
+        Err(SecurityError::MissingField("ClientTicket"))
+    }
+}
+
+#[test]
+fn the_ticket_sealer_sees_the_plaintext_and_can_rewrite_it() {
+    let seen: Rc<RefCell<Vec<Vec<u8>>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = Harness::perfect();
+    harness.client.set_ticket_sealer(Box::new(RecordingSealer {
+        seen: Rc::clone(&seen),
+    }));
+    harness.join().expect("join with a passthrough sealer");
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 1, "the 0x8A message is sealed once");
+    assert_eq!(seen[0].first(), Some(&0x8A));
+
+    // A sealer that cannot protect the message fails the join with a typed
+    // security error instead of sending the plaintext.
+    let mut harness = Harness::perfect();
+    harness.client.set_ticket_sealer(Box::new(FailingSealer));
+    let error = harness.join().expect_err("a failing sealer fails the join");
+    assert!(
+        matches!(
+            error,
+            Error::Security(SecurityError::MissingField("ClientTicket"))
+        ),
+        "{error:?}"
+    );
+}
+
+struct FixedSolver {
+    answer: u32,
+    seen: Rc<RefCell<Option<u32>>>,
+}
+
+impl ChallengeSolver for FixedSolver {
+    fn solve(&mut self, challenge: &Challenge) -> Result<Vec<u8>, SecurityError> {
+        *self.seen.borrow_mut() = Some(challenge.challenge);
+        Ok(rbx_net::roblox::ChallengeAnswer {
+            challenge: challenge.challenge,
+            answer: self.answer,
+        }
+        .encode())
+    }
+}
+
+#[test]
+fn a_challenge_solver_replaces_the_fixed_answer() {
+    let challenge = Challenge {
+        int1: 1,
+        challenge: 0x1122_3344,
+        script: b"challenge script".to_vec(),
+        signature: None,
+    };
+    let mut server = server_config();
+    server.challenge = Some(rbx_net::roblox::ChallengePolicy {
+        challenge: challenge.clone(),
+        expected_answer: 7,
+    });
+    let seen: Rc<RefCell<Option<u32>>> = Rc::new(RefCell::new(None));
+    let mut harness = Harness::new(
+        57,
+        Impairment::perfect(),
+        client_config(),
+        server.clone(),
+        accepting_verifier(),
+    );
+    harness.client.set_challenge_solver(Box::new(FixedSolver {
+        answer: 7,
+        seen: Rc::clone(&seen),
+    }));
+    harness.join().expect("join with a solver-provided answer");
+    assert_eq!(*seen.borrow(), Some(0x1122_3344));
+
+    let mut harness = Harness::new(
+        59,
+        Impairment::perfect(),
+        client_config(),
+        server,
+        accepting_verifier(),
+    );
+    harness.client.set_challenge_solver(Box::new(FixedSolver {
+        answer: 8,
+        seen: Rc::new(RefCell::new(None)),
+    }));
     harness
         .advance_until(10_000, |harness| harness.client.state().is_closed())
         .expect("drive");

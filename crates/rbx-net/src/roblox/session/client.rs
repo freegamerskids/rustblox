@@ -8,11 +8,12 @@ use crate::roblox::application::{
 };
 use crate::roblox::error::{DecodeError, Error, JoinRejection};
 use crate::roblox::join::{JoinData, JoinSchema, NetValueLimits};
+use crate::roblox::join_security::{ChallengeSolver, SecurityError, TicketSealer};
 use crate::roblox::messages::{
     Challenge, ChallengeAnswer, ClientInfo, CurrentTicket, EarlyData, FeatureReply, Globals,
-    ID_CHALLENGE, ID_FEATURE_REPLY, ID_GLOBALS, ID_KICK, ID_MARKER, ID_SCHEMA, JoinLimits,
-    JoinRequest, PlaceNonce, SchemaInfo, SubmitTicket, TICKET_HASH_OFFSET, decode_kick_message,
-    decode_marker, decode_schema_frame, encode_marker_ack, ticket_hash,
+    ID_CHALLENGE, ID_FEATURE_REPLY, ID_GLOBALS, ID_KICK, ID_MARKER, ID_SCHEMA, ID_SUBMIT_TICKET,
+    JoinLimits, JoinRequest, PlaceNonce, SchemaInfo, SubmitTicket, TICKET_HASH_OFFSET,
+    decode_kick_message, decode_marker, decode_schema_frame, encode_marker_ack, ticket_hash,
 };
 use crate::roblox::physics::{PhysicsLimits, PhysicsMessage, PhysicsPacket};
 use crate::roblox::remote::{ID_REPLIC_EVENT, RemoteInstances, RemoteService};
@@ -207,6 +208,8 @@ pub struct ClientSession {
     kick_message: Option<String>,
     kicked: bool,
     handler: Option<Box<dyn ApplicationHandler>>,
+    ticket_sealer: Option<Box<dyn TicketSealer>>,
+    challenge_solver: Option<Box<dyn ChallengeSolver>>,
     join_data: Vec<Vec<u8>>,
     remote: RemoteService,
     last_app_sent_ms: u64,
@@ -242,6 +245,8 @@ impl ClientSession {
             kick_message: None,
             kicked: false,
             handler: None,
+            ticket_sealer: None,
+            challenge_solver: None,
             join_data: Vec::new(),
             remote: RemoteService::new(
                 crate::roblox::remote::RemoteRole::Client,
@@ -254,6 +259,25 @@ impl ClientSession {
     /// Registers the application payload sink. Replaces any previous handler.
     pub fn set_application_handler(&mut self, handler: Box<dyn ApplicationHandler>) {
         self.handler = Some(handler);
+    }
+
+    /// Installs the `0x8A` sealing step for a live-profile join.
+    ///
+    /// Without a sealer the session sends the plaintext submit-ticket message,
+    /// which is the rustblox-to-rustblox profile. The sealer is used once, when
+    /// the connection is established. It must wipe any key material when it is
+    /// dropped; the session cannot inspect it.
+    pub fn set_ticket_sealer(&mut self, sealer: Box<dyn TicketSealer>) {
+        self.ticket_sealer = Some(sealer);
+    }
+
+    /// Installs the `0x9B` challenge solver.
+    ///
+    /// Without a solver the session echoes
+    /// [`ClientConfig::challenge_answer`](Self::config) or fails the join. The
+    /// solver replaces that fixed answer with whatever message it builds.
+    pub fn set_challenge_solver(&mut self, solver: Box<dyn ChallengeSolver>) {
+        self.challenge_solver = Some(solver);
     }
 
     /// Installs the decoded join schema and instance map for remotes.
@@ -593,7 +617,12 @@ impl ClientSession {
             spawn_name: &self.config.spawn_name,
         };
         let messages = request.messages(&self.config.limits)?;
-        for message in messages {
+        for mut message in messages {
+            if message.first() == Some(&ID_SUBMIT_TICKET)
+                && let Some(sealer) = self.ticket_sealer.as_mut()
+            {
+                message = sealer.seal(&message)?;
+            }
             self.wire.send(now_ms, &message)?;
         }
         self.last_app_sent_ms = now_ms;
@@ -654,7 +683,16 @@ impl ClientSession {
             ID_CHALLENGE => {
                 let challenge = Challenge::decode(payload, &limits)?;
                 let challenge_id = challenge.challenge;
-                out.push(ClientEvent::Challenge(challenge));
+                out.push(ClientEvent::Challenge(challenge.clone()));
+                if let Some(solver) = self.challenge_solver.as_mut() {
+                    let message = solver.solve(&challenge)?;
+                    if message.first() != Some(&ID_CHALLENGE) {
+                        return Err(Error::Security(SecurityError::Unsupported(
+                            "challenge solver returned a non-0x9B message",
+                        )));
+                    }
+                    return self.wire.send(now_ms, &message);
+                }
                 match self.config.challenge_answer {
                     Some(answer) => {
                         let message = ChallengeAnswer {
