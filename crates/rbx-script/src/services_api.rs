@@ -4904,7 +4904,7 @@ fn begin_url_encode(
     services::pack(lua, [Value::String(lua.create_string(&text)?)])
 }
 
-fn generate_guid(time: f64) -> String {
+pub(crate) fn generate_guid(time: f64) -> String {
     let bits = (time * 1_000_000.0) as u128;
     let low = bits as u64;
     let high = (bits >> 64) as u64 ^ 0x5255_5354_424c_4f58;

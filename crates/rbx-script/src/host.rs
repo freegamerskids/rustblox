@@ -443,6 +443,10 @@ pub(crate) struct HostState {
     pub(crate) last_lua_url: Option<String>,
     /// `MemStorageService` items.
     pub(crate) mem_storage: HashMap<String, String>,
+    /// Callbacks bound with `MemStorageService:Bind`/`BindAndFire`.
+    pub(crate) mem_storage_bindings: HashMap<String, Vec<(u64, Function)>>,
+    /// The next host-assigned MemStorage binding id.
+    pub(crate) next_mem_storage_binding: u64,
     /// Localization entries by `LocalizationTable` instance.
     pub(crate) localization_tables:
         HashMap<Ref, std::rc::Rc<Vec<rbx_services::localization::LocalizationEntry>>>,
@@ -590,7 +594,9 @@ impl HostState {
             pending_core_starts: Vec::new(),
             sessions: HashMap::new(),
             local_user_id: None,
-            session_root: "RustbloxSession".to_owned(),
+            // SessionService's root session id is a GUID in the native client;
+            // the app sends it as the home feed's `sessionId`.
+            session_root: crate::services_api::generate_guid(0.0),
             session_tag: "RustbloxSessionTag".to_owned(),
             linking_urls: Vec::new(),
             flags: {
@@ -664,6 +670,8 @@ impl HostState {
             pending_web_callbacks: VecDeque::new(),
             message_subscriptions: Vec::new(),
             next_message_subscription: 0,
+            mem_storage_bindings: HashMap::new(),
+            next_mem_storage_binding: 0,
             published_messages: VecDeque::new(),
             pending_lua_url: None,
             lua_url_listening: false,
@@ -1379,6 +1387,77 @@ impl ScriptContext {
     /// The host's local user id, when one was nominated.
     pub fn local_user_id(&self) -> Option<i64> {
         self.state.borrow().local_user_id
+    }
+
+    /// Stores one `MemStorageService` item, as the native shell does before it
+    /// raises an event to the app.
+    pub fn set_mem_storage_item(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.state
+            .borrow_mut()
+            .mem_storage
+            .insert(key.into(), value.into());
+    }
+
+    /// Fires one `MemStorageService` event and stores its value.
+    ///
+    /// Bound callbacks run in registration order with the value as their only
+    /// argument. Errors are reported to the caller; one failing callback does
+    /// not suppress the remaining ones.
+    pub fn fire_mem_storage(
+        &mut self,
+        key: &str,
+        value: impl Into<String> + Clone,
+    ) -> Result<(), ScriptError> {
+        let value = value.into();
+        self.state
+            .borrow_mut()
+            .mem_storage
+            .insert(key.to_owned(), value.clone());
+        let callbacks: Vec<(u64, Function)> = {
+            let state = self.state.borrow();
+            state
+                .mem_storage_bindings
+                .get(key)
+                .map(|bindings| bindings.to_vec())
+                .unwrap_or_default()
+        };
+        for (id, callback) in callbacks {
+            if !self
+                .state
+                .borrow()
+                .mem_storage_bindings
+                .get(key)
+                .is_some_and(|bindings| bindings.iter().any(|(bound, _)| *bound == id))
+            {
+                continue;
+            }
+            callback
+                .call::<()>(value.clone())
+                .map_err(ScriptError::from)?;
+        }
+        Ok(())
+    }
+
+    /// Generates a GUID in the same shape as `HttpService:GenerateGUID(false)`.
+    pub fn generate_guid(&self) -> String {
+        crate::services_api::generate_guid(self.state.borrow().time)
+    }
+
+    /// Creates a session and stores metadata the native client seeds before
+    /// the app shell starts.
+    pub fn set_session_metadata(
+        &mut self,
+        session: impl Into<String>,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) {
+        let session = session.into();
+        self.state
+            .borrow_mut()
+            .sessions
+            .entry(session)
+            .or_default()
+            .insert(key.into(), value.into());
     }
 
     /// Creates a Lua table for a host-to-script message payload.

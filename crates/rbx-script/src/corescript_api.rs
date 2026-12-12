@@ -103,6 +103,14 @@ pub(crate) fn member_function(
 ) -> Option<Function> {
     let class = instance.class_name();
     match (class, key) {
+        ("Players", "GetUserId") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _this: Value| {
+                require_core(&host, "GetUserId")?;
+                Ok(host.borrow().local_user_id.unwrap_or(0))
+            })
+            .ok()
+        }
         ("Players", "SetLocalPlayerInfo") => {
             let host = Rc::clone(host);
             lua.create_function(move |_, args: mlua::Variadic<Value>| -> mlua::Result<()> {
@@ -737,6 +745,7 @@ pub(crate) fn member_function(
         | ("RbxAnalyticsService", "SetRBXEvent")
         | ("RbxAnalyticsService", "SendEventDeferred")
         | ("RbxAnalyticsService", "SendEventImmediately")
+        | ("RbxAnalyticsService", "ReportInfluxSeries")
         | ("RbxAnalyticsService", "SetRBXEventStream") => {
             let host = Rc::clone(host);
             let member = key.to_owned();
@@ -873,6 +882,20 @@ pub(crate) fn member_function(
             lua.create_function(move |_, _args: mlua::Variadic<Value>| {
                 require_core(&host, "SwitchedToAppShellFeature")?;
                 Ok(())
+            })
+            .ok()
+        }
+        (
+            "AppUpdateService",
+            "CheckForUpdate" | "PerformUpdate" | "GetUpdateInfo" | "GetPlatformUpdateInfo",
+        ) => {
+            let host = Rc::clone(host);
+            let member = key.to_owned();
+            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
+                require_core(&host, &member)?;
+                // The desktop host is updated by the caller's build process;
+                // there is no in-app updater to notify or perform.
+                Ok(Value::Nil)
             })
             .ok()
         }
@@ -1248,19 +1271,89 @@ pub(crate) fn member_function(
             })
             .ok()
         }
-        ("MemStorageService", "Bind")
-        | ("MemStorageService", "BindAndFire")
-        | ("MemStorageService", "Call")
-        | ("MemStorageService", "Fire") => {
+        ("MemStorageService", "Bind" | "BindAndFire") => {
             let host = Rc::clone(host);
-            let member = key.to_owned();
-            lua.create_function(move |lua, _args: mlua::Variadic<Value>| {
-                require_core(&host, &member)?;
-                let connection = lua.create_table()?;
-                let disconnect = lua.create_function(|_, _: Value| Ok(()))?;
-                connection.set("Disconnect", disconnect.clone())?;
-                connection.set("disconnect", disconnect)?;
-                Ok(Value::Table(connection))
+            let with_value = key == "BindAndFire";
+            lua.create_function(
+                move |lua, (_, key, callback): (AnyUserData, String, Function)| {
+                    require_core(&host, if with_value { "BindAndFire" } else { "Bind" })?;
+                    let id = {
+                        let mut state = host.borrow_mut();
+                        let id = state.next_mem_storage_binding;
+                        state.next_mem_storage_binding = id.wrapping_add(1);
+                        state
+                            .mem_storage_bindings
+                            .entry(key.clone())
+                            .or_default()
+                            .push((id, callback.clone()));
+                        id
+                    };
+                    if with_value {
+                        let stored = host.borrow().mem_storage.get(&key).cloned();
+                        let value = match stored {
+                            Some(text) => Value::String(lua.create_string(&text)?),
+                            None => Value::Nil,
+                        };
+                        callback.call::<()>(value).map_err(mlua::Error::external)?;
+                    }
+                    let connection = lua.create_table()?;
+                    let remove_host = Rc::clone(&host);
+                    let remove_key = key.clone();
+                    let disconnect = lua.create_function(move |_, _: Value| {
+                        if let Some(bindings) = remove_host
+                            .borrow_mut()
+                            .mem_storage_bindings
+                            .get_mut(&remove_key)
+                        {
+                            bindings.retain(|(bound, _)| *bound != id);
+                        }
+                        Ok(())
+                    })?;
+                    connection.set("Disconnect", disconnect.clone())?;
+                    connection.set("disconnect", disconnect)?;
+                    Ok(Value::Table(connection))
+                },
+            )
+            .ok()
+        }
+        ("MemStorageService", "Fire") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, (_, key, value): (AnyUserData, String, Value)| {
+                require_core(&host, "Fire")?;
+                if let Value::String(text) = &value {
+                    let _ = text.to_str().map(|text| {
+                        host.borrow_mut()
+                            .mem_storage
+                            .insert(key.clone(), text.to_owned());
+                    });
+                }
+                let callbacks: Vec<Function> = {
+                    let state = host.borrow();
+                    state
+                        .mem_storage_bindings
+                        .get(&key)
+                        .map(|bindings| {
+                            bindings
+                                .iter()
+                                .map(|(_, callback)| callback.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                for callback in callbacks {
+                    callback
+                        .call::<()>(value.clone())
+                        .map_err(mlua::Error::external)?;
+                }
+                Ok(())
+            })
+            .ok()
+        }
+        ("MemStorageService", "Call") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
+                require_core(&host, "Call")?;
+                Ok(Value::Nil)
             })
             .ok()
         }

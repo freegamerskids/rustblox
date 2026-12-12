@@ -113,6 +113,35 @@ print(storage:GetItem("key") == "", storage:HasItem("key"))
 }
 
 #[test]
+fn mem_storage_binds_fires_and_disconnects() {
+    let mut context = new_context(ScriptContextKind::Client);
+    let core_gui = service(&mut context, "CoreGui");
+    let script = make_script(
+        &mut context,
+        &core_gui,
+        "StorageEvents",
+        "LocalScript",
+        r#"
+local storage = game:GetService("MemStorageService")
+storage:SetItem("seed", "stored")
+storage:BindAndFire("seed", function(value) print("baf", value) end)
+local connection = storage:Bind("event", function(value) print("event", value) end)
+storage:Fire("event", "payload")
+print(storage:GetItem("event"))
+connection:Disconnect()
+storage:Fire("event", "ignored")
+"#,
+    );
+    context.mark_core_script(&script);
+    context.boot();
+    assert_eq!(
+        context.printed_lines(),
+        vec!["baf stored", "event payload", "payload"]
+    );
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+}
+
+#[test]
 fn avatar_chat_reports_no_enabled_features() {
     let mut context = new_context(ScriptContextKind::Client);
     let core_gui = service(&mut context, "CoreGui");
