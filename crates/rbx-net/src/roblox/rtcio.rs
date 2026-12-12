@@ -632,6 +632,10 @@ impl RtcioSender for rbx_rtcio::client::ReliableChannel {
 /// application are accepted (`rtcio-app.md` §7).
 pub struct RtcioTransport {
     link: Box<dyn RtcioLink>,
+    /// App-0 (`RbxTransport_Control`) control stream. The live edge opens its
+    /// own app-0 and app-4 control streams and signals `connectionReady` once
+    /// both directions are present (`RbxTransportClientLog`).
+    global_control: Box<dyn RtcioSender>,
     control: Box<dyn RtcioSender>,
     data: Box<dyn RtcioSender>,
     peer: Address,
@@ -666,6 +670,7 @@ impl RtcioTransport {
         app: u8,
         channel: u32,
     ) -> Result<Self, RtcioError> {
+        let global_control = link.open_reliable(APP_CONTROL, CONTROL_CHANNEL_ID)?;
         let control = link.open_reliable(app, CONTROL_CHANNEL_ID)?;
         // OpenReliableChannelControl: tag 0x01, app, channel id (rtcio-app §5).
         control
@@ -673,6 +678,7 @@ impl RtcioTransport {
         let data = link.open_reliable(app, channel)?;
         Ok(Self {
             link,
+            global_control,
             control,
             data,
             peer,
@@ -717,6 +723,9 @@ impl RtcioTransport {
         }
         loop {
             match self.link.recv(Duration::ZERO) {
+                Ok(Some(RtcioEvent::ChannelOpened { app, channel })) => {
+                    log::debug!("rbx-net: rtcio channel opened app={app} channel=0x{channel:08x}");
+                }
                 Ok(Some(RtcioEvent::ReliableData { app, channel, data })) => {
                     log::debug!(
                         "rbx-net: rtcio rx-channel app={app} channel=0x{channel:08x} len={}",
@@ -776,6 +785,7 @@ impl Transport for RtcioTransport {
         self.closed = true;
         let _ = self.data.finish();
         let _ = self.control.finish();
+        let _ = self.global_control.finish();
     }
 }
 
@@ -1358,6 +1368,7 @@ mod tests {
         assert_eq!(
             state.opened.borrow().as_slice(),
             &[
+                (APP_CONTROL, CONTROL_CHANNEL_ID),
                 (APP_REPLICATION, CONTROL_CHANNEL_ID),
                 (APP_REPLICATION, GAME_CHANNEL)
             ]
