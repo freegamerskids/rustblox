@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -18,6 +18,20 @@ use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 
 use crate::envelope::EdgeEnvelope;
+
+/// Inbound datagrams handed to quinn, after unwrapping.
+static RX_SEGMENTS_QUEUED: AtomicU64 = AtomicU64::new(0);
+/// Inbound datagrams discarded by the adapter.
+static RX_SEGMENTS_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the process-wide count of inbound datagrams queued for quinn and
+/// the count the adapter dropped, so a silent loss is visible in a probe.
+pub fn receive_segment_counters() -> (u64, u64) {
+    (
+        RX_SEGMENTS_QUEUED.load(Ordering::Relaxed),
+        RX_SEGMENTS_DROPPED.load(Ordering::Relaxed),
+    )
+}
 
 /// [`AsyncUdpSocket`] that applies [`EdgeEnvelope`] to every datagram.
 pub(crate) struct EnvelopeSocket {
@@ -71,6 +85,7 @@ impl EnvelopeSocket {
                 datagram.data.len(),
                 buffer.len()
             );
+            RX_SEGMENTS_DROPPED.fetch_add(1, Ordering::Relaxed);
         }
         log::debug!("rbx-rtcio: rx datagram len={len}");
         buffer[..len].copy_from_slice(&datagram.data[..len]);
@@ -204,9 +219,17 @@ impl AsyncUdpSocket for EnvelopeSocket {
                     .is_some_and(|end| end <= segment.len());
                 if !fits {
                     log::debug!("rbx-rtcio: envelope returned bytes outside the datagram");
+                    RX_SEGMENTS_DROPPED.fetch_add(1, Ordering::Relaxed);
                     start = end;
                     continue;
                 }
+                if inner_len == 0 {
+                    log::debug!("rbx-rtcio: envelope produced an empty inner datagram");
+                    RX_SEGMENTS_DROPPED.fetch_add(1, Ordering::Relaxed);
+                    start = end;
+                    continue;
+                }
+                RX_SEGMENTS_QUEUED.fetch_add(1, Ordering::Relaxed);
                 queued.push_back(PendingDatagram {
                     data: segment[offset..offset + inner_len].to_vec(),
                     meta: RecvMeta {

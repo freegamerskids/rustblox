@@ -45,3 +45,4 @@ pub use client::{ExporterKeys, ReliableChannel, RtcioClient, RtcioConnection, Rt
 pub use config::ClientConfig;
 pub use envelope::EdgeEnvelope;
 pub use error::RtcioError;
+pub use socket::receive_segment_counters;

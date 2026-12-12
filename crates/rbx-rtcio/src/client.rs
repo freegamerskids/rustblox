@@ -535,7 +535,17 @@ fn build_client_config(params: &RuntimeParams) -> Result<quinn::ClientConfig, Rt
     tls.enable_sni = true;
     let crypto = QuicClientConfig::try_from(tls)
         .map_err(|error| RtcioError::Tls(format!("QUIC client crypto: {error}")))?;
-    Ok(quinn::ClientConfig::new(Arc::new(crypto)))
+    // RUPP wraps every QUIC datagram with a 31-byte header (spec §3). Keep
+    // the whole UDP datagram within the 1452-byte IPv4/IPv6 Ethernet payload
+    // so the envelope never pushes a maximum-size QUIC datagram into
+    // fragmentation.
+    let mut mtu = quinn::MtuDiscoveryConfig::default();
+    mtu.upper_bound(1421);
+    let mut transport = quinn::TransportConfig::default();
+    transport.mtu_discovery_config(Some(mtu));
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
 }
 
 fn validate_config(config: &ClientConfig) -> Result<(), RtcioError> {
