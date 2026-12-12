@@ -356,9 +356,13 @@ a key failure:
 
 The client's first ClientHello offered cipher suites 1302/1301/1303 and
 supported_groups secp384r1/x25519/secp256r1, but only a secp384r1 key share,
-so the x25519 HRR is legitimate. The probe's ClientHello lacks the official
-client's `0xff00`/`0xff02` extensions; the server's later rejection of the
-second ClientHello is a TLS-content question, not a QUIC framing or CID one.
+so the x25519 HRR is legitimate. Resolution (confirmed live): rustls 0.23.48
+with the ring provider orders key-exchange groups
+`[SECP384R1, X25519, SECP256R1]` and sends a key share only for the first
+group, so CH1 lacks an x25519 share. Setting the provider's `kx_groups` to
+`[X25519, SECP256R1, SECP384R1]` makes CH1 carry an x25519 share, the HRR
+disappears, a normal ServerHello arrives, and the full handshake completes.
+This is a client rustls provider setting, not a transport or CID issue.
 
 Important AAD detail: the AEAD authenticates the header **after** header
 protection is removed, i.e. the first byte in the AAD is the unmasked `0xc3`,
@@ -388,6 +392,7 @@ Confidence summary:
 | Server Initial DCID matches `our_scid` exactly; SCID is a fresh 20-byte CID, not the Retry SCID or Retry token | HIGH (3/3 controlled attempts) |
 | Server Initial SCID does not decode as a length-prefixed internal CID | HIGH (u8/u16/u32 checks fail) |
 | Decrypted server Initial is a TLS 1.3 HelloRetryRequest, cipher `0x1302`, key_share x25519 | HIGH |
+| HRR was caused by rustls ring key-share ordering (SECP384R1 first); X25519 first removes it and completes the handshake | HIGH (live) |
 | Official client adopts the server token (`kind 0x02`) after Retry | HIGH in this capture |
 
 ## 6. Interop checklist
@@ -448,11 +453,10 @@ QUIC/TLS requirements this implies:
   Candidate space to try next: a new DCID introduced after the server Initial,
   a re-derivation triggered by the server's transport parameters, or a
   post-handshake Initial key update.
-* Why the server ignores the second ClientHello after its valid
-  HelloRetryRequest. The probe's first ClientHello lacks the official
-  client's `0xff00`/`0xff02` extensions and offers only a secp384r1 key share;
-  capture and decrypt the post-Retry client Initial to compare the second
-  ClientHello before blaming framing.
+* Resolved: the HelloRetryRequest seen in the controlled capture was caused
+  by rustls's ring provider ordering SECP384R1 first, so CH1 carried only a
+  secp384r1 key share. Putting X25519 first removes the HRR and completes the
+  live handshake (see §5).
 * Why the official client keeps the new server token in its header
   (kind `0x02`) while `quic-transport.md` §3's A/B observed silence after
   adoption. Re-run the A/B with a token captured from a live server Retry and
@@ -477,3 +481,7 @@ QUIC/TLS requirements this implies:
   (not committed), raw RUPP-stripped inner QUIC datagrams with a
   `rtcio-live-capture-v1` JSON sidecar. Triple-checked candidate matrix in
   §5.
+* Successful live probe captures: `/tmp/rtcio-live-ok/` (not committed),
+  attempt 1 (keep token) and attempt 2 (adopt-after-first-server-packet),
+  including client Initials 1–3 and the real ServerHello. Full handshake and
+  first app bytes complete after the rustls key-share order fix.
