@@ -35,7 +35,7 @@
 
 use rbx_raknet::Address;
 use rbx_raknet::MAGIC;
-use rbx_raknet::offline::{ID_OCR2, ID_OCR2_LEGACY};
+use rbx_raknet::offline::{ID_OCR2, ID_OCR2_LEGACY, ID_REPLY2};
 use rbx_raknet::wire::{Reader, Writer};
 
 use crate::roblox::error::TransportError;
@@ -175,6 +175,20 @@ pub trait Ocr2Protector {
     /// `to` is the datagram's destination, which is the RUPP relay for a live
     /// join and the game server directly otherwise.
     fn protect(&mut self, to: Address, fields: &Ocr2Fields) -> Result<Vec<u8>, SecurityError>;
+
+    /// Returns the repaired complete datagram for a received Open Connection
+    /// Reply 2, or `None` when the reply is plaintext.
+    ///
+    /// A sealed or padded reply is not valid RakNet as it arrives; the
+    /// protector is the only layer that can turn it into the plaintext reply
+    /// `rbx-raknet` accepts. The default passes replies through unchanged.
+    fn open_reply(
+        &mut self,
+        _from: Address,
+        _datagram: &[u8],
+    ) -> Result<Option<Vec<u8>>, SecurityError> {
+        Ok(None)
+    }
 }
 
 /// A [`Transport`] that rewrites every outbound OCR2 through an
@@ -233,7 +247,18 @@ impl Transport for Ocr2TailTransport {
     }
 
     fn receive(&mut self, now_ms: u64) -> Result<Option<ReceivedDatagram>, TransportError> {
-        self.inner.receive(now_ms)
+        let Some(mut received) = self.inner.receive(now_ms)? else {
+            return Ok(None);
+        };
+        if received.bytes.first() == Some(&ID_REPLY2)
+            && let Some(opened) = self
+                .protector
+                .open_reply(received.from, &received.bytes)
+                .map_err(TransportError::Security)?
+        {
+            received.bytes = opened;
+        }
+        Ok(Some(received))
     }
 
     fn close(&mut self) {
@@ -369,6 +394,49 @@ mod tests {
         assert_eq!(&received.bytes[1..17], &MAGIC);
         assert_eq!(&received.bytes[17..46], &plaintext()[17..]);
         assert!(received.bytes[46..].iter().all(|byte| *byte == 0));
+    }
+
+    /// A stand-in inbound unprotector: a sealed reply is three marker bytes
+    /// followed by the plaintext reply that `rbx-raknet` will parse.
+    struct UnsealingReplies;
+
+    impl Ocr2Protector for UnsealingReplies {
+        fn protect(
+            &mut self,
+            _to: Address,
+            _fields: &Ocr2Fields,
+        ) -> Result<Vec<u8>, SecurityError> {
+            Err(SecurityError::Unsupported("outbound OCR2"))
+        }
+
+        fn open_reply(
+            &mut self,
+            _from: Address,
+            datagram: &[u8],
+        ) -> Result<Option<Vec<u8>>, SecurityError> {
+            assert_eq!(datagram.first(), Some(&ID_REPLY2));
+            Ok(Some(datagram[3..].to_vec()))
+        }
+    }
+
+    #[test]
+    fn a_sealed_reply_is_repaired_before_the_session_sees_it() {
+        let (client, server) = MemoryTransport::pair_with(
+            11,
+            Impairment {
+                latency_ms: 0,
+                ..Impairment::perfect()
+            },
+        );
+        let mut client = Ocr2TailTransport::new(Box::new(client), Box::new(UnsealingReplies));
+        let mut server = server;
+        let reply = [ID_REPLY2, 0x00, 0xFF, 0xAA, 0xBB];
+        server
+            .send(0, MemoryTransport::CLIENT, &reply)
+            .expect("send");
+        let received = client.receive(1).expect("receive").expect("datagram");
+        assert_eq!(received.bytes, [0xAA, 0xBB]);
+        assert_eq!(received.from, MemoryTransport::SERVER);
     }
 
     #[test]
