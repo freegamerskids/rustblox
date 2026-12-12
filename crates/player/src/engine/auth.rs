@@ -51,6 +51,34 @@ pub const CREDENTIAL_ENV: &str = "RUSTBLOX_ROBLOX_COOKIE";
 /// server build and is reported separately.
 pub const CLIENT_VERSION: &str = "0.750.0.7502041";
 
+/// Reads one `RUSTBLOX_MATRIX_<name>` override for the live candidate matrix.
+fn matrix_var(name: &str) -> Option<String> {
+    std::env::var(format!("RUSTBLOX_MATRIX_{name}")).ok()
+}
+
+/// The platform/product pair for the `0x90` document or the `0x8A` ticket.
+///
+/// The default reproduces the existing fields; `RUSTBLOX_MATRIX_PLATFORM`
+/// selects the Windows, Android or rustblox spellings.
+fn matrix_platform(document: bool) -> (&'static str, &'static str) {
+    match matrix_var("PLATFORM").as_deref() {
+        Some("windows") => ("Windows", "Client"),
+        Some("android") => ("Android", "Client"),
+        Some("rustblox") => ("rustblox", "rustblox"),
+        _ if document => ("Windows", "Client"),
+        _ => ("rustblox", "rustblox"),
+    }
+}
+
+/// The `ClientVersion` word for the `0x90` document.
+fn matrix_client_version(rcc: Option<&str>) -> String {
+    match matrix_var("CLIENT_VERSION").as_deref() {
+        Some("rcc") => rcc.unwrap_or(CLIENT_VERSION).to_owned(),
+        Some(value) if !value.is_empty() => value.to_owned(),
+        _ => CLIENT_VERSION.to_owned(),
+    }
+}
+
 /// The largest accepted place ticket, in bytes.
 pub const PLACE_TICKET_MAX_BYTES: usize = 16 * 1024;
 
@@ -649,9 +677,13 @@ impl PlaceJoin {
         // client image; the lower-case `placeId` is kept for the legacy
         // join-data readers.
         map.insert("PlaceId".to_owned(), json!(self.place_id));
-        map.insert("ClientVersion".to_owned(), json!(CLIENT_VERSION));
-        map.insert("Platform".to_owned(), json!("Windows"));
-        map.insert("ProductName".to_owned(), json!("Client"));
+        map.insert(
+            "ClientVersion".to_owned(),
+            json!(matrix_client_version(self.rcc_version.as_deref())),
+        );
+        let (platform, product) = matrix_platform(true);
+        map.insert("Platform".to_owned(), json!(platform));
+        map.insert("ProductName".to_owned(), json!(product));
         let join_data = {
             let mut query = format!("placeId={}", self.place_id);
             if let Some(job_id) = self.job_id.as_deref() {
@@ -664,7 +696,9 @@ impl PlaceJoin {
             }
             query
         };
-        map.insert("joinData".to_owned(), Value::String(join_data));
+        if matrix_var("OMIT_JOINDATA").as_deref() != Some("1") {
+            map.insert("joinData".to_owned(), Value::String(join_data));
+        }
         insert_string(&mut map, "GameId", self.job_id.as_deref());
         insert_i64(&mut map, "UserId", self.user_id);
         insert_string(&mut map, "UserName", self.user_name.as_deref());
@@ -693,16 +727,18 @@ impl PlaceJoin {
             "JoinTicketAPIsecurityToken",
             self.api_security_token(),
         );
-        insert_string(
-            &mut map,
-            "ClientPublicKeyData",
-            self.client_public_key_data.as_deref(),
-        );
-        insert_string(
-            &mut map,
-            "EphemeralEarlyPubKey",
-            self.ephemeral_early_public_key.as_deref(),
-        );
+        if matrix_var("OMIT_KEYS").as_deref() != Some("1") {
+            insert_string(
+                &mut map,
+                "ClientPublicKeyData",
+                self.client_public_key_data.as_deref(),
+            );
+            insert_string(
+                &mut map,
+                "EphemeralEarlyPubKey",
+                self.ephemeral_early_public_key.as_deref(),
+            );
+        }
         insert_string(&mut map, "RccVersion", self.rcc_version.as_deref());
         insert_i64(&mut map, "PlaceVersion", self.place_version);
         if let Some(text) = self.join_ticket.as_deref()
@@ -3051,7 +3087,11 @@ fn client_config_from_ticket(ticket: &PlaceTicket) -> Result<ClientConfig, LiveJ
     if join_data.len() > JoinLimits::DEFAULT.max_client_info_bytes {
         return Err(LiveJoinError::MissingMetadata("join data size"));
     }
-    let session_id = join.session_id().unwrap_or_default().to_vec();
+    let session_id = match matrix_var("SESSIONID").as_deref() {
+        Some("empty") => Vec::new(),
+        Some("short") => b"00000000-0000-0000-0000-000000000000".to_vec(),
+        _ => join.session_id().unwrap_or_default().to_vec(),
+    };
     if session_id.len() > JoinLimits::DEFAULT.max_session_id_bytes
         || session_id
             .iter()
@@ -3059,22 +3099,41 @@ fn client_config_from_ticket(ticket: &PlaceTicket) -> Result<ClientConfig, LiveJ
     {
         return Err(LiveJoinError::MissingMetadata("SessionId"));
     }
+    let (platform, product_name) = matrix_platform(false);
+    let place_nonce = match matrix_var("NONCE").as_deref() {
+        Some("0" | "none") => None,
+        // A 6-byte varint probes whether the edge validates the nonce value
+        // or only its framing.
+        Some("6") => Some(PlaceNonce { value: 1_i64 << 40 }),
+        _ => Some(PlaceNonce {
+            value: join.place_id,
+        }),
+    };
     let mut config = ClientConfig {
         ticket: ticket.as_bytes().to_vec(),
         player_id,
         protocol_version: 36,
-        platform: b"rustblox".to_vec(),
-        product_name: b"rustblox".to_vec(),
+        platform: platform.as_bytes().to_vec(),
+        product_name: product_name.as_bytes().to_vec(),
         session_id,
         client_info: ClientInfo::new(join_data),
-        place_nonce: Some(PlaceNonce {
-            value: join.place_id,
-        }),
+        place_nonce,
+        spawn_before_ticket: matrix_var("ORDER").as_deref() == Some("spawn-first"),
         ..ClientConfig::default()
     };
     config.spawn_name.clear();
     config.early_data = None;
     config.challenge_answer = None;
+    eprintln!(
+        "rtcio-matrix join platform={} product={} session_id_len={} nonce={:?} spawn_first={} doc_len={} client_version={:?}",
+        String::from_utf8_lossy(&config.platform),
+        String::from_utf8_lossy(&config.product_name),
+        config.session_id.len(),
+        config.place_nonce.map(|nonce| nonce.value),
+        config.spawn_before_ticket,
+        config.client_info.document_len(),
+        matrix_var("CLIENT_VERSION")
+    );
     Ok(config)
 }
 
