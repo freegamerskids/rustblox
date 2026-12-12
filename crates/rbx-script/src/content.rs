@@ -123,6 +123,17 @@ pub trait ContentService {
     /// Runs one content phase and returns its events in application order.
     fn step(&mut self) -> Vec<ContentEvent>;
 
+    /// Runs one content phase that must reach a terminal state.
+    ///
+    /// It is used while a `PreloadAsync` or `InsertService:LoadAsset` caller
+    /// is parked: those calls must observe their snapshot's terminal status
+    /// when the content phase ends. Hosts that decode on a worker override
+    /// this to decode synchronously for the phase. The default delegates to
+    /// [`ContentService::step`].
+    fn step_blocking(&mut self) -> Vec<ContentEvent> {
+        self.step()
+    }
+
     /// The recorded failure detail for a key, when its status is `Failure`.
     fn failure(&mut self, key: &str) -> Option<String>;
 
@@ -970,7 +981,9 @@ fn fetch_status_signal(
 
 /// Runs the content phase: applies service events, then resumes waiting calls.
 pub(crate) fn run_phase(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
+    let blocking = !host.borrow().content_waits.is_empty();
     let events = match content_service(host) {
+        Some(service) if blocking => service.borrow_mut().step_blocking(),
         Some(service) => service.borrow_mut().step(),
         None => Vec::new(),
     };

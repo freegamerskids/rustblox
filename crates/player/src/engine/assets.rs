@@ -1281,7 +1281,26 @@ impl ContentHost {
     /// Every installed context cursor reads the published events from its own
     /// position; this method only appends, never drains for a specific reader.
     fn publish_events(&mut self) {
-        for event in self.provider.step() {
+        self.publish_events_with(false);
+    }
+
+    /// Takes one content phase that must reach a terminal state.
+    ///
+    /// `PreloadAsync` and `InsertService:LoadAsset` callers are parked and
+    /// resume in this phase, so a worker decode would make their readiness
+    /// depend on thread scheduling. The blocking step keeps those calls
+    /// deterministic; ordinary frames still use the worker.
+    fn publish_events_blocking(&mut self) {
+        self.publish_events_with(true);
+    }
+
+    fn publish_events_with(&mut self, blocking: bool) {
+        let events = if blocking {
+            self.provider.step()
+        } else {
+            self.provider.step_background()
+        };
+        for event in events {
             let event = match event {
                 rbx_assets::ProviderEvent::StatusChanged { key, status } => {
                     ContentEvent::StatusChanged {
@@ -1921,6 +1940,31 @@ impl fmt::Debug for ContextContentService {
     }
 }
 
+impl ContextContentService {
+    /// Publishes this context's events and records the keys it now sees.
+    fn finish_step(&mut self, blocking: bool) -> Vec<ContentEvent> {
+        let mut host = self.host.borrow_mut();
+        if blocking {
+            host.publish_events_blocking();
+        } else {
+            host.publish_events();
+        }
+        let events = host.events_since(self.cursor);
+        self.cursor = host.event_cursor();
+        for event in &events {
+            if let ContentEvent::StatusChanged {
+                key,
+                status: ContentStatus::Success,
+            } = event
+            {
+                self.ready_keys.push(key.clone());
+            }
+        }
+        host.prune_events(self.cursor);
+        events
+    }
+}
+
 impl ContentService for ContextContentService {
     fn request(&mut self, content: &str, kind: ContentKind) -> Option<String> {
         self.host.borrow_mut().request(content, asset_kind(kind))
@@ -1943,21 +1987,11 @@ impl ContentService for ContextContentService {
     }
 
     fn step(&mut self) -> Vec<ContentEvent> {
-        let mut host = self.host.borrow_mut();
-        host.publish_events();
-        let events = host.events_since(self.cursor);
-        self.cursor = host.event_cursor();
-        for event in &events {
-            if let ContentEvent::StatusChanged {
-                key,
-                status: ContentStatus::Success,
-            } = event
-            {
-                self.ready_keys.push(key.clone());
-            }
-        }
-        host.prune_events(self.cursor);
-        events
+        self.finish_step(false)
+    }
+
+    fn step_blocking(&mut self) -> Vec<ContentEvent> {
+        self.finish_step(true)
     }
 
     fn failure(&mut self, key: &str) -> Option<String> {

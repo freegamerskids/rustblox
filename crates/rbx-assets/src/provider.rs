@@ -2,7 +2,10 @@
 //! request-order terminal transitions.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::thread::JoinHandle;
 
 use crate::decode::decode;
 use crate::error::{LoadError, LoadErrorKind, missing};
@@ -114,6 +117,137 @@ pub struct ContentProvider {
     events: Vec<ProviderEvent>,
     queue_size: usize,
     step_count: u64,
+    /// The persistent decode worker, created by the first
+    /// [`ContentProvider::step_background`] call.
+    decode_worker: Option<DecodeWorker>,
+    /// Requests whose bytes were read and whose decode is in progress, in
+    /// request order. Terminal transitions are applied from the front only.
+    in_flight: VecDeque<InFlightJob>,
+    /// Test hook: hold the decode of `test_hold_key` until released.
+    #[cfg(test)]
+    test_hold: Option<Arc<DecodeHold>>,
+    /// Test hook: the canonical key whose decode the hold gates.
+    #[cfg(test)]
+    test_hold_key: Option<String>,
+}
+
+/// The number of decode tasks a worker accepts before the content phase stops
+/// starting new jobs until the next frame.
+const DECODE_QUEUE_DEPTH: usize = 64;
+
+/// One decode request handed to the worker thread.
+struct DecodeTask {
+    kind: AssetKind,
+    bytes: Vec<u8>,
+    path_hint: Option<PathBuf>,
+    content_dir: Option<PathBuf>,
+    reply: mpsc::Sender<Result<Arc<Artifact>, LoadError>>,
+    /// Test hook: gates this decode until the test releases it.
+    #[cfg(test)]
+    hold: Option<Arc<DecodeHold>>,
+}
+
+/// The provider's persistent decode thread.
+struct DecodeWorker {
+    tasks: SyncSender<DecodeTask>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DecodeWorker {
+    /// Starts one worker thread with a bounded task queue.
+    fn spawn() -> Option<Self> {
+        let (tasks, receiver) = mpsc::sync_channel::<DecodeTask>(DECODE_QUEUE_DEPTH);
+        let thread = std::thread::Builder::new()
+            .name("rbx-asset-decode".to_owned())
+            .spawn(move || {
+                while let Ok(task) = receiver.recv() {
+                    #[cfg(test)]
+                    if let Some(hold) = &task.hold {
+                        hold.wait_until_released();
+                    }
+                    let result = decode(
+                        task.kind,
+                        &task.bytes,
+                        task.path_hint.as_deref(),
+                        task.content_dir.as_deref(),
+                    )
+                    .map(Arc::new);
+                    let _ = task.reply.send(result);
+                }
+            })
+            .ok()?;
+        Some(Self {
+            tasks,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for DecodeWorker {
+    fn drop(&mut self) {
+        // Closing the task channel ends the loop; join so shutdown is
+        // deterministic and no decode outlives the provider.
+        let (closed, _) = mpsc::sync_channel(1);
+        drop(std::mem::replace(&mut self.tasks, closed));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl std::fmt::Debug for DecodeWorker {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DecodeWorker")
+            .field("running", &self.thread.is_some())
+            .finish()
+    }
+}
+
+/// One request waiting for its decoded artifact, in request order.
+#[derive(Debug)]
+struct InFlightJob {
+    key: String,
+    kind: AssetKind,
+    digest: [u8; 32],
+    thumbnail_dimensions: Option<(u32, u32)>,
+    remote_id: Option<u64>,
+    reply: Receiver<Result<Arc<Artifact>, LoadError>>,
+}
+
+/// A deterministic test gate for one worker decode.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct DecodeHold {
+    state: std::sync::Mutex<(bool, bool)>,
+    ready: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl DecodeHold {
+    fn wait_until_released(&self) {
+        let mut state = self.state.lock().expect("hold lock");
+        state.0 = true;
+        self.ready.notify_all();
+        while !state.1 {
+            state = self.ready.wait(state).expect("hold wait");
+        }
+    }
+
+    /// Blocks until the worker reached the held decode.
+    fn wait_started(&self) {
+        let mut state = self.state.lock().expect("hold lock");
+        while !state.0 {
+            state = self.ready.wait(state).expect("hold wait");
+        }
+    }
+
+    /// Lets the held decode proceed.
+    fn release(&self) {
+        let mut state = self.state.lock().expect("hold lock");
+        state.1 = true;
+        self.ready.notify_all();
+    }
 }
 
 /// Bytes read for one request, plus the remote id when they were fetched.
@@ -135,6 +269,12 @@ impl ContentProvider {
             events: Vec::new(),
             queue_size: 0,
             step_count: 0,
+            decode_worker: None,
+            in_flight: VecDeque::new(),
+            #[cfg(test)]
+            test_hold: None,
+            #[cfg(test)]
+            test_hold_key: None,
         }
     }
 
@@ -149,6 +289,12 @@ impl ContentProvider {
             events: Vec::new(),
             queue_size: 0,
             step_count: 0,
+            decode_worker: None,
+            in_flight: VecDeque::new(),
+            #[cfg(test)]
+            test_hold: None,
+            #[cfg(test)]
+            test_hold_key: None,
         }
     }
 
@@ -164,6 +310,12 @@ impl ContentProvider {
             events: Vec::new(),
             queue_size: 0,
             step_count: 0,
+            decode_worker: None,
+            in_flight: VecDeque::new(),
+            #[cfg(test)]
+            test_hold: None,
+            #[cfg(test)]
+            test_hold_key: None,
         }
     }
 
@@ -297,6 +449,7 @@ impl ContentProvider {
     /// order. Events accumulated since the previous call are returned,
     /// including the `Loading` events produced by requests.
     pub fn step(&mut self) -> Vec<ProviderEvent> {
+        self.finish_in_flight();
         let count = self.queue.len();
         let mut applied = Vec::new();
         for _ in 0..count {
@@ -341,6 +494,259 @@ impl ContentProvider {
         self.events.extend(applied);
         self.step_count += 1;
         std::mem::take(&mut self.events)
+    }
+
+    /// Runs one non-blocking content phase with decoding on the worker.
+    ///
+    /// Queued requests are started in request order. Terminal transitions are
+    /// applied from the front of the in-flight queue only, so a slow first
+    /// decode never lets a later one finish observably first. Starting stops
+    /// at the worker's bounded queue; unfinished requests stay queued for the
+    /// next call. The call never waits for a decode.
+    pub fn step_background(&mut self) -> Vec<ProviderEvent> {
+        self.drain_in_flight();
+        self.start_background_jobs();
+        self.drain_in_flight();
+        self.step_count += 1;
+        std::mem::take(&mut self.events)
+    }
+
+    /// Starts queued jobs, sending audio decodes to the worker.
+    ///
+    /// Non-audio kinds keep decoding in the content phase, so image, mesh and
+    /// container readiness is unchanged. While an audio decode is in flight
+    /// no later job starts, which keeps every terminal transition in request
+    /// order.
+    fn start_background_jobs(&mut self) {
+        while let Some(job) = self.queue.pop_front() {
+            if job.kind != AssetKind::Audio {
+                if !self.in_flight.is_empty() {
+                    // A later synchronous transition may not pass the in-flight
+                    // audio job; keep it queued for a later phase.
+                    self.queue.push_front(job);
+                    break;
+                }
+                self.apply_sync_job(job);
+                continue;
+            }
+            let Some(key) = job.reference.key().map(str::to_owned) else {
+                self.queue_size = self.queue_size.saturating_sub(1);
+                continue;
+            };
+            if self.decode_worker.is_none() {
+                let Some(worker) = DecodeWorker::spawn() else {
+                    // A thread could not be created; decode synchronously so
+                    // the queue still makes progress in order.
+                    self.queue.push_front(job);
+                    self.step_synchronously();
+                    return;
+                };
+                self.decode_worker = Some(worker);
+            }
+            let read = match self.read_bytes(&job.reference, job.kind) {
+                Ok(read) => read,
+                Err(error) => {
+                    self.push_ready_error(key, job.kind, error);
+                    continue;
+                }
+            };
+            if let Some(artifact) = self.cache.get(job.kind, read.bytes.digest) {
+                let (sender, receiver) = mpsc::channel();
+                let _ = sender.send(Ok(artifact));
+                self.in_flight.push_back(InFlightJob {
+                    key,
+                    kind: job.kind,
+                    digest: read.bytes.digest,
+                    thumbnail_dimensions: read.thumbnail_dimensions,
+                    remote_id: read.remote_id,
+                    reply: receiver,
+                });
+                continue;
+            }
+            let (sender, receiver) = mpsc::channel();
+            let task = DecodeTask {
+                kind: job.kind,
+                bytes: read.bytes.bytes,
+                path_hint: read.bytes.path_hint,
+                content_dir: self.store.content_dir().map(Path::to_path_buf),
+                reply: sender,
+                #[cfg(test)]
+                hold: self
+                    .test_hold_key
+                    .as_deref()
+                    .filter(|candidate| *candidate == key)
+                    .and_then(|_| self.test_hold.clone()),
+            };
+            let sent = self
+                .decode_worker
+                .as_ref()
+                .expect("worker was created above")
+                .tasks
+                .try_send(task);
+            match sent {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    // The worker's bounded queue is full; retry next phase.
+                    self.queue.push_front(job);
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    // The worker stopped; keep the job and replace it.
+                    self.queue.push_front(job);
+                    self.decode_worker = None;
+                    break;
+                }
+            }
+            self.in_flight.push_back(InFlightJob {
+                key,
+                kind: job.kind,
+                digest: read.bytes.digest,
+                thumbnail_dimensions: read.thumbnail_dimensions,
+                remote_id: read.remote_id,
+                reply: receiver,
+            });
+        }
+    }
+
+    /// Queues an already-known failure as a ready in-flight result.
+    fn push_ready_error(&mut self, key: String, kind: AssetKind, error: LoadError) {
+        let (sender, receiver) = mpsc::channel();
+        let _ = sender.send(Err(error));
+        self.in_flight.push_back(InFlightJob {
+            key,
+            kind,
+            digest: [0; 32],
+            thumbnail_dimensions: None,
+            remote_id: None,
+            reply: receiver,
+        });
+    }
+
+    /// Applies every completed in-flight request from the front, in order.
+    fn drain_in_flight(&mut self) {
+        while let Some(front) = self.in_flight.front() {
+            match front.reply.try_recv() {
+                Ok(result) => {
+                    let job = self.in_flight.pop_front().expect("front exists");
+                    self.apply_in_flight(job, result);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    let job = self.in_flight.pop_front().expect("front exists");
+                    self.apply_in_flight(
+                        job,
+                        Err(crate::error::decode("the decode worker stopped")),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Waits for every in-flight request and applies it in order.
+    fn finish_in_flight(&mut self) {
+        while let Some(job) = self.in_flight.pop_front() {
+            let result = job
+                .reply
+                .recv()
+                .unwrap_or_else(|_| Err(crate::error::decode("the decode worker stopped")));
+            self.apply_in_flight(job, result);
+        }
+    }
+
+    /// Applies one terminal result in request order.
+    fn apply_in_flight(&mut self, job: InFlightJob, result: Result<Arc<Artifact>, LoadError>) {
+        self.queue_size = self.queue_size.saturating_sub(1);
+        let outcome = match result {
+            Ok(artifact) => match check_thumbnail(&artifact, job.thumbnail_dimensions) {
+                Ok(()) => {
+                    self.cache
+                        .insert(job.kind, job.digest, Arc::clone(&artifact));
+                    Ok(job.digest)
+                }
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+        if let Err(error) = &outcome {
+            self.discard_remote(job.remote_id);
+            let failure = error.clone();
+            let Some(record) = self.records.get_mut(&job.key) else {
+                return;
+            };
+            record.status = AssetFetchStatus::Failure;
+            record.failure = Some(failure);
+            self.events.push(ProviderEvent::StatusChanged {
+                key: job.key.clone(),
+                status: AssetFetchStatus::Failure,
+            });
+            self.events.push(ProviderEvent::AssetFetchFailed {
+                key: job.key,
+                reason: error.kind(),
+                detail: error.detail().to_owned(),
+            });
+            return;
+        }
+        let digest = outcome.expect("failure returned above");
+        let Some(record) = self.records.get_mut(&job.key) else {
+            return;
+        };
+        record.status = AssetFetchStatus::Success;
+        record.kind = Some(job.kind);
+        record.digest = Some(digest);
+        record.failure = None;
+        self.events.push(ProviderEvent::StatusChanged {
+            key: job.key,
+            status: AssetFetchStatus::Success,
+        });
+    }
+
+    /// Decodes every queued job synchronously, for the spawn-failure fallback.
+    fn step_synchronously(&mut self) {
+        let count = self.queue.len();
+        for _ in 0..count {
+            let Some(job) = self.queue.pop_front() else {
+                break;
+            };
+            self.apply_sync_job(job);
+        }
+    }
+
+    /// Decodes and applies one job in the content phase, in request order.
+    fn apply_sync_job(&mut self, job: Job) {
+        let Some(key) = job.reference.key().map(str::to_owned) else {
+            self.queue_size = self.queue_size.saturating_sub(1);
+            return;
+        };
+        let result = self.load(&job.reference, job.kind);
+        self.queue_size = self.queue_size.saturating_sub(1);
+        let Some(record) = self.records.get_mut(&key) else {
+            return;
+        };
+        match result {
+            Ok(digest) => {
+                record.status = AssetFetchStatus::Success;
+                record.kind = Some(job.kind);
+                record.digest = Some(digest);
+                record.failure = None;
+                self.events.push(ProviderEvent::StatusChanged {
+                    key,
+                    status: AssetFetchStatus::Success,
+                });
+            }
+            Err(error) => {
+                record.status = AssetFetchStatus::Failure;
+                record.failure = Some(error.clone());
+                self.events.push(ProviderEvent::StatusChanged {
+                    key: key.clone(),
+                    status: AssetFetchStatus::Failure,
+                });
+                self.events.push(ProviderEvent::AssetFetchFailed {
+                    key,
+                    reason: error.kind(),
+                    detail: error.detail().to_owned(),
+                });
+            }
+        }
     }
 
     fn fetch(
@@ -1128,6 +1534,93 @@ mod tests {
             provider.status("rbxassetid://200"),
             AssetFetchStatus::Success
         );
+    }
+
+    #[test]
+    fn background_decoding_applies_terminal_transitions_in_request_order() {
+        let directory = TempDir::new("provider-background-order");
+        let slow = wav_mono_16(8_000, &[0, 1_000, -1_000, 0, 2_000]);
+        let fast = wav_mono_16(8_000, &[0, 4_000]);
+        directory.write("content/files/slow.wav", &slow);
+        directory.write("content/files/fast.wav", &fast);
+        let store = store_with(
+            &directory,
+            &[
+                manifest_entry("rbxassetid://500", "audio", "files/slow.wav", &slow, None),
+                manifest_entry("rbxassetid://501", "audio", "files/fast.wav", &fast, None),
+            ],
+        );
+        struct ReleaseOnDrop<'a>(&'a DecodeHold);
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let mut provider = ContentProvider::new(store);
+        let hold = Arc::new(DecodeHold::default());
+        let _release = ReleaseOnDrop(&hold);
+        provider.test_hold = Some(Arc::clone(&hold));
+        provider.test_hold_key = Some("rbxassetid://500".to_owned());
+        provider.request("rbxassetid://500", AssetKind::Audio);
+        provider.request("rbxassetid://501", AssetKind::Audio);
+
+        // Both jobs start; the first decode is held, the second is trivial.
+        let started = provider.step_background();
+        assert!(
+            started
+                .iter()
+                .all(|event| matches!(event, ProviderEvent::StatusChanged { .. })),
+            "only the requests' Loading transitions are reported"
+        );
+        hold.wait_started();
+        assert_eq!(
+            provider.status("rbxassetid://501"),
+            AssetFetchStatus::Loading,
+            "a completed later job is not applied while the first is in flight"
+        );
+
+        // Further non-blocking phases keep the later result invisible.
+        for _ in 0..4 {
+            let events = provider.step_background();
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event,
+                    ProviderEvent::StatusChanged {
+                        status: AssetFetchStatus::Success,
+                        ..
+                    }
+                )),
+                "no terminal transition may pass a held earlier job"
+            );
+            assert_eq!(
+                provider.status("rbxassetid://501"),
+                AssetFetchStatus::Loading
+            );
+        }
+
+        // Releasing the slow decode applies both in request order.
+        hold.release();
+        let events = provider.step();
+        let order: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::StatusChanged {
+                    key,
+                    status: AssetFetchStatus::Success,
+                } => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["rbxassetid://500", "rbxassetid://501"]);
+        assert_eq!(
+            provider.status("rbxassetid://500"),
+            AssetFetchStatus::Success
+        );
+        assert_eq!(
+            provider.status("rbxassetid://501"),
+            AssetFetchStatus::Success
+        );
+        assert_eq!(provider.request_queue_size(), 0);
     }
 
     #[test]
