@@ -425,7 +425,7 @@ The live join now runs one explicit state machine, in `rbx-net`'s
 | Stage | Action / gate |
 |---|---|
 | `await-peer-control` | Open the app-0 and app-4 control streams. Send nothing. Wait until **both** edge uni control stream headers **and** both `00 00` acks have arrived. |
-| `settle` | Send `OpenReliableChannelControl` (`01 04 00 00 00 00`) on the app-4 control stream, then wait the settle interval (default 150 ms, `RUSTBLOX_RTCIO_SETTLE_MS`, `0` allowed). |
+| `settle` | Send `OpenReliableChannelControl` (`01 04 00 00 00 00`) on the app-4 control stream, then wait the settle interval (default 150 ms; `--rtcio-settle-ms`, `RUSTBLOX_RTCIO_SETTLE_MS` or `RtcioHandshakeConfig::settle`, `0` allowed). |
 | `open-data` | Open the app-4 data channel (bidirectional stream, header `06 01 04 00 00 00 00`). |
 | `ready` | Flush the queued session packets (`0x90`, `0x92`, `0x8A`, `0x8F`) as channel messages. |
 
@@ -458,6 +458,7 @@ Rows (12 s window each):
 |---|---|---|---|
 | deferred, settle 150 ms | default | the two `00 00` acks only | 10,048 ms, code 0 |
 | deferred, settle 0 ms | no settle gap | the two `00 00` acks only | 10,046 ms, code 0 |
+| deferred, settle 400 ms (`--rtcio-settle-ms 400`) | CLI override, 3 s probe | the two `00 00` acks only | probe ends first |
 | deferred, settle 150 ms, item wrapper | `00 00 00 08 00 00 00 00` before `0x90` | the two `00 00` acks only | 10,049 ms, code 0 |
 
 The item-wrapper row puts an eight-byte big-endian `<item type u32 = 8>
