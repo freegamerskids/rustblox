@@ -37,8 +37,8 @@ pub use localization::{
 pub use marketplace::{MarketplacePolicy, MarketplaceService};
 pub use memorystore::MemoryStoreService;
 pub use messaging::MessagingService;
-pub use rng::{DeterministicRng, GuidGenerator, uuid_from_bytes};
 pub use place_settings::{PlaceSettingValue, PlaceSettingsLoad, PlaceSettingsStore};
+pub use rng::{DeterministicRng, GuidGenerator, uuid_from_bytes};
 pub use settings::{SettingsError, SettingsProperty, SettingsStore, SettingsValue};
 pub use teleport::{TeleportPolicy, TeleportService};
 pub use value::{Table, TableKey, UnsupportedType, Value};

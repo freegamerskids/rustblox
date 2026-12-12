@@ -184,7 +184,8 @@ impl PlaceSettingsStore {
             Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
                 Ok(document) => {
                     if let Some(places) = document.get("places").and_then(|p| p.as_object())
-                        && let Some(entry) = places.get(&store.place_key).and_then(|p| p.as_object())
+                        && let Some(entry) =
+                            places.get(&store.place_key).and_then(|p| p.as_object())
                     {
                         for (name, value) in entry {
                             if let Some(value) = PlaceSettingValue::from_json(value) {
@@ -303,9 +304,7 @@ impl PlaceSettingsStore {
                         .cloned()
                 })
                 .unwrap_or_default(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                serde_json::Map::new()
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
             Err(error) => {
                 return Err(format!("cannot read {}: {error}", path.display()));
             }
@@ -315,10 +314,7 @@ impl PlaceSettingsStore {
         for (name, value) in &self.values {
             entry.insert(name.clone(), value.to_json());
         }
-        places.insert(
-            self.place_key.clone(),
-            serde_json::Value::Object(entry),
-        );
+        places.insert(self.place_key.clone(), serde_json::Value::Object(entry));
         let document = serde_json::json!({ "version": 1, "places": places });
         let text = serde_json::to_string_pretty(&document)
             .map_err(|error| format!("cannot serialise place settings: {error}"))?;
@@ -357,9 +353,15 @@ mod tests {
         let directory = temporary("round-trip");
         let path = directory.join("PlaceSettings.json");
         let mut store = PlaceSettingsStore::load(&path, "place-1").store;
-        store.set("AvatarType", PlaceSettingValue::enumeration("GameAvatarType", 2));
+        store.set(
+            "AvatarType",
+            PlaceSettingValue::enumeration("GameAvatarType", 2),
+        );
         store.set("CustomHeadId", PlaceSettingValue::Int(1234));
-        store.set("CustomHeight", PlaceSettingValue::NumberRange { min: 5.0, max: 6.5 });
+        store.set(
+            "CustomHeight",
+            PlaceSettingValue::NumberRange { min: 5.0, max: 6.5 },
+        );
 
         let loaded = PlaceSettingsStore::load(&path, "place-1");
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
@@ -386,9 +388,15 @@ mod tests {
         let directory = temporary("places");
         let path = directory.join("PlaceSettings.json");
         let mut first = PlaceSettingsStore::load(&path, "place-1").store;
-        first.set("AvatarType", PlaceSettingValue::enumeration("GameAvatarType", 1));
+        first.set(
+            "AvatarType",
+            PlaceSettingValue::enumeration("GameAvatarType", 1),
+        );
         let mut second = PlaceSettingsStore::load(&path, "place-2").store;
-        second.set("AvatarType", PlaceSettingValue::enumeration("GameAvatarType", 0));
+        second.set(
+            "AvatarType",
+            PlaceSettingValue::enumeration("GameAvatarType", 0),
+        );
 
         assert_eq!(
             PlaceSettingsStore::load(&path, "place-1")

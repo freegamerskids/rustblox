@@ -987,10 +987,7 @@ impl Engine {
     /// place file carries (`local` for an unsaved or local place), so opening
     /// two places never mixes their settings. A missing document is a first
     /// run; a malformed one produces warnings and empty values.
-    pub fn set_place_settings_path(
-        &mut self,
-        path: std::path::PathBuf,
-    ) -> Result<(), EngineError> {
+    pub fn set_place_settings_path(&mut self, path: std::path::PathBuf) -> Result<(), EngineError> {
         let place_id = match self.context.dom().root().get_property("PlaceId") {
             Some(rbx_variant::Variant::Int64(value)) if value > 0 => value,
             Some(rbx_variant::Variant::Int32(value)) if value > 0 => i64::from(value),

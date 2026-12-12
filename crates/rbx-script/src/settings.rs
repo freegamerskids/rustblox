@@ -99,13 +99,7 @@ fn install_service_members(
         let host = Rc::clone(host);
         let store = Rc::clone(store);
         let function = lua.create_function(move |lua, _this: mlua::AnyUserData| {
-            set_store_value(
-                lua,
-                &host,
-                &store,
-                property,
-                SettingsValue::Bool(true),
-            )
+            set_store_value(lua, &host, &store, property, SettingsValue::Bool(true))
         })?;
         methods.push((member, function));
     }

@@ -380,8 +380,7 @@ pub(crate) struct HostState {
     /// The persisted user settings shared with the engine.
     pub(crate) settings_store: Rc<RefCell<rbx_services::settings::SettingsStore>>,
     /// The per-place settings behind `PlaceSettings`.
-    pub(crate) place_settings_store:
-        Rc<RefCell<rbx_services::place_settings::PlaceSettingsStore>>,
+    pub(crate) place_settings_store: Rc<RefCell<rbx_services::place_settings::PlaceSettingsStore>>,
     /// The Lua tables of the settings surface.
     pub(crate) settings_binding: Option<crate::settings::SettingsBinding>,
     /// The input provider installed by the integration layer.

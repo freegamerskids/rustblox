@@ -88,96 +88,636 @@ enum DefaultValue {
 /// The table is generated from the pinned `Full-API-Dump.json`: each entry is
 /// the getter, its setter, the store key and the typed kind both sides use.
 const ACCESSORS: &[Accessor] = &[
-    Accessor { get: "GetAnimationClipsMode", set: "SetAnimationClipsMode", key: "AnimationClipsMode", kind: Kind::Enum("AvatarSettingsAnimationClipsMode"), default: DefaultValue::Enum(0) },
-    Accessor { get: "GetAppearanceMode", set: "SetAppearanceMode", key: "AppearanceMode", kind: Kind::Enum("AvatarSettingsAppearanceMode"), default: DefaultValue::Enum(0) },
-    Accessor { get: "GetAvatarType", set: "SetAvatarType", key: "AvatarType", kind: Kind::Enum("GameAvatarType"), default: DefaultValue::Enum(2) },
-    Accessor { get: "GetCustomAccessoryMode", set: "SetCustomAccessoryMode", key: "CustomAccessoryMode", kind: Kind::Enum("AvatarSettingsCustomAccessoryMode"), default: DefaultValue::Enum(0) },
-    Accessor { get: "GetCustomBackAccessoryEnabled", set: "SetCustomBackAccessoryEnabled", key: "CustomBackAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomBackAccessoryId", set: "SetCustomBackAccessoryId", key: "CustomBackAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomBodyTypeScale", set: "SetCustomBodyTypeScale", key: "CustomBodyTypeScale", kind: Kind::NumberRange, default: DefaultValue::Range(0.0, 1.0) },
-    Accessor { get: "GetCustomClassicPantsAccessoryEnabled", set: "SetCustomClassicPantsAccessoryEnabled", key: "CustomClassicPantsAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomClassicPantsAccessoryId", set: "SetCustomClassicPantsAccessoryId", key: "CustomClassicPantsAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomClassicShirtsAccessoryEnabled", set: "SetCustomClassicShirtsAccessoryEnabled", key: "CustomClassicShirtsAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomClassicShirtsAccessoryId", set: "SetCustomClassicShirtsAccessoryId", key: "CustomClassicShirtsAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomClassicTShirtsAccessoryEnabled", set: "SetCustomClassicTShirtsAccessoryEnabled", key: "CustomClassicTShirtsAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomClassicTShirtsAccessoryId", set: "SetCustomClassicTShirtsAccessoryId", key: "CustomClassicTShirtsAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomClimbAnimationEnabled", set: "SetCustomClimbAnimationEnabled", key: "CustomClimbAnimationEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomClimbAnimationId", set: "SetCustomClimbAnimationId", key: "CustomClimbAnimationId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomClothingMode", set: "SetCustomClothingMode", key: "CustomClothingMode", kind: Kind::Enum("AvatarSettingsCustomClothingMode"), default: DefaultValue::Enum(0) },
-    Accessor { get: "GetCustomDressSkirtAccessoryEnabled", set: "SetCustomDressSkirtAccessoryEnabled", key: "CustomDressSkirtAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomDressSkirtAccessoryId", set: "SetCustomDressSkirtAccessoryId", key: "CustomDressSkirtAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomEyebrowEnabled", set: "SetCustomEyebrowEnabled", key: "CustomEyebrowEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomEyebrowId", set: "SetCustomEyebrowId", key: "CustomEyebrowId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomEyelashEnabled", set: "SetCustomEyelashEnabled", key: "CustomEyelashEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomEyelashId", set: "SetCustomEyelashId", key: "CustomEyelashId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomFaceAccessoryEnabled", set: "SetCustomFaceAccessoryEnabled", key: "CustomFaceAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomFaceAccessoryId", set: "SetCustomFaceAccessoryId", key: "CustomFaceAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomFaceEnabled", set: "SetCustomFaceEnabled", key: "CustomFaceEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomFaceId", set: "SetCustomFaceId", key: "CustomFaceId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomFallAnimationEnabled", set: "SetCustomFallAnimationEnabled", key: "CustomFallAnimationEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomFallAnimationId", set: "SetCustomFallAnimationId", key: "CustomFallAnimationId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomFrontAccessoryEnabled", set: "SetCustomFrontAccessoryEnabled", key: "CustomFrontAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomFrontAccessoryId", set: "SetCustomFrontAccessoryId", key: "CustomFrontAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomHairAccessoryEnabled", set: "SetCustomHairAccessoryEnabled", key: "CustomHairAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomHairAccessoryId", set: "SetCustomHairAccessoryId", key: "CustomHairAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomHeadAccessoryEnabled", set: "SetCustomHeadAccessoryEnabled", key: "CustomHeadAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomHeadAccessoryId", set: "SetCustomHeadAccessoryId", key: "CustomHeadAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomHeadEnabled", set: "SetCustomHeadEnabled", key: "CustomHeadEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomHeadId", set: "SetCustomHeadId", key: "CustomHeadId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomHeadScale", set: "SetCustomHeadScale", key: "CustomHeadScale", kind: Kind::NumberRange, default: DefaultValue::Range(0.0, 1.0) },
-    Accessor { get: "GetCustomHeight", set: "SetCustomHeight", key: "CustomHeight", kind: Kind::NumberRange, default: DefaultValue::Range(0.0, 1.0) },
-    Accessor { get: "GetCustomHeightScale", set: "SetCustomHeightScale", key: "CustomHeightScale", kind: Kind::NumberRange, default: DefaultValue::Range(0.0, 1.0) },
-    Accessor { get: "GetCustomIdleAlt1AnimationEnabled", set: "SetCustomIdleAlt1AnimationEnabled", key: "CustomIdleAlt1AnimationEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomIdleAlt1AnimationId", set: "SetCustomIdleAlt1AnimationId", key: "CustomIdleAlt1AnimationId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomIdleAnimationEnabled", set: "SetCustomIdleAnimationEnabled", key: "CustomIdleAnimationEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomIdleAnimationId", set: "SetCustomIdleAnimationId", key: "CustomIdleAnimationId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomJacketAccessoryEnabled", set: "SetCustomJacketAccessoryEnabled", key: "CustomJacketAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomJacketAccessoryId", set: "SetCustomJacketAccessoryId", key: "CustomJacketAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomJumpAnimationEnabled", set: "SetCustomJumpAnimationEnabled", key: "CustomJumpAnimationEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomJumpAnimationId", set: "SetCustomJumpAnimationId", key: "CustomJumpAnimationId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomLeftArmEnabled", set: "SetCustomLeftArmEnabled", key: "CustomLeftArmEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomLeftArmId", set: "SetCustomLeftArmId", key: "CustomLeftArmId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomLeftLegEnabled", set: "SetCustomLeftLegEnabled", key: "CustomLeftLegEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomLeftLegId", set: "SetCustomLeftLegId", key: "CustomLeftLegId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomLeftShoesAccessoryEnabled", set: "SetCustomLeftShoesAccessoryEnabled", key: "CustomLeftShoesAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomLeftShoesAccessoryId", set: "SetCustomLeftShoesAccessoryId", key: "CustomLeftShoesAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomMoodEnabled", set: "SetCustomMoodEnabled", key: "CustomMoodEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomMoodId", set: "SetCustomMoodId", key: "CustomMoodId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomNeckAccessoryEnabled", set: "SetCustomNeckAccessoryEnabled", key: "CustomNeckAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomNeckAccessoryId", set: "SetCustomNeckAccessoryId", key: "CustomNeckAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomPantsAccessoryEnabled", set: "SetCustomPantsAccessoryEnabled", key: "CustomPantsAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomPantsAccessoryId", set: "SetCustomPantsAccessoryId", key: "CustomPantsAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomProportionsScale", set: "SetCustomProportionsScale", key: "CustomProportionsScale", kind: Kind::NumberRange, default: DefaultValue::Range(0.0, 1.0) },
-    Accessor { get: "GetCustomRightArmEnabled", set: "SetCustomRightArmEnabled", key: "CustomRightArmEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomRightArmId", set: "SetCustomRightArmId", key: "CustomRightArmId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomRightLegEnabled", set: "SetCustomRightLegEnabled", key: "CustomRightLegEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomRightLegId", set: "SetCustomRightLegId", key: "CustomRightLegId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomRightShoesAccessoryEnabled", set: "SetCustomRightShoesAccessoryEnabled", key: "CustomRightShoesAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomRightShoesAccessoryId", set: "SetCustomRightShoesAccessoryId", key: "CustomRightShoesAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomRunAnimationEnabled", set: "SetCustomRunAnimationEnabled", key: "CustomRunAnimationEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomRunAnimationId", set: "SetCustomRunAnimationId", key: "CustomRunAnimationId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomShirtAccessoryEnabled", set: "SetCustomShirtAccessoryEnabled", key: "CustomShirtAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomShirtAccessoryId", set: "SetCustomShirtAccessoryId", key: "CustomShirtAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomShortsAccessoryEnabled", set: "SetCustomShortsAccessoryEnabled", key: "CustomShortsAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomShortsAccessoryId", set: "SetCustomShortsAccessoryId", key: "CustomShortsAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomShoulderAccessoryEnabled", set: "SetCustomShoulderAccessoryEnabled", key: "CustomShoulderAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomShoulderAccessoryId", set: "SetCustomShoulderAccessoryId", key: "CustomShoulderAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomSweaterAccessoryEnabled", set: "SetCustomSweaterAccessoryEnabled", key: "CustomSweaterAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomSweaterAccessoryId", set: "SetCustomSweaterAccessoryId", key: "CustomSweaterAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomSwimAnimationEnabled", set: "SetCustomSwimAnimationEnabled", key: "CustomSwimAnimationEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomSwimAnimationId", set: "SetCustomSwimAnimationId", key: "CustomSwimAnimationId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomSwimIdleAnimationEnabled", set: "SetCustomSwimIdleAnimationEnabled", key: "CustomSwimIdleAnimationEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomSwimIdleAnimationId", set: "SetCustomSwimIdleAnimationId", key: "CustomSwimIdleAnimationId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomTShirtAccessoryEnabled", set: "SetCustomTShirtAccessoryEnabled", key: "CustomTShirtAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomTShirtAccessoryId", set: "SetCustomTShirtAccessoryId", key: "CustomTShirtAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomTorsoEnabled", set: "SetCustomTorsoEnabled", key: "CustomTorsoEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomTorsoId", set: "SetCustomTorsoId", key: "CustomTorsoId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomWaistAccessoryEnabled", set: "SetCustomWaistAccessoryEnabled", key: "CustomWaistAccessoryEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomWaistAccessoryId", set: "SetCustomWaistAccessoryId", key: "CustomWaistAccessoryId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomWalkAnimationEnabled", set: "SetCustomWalkAnimationEnabled", key: "CustomWalkAnimationEnabled", kind: Kind::Bool, default: DefaultValue::Bool(false) },
-    Accessor { get: "GetCustomWalkAnimationId", set: "SetCustomWalkAnimationId", key: "CustomWalkAnimationId", kind: Kind::Int, default: DefaultValue::Int(0) },
-    Accessor { get: "GetCustomWidthScale", set: "SetCustomWidthScale", key: "CustomWidthScale", kind: Kind::NumberRange, default: DefaultValue::Range(0.0, 1.0) },
-    Accessor { get: "GetHitAndTouchDetectionMode", set: "SetHitAndTouchDetectionMode", key: "HitAndTouchDetectionMode", kind: Kind::Enum("AvatarSettingsHitAndTouchDetectionMode"), default: DefaultValue::Enum(0) },
+    Accessor {
+        get: "GetAnimationClipsMode",
+        set: "SetAnimationClipsMode",
+        key: "AnimationClipsMode",
+        kind: Kind::Enum("AvatarSettingsAnimationClipsMode"),
+        default: DefaultValue::Enum(0),
+    },
+    Accessor {
+        get: "GetAppearanceMode",
+        set: "SetAppearanceMode",
+        key: "AppearanceMode",
+        kind: Kind::Enum("AvatarSettingsAppearanceMode"),
+        default: DefaultValue::Enum(0),
+    },
+    Accessor {
+        get: "GetAvatarType",
+        set: "SetAvatarType",
+        key: "AvatarType",
+        kind: Kind::Enum("GameAvatarType"),
+        default: DefaultValue::Enum(2),
+    },
+    Accessor {
+        get: "GetCustomAccessoryMode",
+        set: "SetCustomAccessoryMode",
+        key: "CustomAccessoryMode",
+        kind: Kind::Enum("AvatarSettingsCustomAccessoryMode"),
+        default: DefaultValue::Enum(0),
+    },
+    Accessor {
+        get: "GetCustomBackAccessoryEnabled",
+        set: "SetCustomBackAccessoryEnabled",
+        key: "CustomBackAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomBackAccessoryId",
+        set: "SetCustomBackAccessoryId",
+        key: "CustomBackAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomBodyTypeScale",
+        set: "SetCustomBodyTypeScale",
+        key: "CustomBodyTypeScale",
+        kind: Kind::NumberRange,
+        default: DefaultValue::Range(0.0, 1.0),
+    },
+    Accessor {
+        get: "GetCustomClassicPantsAccessoryEnabled",
+        set: "SetCustomClassicPantsAccessoryEnabled",
+        key: "CustomClassicPantsAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomClassicPantsAccessoryId",
+        set: "SetCustomClassicPantsAccessoryId",
+        key: "CustomClassicPantsAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomClassicShirtsAccessoryEnabled",
+        set: "SetCustomClassicShirtsAccessoryEnabled",
+        key: "CustomClassicShirtsAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomClassicShirtsAccessoryId",
+        set: "SetCustomClassicShirtsAccessoryId",
+        key: "CustomClassicShirtsAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomClassicTShirtsAccessoryEnabled",
+        set: "SetCustomClassicTShirtsAccessoryEnabled",
+        key: "CustomClassicTShirtsAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomClassicTShirtsAccessoryId",
+        set: "SetCustomClassicTShirtsAccessoryId",
+        key: "CustomClassicTShirtsAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomClimbAnimationEnabled",
+        set: "SetCustomClimbAnimationEnabled",
+        key: "CustomClimbAnimationEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomClimbAnimationId",
+        set: "SetCustomClimbAnimationId",
+        key: "CustomClimbAnimationId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomClothingMode",
+        set: "SetCustomClothingMode",
+        key: "CustomClothingMode",
+        kind: Kind::Enum("AvatarSettingsCustomClothingMode"),
+        default: DefaultValue::Enum(0),
+    },
+    Accessor {
+        get: "GetCustomDressSkirtAccessoryEnabled",
+        set: "SetCustomDressSkirtAccessoryEnabled",
+        key: "CustomDressSkirtAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomDressSkirtAccessoryId",
+        set: "SetCustomDressSkirtAccessoryId",
+        key: "CustomDressSkirtAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomEyebrowEnabled",
+        set: "SetCustomEyebrowEnabled",
+        key: "CustomEyebrowEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomEyebrowId",
+        set: "SetCustomEyebrowId",
+        key: "CustomEyebrowId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomEyelashEnabled",
+        set: "SetCustomEyelashEnabled",
+        key: "CustomEyelashEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomEyelashId",
+        set: "SetCustomEyelashId",
+        key: "CustomEyelashId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomFaceAccessoryEnabled",
+        set: "SetCustomFaceAccessoryEnabled",
+        key: "CustomFaceAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomFaceAccessoryId",
+        set: "SetCustomFaceAccessoryId",
+        key: "CustomFaceAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomFaceEnabled",
+        set: "SetCustomFaceEnabled",
+        key: "CustomFaceEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomFaceId",
+        set: "SetCustomFaceId",
+        key: "CustomFaceId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomFallAnimationEnabled",
+        set: "SetCustomFallAnimationEnabled",
+        key: "CustomFallAnimationEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomFallAnimationId",
+        set: "SetCustomFallAnimationId",
+        key: "CustomFallAnimationId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomFrontAccessoryEnabled",
+        set: "SetCustomFrontAccessoryEnabled",
+        key: "CustomFrontAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomFrontAccessoryId",
+        set: "SetCustomFrontAccessoryId",
+        key: "CustomFrontAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomHairAccessoryEnabled",
+        set: "SetCustomHairAccessoryEnabled",
+        key: "CustomHairAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomHairAccessoryId",
+        set: "SetCustomHairAccessoryId",
+        key: "CustomHairAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomHeadAccessoryEnabled",
+        set: "SetCustomHeadAccessoryEnabled",
+        key: "CustomHeadAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomHeadAccessoryId",
+        set: "SetCustomHeadAccessoryId",
+        key: "CustomHeadAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomHeadEnabled",
+        set: "SetCustomHeadEnabled",
+        key: "CustomHeadEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomHeadId",
+        set: "SetCustomHeadId",
+        key: "CustomHeadId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomHeadScale",
+        set: "SetCustomHeadScale",
+        key: "CustomHeadScale",
+        kind: Kind::NumberRange,
+        default: DefaultValue::Range(0.0, 1.0),
+    },
+    Accessor {
+        get: "GetCustomHeight",
+        set: "SetCustomHeight",
+        key: "CustomHeight",
+        kind: Kind::NumberRange,
+        default: DefaultValue::Range(0.0, 1.0),
+    },
+    Accessor {
+        get: "GetCustomHeightScale",
+        set: "SetCustomHeightScale",
+        key: "CustomHeightScale",
+        kind: Kind::NumberRange,
+        default: DefaultValue::Range(0.0, 1.0),
+    },
+    Accessor {
+        get: "GetCustomIdleAlt1AnimationEnabled",
+        set: "SetCustomIdleAlt1AnimationEnabled",
+        key: "CustomIdleAlt1AnimationEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomIdleAlt1AnimationId",
+        set: "SetCustomIdleAlt1AnimationId",
+        key: "CustomIdleAlt1AnimationId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomIdleAnimationEnabled",
+        set: "SetCustomIdleAnimationEnabled",
+        key: "CustomIdleAnimationEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomIdleAnimationId",
+        set: "SetCustomIdleAnimationId",
+        key: "CustomIdleAnimationId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomJacketAccessoryEnabled",
+        set: "SetCustomJacketAccessoryEnabled",
+        key: "CustomJacketAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomJacketAccessoryId",
+        set: "SetCustomJacketAccessoryId",
+        key: "CustomJacketAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomJumpAnimationEnabled",
+        set: "SetCustomJumpAnimationEnabled",
+        key: "CustomJumpAnimationEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomJumpAnimationId",
+        set: "SetCustomJumpAnimationId",
+        key: "CustomJumpAnimationId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomLeftArmEnabled",
+        set: "SetCustomLeftArmEnabled",
+        key: "CustomLeftArmEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomLeftArmId",
+        set: "SetCustomLeftArmId",
+        key: "CustomLeftArmId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomLeftLegEnabled",
+        set: "SetCustomLeftLegEnabled",
+        key: "CustomLeftLegEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomLeftLegId",
+        set: "SetCustomLeftLegId",
+        key: "CustomLeftLegId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomLeftShoesAccessoryEnabled",
+        set: "SetCustomLeftShoesAccessoryEnabled",
+        key: "CustomLeftShoesAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomLeftShoesAccessoryId",
+        set: "SetCustomLeftShoesAccessoryId",
+        key: "CustomLeftShoesAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomMoodEnabled",
+        set: "SetCustomMoodEnabled",
+        key: "CustomMoodEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomMoodId",
+        set: "SetCustomMoodId",
+        key: "CustomMoodId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomNeckAccessoryEnabled",
+        set: "SetCustomNeckAccessoryEnabled",
+        key: "CustomNeckAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomNeckAccessoryId",
+        set: "SetCustomNeckAccessoryId",
+        key: "CustomNeckAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomPantsAccessoryEnabled",
+        set: "SetCustomPantsAccessoryEnabled",
+        key: "CustomPantsAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomPantsAccessoryId",
+        set: "SetCustomPantsAccessoryId",
+        key: "CustomPantsAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomProportionsScale",
+        set: "SetCustomProportionsScale",
+        key: "CustomProportionsScale",
+        kind: Kind::NumberRange,
+        default: DefaultValue::Range(0.0, 1.0),
+    },
+    Accessor {
+        get: "GetCustomRightArmEnabled",
+        set: "SetCustomRightArmEnabled",
+        key: "CustomRightArmEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomRightArmId",
+        set: "SetCustomRightArmId",
+        key: "CustomRightArmId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomRightLegEnabled",
+        set: "SetCustomRightLegEnabled",
+        key: "CustomRightLegEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomRightLegId",
+        set: "SetCustomRightLegId",
+        key: "CustomRightLegId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomRightShoesAccessoryEnabled",
+        set: "SetCustomRightShoesAccessoryEnabled",
+        key: "CustomRightShoesAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomRightShoesAccessoryId",
+        set: "SetCustomRightShoesAccessoryId",
+        key: "CustomRightShoesAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomRunAnimationEnabled",
+        set: "SetCustomRunAnimationEnabled",
+        key: "CustomRunAnimationEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomRunAnimationId",
+        set: "SetCustomRunAnimationId",
+        key: "CustomRunAnimationId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomShirtAccessoryEnabled",
+        set: "SetCustomShirtAccessoryEnabled",
+        key: "CustomShirtAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomShirtAccessoryId",
+        set: "SetCustomShirtAccessoryId",
+        key: "CustomShirtAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomShortsAccessoryEnabled",
+        set: "SetCustomShortsAccessoryEnabled",
+        key: "CustomShortsAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomShortsAccessoryId",
+        set: "SetCustomShortsAccessoryId",
+        key: "CustomShortsAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomShoulderAccessoryEnabled",
+        set: "SetCustomShoulderAccessoryEnabled",
+        key: "CustomShoulderAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomShoulderAccessoryId",
+        set: "SetCustomShoulderAccessoryId",
+        key: "CustomShoulderAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomSweaterAccessoryEnabled",
+        set: "SetCustomSweaterAccessoryEnabled",
+        key: "CustomSweaterAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomSweaterAccessoryId",
+        set: "SetCustomSweaterAccessoryId",
+        key: "CustomSweaterAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomSwimAnimationEnabled",
+        set: "SetCustomSwimAnimationEnabled",
+        key: "CustomSwimAnimationEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomSwimAnimationId",
+        set: "SetCustomSwimAnimationId",
+        key: "CustomSwimAnimationId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomSwimIdleAnimationEnabled",
+        set: "SetCustomSwimIdleAnimationEnabled",
+        key: "CustomSwimIdleAnimationEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomSwimIdleAnimationId",
+        set: "SetCustomSwimIdleAnimationId",
+        key: "CustomSwimIdleAnimationId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomTShirtAccessoryEnabled",
+        set: "SetCustomTShirtAccessoryEnabled",
+        key: "CustomTShirtAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomTShirtAccessoryId",
+        set: "SetCustomTShirtAccessoryId",
+        key: "CustomTShirtAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomTorsoEnabled",
+        set: "SetCustomTorsoEnabled",
+        key: "CustomTorsoEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomTorsoId",
+        set: "SetCustomTorsoId",
+        key: "CustomTorsoId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomWaistAccessoryEnabled",
+        set: "SetCustomWaistAccessoryEnabled",
+        key: "CustomWaistAccessoryEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomWaistAccessoryId",
+        set: "SetCustomWaistAccessoryId",
+        key: "CustomWaistAccessoryId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomWalkAnimationEnabled",
+        set: "SetCustomWalkAnimationEnabled",
+        key: "CustomWalkAnimationEnabled",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+    },
+    Accessor {
+        get: "GetCustomWalkAnimationId",
+        set: "SetCustomWalkAnimationId",
+        key: "CustomWalkAnimationId",
+        kind: Kind::Int,
+        default: DefaultValue::Int(0),
+    },
+    Accessor {
+        get: "GetCustomWidthScale",
+        set: "SetCustomWidthScale",
+        key: "CustomWidthScale",
+        kind: Kind::NumberRange,
+        default: DefaultValue::Range(0.0, 1.0),
+    },
+    Accessor {
+        get: "GetHitAndTouchDetectionMode",
+        set: "SetHitAndTouchDetectionMode",
+        key: "HitAndTouchDetectionMode",
+        kind: Kind::Enum("AvatarSettingsHitAndTouchDetectionMode"),
+        default: DefaultValue::Enum(0),
+    },
 ];
 
 /// Installs the `PlaceSettings` member functions into the context.
@@ -243,8 +783,9 @@ fn getter(
             .get(key)
             .cloned()
             .unwrap_or_else(|| default.clone());
-        setting_to_lua(lua, &host, kind, &value)
-            .map_err(|message| mlua::Error::RuntimeError(format!("PlaceSettings:{name}: {message}")))
+        setting_to_lua(lua, &host, kind, &value).map_err(|message| {
+            mlua::Error::RuntimeError(format!("PlaceSettings:{name}: {message}"))
+        })
     })?)
 }
 
@@ -258,20 +799,23 @@ fn setter(
     let key = accessor.key;
     let kind = accessor.kind;
     let name = accessor.set;
-    Ok(lua.create_function(move |lua, (this, value): (AnyUserData, Value)| {
-        place_settings_service(&this, name)?;
-        let value = lua_to_setting(lua, &host, kind, &value)
-            .map_err(|message| mlua::Error::RuntimeError(format!("invalid argument #1 to '{name}' ({message})")))?;
-        let store = Rc::clone(&host.borrow().place_settings_store);
-        store.borrow_mut().set(key, value);
-        let error = store.borrow().last_error().map(str::to_owned);
-        if let Some(error) = error {
-            return Err(mlua::Error::RuntimeError(format!(
-                "PlaceSettings:{name}: cannot persist setting: {error}"
-            )));
-        }
-        Ok(())
-    })?)
+    Ok(
+        lua.create_function(move |lua, (this, value): (AnyUserData, Value)| {
+            place_settings_service(&this, name)?;
+            let value = lua_to_setting(lua, &host, kind, &value).map_err(|message| {
+                mlua::Error::RuntimeError(format!("invalid argument #1 to '{name}' ({message})"))
+            })?;
+            let store = Rc::clone(&host.borrow().place_settings_store);
+            store.borrow_mut().set(key, value);
+            let error = store.borrow().last_error().map(str::to_owned);
+            if let Some(error) = error {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "PlaceSettings:{name}: cannot persist setting: {error}"
+                )));
+            }
+            Ok(())
+        })?,
+    )
 }
 
 /// Requires a `PlaceSettings` receiver.
@@ -308,9 +852,7 @@ fn setting_to_lua(
                 .as_enum()
                 .ok_or_else(|| "the stored value is not an enum item".to_owned())?;
             if stored_name != enum_name {
-                return Err(format!(
-                    "the stored value is not an Enum.{enum_name} item"
-                ));
+                return Err(format!("the stored value is not an Enum.{enum_name} item"));
             }
             enum_item_by_value(lua, host, enum_name, item).map(Value::UserData)
         }
@@ -341,13 +883,8 @@ fn lua_to_setting(
         },
         Kind::Int => match value {
             Value::Integer(value) => Ok(PlaceSettingValue::Int(*value)),
-            Value::Number(value) if value.is_finite() => {
-                Ok(PlaceSettingValue::Int(*value as i64))
-            }
-            other => Err(format!(
-                "number expected, got {}",
-                other.type_name()
-            )),
+            Value::Number(value) if value.is_finite() => Ok(PlaceSettingValue::Int(*value as i64)),
+            other => Err(format!("number expected, got {}", other.type_name())),
         },
         Kind::Enum(enum_name) => {
             let Value::UserData(userdata) = value else {
@@ -397,6 +934,5 @@ fn enum_item_by_value(
         .find(|(_, item)| *item == value)
         .map(|(name, _)| name.clone())
         .ok_or_else(|| format!("Enum.{enum_name} has no item with value {value}"))?;
-    crate::enum_api::item_value(lua, host, enum_name, &item_name)
-        .map_err(|error| error.to_string())
+    crate::enum_api::item_value(lua, host, enum_name, &item_name).map_err(|error| error.to_string())
 }

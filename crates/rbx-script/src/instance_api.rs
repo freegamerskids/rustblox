@@ -1289,7 +1289,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         Ok(instance.is_ancestor_of(&descendant))
     });
     method!(state, "FindFirstDescendant", |_,
-                                            (this, _name): (
+                                           (this, _name): (
         AnyUserData,
         String
     )| {
@@ -1342,7 +1342,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         })
     });
     method!(state, "QueryDescendants", |lua,
-                                          (this, selector): (
+                                        (this, selector): (
         AnyUserData,
         String
     )| {

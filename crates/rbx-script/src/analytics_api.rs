@@ -139,7 +139,18 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     {
         let host = Rc::clone(host);
         let function = lua.create_function(
-            move |_, (this, player, _item, _action, _category, _amount, _currency, _location, _data): (
+            move |_,
+                  (
+                this,
+                player,
+                _item,
+                _action,
+                _category,
+                _amount,
+                _currency,
+                _location,
+                _data,
+            ): (
                 AnyUserData,
                 Value,
                 String,
@@ -163,7 +174,8 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     {
         let host = Rc::clone(host);
         let function = lua.create_function(
-            move |_, (this, player, _level, message, _debug, _data): (
+            move |_,
+                  (this, player, _level, message, _debug, _data): (
                 AnyUserData,
                 Value,
                 Value,
@@ -185,7 +197,8 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     {
         let host = Rc::clone(host);
         let function = lua.create_function(
-            move |_, (this, player, _category, _status, _location, _statistics, _data): (
+            move |_,
+                  (this, player, _category, _status, _location, _statistics, _data): (
                 AnyUserData,
                 Value,
                 String,
@@ -209,7 +222,8 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     {
         let host = Rc::clone(host);
         let function = lua.create_function(
-            move |_, (this, player, name, value, fields): (
+            move |_,
+                  (this, player, name, value, fields): (
                 AnyUserData,
                 Value,
                 String,
@@ -234,7 +248,8 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     {
         let host = Rc::clone(host);
         let function = lua.create_function(
-            move |_, (this, player, _flow, currency, amount, balance, transaction, sku, fields): (
+            move |_,
+                  (this, player, _flow, currency, amount, balance, transaction, sku, fields): (
                 AnyUserData,
                 Value,
                 Value,
@@ -263,7 +278,8 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     {
         let host = Rc::clone(host);
         let function = lua.create_function(
-            move |_, (this, player, funnel, session, step, step_name, fields): (
+            move |_,
+                  (this, player, funnel, session, step, step_name, fields): (
                 AnyUserData,
                 Value,
                 String,
@@ -290,7 +306,8 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     {
         let host = Rc::clone(host);
         let function = lua.create_function(
-            move |_, (this, player, journey, node, session, fields): (
+            move |_,
+                  (this, player, journey, node, session, fields): (
                 AnyUserData,
                 Value,
                 String,
@@ -316,7 +333,8 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     {
         let host = Rc::clone(host);
         let function = lua.create_function(
-            move |_, (this, player, step, step_name, fields): (
+            move |_,
+                  (this, player, step, step_name, fields): (
                 AnyUserData,
                 Value,
                 i64,
@@ -345,7 +363,8 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     ] {
         let host = Rc::clone(host);
         let function = lua.create_function(
-            move |_, (this, player, path, level, level_name, fields): (
+            move |_,
+                  (this, player, path, level, level_name, fields): (
                 AnyUserData,
                 Value,
                 String,
@@ -371,7 +390,8 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     {
         let host = Rc::clone(host);
         let function = lua.create_function(
-            move |_, (this, player, path, _status, level, level_name, fields): (
+            move |_,
+                  (this, player, path, _status, level, level_name, fields): (
                 AnyUserData,
                 Value,
                 String,

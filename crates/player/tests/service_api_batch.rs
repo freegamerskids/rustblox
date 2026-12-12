@@ -131,10 +131,7 @@ print("wrong-range", badRange)
     let stored = first.place_settings().borrow().get("AvatarType").cloned();
     assert_eq!(
         stored,
-        Some(rbx_services::place_settings::PlaceSettingValue::enumeration(
-            "GameAvatarType",
-            1
-        ))
+        Some(rbx_services::place_settings::PlaceSettingValue::enumeration("GameAvatarType", 1))
     );
     drop(first);
     assert!(
@@ -193,7 +190,10 @@ print("feature", test:isFeatureEnabled("SomeUnsetFlag"))
     let lines = lines(&mut engine);
     assert_eq!(lines[0], "enabled false");
     for line in &lines[1..6] {
-        assert!(line.starts_with("disabled false runtime error: TestService:"), "{line}");
+        assert!(
+            line.starts_with("disabled false runtime error: TestService:"),
+            "{line}"
+        );
         assert!(
             line.ends_with(
                 "only works while playtesting (press Play/Run in Studio) or on a Team Test \
@@ -204,13 +204,22 @@ print("feature", test:isFeatureEnabled("SomeUnsetFlag"))
         );
     }
     assert_eq!(lines[6], "write false");
-    assert_eq!(lines[7], "check false runtime error: Check failed: door open");
-    assert_eq!(lines[8], "require false runtime error: Require failed: part exists");
+    assert_eq!(
+        lines[7],
+        "check false runtime error: Check failed: door open"
+    );
+    assert_eq!(
+        lines[8],
+        "require false runtime error: Require failed: part exists"
+    );
     assert_eq!(lines[9], "error false runtime error: explode");
     assert_eq!(lines[10], "fail false runtime error: nope");
     // Warn prints a warning record, which `take_output` reports with the
     // warning kind but the same text channel.
-    assert!(lines.contains(&"Warn failed: careful".to_owned()), "{lines:?}");
+    assert!(
+        lines.contains(&"Warn failed: careful".to_owned()),
+        "{lines:?}"
+    );
     assert!(lines.contains(&"hello".to_owned()));
     assert!(lines.contains(&"step".to_owned()));
     assert_eq!(lines.last().expect("feature"), "feature false");
@@ -253,10 +262,7 @@ print("search", searchOk, search)
     let script_errors = errors(&mut engine);
     assert!(script_errors.is_empty(), "{script_errors:?}");
     let lines = lines(&mut engine);
-    assert_eq!(
-        lines[0],
-        "mesh MeshPart rbxassetid://123 Box Precise true"
-    );
+    assert_eq!(lines[0], "mesh MeshPart rbxassetid://123 Box Precise true");
     assert_eq!(
         lines[1],
         "appearance SurfaceAppearance rbxassetid://7 rbxassetid://8 nil"
@@ -302,11 +308,7 @@ print("invalid", invalid)
     let mut engine = engine(source, None);
     assert_eq!(
         lines(&mut engine),
-        [
-            "list 123,456",
-            "after 1",
-            "invalid false",
-        ]
+        ["list 123,456", "after 1", "invalid false",]
     );
     assert!(errors(&mut engine).is_empty());
 }

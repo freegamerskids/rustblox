@@ -2583,7 +2583,9 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     let resolve_module_path = {
         let host = Rc::clone(host);
         lua.create_function(
-            move |lua, (this, relative_to, path): (AnyUserData, Value, String)| -> mlua::Result<Value> {
+            move |lua,
+                  (this, relative_to, path): (AnyUserData, Value, String)|
+                  -> mlua::Result<Value> {
                 {
                     let data = this.borrow::<InstanceData>().map_err(|_| {
                         mlua::Error::RuntimeError(
@@ -2597,7 +2599,9 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
                     }
                 }
                 let enabled = matches!(
-                    host.borrow().flags.effective("ScriptServiceResolveModulePath"),
+                    host.borrow()
+                        .flags
+                        .effective("ScriptServiceResolveModulePath"),
                     Some(crate::flags::FlagValue::Bool(true))
                 );
                 if !enabled {
@@ -2616,10 +2620,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         )?
     };
     methods.push((
-        (
-            "ScriptService".to_owned(),
-            "ResolveModulePath".to_owned(),
-        ),
+        ("ScriptService".to_owned(), "ResolveModulePath".to_owned()),
         resolve_module_path,
     ));
     // Voice chat is not available to an offline client. The CoreVoiceManager

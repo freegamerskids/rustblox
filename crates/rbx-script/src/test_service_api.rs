@@ -69,7 +69,8 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     // The legacy assertion helpers run inside Studio tests but are plain
     // local behaviour: they validate their arguments and raise or print.
     let check = lua.create_function(
-        move |_, (this, condition, description, _source, _line): (
+        move |_,
+              (this, condition, description, _source, _line): (
             AnyUserData,
             bool,
             String,
@@ -86,7 +87,8 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         },
     )?;
     let require = lua.create_function(
-        move |_, (this, condition, description, _source, _line): (
+        move |_,
+              (this, condition, description, _source, _line): (
             AnyUserData,
             bool,
             String,
@@ -103,7 +105,8 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         },
     )?;
     let error = lua.create_function(
-        move |_, (this, description, _source, _line): (
+        move |_,
+              (this, description, _source, _line): (
             AnyUserData,
             String,
             Option<Value>,
@@ -114,7 +117,8 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         },
     )?;
     let fail = lua.create_function(
-        move |_, (this, description, _source, _line): (
+        move |_,
+              (this, description, _source, _line): (
             AnyUserData,
             String,
             Option<Value>,
@@ -126,7 +130,8 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     )?;
     let warn_host = Rc::clone(host);
     let warn = lua.create_function(
-        move |_, (this, condition, description, _source, _line): (
+        move |_,
+              (this, condition, description, _source, _line): (
             AnyUserData,
             bool,
             String,
@@ -145,31 +150,35 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         },
     )?;
     let message_host = Rc::clone(host);
-    let message = lua.create_function(
-        move |_, (this, text, _source, _line): (
-            AnyUserData,
-            String,
-            Option<Value>,
-            Option<i64>,
-        )| {
-            test_service(&this, "Message")?;
-            emit(&message_host, OutputKind::Print, text);
-            Ok(())
-        },
-    )?;
+    let message =
+        lua.create_function(
+            move |_,
+                  (this, text, _source, _line): (
+                AnyUserData,
+                String,
+                Option<Value>,
+                Option<i64>,
+            )| {
+                test_service(&this, "Message")?;
+                emit(&message_host, OutputKind::Print, text);
+                Ok(())
+            },
+        )?;
     let checkpoint_host = Rc::clone(host);
-    let checkpoint = lua.create_function(
-        move |_, (this, text, _source, _line): (
-            AnyUserData,
-            String,
-            Option<Value>,
-            Option<i64>,
-        )| {
-            test_service(&this, "Checkpoint")?;
-            emit(&checkpoint_host, OutputKind::Print, text);
-            Ok(())
-        },
-    )?;
+    let checkpoint =
+        lua.create_function(
+            move |_,
+                  (this, text, _source, _line): (
+                AnyUserData,
+                String,
+                Option<Value>,
+                Option<i64>,
+            )| {
+                test_service(&this, "Checkpoint")?;
+                emit(&checkpoint_host, OutputKind::Print, text);
+                Ok(())
+            },
+        )?;
     let done = lua.create_function(move |_, this: AnyUserData| {
         test_service(&this, "Done")?;
         Ok(())
@@ -178,24 +187,21 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         test_service(&this, "ScopeTime")?;
         Err::<Value, _>(disabled("ScopeTime"))
     })?;
-    let take_snapshot =
-        lua.create_function(move |_, (this, _name, _source): (AnyUserData, String, Option<Value>)| {
+    let take_snapshot = lua.create_function(
+        move |_, (this, _name, _source): (AnyUserData, String, Option<Value>)| {
             test_service(&this, "TakeSnapshot")?;
             Err::<(), _>(disabled("TakeSnapshot"))
-        })?;
+        },
+    )?;
     let feature_enabled_host = Rc::clone(host);
-    let feature_enabled =
-        lua.create_function(move |_, (this, name): (AnyUserData, String)| {
-            test_service(&this, "isFeatureEnabled")?;
-            let enabled = matches!(
-                feature_enabled_host
-                    .borrow()
-                    .flags
-                    .effective(&name),
-                Some(FlagValue::Bool(true))
-            );
-            Ok(enabled)
-        })?;
+    let feature_enabled = lua.create_function(move |_, (this, name): (AnyUserData, String)| {
+        test_service(&this, "isFeatureEnabled")?;
+        let enabled = matches!(
+            feature_enabled_host.borrow().flags.effective(&name),
+            Some(FlagValue::Bool(true))
+        );
+        Ok(enabled)
+    })?;
 
     // Members of the disabled test session.
     macro_rules! disabled_member {
@@ -218,17 +224,32 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     disabled_member!("SetTestControl", (AnyUserData, String, String, Value));
     disabled_member!("ResetTestControl", (AnyUserData, String, String));
     disabled_member!("FetchTestControlsAsync", (AnyUserData, String));
-    disabled_member!("RequestValidationAsync", (AnyUserData, String, String, Value));
+    disabled_member!(
+        "RequestValidationAsync",
+        (AnyUserData, String, String, Value)
+    );
     disabled_member!("StartTestSession", (AnyUserData,));
     disabled_member!("StopTestSession", (AnyUserData,));
     disabled_member!("getTestSessionProviderStats", (AnyUserData, String));
-    disabled_member!("SignalProfilingCapture", (AnyUserData, String, Option<Value>));
+    disabled_member!(
+        "SignalProfilingCapture",
+        (AnyUserData, String, Option<Value>)
+    );
     disabled_member!("SignalProfilingStart", (AnyUserData, String, Option<Value>));
     disabled_member!("SignalProfilingStop", (AnyUserData, String));
-    disabled_member!("CaptureScreenshotAsync", (AnyUserData, String, Option<Value>));
-    disabled_member!("StartAudioCaptureAsync", (AnyUserData, String, Option<Value>));
+    disabled_member!(
+        "CaptureScreenshotAsync",
+        (AnyUserData, String, Option<Value>)
+    );
+    disabled_member!(
+        "StartAudioCaptureAsync",
+        (AnyUserData, String, Option<Value>)
+    );
     disabled_member!("StopAudioCaptureAsync", (AnyUserData,));
-    disabled_member!("StartVideoCaptureAsync", (AnyUserData, String, Option<Value>));
+    disabled_member!(
+        "StartVideoCaptureAsync",
+        (AnyUserData, String, Option<Value>)
+    );
     disabled_member!("StopVideoCaptureAsync", (AnyUserData,));
 
     methods.push(("Check", check));

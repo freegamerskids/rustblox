@@ -338,15 +338,14 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
             },
         )?
     };
-    let register_default_session = lua.create_function(
-        move |_, (this, _session_key): (AnyUserData, String)| {
+    let register_default_session =
+        lua.create_function(move |_, (this, _session_key): (AnyUserData, String)| {
             content_provider(&this, "RegisterDefaultSessionKey")?;
             Err::<(), _>(mlua::Error::RuntimeError(
                 "ContentProvider:RegisterDefaultSessionKey requires a session encryption context"
                     .to_owned(),
             ))
-        },
-    )?;
+        })?;
     let list_encrypted = {
         let host = Rc::clone(host);
         lua.create_function(move |lua, this: AnyUserData| {
@@ -426,19 +425,14 @@ fn content_provider(this: &AnyUserData, member: &str) -> mlua::Result<()> {
 
 /// Reads an asset id argument: an integer or an `rbxassetid://` string.
 fn asset_id_argument(value: &Value, member: &str) -> mlua::Result<i64> {
-    let invalid = || {
-        mlua::Error::RuntimeError(format!(
-            "ContentProvider:{member} expects valid ContentId"
-        ))
-    };
+    let invalid =
+        || mlua::Error::RuntimeError(format!("ContentProvider:{member} expects valid ContentId"));
     let id = match value {
         Value::Integer(id) => *id,
         Value::Number(id) if id.is_finite() && id.fract() == 0.0 => *id as i64,
         Value::String(text) => {
             let text = text.to_str()?.to_string();
-            let digits = text
-                .strip_prefix("rbxassetid://")
-                .unwrap_or(text.as_str());
+            let digits = text.strip_prefix("rbxassetid://").unwrap_or(text.as_str());
             digits.parse::<i64>().map_err(|_| invalid())?
         }
         _ => return Err(invalid()),

@@ -75,11 +75,7 @@ fn content_argument(
 }
 
 /// Reads an enum item argument of `enum_name`.
-fn enum_argument(
-    value: &Value,
-    enum_name: &str,
-    member: &str,
-) -> mlua::Result<u32> {
+fn enum_argument(value: &Value, enum_name: &str, member: &str) -> mlua::Result<u32> {
     let Value::UserData(userdata) = value else {
         return Err(mlua::Error::RuntimeError(format!(
             "invalid argument to '{member}' (Enum.{enum_name} expected)"
@@ -106,10 +102,7 @@ fn is_client(host: &Rc<RefCell<HostState>>) -> bool {
 }
 
 /// Creates a detached instance and returns it as a Lua value.
-fn create_instance(
-    host: &Rc<RefCell<HostState>>,
-    class: &str,
-) -> mlua::Result<rbx_dom::Instance> {
+fn create_instance(host: &Rc<RefCell<HostState>>, class: &str) -> mlua::Result<rbx_dom::Instance> {
     let dom = Rc::clone(&host.borrow().dom);
     dom.new_instance_with_parent(class, None).lua()
 }
@@ -134,8 +127,7 @@ fn editable_image_size(options: Option<&Table>, member: &str) -> mlua::Result<()
             "Size" => {
                 let Value::UserData(userdata) = &value else {
                     return Err(mlua::Error::RuntimeError(
-                        "AssetService:CreateEditableImage: Size Val should be a Vector2"
-                            .to_owned(),
+                        "AssetService:CreateEditableImage: Size Val should be a Vector2".to_owned(),
                     ));
                 };
                 let size = userdata
@@ -185,7 +177,8 @@ fn editable_mesh_options(options: Option<&Table>) -> mlua::Result<()> {
             "FixedSize" => {
                 if !matches!(value, Value::Boolean(_)) {
                     return Err(mlua::Error::RuntimeError(
-                        "AssetService:CreateEditableMesh: FixedSize Val should be a bool".to_owned(),
+                        "AssetService:CreateEditableMesh: FixedSize Val should be a bool"
+                            .to_owned(),
                     ));
                 }
             }
@@ -267,11 +260,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
                     continue;
                 }
                 let uri = content_argument(lua, &host, &value, "CreateSurfaceAppearanceAsync")?;
-                set_property(
-                    &appearance,
-                    property,
-                    Variant::Content(Content::Uri(uri)),
-                )?;
+                set_property(&appearance, property, Variant::Content(Content::Uri(uri)))?;
             }
             let value = instance_api::instance_value(lua, &host, &appearance)?;
             host::flush(lua, &host)?;
@@ -282,13 +271,11 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     // Editable-content creation validates its documented options and then
     // reports the missing editable API.
     let create_editable_image = {
-        lua.create_function(
-            move |_, (this, options): (AnyUserData, Option<Table>)| {
-                asset_service(&this, "CreateEditableImage")?;
-                editable_image_size(options.as_ref(), "CreateEditableImage")?;
-                Err::<Value, _>(editable_unavailable("CreateEditableImage", "EditableImage"))
-            },
-        )?
+        lua.create_function(move |_, (this, options): (AnyUserData, Option<Table>)| {
+            asset_service(&this, "CreateEditableImage")?;
+            editable_image_size(options.as_ref(), "CreateEditableImage")?;
+            Err::<Value, _>(editable_unavailable("CreateEditableImage", "EditableImage"))
+        })?
     };
     let create_editable_image_async = {
         let host = Rc::clone(host);
@@ -297,18 +284,19 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
                 asset_service(&this, "CreateEditableImageAsync")?;
                 let _ = content_argument(lua, &host, &content, "CreateEditableImageAsync")?;
                 editable_image_size(options.as_ref(), "CreateEditableImageAsync")?;
-                Err::<Value, _>(editable_unavailable("CreateEditableImageAsync", "EditableImage"))
+                Err::<Value, _>(editable_unavailable(
+                    "CreateEditableImageAsync",
+                    "EditableImage",
+                ))
             },
         )?
     };
     let create_editable_mesh = {
-        lua.create_function(
-            move |_, (this, options): (AnyUserData, Option<Table>)| {
-                asset_service(&this, "CreateEditableMesh")?;
-                editable_mesh_options(options.as_ref())?;
-                Err::<Value, _>(editable_unavailable("CreateEditableMesh", "EditableMesh"))
-            },
-        )?
+        lua.create_function(move |_, (this, options): (AnyUserData, Option<Table>)| {
+            asset_service(&this, "CreateEditableMesh")?;
+            editable_mesh_options(options.as_ref())?;
+            Err::<Value, _>(editable_unavailable("CreateEditableMesh", "EditableMesh"))
+        })?
     };
     let create_editable_mesh_async = {
         let host = Rc::clone(host);
@@ -317,7 +305,10 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
                 asset_service(&this, "CreateEditableMeshAsync")?;
                 let _ = content_argument(lua, &host, &content, "CreateEditableMeshAsync")?;
                 editable_mesh_options(options.as_ref())?;
-                Err::<Value, _>(editable_unavailable("CreateEditableMeshAsync", "EditableMesh"))
+                Err::<Value, _>(editable_unavailable(
+                    "CreateEditableMeshAsync",
+                    "EditableMesh",
+                ))
             },
         )?
     };
@@ -472,15 +463,15 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         let host = Rc::clone(host);
         lua.create_function(move |lua, (this, decal): (AnyUserData, Value)| {
             asset_service(&this, "GetComposedDecalLayers")?;
-            let _ = content_argument(lua, &host, &decal, "GetComposedDecalLayers")
-                .ok();
+            let _ = content_argument(lua, &host, &decal, "GetComposedDecalLayers").ok();
             Err::<Value, _>(not_enabled("GetComposedDecalLayers"))
         })?
     };
-    let create_texture = lua.create_function(move |_, (this, _content): (AnyUserData, Value)| {
-        asset_service(&this, "CreateTextureAsync")?;
-        Err::<Value, _>(not_enabled("CreateTextureAsync"))
-    })?;
+    let create_texture =
+        lua.create_function(move |_, (this, _content): (AnyUserData, Value)| {
+            asset_service(&this, "CreateTextureAsync")?;
+            Err::<Value, _>(not_enabled("CreateTextureAsync"))
+        })?;
 
     // Remote and Studio-only members. Their argument checks run where the
     // reference performs them before contacting the service.
@@ -631,11 +622,13 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         asset_service(&this, "GetGamePlacesAsync")?;
         Err::<Value, _>(remote("GetGamePlacesAsync", "place list service"))
     })?;
-    let package_assets =
-        lua.create_function(move |_, (this, _package): (AnyUserData, i64)| {
-            asset_service(&this, "GetAssetIdsForPackageAsync")?;
-            Err::<Value, _>(remote("GetAssetIdsForPackageAsync", "asset delivery service"))
-        })?;
+    let package_assets = lua.create_function(move |_, (this, _package): (AnyUserData, i64)| {
+        asset_service(&this, "GetAssetIdsForPackageAsync")?;
+        Err::<Value, _>(remote(
+            "GetAssetIdsForPackageAsync",
+            "asset delivery service",
+        ))
+    })?;
     let bundle_details = lua.create_function(move |_, (this, _bundle): (AnyUserData, i64)| {
         asset_service(&this, "GetBundleDetailsAsync")?;
         Err::<Value, _>(remote("GetBundleDetailsAsync", "catalog service"))
@@ -650,10 +643,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     })?;
     let latest_version = lua.create_function(move |_, (this, _asset): (AnyUserData, Value)| {
         asset_service(&this, "GetLatestVersionUriAsync")?;
-        Err::<Value, _>(remote(
-            "GetLatestVersionUriAsync",
-            "asset version service",
-        ))
+        Err::<Value, _>(remote("GetLatestVersionUriAsync", "asset version service"))
     })?;
     let search_audio = lua.create_function(move |_, (this, _params): (AnyUserData, Value)| {
         asset_service(&this, "SearchAudioAsync")?;
@@ -734,7 +724,10 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     methods.push(("CreateAssetAsync", create_asset));
     methods.push(("CreateAssetVersionAsync", create_asset_version));
     methods.push(("CreatePlaceAsync", create_place));
-    methods.push(("CreatePlaceInPlayerInventoryAsync", create_place_in_inventory));
+    methods.push((
+        "CreatePlaceInPlayerInventoryAsync",
+        create_place_in_inventory,
+    ));
     methods.push(("CreateDataModelContentAsync", data_model_content));
     methods.push(("SavePlaceAsync", save_place));
     methods.push(("LoadAssetAsync", load_asset));
@@ -749,10 +742,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     methods.push(("SearchAudioAsync", search_audio));
     methods.push(("GetComposedDecalLayers", composed_layers));
     methods.push(("PromptCreatePlatformContentAsync", prompt_create_content));
-    methods.push((
-        "PromptImportAnimationClipFromVideoAsync",
-        prompt_animation,
-    ));
+    methods.push(("PromptImportAnimationClipFromVideoAsync", prompt_animation));
 
     let mut state = host.borrow_mut();
     for (name, function) in methods {

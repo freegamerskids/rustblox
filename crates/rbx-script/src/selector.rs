@@ -50,9 +50,15 @@ impl Literal {
 #[derive(Debug, Clone, PartialEq)]
 enum Condition {
     /// `[property = value]`; a missing value matches any stored value.
-    Property { name: String, value: Option<Literal> },
+    Property {
+        name: String,
+        value: Option<Literal>,
+    },
     /// `[$attribute]` or `[$attribute = value]`.
-    Attribute { name: String, value: Option<Literal> },
+    Attribute {
+        name: String,
+        value: Option<Literal>,
+    },
     /// `:not(compound)`.
     Not(Box<Compound>),
 }
