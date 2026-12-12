@@ -411,6 +411,34 @@ fn hidden_automatic_text_still_measures_its_bounds() {
 }
 
 #[test]
+fn wrapped_automatic_text_wraps_inside_the_parent_width() {
+    // A Foundation text column: an auto-height frame holding an auto-xy,
+    // wrapped label. Measuring the label against the parent's tentative
+    // zero width used to wrap every character into a one-column box.
+    let mut outer = frame(1, 0.0, 0.0, 200.0, 0.0);
+    outer.automatic_size = AutomaticSize::Y;
+    let mut props = TextProps::new("one two three four five six seven eight nine ten");
+    props.text_size = 10.0;
+    props.wrapped = true;
+    let mut label = text_label(2, props);
+    label.automatic_size = AutomaticSize::XY;
+    label.size = UDim2::default();
+    outer.children.push(object(label));
+    let laid = layout(&screen(1, vec![object(outer)]));
+    let label = node(&laid, 2);
+    assert!(
+        label.absolute_size.x > 50.0,
+        "wrapped auto text width: {:?}",
+        label.absolute_size
+    );
+    assert!(
+        label.absolute_size.y > 10.0,
+        "wrapped auto text height: {:?}",
+        label.absolute_size
+    );
+}
+
+#[test]
 fn hidden_parents_still_lay_out_their_visibly_flagged_children() {
     let mut parent = frame(1, 0.0, 0.0, 200.0, 100.0);
     parent.visible = false;

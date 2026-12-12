@@ -321,7 +321,13 @@ impl TextLayout {
                 if wrapped && index != last {
                     continue;
                 }
-                let width = line_width(line);
+                // The glyphs are shaped with ligature and kerning substitution,
+                // so the drawn extent can be narrower than the sum of the
+                // unshaped cluster advances. Truncation is decided on the
+                // shaped extent; otherwise a label sized exactly to its
+                // `AutomaticSize` text loses a character to the ellipsis.
+                let mut unlimited = -1;
+                let width = runs_extent(&build_runs(line, &mut unlimited, font));
                 if width > content_size.x + EPSILON {
                     let ellipsis_width = font.advance("...", &base_with_size(&base, text_size));
                     let cut = truncate_line(

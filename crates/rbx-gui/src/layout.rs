@@ -500,10 +500,12 @@ impl<'a> Builder<'a> {
             if node.automatic_size.has_x() {
                 unscaled.x = base
                     .x
-                    .max((extent.x + pads.horizontal()) / safe_scale(scale));
+                    .max(((extent.x + pads.horizontal()) / safe_scale(scale)).ceil());
             }
             if node.automatic_size.has_y() {
-                unscaled.y = base.y.max((extent.y + pads.vertical()) / safe_scale(scale));
+                unscaled.y = base
+                    .y
+                    .max(((extent.y + pads.vertical()) / safe_scale(scale)).ceil());
             }
         }
         if let Some(size) = placement.slot.and_then(|slot| slot.size) {
@@ -741,14 +743,15 @@ impl<'a> Builder<'a> {
         let mut image_resample = crate::enums::ResampleMode::Default;
         if let Content::Text(props) = &node.content {
             let constraint = text_size_constraint(node);
-            text = Some(TextLayout::compute_scaled(
+            let layout = TextLayout::compute_scaled(
                 props,
                 content_size,
                 constraint,
                 false,
                 scale,
                 self.font,
-            ));
+            );
+            text = Some(layout);
         } else if let Content::Image(props) = &node.content {
             image = Some(ImageLayout::compute(props, absolute_size));
             image_color = props.color;
@@ -918,9 +921,30 @@ impl<'a> Builder<'a> {
         );
         match &node.content {
             Content::Text(props) => {
+                // An automatically sized, unwrapped label takes its natural
+                // glyph width; measuring it in a zero-width box would wrap or
+                // truncate every line to nothing. A wrapped label measures
+                // inside the width its parent offers.
+                let mut measure_size = content_size;
+                if node.automatic_size.has_x() {
+                    measure_size.x = if props.wrapped {
+                        // Wrapped text wraps inside the width its parent
+                        // offers. With no parent bound available (an
+                        // automatic-sized ancestor still at its tentative
+                        // size), measure the natural line instead of wrapping
+                        // every character into a one-column box.
+                        if parent_content_size.x > 0.0 {
+                            parent_content_size.x
+                        } else {
+                            1.0e6
+                        }
+                    } else {
+                        1.0e6
+                    };
+                }
                 TextLayout::compute_scaled(
                     props,
-                    content_size,
+                    measure_size,
                     text_size_constraint(node),
                     node.automatic_size.has_y(),
                     scale_product(node),
@@ -1023,7 +1047,7 @@ impl<'a> Builder<'a> {
         node: &ObjectNode,
         absolute_size: Vector2,
         content_size: Vector2,
-        parent_content_size: Vector2,
+        _parent_content_size: Vector2,
     ) -> Vector2 {
         let layout = child_layout(node);
         let mut items = Vec::new();
@@ -1076,7 +1100,6 @@ impl<'a> Builder<'a> {
             extent.x = extent.x.max((local.x + item.natural.x).max(0.0));
             extent.y = extent.y.max((local.y + item.natural.y).max(0.0));
         }
-        let _ = parent_content_size;
         extent
     }
 
@@ -1096,10 +1119,32 @@ impl<'a> Builder<'a> {
             if node.automatic_size.has_x() {
                 unscaled.x = base
                     .x
-                    .max((extent.x + pads.horizontal()) / safe_scale(scale));
+                    .max(((extent.x + pads.horizontal()) / safe_scale(scale)).ceil());
             }
             if node.automatic_size.has_y() {
-                unscaled.y = base.y.max((extent.y + pads.vertical()) / safe_scale(scale));
+                unscaled.y = base
+                    .y
+                    .max(((extent.y + pads.vertical()) / safe_scale(scale)).ceil());
+            }
+        }
+        if node.automatic_size == AutomaticSize::None && (base.x == 0.0 || base.y == 0.0) {
+            // An AutomaticSize ancestor sizes to its descendants, including a
+            // full-scale child whose scale resolves against the ancestor's
+            // still-zero tentative size. Use that child's content on the zero
+            // axes, but not a fixed non-zero size, so a full-size column
+            // participates in the parent's automatic height.
+            let tentative = Vector2::new(base.x * scale, base.y * scale);
+            let pads = padding_edges(node, tentative);
+            let extent = self.measure_content(node, tentative, parent_content_size);
+            if base.x == 0.0 {
+                unscaled.x = unscaled
+                    .x
+                    .max(((extent.x + pads.horizontal()) / safe_scale(scale)).ceil());
+            }
+            if base.y == 0.0 {
+                unscaled.y = unscaled
+                    .y
+                    .max(((extent.y + pads.vertical()) / safe_scale(scale)).ceil());
             }
         }
         let mut size = unscaled;
