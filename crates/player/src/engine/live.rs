@@ -29,7 +29,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rbx_assets::AssetKind;
@@ -1717,14 +1717,18 @@ impl RtcioProbeReport {
 /// [`RtcioProbeAttempt::error`] instead, because partial progress is the
 /// result.
 pub fn probe_rtcio(ticket: &PlaceTicket, wait: Duration) -> Result<RtcioProbeReport, LiveError> {
+    if quinn_log_enabled() {
+        install_quinn_logger();
+    }
     let join = ticket.join();
     let rtcio = match join.rbx_transport() {
         Ok(Some(rtcio)) => rtcio,
         Ok(None) => return Err(LiveError::RbxTransport(RbxTransportJoinError::NotEnabled)),
         Err(error) => return Err(LiveError::RbxTransport(error.clone())),
     };
+    let max_attempts = max_probe_attempts();
     let mut attempts = Vec::new();
-    for sni in [RtcioSni::EdgeAddress, RtcioSni::Hostname] {
+    'outer: for sni in [RtcioSni::EdgeAddress, RtcioSni::Hostname] {
         let mut reached_tls = false;
         for token in [
             TokenAdoption::KeepJoinToken,
@@ -1739,6 +1743,9 @@ pub fn probe_rtcio(ticket: &PlaceTicket, wait: Duration) -> Result<RtcioProbeRep
             let attempt = probe_attempt(ticket, join, rtcio, sni, token, &label, wait);
             reached_tls |= attempt.reached(RtcioProbeStage::TlsEstablished);
             attempts.push(attempt);
+            if attempts.len() >= max_attempts {
+                break 'outer;
+            }
         }
         if reached_tls {
             break;
@@ -1912,6 +1919,54 @@ impl EdgeEnvelope for StageEnvelope {
     }
 }
 
+/// Whether the live probe prints quinn's own transport diagnostics.
+fn quinn_log_enabled() -> bool {
+    matches!(
+        std::env::var("RUSTBLOX_RTCIO_QUINN_LOG").ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "on")
+    )
+}
+
+/// A stderr logger for quinn and rbx-rtcio records only.
+struct QuinnLogger;
+
+impl log::Log for QuinnLogger {
+    fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        let target = record.target();
+        if target.starts_with("quinn")
+            || target.starts_with("rustls")
+            || target.starts_with("rbx_rtcio")
+        {
+            eprintln!("rtcio-log [{} {target}] {}", record.level(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static QUINN_LOGGER: QuinnLogger = QuinnLogger;
+static QUINN_LOGGER_ONCE: Once = Once::new();
+
+fn install_quinn_logger() {
+    QUINN_LOGGER_ONCE.call_once(|| {
+        let _ = log::set_logger(&QUINN_LOGGER);
+        log::set_max_level(log::LevelFilter::Trace);
+    });
+}
+
+/// The largest number of probe attempts to run (diagnostic override).
+fn max_probe_attempts() -> usize {
+    std::env::var("RUSTBLOX_RTCIO_MAX_ATTEMPTS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(usize::MAX)
+}
+
 /// Whether the live probe writes the QUIC bytes for offline analysis.
 fn capture_enabled() -> bool {
     matches!(
@@ -2054,7 +2109,7 @@ struct ProbeCapture {
     label: String,
     stamp: String,
     start: Instant,
-    client_initial: Option<CaptureDatagram>,
+    client_initials: Vec<CaptureDatagram>,
     retry: Option<CaptureDatagram>,
     server_initials: Vec<CaptureDatagram>,
     inbound: Vec<serde_json::Value>,
@@ -2081,7 +2136,7 @@ impl ProbeCapture {
             label: label.to_owned(),
             stamp,
             start: Instant::now(),
-            client_initial: None,
+            client_initials: Vec::new(),
             retry: None,
             server_initials: Vec::new(),
             inbound: Vec::new(),
@@ -2102,13 +2157,16 @@ impl ProbeCapture {
     }
 
     fn record_outbound(&mut self, datagram: &[u8]) {
-        if self.client_initial.is_some() {
+        const MAX_CLIENT_INITIALS: usize = 8;
+        if self.client_initials.len() >= MAX_CLIENT_INITIALS {
             return;
         }
         if let Some(header) = parse_quic_long(datagram)
             && header.form == "long/initial"
         {
-            self.client_initial = Some(self.save("client-initial-1.bin", datagram, &header));
+            let file = format!("client-initial-{}.bin", self.client_initials.len() + 1);
+            let captured = self.save(&file, datagram, &header);
+            self.client_initials.push(captured);
         }
     }
 
@@ -2149,9 +2207,10 @@ impl ProbeCapture {
             "schema": "rtcio-live-capture-v1",
             "label": self.label,
             "utc": self.stamp,
-            "client_initial": self.client_initial,
-            "our_scid": self.client_initial.as_ref().map(|item| item.scid.clone()),
-            "pre_retry_dcid": self.client_initial.as_ref().map(|item| item.dcid.clone()),
+            "client_initial": self.client_initials.first(),
+            "client_initials": &self.client_initials,
+            "our_scid": self.client_initials.first().map(|item| item.scid.clone()),
+            "pre_retry_dcid": self.client_initials.first().map(|item| item.dcid.clone()),
             "retry": self.retry,
             "retry_scid": self.retry.as_ref().map(|item| item.scid.clone()),
             "retry_token_hex": self.retry.as_ref().map(|item| item.token.clone()),
