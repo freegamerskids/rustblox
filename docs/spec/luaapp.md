@@ -668,6 +668,16 @@ Roblox files.
   signal once delivery has started, and `player app --deep-link <URL>` feeds
   it. `GetLastLuaUrl` is answered. The app registers its 157 route patterns
   with no Lua callback, because this signal path is the router hook.
+- **Native-shell channel.** `MemStorageService` carries the app's native-shell
+  events. The service implements `Bind`, `BindAndFire` and `Fire` with the
+  observable semantics the shell relies on: a binding callback receives the
+  fired string, `BindAndFire` replays the stored item, and `Disconnect`
+  removes the binding. The app binds `NativeShellEvent` at startup (the
+  receiver logs out on `NETWORK_ERROR_401`) and `BindAndFire`s the settings and
+  policy stores.
+- **Players identity.** `Players:GetUserId` is core-only and returns the
+  nominated local user id; the app's local-user thunk reads it before it
+  builds its user model.
 - **Headless.** The app is driven through the same `PlayHost`/`FrameDriver`
   path as `player play`; `--capture`, `--capture-every`, `--capture-dir`,
   `--input-script` and `--size` produce PNG captures in

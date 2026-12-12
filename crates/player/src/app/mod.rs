@@ -277,6 +277,25 @@ impl App {
         engine.install_app_core_gui(&patch)?;
         let player = install_local_player(engine.context().dom().as_ref(), &user)?;
         engine.context_mut().set_local_user_id(Some(user.id));
+        // The native shell seeds the home-page session's OmniSessionId before
+        // the shell's first feed request; without it the app sends an empty
+        // sessionId, which discovery rejects.
+        let omni_session = engine.context().generate_guid();
+        let request_id = engine.context().generate_guid();
+        for session in [
+            "HomePageSessionInfo",
+            "homePageSessionInfo",
+            "HomePageSession",
+        ] {
+            engine.context_mut().set_session_metadata(
+                session,
+                "OmniSessionId",
+                omni_session.clone(),
+            );
+            engine
+                .context_mut()
+                .set_session_metadata(session, "RequestId", request_id.clone());
+        }
         seed_app_storage(engine.context_mut(), &user, &options.locale);
         let network: Rc<RefCell<dyn NetworkService>> = Rc::new(RefCell::new(AppNetwork {
             local_player: player.referent(),
@@ -528,7 +547,7 @@ fn seed_app_storage(context: &mut rbx_script::ScriptContext, user: &LocalUser, l
         ("DisplayName", user.display_name.clone()),
         ("Membership", "None".to_owned()),
         ("IsUnder13", "false".to_owned()),
-        ("WebLogin", "true".to_owned()),
+        ("WebLogin", "1".to_owned()),
         ("CountryCode", "US".to_owned()),
         ("RobloxLocaleId", locale.to_owned()),
         ("SignupActionRequired", "false".to_owned()),
