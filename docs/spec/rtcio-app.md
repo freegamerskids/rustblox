@@ -307,7 +307,8 @@ Session-id provenance: the live join script's top-level `SessionId` is
 `0x8A` (and the `0x90` document). Empty and synthetic values both close, so
 the server is not merely checking presence or length. Whether the merged
 `[peer+0xef8]` SessionId is this same top-level value or the decrypted
-server-field value remains OPEN and is the leading candidate for the close.
+server-field value remains OPEN. Session-id content is **not** the close
+trigger (§8.2): the same close arrives with no join payload sent at all.
 
 `0x8A` field order in our encoder matches
 `docs/spec/join-ticket-encryption.md` §6.1 exactly: `8A`, `UserId`, ticket,
@@ -315,6 +316,73 @@ protocol version, 58-byte `security_key`, platform, product, ticket hash,
 ticket hash xor `0xF4520FF3`, empty `crypto_hash`, `SessionId`,
 `0xC001CAFE`. The build constants from that spec are already wired in; they
 are not the cause.
+
+### 8.2 Close-trigger experiments (2026-12-12)
+
+All rows are fresh joins, keep-token, drained receive, with a 3–9 s
+observation window. “Close” means the edge sent
+`APPLICATION_CLOSE { error_code: 0, reason: "" }`.
+
+| Row | What the client did | Result |
+|---|---|---|
+| A idle after acks | opened app-0 + app-4 control + data, sent `OpenReliableChannelControl`, waited for both `00 00` acks, then sent **no join payload** | close **2 ms after the acks**, with zero join data |
+| B one packet at a time | after acks, `0x90` only, then 500 ms steps | close 5 ms after `0x90`; `0x92`/`0x8A`/`0x8F` never sent |
+| C garbage | after acks, one 16-byte app-4 payload, no packet id | close 8 ms after it |
+| D server-stream write | opened no client channels; attempted to write on a server-initiated stream | server opened no uni streams and did not close for 30 s; the local join timeout fired |
+| E no channels | opened and sent nothing | server did not close for 30 s; local timeout |
+| F control replies | after acks, echoed `00 00` / sent `01 08 …` / both on the control streams | close 2–9 ms after the reply; no change |
+| controls only, with `OpenReliable` | app-0 + app-4 control, data channel not opened | close 2–8 ms after the acks |
+| controls only, **no open message** | app-0 + app-4 control; no `OpenReliableChannelControl` | server still opened both uni streams and sent `00 00` acks; **no close for 4–9 s** |
+| app-4 control only | only the app-4 control stream + `OpenReliable` | server opened both control streams, acked, then closed 2 ms later |
+| app-0 only | only the app-0 control stream, no message | server opened nothing and did not close |
+| open message delayed 200–1000 ms | control streams opened, `OpenReliable` sent after the server’s streams/acks had arrived | **no close** for 4–9 s; the full `0x90/0x92/0x8A/0x8F` join was sent, but the server sent no schema packet, no join data and no reply |
+| delayed open + data after acks | control handshake delayed, data channel opened only after acks | same: no close, join sent, no server reply |
+
+Conclusion: the immediate close is triggered by sending
+`OpenReliableChannelControl` **before the server’s own control streams/acks
+have been observed**, not by the join content, the ticket, the security key or
+the 0x8A body. With the open message delayed, the connection stays open, but
+the edge still does not answer the join: the control handshake/schema stage is
+incomplete. The earlier content matrix (§8.1) is therefore downstream of this
+control-ordering bug.
+
+### 8.3 Message shape sent for `0x90`
+
+Live `0x90` payload was 10,083 bytes, beginning
+`90 00 df 4e 7b 22 41 50` (`0x90`, one flag byte `00`, a 2-byte LEB128 JSON
+length, then `{"AP…`). On the wire it is:
+
+```
+06 01 04 00 00 00 00       RtcIo stream header: magic 6, version 1, app 4, channel 0
+67 63                      size prefix: 2-byte form, length 10,083
+90 00 df 4e 7b 22 41 50 …  classic 0x90 packet
+```
+
+There is **no extra `MegaReplicator`/item header** in our send. If 0.750
+requires one, it is missing; the surface map below does not prove it does.
+
+### 8.4 Surface-map cross-check (MED-LOW)
+
+`freegamerskids/rbx-rust` `docs/re/network.md` is an owner-supplied surface map
+of Roblox Studio build `e13de4601948480e`. Its build date is **Aug 14 2026**,
+older than our Player (`0.750.0.7502041`, embedded build stamp 2026-10-16);
+it is a symbol/string map, not a wire spec. Treat its structure as MED-LOW.
+Its §2 ordering (SchemaDefinitionPacket → JoinDataItem → auth →
+time sync) is not supported as authoritative for 0.750 and is contradicted by
+our live observation that the edge sends no schema packet or join data at all
+before closing. The map’s useful structural facts: RtcIo carries a
+`MegaReplicator` over `NetworkStream` model, and security-key mismatch is a
+named disconnect reason rather than a bare application close. Do not vendor
+the file; cite the repository document.
+
+Player strings for the Studio-only flags exist — `rbxTransportPort` (6),
+`rbxTransportToken` (7), `DebugLocalRccServerConnection` (2) — so the Player
+likely accepts them, but string presence is not proof of parsing. MED.
+
+`0x8A` field order in our encoder matches
+`docs/spec/join-ticket-encryption.md` §6.1 exactly: `8A`, `UserId`, ticket,
+protocol version, 58-byte `security_key`, platform, product, ticket hash,
+ticket hash xor `0xF4520FF3`, empty `crypto_hash`, `SessionId`,
 
 ## 9. Keys: exporter labels, install and use
 
