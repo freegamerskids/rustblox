@@ -3,10 +3,11 @@
 //! The reference uploads baked cloud distance-field, detail and advection
 //! textures. rustblox has no such content, so the renderer builds its own
 //! periodic volume: the red channel is the low-frequency billow field that
-//! coverage thresholds, the green channel is the high-frequency detail that
-//! erodes cloud edges, and the blue channel is a second detail octave kept
-//! for tuning. The volume is generated once per process and uploaded as an
-//! `Rgba8Unorm` `texture_3d`.
+//! coverage thresholds, green and blue are finer detail octaves that erode
+//! the edge, and alpha is a broad weather field that varies coverage over
+//! the sky so the wrapped volume does not read as one repeated tile. The
+//! volume is generated once per process and uploaded as an `Rgba8Unorm`
+//! `texture_3d`.
 //!
 //! The noise is a periodic value-noise fBm. Every octave's lattice period
 //! divides the volume resolution, so the texture wraps seamlessly under the
@@ -106,9 +107,15 @@ fn build() -> Vec<u8> {
     let warp_x = [(2, 2, 1, 1.0), (4, 4, 2, 0.5)];
     let warp_y = [(3, 3, 1, 1.0), (6, 6, 2, 0.5)];
     let warp_z = [(2, 2, 1, 1.0), (4, 4, 1, 0.5)];
+    let warp2_x = [(4, 4, 2, 0.6), (8, 8, 4, 0.4)];
+    let warp2_y = [(6, 6, 2, 0.6), (12, 12, 4, 0.4)];
+    let warp2_z = [(4, 4, 2, 0.6), (8, 8, 2, 0.4)];
     let billow = [(4, 4, 2, 0.55), (8, 8, 3, 0.30), (16, 16, 4, 0.15)];
     let detail = [(12, 12, 4, 0.50), (24, 24, 6, 0.30), (48, 48, 8, 0.20)];
     let wispy = [(20, 20, 8, 0.6), (40, 40, 12, 0.4)];
+    // One broad field over the whole periodic volume: two cells across the
+    // repeat, so coverage drifts from broken to overcast across the sky.
+    let weather = [(2, 2, 2, 0.65), (4, 4, 4, 0.35)];
     for z in 0..NOISE_SIZE {
         for y in 0..NOISE_SIZE {
             for x in 0..NOISE_SIZE {
@@ -122,10 +129,18 @@ fn build() -> Vec<u8> {
                 let wx = fbm(u, v, w, &warp_x, 0x51ed_2701) - 0.5;
                 let wy = fbm(u, v, w, &warp_y, 0x7f4a_7c15) - 0.5;
                 let wz = fbm(u, v, w, &warp_z, 0x2545_f491) - 0.5;
+                // A second, higher-frequency warp rides on the first. The
+                // single warp leaves the billow lattice regular enough to
+                // see one cell shape repeat across the sky; the extra
+                // displacement over medium scales breaks that alignment
+                // without changing the field's distribution.
+                let wx2 = fbm(u + 0.37, v - 0.21, w + 0.11, &warp2_x, 0x68e3_1f0d) - 0.5;
+                let wy2 = fbm(u - 0.19, v + 0.41, w - 0.07, &warp2_y, 0x1b87_3c55) - 0.5;
+                let wz2 = fbm(u + 0.53, v + 0.13, w + 0.29, &warp2_z, 0x70a4_9e11) - 0.5;
                 let raw = fbm(
-                    u + wx * warp,
-                    v + wy * warp,
-                    w + wz * warp * 0.5,
+                    u + wx * warp + wx2 * 0.25,
+                    v + wy * warp + wy2 * 0.25,
+                    w + wz * warp * 0.5 + wz2 * 0.20,
                     &billow,
                     0x9e37_79b9,
                 );
@@ -135,15 +150,20 @@ fn build() -> Vec<u8> {
                 let base = 0.5 + (raw - 0.5) * 2.6;
                 let eroded = fbm(u, v, w, &detail, 0x85eb_ca6b);
                 let wisp = fbm(u, v, w, &wispy, 0xc2b2_ae35);
+                let weather = fbm(u, v, w, &weather, 0x4f1b_bcd3);
                 // Stretch the detail fields about their midpoints so the
                 // erosion has a useful range.
                 let red = base.clamp(0.0, 1.0);
                 let green = (0.5 + (eroded - 0.5) * 2.2).clamp(0.0, 1.0);
                 let blue = (0.5 + (wisp - 0.5) * 2.4).clamp(0.0, 1.0);
+                // The two-cell octave dominates the weather fBm and its
+                // lattice mean is 0.57; recentre there so the shader's
+                // zero-mean modulation does not shift coverage.
+                let alpha = (0.5 + (weather - 0.57) * 1.8).clamp(0.0, 1.0);
                 data.push((red * 255.0).round() as u8);
                 data.push((green * 255.0).round() as u8);
                 data.push((blue * 255.0).round() as u8);
-                data.push(255);
+                data.push((alpha * 255.0).round() as u8);
             }
         }
     }
@@ -212,12 +232,15 @@ mod tests {
     fn the_volume_has_the_expected_size_and_spread() {
         let bytes = noise_bytes();
         assert_eq!(bytes.len(), NOISE_SIZE * NOISE_SIZE * NOISE_SIZE * 4);
-        let reds: Vec<f32> = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|texel| texel[0] as f32 / 255.0)
-            .collect();
+        let channel = |index: usize| -> Vec<f32> {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|texel| texel[index] as f32 / 255.0)
+                .collect()
+        };
+        let reds = channel(0);
         let mean = reds.iter().sum::<f32>() / reds.len() as f32;
         let variance = reds
             .iter()
@@ -226,7 +249,21 @@ mod tests {
             / reds.len() as f32;
         assert!((mean - 0.5).abs() < 0.05, "field mean {mean}");
         assert!(variance.sqrt() > 0.1, "field is too flat: {variance}");
-        assert!(bytes.as_chunks::<4>().0.iter().all(|texel| texel[3] == 255));
+        // The alpha weather field varies over large regions so the shader
+        // can raise and lower coverage; a constant alpha would reintroduce
+        // the repeated-tile look.
+        let alphas = channel(3);
+        let alpha_mean = alphas.iter().sum::<f32>() / alphas.len() as f32;
+        let alpha_variance = alphas
+            .iter()
+            .map(|value| (value - alpha_mean) * (value - alpha_mean))
+            .sum::<f32>()
+            / alphas.len() as f32;
+        assert!((alpha_mean - 0.5).abs() < 0.08, "weather mean {alpha_mean}");
+        assert!(
+            alpha_variance.sqrt() > 0.15,
+            "weather is too flat: {alpha_variance}"
+        );
     }
 
     #[test]

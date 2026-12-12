@@ -50,6 +50,9 @@ pub(crate) struct Targets {
     pub width: u32,
     pub height: u32,
     pub scene: TextureWithView,
+    /// Half-resolution cloud radiance and coverage. The scene composite
+    /// samples it with the reference's 3×3 tent, so the layer is softened by
+    /// the upsample instead of ending on a full-resolution mask edge.
     pub clouds: TextureWithView,
     pub depth: TextureWithView,
     pub a: TextureWithView,
@@ -107,8 +110,8 @@ impl Targets {
             clouds: create_texture(
                 device,
                 "rbx-render cloud layer",
-                width,
-                height,
+                (width / 2).max(1),
+                (height / 2).max(1),
                 super::pipelines::HDR_FORMAT,
                 hdr_usage,
             ),

@@ -865,31 +865,57 @@ is read when the reflection database has one.
    `CloudsWindGenReflectionMapFS` writes the low-resolution cloud map used for
    reflections.
 
-**Our implementation.** `shaders/clouds.wgsl` marches one shadowless cloud
-layer at full render resolution and `shaders/cloud_composite.wgsl` tent-filters
-it into the scene. The field is our own deterministic 64³ `Rgba8Unorm` value
-noise volume (`gpu/clouds.rs`): `R` is a domain-warped billow field, `G` and
-`B` are detail octaves. Cloud coordinates are the perspective projection of a
-layer at `1200` studs with a `300`-stud slab, one noise repeat per `3000`
-studs, advected by `Workspace.GlobalWind` and the run clock. The density is
+**Our implementation.** `shaders/clouds.wgsl` marches one cloud layer at half
+render resolution and `shaders/cloud_composite.wgsl` tent-filters it into the
+scene, the same resolution split as the reference chain. The field is our own
+deterministic 64³ `Rgba8Unorm` value noise volume (`gpu/clouds.rs`): `R` is a
+domain-warped billow field with two warps at different scales, `G` and `B` are
+baked detail octaves, and `A` is a two-cell weather field. Cloud coordinates
+are the perspective projection of a layer at `1200` studs with a `300`-stud
+slab, one noise repeat per `4400` studs, advected by `Workspace.GlobalWind` and
+the run clock. A long-period warp and a two-sine drift, both functions of the
+view direction rather than the volume, bend and thin the field so the wrapped
+volume does not read as one repeated tile.
+
+Density is coverage erosion, not a mask:
 
 ```text
-field    = max(R + 0.95·(G − 0.5) + 0.40·(B − 0.5), 0)
-coverT   = Cover
-density  = clamp((coverT − field) · 3.5, 0, 1) · Density · profile(height)
+field    = R + 0.95·(0.58·(G − 0.5) + 0.36·(B − 0.5)) + 0.33·(G2 − 0.5)
+coverT   = clamp(Cover · mix(0.74, 1.20, drift) + 0.20·(A − 0.5), 0, 1)
+density  = clamp((coverT − field) / w, 0, 1) · Density · profile(height)
+w        = 0.055 + 0.110·coverT
 ```
 
-with a `smoothstep` window on the column height. 32 steps accumulate the same
-Beer–Lambert integrals as the reference; the extinction per fully covered
-column is `44`. Sun visibility is approximated analytically per sample as a
-column above the sample (`density · 44 · (1−height) / max(sun.y, 0.18)`) instead
-of reading the baked Beer shadow map; the phase is the analytic fit
-`0.22 + 1.9·max(mu,0)^8 + 0.12·max(−mu,0)^4`. Ambient is the surface ambient
-selection (`max(Ambient, OutdoorAmbient)` scaled by `AmbientOcclusionIntensity`
-plus `sky_irradiance` scaled by `EnvironmentDiffuseScale`), and the top of each
-column is lit more than its base. Near the horizon the compressed cloud band
-blends into the same sky radiance the sky pass drew, so the layer fades into the
-sky instead of ending on a seam.
+`G2` is the same volume sampled at `2.35×` scale, the reference's second detail
+frequency. The finite threshold width and the two detail fields feather the
+silhouette; a `smoothstep` window rounds the slab's top and bottom. `drift` is
+a low-frequency pair of view-direction sines so one part of the sky is broken
+and another nearly overcast, which breaks the remaining tile pattern.
+
+30 steps accumulate the same Beer–Lambert integrals as the reference; the
+extinction per fully covered column is `44`. Each step reads the volume once
+and the fine octave once; only inside cloud it takes a second sunward sample.
+The sunward margin difference drives a facing term, and the sunward density
+above the sample drives self-shadow:
+
+```text
+facing    = clamp(0.5 + 3.4·(margin − margin_sun), 0, 1)
+shadow    = 0.90·(1 − facing) + 1.70·margin_sun⁺·(1 − height) / max(sun.y, 0.12)
+sun_light = exp(−1.55·shadow) · (0.42 + 0.58·smoothstep(0, 0.85, height))
+phase     = 0.55 + 1.45·max(mu,0)^5 + 0.12·max(−mu,0)^3
+          + 0.55·max(mu,0)^3·(1 − density)
+```
+
+Direct light uses `sun_radiance`, which is warm near the horizon; ambient is
+the surface ambient selection with a cool `(0.72, 0.84, 1.05)` tint, occluded
+by the cloud above it. Lit surfaces are warm and shadowed surfaces cool, and
+the phase's forward lobe and thin-rim term add the sun-side scatter and silver
+lining. The layer fades with view elevation:
+`horizon = smoothstep(0.012, fade_end, direction.y)` with
+`fade_end = 0.16 + 0.16·(drift − 0.5) + noise`, where the noise term is taken
+from the first march sample. The composite blends both radiance and coverage
+into the sky radiance over `0.03 .. fade_end + 0.10`, so the bottom of the
+layer dissolves along cloud clusters instead of ending on one elevation line.
 
 Placement is exact and depth-free: the cloud target is filled before the scene
 pass, and the composite draws inside the scene pass immediately after the sky
@@ -906,21 +932,35 @@ checks: disabled equals clear bit for bit; Cover = 0 and Density = 0 equal
 clear; a repeated frame is identical; `Color` tints the layer; high cover
 covers more pixels than the default; every pixel covered by a wall is identical
 with and without clouds; and rays below the horizon stay cloudless. The
-deterministic volume is checked by `gpu::clouds` tests. The release-mode
-`gpu_cloud_pass_cost` run measures the pass at 1280×720 on the development
-RTX 3080: repeated runs put the cloud pass delta at 0.13–0.19 ms; the final
-run measured 0.19 ms (0.12 ms clear-sky frame, 0.31 ms with the default
-layer). That is well inside the 7 ms steady-state budget. Temporal
-reprojection was therefore left out: the single-frame, full-resolution result
-passes the visual and property checks at a cost that does not justify a
-history buffer or the ghosting it brings.
+deterministic volume and the half-resolution target are checked by
+`gpu::clouds` and `gpu::shaders` tests. Repeated release `gpu_cloud_pass_cost`
+runs at 1280×720 on the development RTX 3080 measured the cloud pass delta at
+0.02–0.16 ms (median 0.09 ms over twelve runs while the development desktop
+also used the GPU). That is well inside the 7 ms steady-state budget, so temporal
+reprojection stays out: the single-frame result passes the visual and property
+checks at a cost that does not justify a history buffer or its ghosting.
+
+Acceptance captures of `/tmp/showcase.rbxlx` (Cover 0.6, Density 0.7) are
+`target/headless/clouds/showcase-16.6.png`, `showcase-low-17.8.png` and
+`showcase-noon-12.0.png`; `target/headless/clouds/comparison.png` places the
+first beside the clearest cloud reference, `rbx-reference/114-ingame-default.png`,
+`before-after.png` pairs the landed layer with the result, and
+`detail-16.6.png` is a 2× crop of the final sky. `showcase-as-loaded.png`
+is the exact place as shipped, which uses the client's default clock.
+The client replica does not receive `Lighting.ClockTime` — the reflection dump
+marks it `NotReplicated` and replication has no `TimeOfDay` path — so the
+capture copies force the requested clock from a `LocalScript`; the cloud pass
+itself only consumes the resolved lighting snapshot.
 
 Differs by: no baked distance field, detail, advection or blue-noise textures;
-no Beer shadow map, ground `CloudsSunCover` map or reflection map; no
-half-resolution temporal reprojection (single frame, full resolution). The
-reference's sqrt-HDR target is unnecessary because our scene target is linear
-`Rgba16Float`. Particle, grass and surface shading do not yet read cloud
-shadows, so the layer does not darken the world below it.
+no Beer shadow map, ground `CloudsSunCover` map or reflection map; no temporal
+reprojection (single frame, half resolution plus the tent). The self-shadow is
+a local two-tap approximation, so it can miss shadow cast by a cloud cell more
+than one sample away. The horizon treatment is an elevation fade into the sky,
+not the reference's distance-prefiltered environment. The reference's sqrt-HDR
+target is unnecessary because our scene target is linear `Rgba16Float`.
+Particle, grass and surface shading do not yet read cloud shadows, so the layer
+does not darken the world below it.
 
 ### 2.20 Light grid, skylight and froxel clusters — `LightGridPointSplatFS`/`VS`, `SmoothClusterFSUnified`, `AdornObjectFS`, `SmoothClusterTileGen*`
 
