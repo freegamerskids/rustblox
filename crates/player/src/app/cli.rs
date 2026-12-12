@@ -39,6 +39,7 @@ App options:
   --client-version-upload <HASH>  Override the pinned client deploy hash
   --credential-file <FILE>  Read the .ROBLOSECURITY value from FILE
                       (default: the RUSTBLOX_ROBLOX_COOKIE environment variable)
+  --deep-link <URL>  Deliver one deep link to the app after it starts
   --user-id <ID>     Local user id when no credential authenticates (default 1)
   --fflag <NAME=VALUE>  Override one fast flag (repeatable)
   --locale <ID>      Client locale (default en-us)
@@ -92,6 +93,7 @@ pub fn run(
         locale: options.locale.clone(),
         flag_overrides: options.flags.clone(),
         credential_file: options.credential_file,
+        deep_link: options.deep_link,
         offline_user_id: options.user_id,
     };
     if options.headless {
@@ -226,6 +228,7 @@ struct Options {
     locale: String,
     flags: Vec<(String, String)>,
     credential_file: Option<PathBuf>,
+    deep_link: Option<String>,
     user_id: i64,
     width: u32,
     height: u32,
@@ -256,6 +259,7 @@ fn parse(args: &[OsString]) -> Result<Options, String> {
         locale: "en-us".to_owned(),
         flags: Vec::new(),
         credential_file: None,
+        deep_link: None,
         user_id: 1,
         width: 1280,
         height: 720,
@@ -331,6 +335,7 @@ fn parse(args: &[OsString]) -> Result<Options, String> {
             "--credential-file" => {
                 options.credential_file = Some(PathBuf::from(value("--credential-file")?))
             }
+            "--deep-link" => options.deep_link = Some(value("--deep-link")?),
             "--user-id" => {
                 let id = value("--user-id")?;
                 options.user_id = id

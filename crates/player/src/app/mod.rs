@@ -71,6 +71,8 @@ pub struct AppOptions {
     pub flag_overrides: Vec<(String, String)>,
     /// The caller's web session credential file.
     pub credential_file: Option<PathBuf>,
+    /// A deep link delivered to the app once its linking receiver starts.
+    pub deep_link: Option<String>,
     /// A synthetic local user when no credential authenticates.
     pub offline_user_id: i64,
 }
@@ -89,6 +91,7 @@ impl AppOptions {
             locale: "en-us".to_owned(),
             flag_overrides: Vec::new(),
             credential_file: None,
+            deep_link: None,
             offline_user_id: 1,
         }
     }
@@ -282,6 +285,12 @@ impl App {
         engine.context_mut().set_network_service(network);
         engine.install_package_fonts();
         engine.set_host_gui_layout();
+        if let Some(link) = options.deep_link.as_deref() {
+            engine
+                .context_mut()
+                .deliver_lua_url(link, None)
+                .map_err(EngineError::from)?;
+        }
         engine.boot();
         Ok(Self {
             engine,
