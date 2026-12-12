@@ -371,8 +371,10 @@ impl GuiTranslator {
             }
             GuiActionKind::TextBoxFocused => {
                 if let Some(instance) = self.instance(action.target).cloned() {
+                    let already_focused =
+                        matches!(instance.get_property("HasFocus"), Some(Variant::Bool(true)));
                     focus_text_box(&instance, &self.shared);
-                    if !self.shared.consume_focus_suppression(action.target) {
+                    if !already_focused && !self.shared.consume_focus_suppression(action.target) {
                         signals.push(GuiSignal::TextBoxFocused {
                             object: referent(action.target),
                         });
@@ -381,8 +383,12 @@ impl GuiTranslator {
             }
             GuiActionKind::TextBoxFocusReleased => {
                 if let Some(instance) = self.instance(action.target).cloned() {
+                    let already_blurred = matches!(
+                        instance.get_property("HasFocus"),
+                        Some(Variant::Bool(false))
+                    );
                     blur_text_box(&instance);
-                    if !self.shared.consume_release_suppression(action.target) {
+                    if !already_blurred && !self.shared.consume_release_suppression(action.target) {
                         signals.push(GuiSignal::TextBoxFocusLost {
                             object: referent(action.target),
                             enter_pressed: action.enter_pressed.unwrap_or(false),

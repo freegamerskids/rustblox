@@ -594,32 +594,10 @@ pub(crate) fn capture_focus(
     if previous == Some(referent) {
         return Ok(());
     }
-    let previous_instance = previous.and_then(|previous| host.borrow().instance(previous));
-    if let Some(previous_instance) = previous_instance {
-        let previous = previous_instance.referent();
-        write_property(
-            &previous_instance,
-            "HasFocus",
-            rbx_variant::Variant::Bool(false),
-        );
-        write_property(
-            &previous_instance,
-            "CursorPosition",
-            rbx_variant::Variant::Int32(-1),
-        );
-        write_property(
-            &previous_instance,
-            "SelectionStart",
-            rbx_variant::Variant::Int32(-1),
-        );
-        signal_api::fire_named(
-            lua,
-            host,
-            previous,
-            "FocusLost",
-            vec![Value::Boolean(false), Value::Nil],
-        )?;
-    }
+    // Move the engine focus before notifying the old box. A `FocusLost`
+    // handler that captures another box would otherwise re-enter this
+    // transition while the old box still reads as focused, firing
+    // `FocusLost` for it again.
     gui.capture_text_box_focus(referent);
     write_property(instance, "HasFocus", rbx_variant::Variant::Bool(true));
     let cleared = clear_text_on_focus(host, instance);
@@ -641,6 +619,32 @@ pub(crate) fn capture_focus(
         rbx_variant::Variant::Int32(cursor),
     );
     write_property(instance, "SelectionStart", rbx_variant::Variant::Int32(-1));
+    if let Some(previous) = previous {
+        if let Some(previous_instance) = host.borrow().instance(previous) {
+            write_property(
+                &previous_instance,
+                "HasFocus",
+                rbx_variant::Variant::Bool(false),
+            );
+            write_property(
+                &previous_instance,
+                "CursorPosition",
+                rbx_variant::Variant::Int32(-1),
+            );
+            write_property(
+                &previous_instance,
+                "SelectionStart",
+                rbx_variant::Variant::Int32(-1),
+            );
+        }
+        signal_api::fire_named(
+            lua,
+            host,
+            previous,
+            "FocusLost",
+            vec![Value::Boolean(false), Value::Nil],
+        )?;
+    }
     signal_api::fire_named(lua, host, referent, "Focused", Vec::new())?;
     Ok(())
 }

@@ -459,6 +459,13 @@ impl Session {
         let service: Rc<RefCell<dyn NetworkService>> = server_network.clone();
         server.context_mut().set_network_service(service);
         server.boot_profiled(phases.as_deref_mut().map(|phases| &mut phases.server_boot));
+        // Let the server's `PlayerAdded` handlers create per-player state the
+        // way the live join sequence does, without running a simulation or
+        // content frame. The snapshot then carries that state.
+        server
+            .context_mut()
+            .receive_network()
+            .map_err(|error| SessionError::Engine(error.into()))?;
 
         // Phase three: deliver each client's snapshot from the booted server.
         for index in 0..joins.len() {

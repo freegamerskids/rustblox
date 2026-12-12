@@ -435,6 +435,8 @@ pub(crate) struct HostState {
     pub(crate) protected_instances: HashSet<Ref>,
     /// Script-assigned callback members, keyed by instance and member name.
     pub(crate) callback_values: HashMap<(Ref, String), Function>,
+    /// Whether each stored callback was registered by a core script.
+    pub(crate) callback_core_owners: HashMap<(Ref, String), bool>,
     /// The generic not-implemented function answered for a reflected method
     /// that has no dedicated implementation, keyed by class and member name.
     pub(crate) unimplemented_methods: HashMap<(String, String), Function>,
@@ -642,6 +644,7 @@ impl HostState {
             set_core_callbacks: HashMap::new(),
             protected_instances: HashSet::new(),
             callback_values: HashMap::new(),
+            callback_core_owners: HashMap::new(),
             unimplemented_methods: HashMap::new(),
             instance_metatables: HashMap::new(),
             explicit_world_pivots: HashSet::new(),
@@ -1524,6 +1527,14 @@ impl ScriptContext {
             host.time += delta;
         }
         let _ = frame::run_frame(&self.lua, &self.state, delta, phases);
+    }
+
+    /// Runs the network receive/dispatch phase without advancing clocks or
+    /// simulation. The session uses it on the server after boot so
+    /// `Players.PlayerAdded` handlers create per-player state before the
+    /// join snapshot is built.
+    pub fn receive_network(&mut self) -> Result<(), ScriptError> {
+        crate::net::receive_phase(&self.lua, &self.state)
     }
 
     /// Creates an instance in the context's tree and flushes its events.

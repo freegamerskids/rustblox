@@ -141,9 +141,9 @@ print("client fired")
         output,
         [
             "[server] server ready",
+            "[server] server player added Player1",
             "[client1] client local Player1",
             "[client1] client fired",
-            "[server] server player added Player1",
             "[server] server got hello Player1",
             "[client1] client got pong:hello",
         ]

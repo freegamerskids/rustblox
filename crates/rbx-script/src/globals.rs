@@ -309,6 +309,19 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     crate::content::install(lua, host)?;
     crate::services_api::install(lua, host)?;
     legacy_globals(lua, host)?;
+    // Roblox's Luau adds `utf8.nfcnormalize`; the linked stdlib does not.
+    let utf8: Table = globals.get("utf8")?;
+    utf8.set(
+        "nfcnormalize",
+        lua.create_function(|lua, text: mlua::LuaString| {
+            let text = text.to_str().map_err(|_| {
+                mlua::Error::RuntimeError("invalid UTF-8 code point in string".to_owned())
+            })?;
+            let normalized: String =
+                unicode_normalization::UnicodeNormalization::nfc(text.chars()).collect();
+            Ok(lua.create_string(normalized))
+        })?,
+    )?;
 
     // Host errors surface as structured error objects; legacy callers pass
     // them straight to debug.traceback, which expects text.
@@ -800,6 +813,8 @@ fn fill_game_settings(
         )?;
     }
     service.set("ChatVisible", Value::Boolean(true))?;
+    service.set("ChatTranslationFTUXShown", Value::Boolean(true))?;
+    service.set("ChatTranslationEnabled", Value::Boolean(false))?;
     service.set("ControlMode", Value::Integer(0))?;
     service.set("ComputerCameraMovementMode", Value::Integer(0))?;
     service.set("ComputerMovementMode", Value::Integer(0))?;

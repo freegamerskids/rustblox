@@ -914,10 +914,22 @@ impl<'a> Builder<'a> {
         absolute_size: Vector2,
         parent_content_size: Vector2,
     ) -> Vector2 {
-        let pads = padding_edges(node, absolute_size);
+        // An automatic-sized container starts from a zero tentative size.
+        // Its scale-sized children then resolve to zero, so a wrapped label
+        // would collapse to its padding. Offer the enclosing content width
+        // instead; that is the space the container will occupy once its
+        // automatic size settles.
+        let available_size =
+            if node.automatic_size.has_x() && absolute_size.x == 0.0 && parent_content_size.x > 0.0
+            {
+                Vector2::new(parent_content_size.x, absolute_size.y)
+            } else {
+                absolute_size
+            };
+        let pads = padding_edges(node, available_size);
         let content_size = Vector2::new(
-            (absolute_size.x - pads.horizontal()).max(0.0),
-            (absolute_size.y - pads.vertical()).max(0.0),
+            (available_size.x - pads.horizontal()).max(0.0),
+            (available_size.y - pads.vertical()).max(0.0),
         );
         match &node.content {
             Content::Text(props) => {
@@ -965,7 +977,7 @@ impl<'a> Builder<'a> {
                     // size.
                     let children = self.measure_children(
                         node,
-                        absolute_size,
+                        available_size,
                         content_size,
                         parent_content_size,
                     );
@@ -973,10 +985,10 @@ impl<'a> Builder<'a> {
                 }
             }
             Content::Scrolling(_) => {
-                self.measure_children(node, absolute_size, content_size, parent_content_size)
+                self.measure_children(node, available_size, content_size, parent_content_size)
             }
             Content::None => {
-                self.measure_children(node, absolute_size, content_size, parent_content_size)
+                self.measure_children(node, available_size, content_size, parent_content_size)
             }
         }
     }

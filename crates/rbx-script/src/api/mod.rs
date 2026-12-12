@@ -850,6 +850,13 @@ pub(crate) fn write_property(
         match lua_to_variant(lua, host, value, Some(expected)) {
             Ok(variant) => variant,
             Err(error) => {
+                if std::env::var_os("RUSTBLOX_DEBUG_WRITE").is_some() {
+                    eprintln!(
+                        "[api-write-fail] {class}.{name} value={} ({}) expected={expected:?}: {error}",
+                        value.type_name(),
+                        value.to_string().unwrap_or_default()
+                    );
+                }
                 return Err(error);
             }
         }
@@ -1009,12 +1016,15 @@ pub(crate) fn write_callback(
     match value {
         Value::Nil => {
             host.borrow_mut().callback_values.remove(&key);
+            host.borrow_mut().callback_core_owners.remove(&key);
             Ok(true)
         }
         Value::Function(function) => {
+            let core = host.borrow().is_core_script_current();
             host.borrow_mut()
                 .callback_values
-                .insert(key, function.clone());
+                .insert(key.clone(), function.clone());
+            host.borrow_mut().callback_core_owners.insert(key, core);
             Ok(true)
         }
         _ => Err(ScriptError::InvalidPropertyType {

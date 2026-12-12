@@ -564,6 +564,12 @@ pub(crate) fn write_property(
     from_script: bool,
 ) -> Result<(), ScriptError> {
     let class = instance.class_name();
+    if from_script && class == "TextChatMessageProperties" {
+        host.borrow_mut()
+            .chat
+            .written_properties
+            .insert((instance.referent(), name.to_owned()));
+    }
     if std::env::var_os("RUSTBLOX_DEBUG_WRITE").is_some() && matches!(value, Value::Function(_)) {
         eprintln!("[write-fn] {class}.{name} from_script={from_script}");
     }
@@ -746,9 +752,12 @@ fn write_fallback(
         || metadata.property_type(class, name).is_some();
     if !known {
         if let Value::Function(function) = &value {
+            let core = host.borrow().is_core_script_current();
+            let key = (instance.referent(), name.to_owned());
             host.borrow_mut()
                 .callback_values
-                .insert((instance.referent(), name.to_owned()), function.clone());
+                .insert(key.clone(), function.clone());
+            host.borrow_mut().callback_core_owners.insert(key, core);
             return Ok(());
         }
         if metatable_newindex(lua, host, instance, name, &value)? {

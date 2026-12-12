@@ -144,6 +144,9 @@ pub(crate) struct InputRuntime {
     touch_screen: Cell<bool>,
     /// The observer installed on the service for synchronous GUI signals.
     observer: Rc<RefCell<super::gui_events::GuiDispatchObserver>>,
+    /// A script-requested text-box focus that may not be in the laid-out GUI
+    /// scene yet. The native service catches up once the box resolves.
+    direct_focus: RefCell<Option<rbx_variant::Ref>>,
 }
 
 /// The queryable state last read from the service.
@@ -250,6 +253,7 @@ impl InputRuntime {
             mouse_icon_enabled: Cell::new(true),
             touch_screen: Cell::new(false),
             observer,
+            direct_focus: RefCell::new(None),
         };
         runtime.refresh();
         runtime
@@ -458,6 +462,19 @@ impl InputRuntime {
 
     /// Reads the current service state into the mirror.
     fn refresh(&self) {
+        let direct = *self.direct_focus.borrow();
+        if let Some(referent) = direct {
+            let focused = self
+                .service
+                .borrow()
+                .get_focused_text_box()
+                .map(rbx_input::GuiTargetId::get);
+            if focused != Some(referent.get())
+                && let Some(target) = self.shared.resolve_target(referent)
+            {
+                self.service.borrow_mut().capture_text_box_focus(target);
+            }
+        }
         let service = self.service.borrow();
         let mut mirror = self.shared.mirror.borrow_mut();
         mirror.keys = service
@@ -501,7 +518,8 @@ impl InputRuntime {
             .collect();
         mirror.focused_text_box = service
             .get_focused_text_box()
-            .map(rbx_input::GuiTargetId::get);
+            .map(rbx_input::GuiTargetId::get)
+            .or_else(|| direct.map(|referent| referent.get()));
         mirror.navigation_gamepads = service.get_navigation_gamepads();
         mirror.bound_actions = service
             .context_action_ref()
@@ -1256,6 +1274,8 @@ fn remove_suppression(queue: &RefCell<Vec<u64>>, id: u64) -> bool {
 
 impl GuiInteraction for InputRuntime {
     fn capture_text_box_focus(&self, object: Ref) {
+        *self.direct_focus.borrow_mut() = Some(object);
+        self.shared.suppressed_focus.borrow_mut().push(object.get());
         self.pending_mutations
             .borrow_mut()
             .push(ServiceMutation::CaptureFocus(object));
@@ -1263,6 +1283,13 @@ impl GuiInteraction for InputRuntime {
     }
 
     fn release_text_box_focus(&self, submitted: bool) {
+        if let Some(focused) = *self.direct_focus.borrow_mut() {
+            self.shared
+                .suppressed_release
+                .borrow_mut()
+                .push(focused.get());
+        }
+        *self.direct_focus.borrow_mut() = None;
         self.pending_mutations
             .borrow_mut()
             .push(ServiceMutation::ReleaseFocus(submitted));
@@ -1270,6 +1297,9 @@ impl GuiInteraction for InputRuntime {
     }
 
     fn focused_text_box(&self) -> Option<Ref> {
+        if let Some(direct) = *self.direct_focus.borrow() {
+            return Some(direct);
+        }
         let focused = self
             .service
             .try_borrow()

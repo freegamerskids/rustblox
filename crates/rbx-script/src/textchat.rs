@@ -51,6 +51,9 @@ pub(crate) struct ChatRuntime {
     timestamps: HashMap<Ref, i64>,
     configurations_for: Option<Ref>,
     version_seeded: bool,
+    /// Properties a callback explicitly wrote on a returned
+    /// `TextChatMessageProperties`; creation defaults are not overrides.
+    pub(crate) written_properties: std::collections::HashSet<(Ref, String)>,
 }
 
 /// The prebuilt member functions behind the text-chat classes.
@@ -197,12 +200,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     );
     methods.insert(
         "CanUserChatAsync",
-        lua.create_function(|_, (_this, user): (AnyUserData, Value)| {
-            if std::env::var_os("RUSTBLOX_DEBUG_CHAT").is_some() {
-                eprintln!("[chat-status] CanUserChatAsync user={:?}", user.type_name());
-            }
-            Ok(true)
-        })?,
+        lua.create_function(|_, (_this, _user): (AnyUserData, Value)| Ok(true))?,
     );
     methods.insert(
         "CanUsersChatAsync",
@@ -801,13 +799,46 @@ pub(crate) fn server_receive(
         return Ok(());
     };
     let source = ensure_source(host, &channel, &player)?;
-    let message = new_message(
+    // Preserve the sender's message identity so the client can replace its
+    // optimistic local entry with the server-delivered one.
+    let (message_id, timestamp_ms) = if data.message_id.is_empty() {
+        let message = new_message(
+            host,
+            &channel,
+            Some(&source),
+            &data.text,
+            &data.metadata,
+            data.status,
+        )?;
+        let message_id = get_string(host, &message, "MessageId");
+        let timestamp = host
+            .borrow()
+            .chat
+            .timestamps
+            .get(&message.referent())
+            .copied()
+            .unwrap_or(TIMESTAMP_EPOCH_MS);
+        let _ = message.destroy();
+        (message_id, timestamp)
+    } else {
+        (
+            data.message_id.clone(),
+            if data.timestamp_ms > 0 {
+                data.timestamp_ms
+            } else {
+                TIMESTAMP_EPOCH_MS
+            },
+        )
+    };
+    let message = new_message_with_id(
         host,
         &channel,
         Some(&source),
         &data.text,
         &data.metadata,
         data.status,
+        &message_id,
+        timestamp_ms,
     )?;
     let mut receivers: Vec<(Instance, bool)> = Vec::new();
     let sources: Vec<Instance> = channel
@@ -858,12 +889,24 @@ pub(crate) fn client_receive(
     host: &Rc<RefCell<HostState>>,
     data: ChatMessageData,
 ) -> Result<(), ScriptError> {
-    let Some(channel) = host.borrow().instance(data.channel) else {
+    let resolved = host.borrow().instance(data.channel);
+    let channel = resolved
+        .filter(|candidate| is_text_channel(host, candidate))
+        .or_else(|| {
+            let service = find_service(host, "TextChatService")?;
+            let name = if data.channel_name.is_empty() {
+                "RBXGeneral"
+            } else {
+                &data.channel_name
+            };
+            service
+                .children()
+                .into_iter()
+                .find(|child| child.class_name() == "TextChannel" && child.name() == name)
+        });
+    let Some(channel) = channel else {
         return Ok(());
     };
-    if !is_text_channel(host, &channel) {
-        return Ok(());
-    }
     let source = find_source(host, &channel, data.sender_user_id).or_else(|| {
         let dom = host.borrow().dom.clone();
         let source = dom.create_for_load("TextSource").ok()?;
@@ -1054,18 +1097,31 @@ fn run_incoming_callbacks(
         .flatten()
         .chain(std::iter::once(channel.clone()));
     for owner in owners {
-        let callback = {
+        let key = (owner.referent(), "OnIncomingMessage".to_owned());
+        let (callback, core) = {
             let state = host.borrow();
-            state
-                .callback_values
-                .get(&(owner.referent(), "OnIncomingMessage".to_owned()))
-                .cloned()
+            (
+                state.callback_values.get(&key).cloned(),
+                state
+                    .callback_core_owners
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(false),
+            )
         };
         let Some(callback) = callback else {
             continue;
         };
         let argument = instance_api::instance_value(lua, host, &current)?;
-        let returned = match callback.call::<MultiValue>((Value::UserData(argument),)) {
+        let previous_core = {
+            let mut state = host.borrow_mut();
+            let previous = state.callback_core;
+            state.callback_core = previous || core;
+            previous
+        };
+        let returned = callback.call::<MultiValue>((Value::UserData(argument),));
+        host.borrow_mut().callback_core = previous_core;
+        let returned = match returned {
             Ok(values) => values,
             Err(error) => return Err(ScriptError::from(error)),
         };
@@ -1080,12 +1136,32 @@ fn run_incoming_callbacks(
             continue;
         }
         let stored = properties.properties();
-        if stored.is_empty() {
+        let written = {
+            let mut state = host.borrow_mut();
+            let referent = properties.referent();
+            let names: Vec<String> = state
+                .chat
+                .written_properties
+                .iter()
+                .filter(|(owner, _)| *owner == referent)
+                .map(|(_, name)| name.clone())
+                .collect();
+            for name in &names {
+                state
+                    .chat
+                    .written_properties
+                    .remove(&(referent, name.clone()));
+            }
+            names
+        };
+        if stored.is_empty() || written.is_empty() {
             continue;
         }
         current = clone_message(host, &current)?;
         for (name, value) in stored {
-            if matches!(name.as_str(), "Text" | "PrefixText" | "Translation") {
+            if written.contains(&name)
+                && matches!(name.as_str(), "Text" | "PrefixText" | "Translation")
+            {
                 let _ = current.load_property(&name, value);
             }
         }

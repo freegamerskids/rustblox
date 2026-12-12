@@ -85,6 +85,21 @@ fn unsupported(name: &str) -> mlua::Error {
     DatatypeError::UnsupportedVariant(name.to_string()).into()
 }
 
+/// Extracts the numeric input of an integer property, accepting the engine's
+/// `DateTime` datatype as its millisecond value.
+///
+/// The chat packages place a `TextChatMessage.Timestamp` (`DateTime`) in a
+/// `LayoutOrder`; the native property setter coerces it to the millisecond
+/// count rather than rejecting the write.
+fn numeric_input(value: &Value) -> DataTypeResult<i64> {
+    if let Value::UserData(userdata) = value
+        && let Ok(date_time) = userdata.borrow::<super::LuaType<super::datetime::DateTime>>()
+    {
+        return Ok(date_time.0.millis);
+    }
+    super::integer(value)
+}
+
 /// Converts a Lua value into the variant type a property expects.
 pub(crate) fn lua_to_variant(
     value: &Value,
@@ -95,10 +110,10 @@ pub(crate) fn lua_to_variant(
         VariantType::Int32 => {
             // A number assigned to an int property saturates at the property's
             // width instead of raising: `math.huge` asks for the largest int.
-            let integer = super::integer(value)?;
+            let integer = numeric_input(value)?;
             Variant::Int32(integer.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
         }
-        VariantType::Int64 => Variant::Int64(super::integer(value)?),
+        VariantType::Int64 => Variant::Int64(numeric_input(value)?),
         VariantType::Float32 => Variant::Float32(super::number(value)?),
         VariantType::Float64 => Variant::Float64(float64(value)?),
         VariantType::String => Variant::String(super::string(value)?),
