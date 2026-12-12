@@ -30,6 +30,20 @@ Sources (keys are used in §7):
 | S4 | `topologyorgboi/Roblox-RakNet-Decompilation-Project` (`README.md`, `docs/WEB_JOIN_FLOW.md`), an independent public capture decoder |
 | S5 | Public GameJoin v1 schema and Roblox server reimplementations, as cited by S4 |
 
+**Do not date `N1` from strings alone.** The desktop binary carries two date stamps that are
+third-party and unrelated to the Roblox build:
+
+| String | What it actually is |
+|---|---|
+| `2026-10-16 14:45:20 555e07ef…` | the SQLite library's `SQLITE_SOURCE_ID`, stored among the other SQLite error strings |
+| `2026-08-31T04:07:47` | the WebRTC source stamp, next to `RtxReceiveStream` |
+
+The build is identified by client version `0.750.0.7502041`: the file mtime records the
+download (2026-12-07), and the tracker commit `4b5c98b9…` for that version is dated
+2026-12-08 (`reflection.md` §2.1). The Mach-O carries no `LC_BUILD_VERSION`, so there is no
+in-band build timestamp; the crash-reporter block beside the version string
+(`GitHash d494cdc4…`) is the build identity, not a date.
+
 Confidence labels: **HIGH** = reproduced from the binary or an independent
 capture, with the code path or wire bytes recorded; **MED** = one strong
 source plus consistent binary structure, not yet verified end to end;
