@@ -679,6 +679,15 @@ impl HostState {
                     "InGameGlobalGuiInset".to_owned(),
                     crate::flags::FlagValue::String("0".to_owned()),
                 );
+                // The translation first-run notice is a system message in the
+                // chat log, not the floating FTUX bubble above the chat. A
+                // local-file source outranks the supplied client settings
+                // (which enable the bubble) while a `--fflag` still wins.
+                flags.set_supplied(
+                    "ChatTranslationShowFTUX".to_owned(),
+                    crate::flags::FlagValue::Bool(false),
+                    crate::flags::FlagSource::LocalFile,
+                );
                 // The desktop client ships with avatar chat enabled (the
                 // service exists and answers, even though an offline user is
                 // not voice-eligible). `GetFFlagAvatarChatServiceEnabled` is
@@ -1870,6 +1879,43 @@ impl ScriptContext {
             }
         }
         let _ = drain_workpoint(&self.lua, &self.state);
+    }
+
+    /// Displays a system message in one of the default text-chat channels.
+    ///
+    /// The client chat UI renders the message in its log. The player host
+    /// uses this for the translation first-run notice, which the pinned
+    /// desktop client keeps in the log instead of a floating bubble.
+    ///
+    /// Returns `false` when the context is not a client, the service is
+    /// absent, or the named channel does not exist.
+    pub fn display_system_message(&self, channel_name: &str, text: &str) -> bool {
+        if self.state.borrow().kind != ScriptContextKind::Client {
+            return false;
+        }
+        let Ok(Some(service)) = self
+            .state
+            .borrow()
+            .data_model
+            .find_service("TextChatService")
+        else {
+            return false;
+        };
+        let Some(channel) = service
+            .children()
+            .into_iter()
+            .find(|child| child.class_name() == "TextChannel" && child.name() == channel_name)
+        else {
+            return false;
+        };
+        crate::textchat::display_system_message(
+            &self.lua,
+            &self.state,
+            &channel,
+            text.to_owned(),
+            String::new(),
+        )
+        .is_ok()
     }
 
     /// Whether a script has a live thread.

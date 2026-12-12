@@ -1118,10 +1118,19 @@ service is created on the server and the channels replicate with the join
 snapshot.
 `ExperienceChatMain` waits for `RBXGeneral` before it mounts, so without the
 boot-time creation the `ExperienceChat` ScreenGui stayed empty and `/` never
-focused an input; `crates/player/tests/corescripts_source.rs::slash_opens_chat_enter_sends_escape_closes_and_the_topbar_opens_it`
+focused an input; `crates/player/tests/corescripts_source.rs::chat_joins_closed_and_slash_opens_enter_sends_escape_closes`
 covers the client flow.
 The client creates `ChatWindowConfiguration`, `ChatInputBarConfiguration`,
-`BubbleChatConfiguration` and `ChannelTabsConfiguration`. A client
+`BubbleChatConfiguration` and `ChannelTabsConfiguration`. The client joins
+with the log closed: the engine sets
+`ChatWindowConfiguration.VerticalAlignment = Bottom` and the compact
+`ChatInputBarConfiguration` bar sits above the health bar and hotbar at the
+bottom-left (the geometry from `docs/spec/coregui.md` section 7.4). The
+window's `Enabled` stays false until the input is first focused, so only the
+bar is on screen at join. The translation first-run notice is delivered as an
+`RBXSystem` system message placed in the log at boot (the floating FTUX bubble
+is disabled), so it is the first message when the log first opens instead of a
+banner on join. A client
 `TextChannel:SendAsync` runs the local `OnIncomingMessage` callbacks, fires the
 client `MessageReceived`, and crosses the session's private chat remote. The
 server runs `ShouldDeliverCallback`, fires its `MessageReceived`, and delivers
@@ -1140,12 +1149,14 @@ box is suppressed. `/` therefore focuses `ChatInputBarConfiguration.TextBox`,
 typed characters reach its `Text`, Enter releases and submits it, and the
 delivered message appears once in the window (`TextChannel:SendAsync` fires the
 optimistic local record and the server's copy carries the same `MessageId`, so
-the UI replaces rather than appends). Escape while the input is focused
-releases it and is marked processed, so `RBXEscapeMainMenu` does not toggle the
-sheet; once the input has been submitted, Escape reaches the scripts too, the
-chat window hides, and the escape sheet opens on the same key (the reference
-client also keeps the sheet and the chat window independent). The topbar chat
-control (`ChatIcon`) focuses the input and reopens the window. `session::
+the UI replaces rather than appends). Enter releases focus and submits; the
+log stays open for the result. Escape while the input is focused releases it
+and is marked processed. Once the log is open and nothing is typing, the
+engine's chat guard consumes Escape: the log closes, the compact bar remains,
+and `RBXEscapeMainMenu` does not open the escape sheet. The headless flow
+(`target/headless/coreui4/join.png`, `open.png`, `sent.png`, `closed.png`)
+shows the bar-only join, the log with the translation notice and focus after
+`/`, the sent message, and Escape returning to the bar-only state. `session::
 text_chat_defaults_and_client_send_reach_the_server` covers the transport side.
 Bubble chat's `BillboardGui` is a world-space layer: the player GUI host maps
 `SurfaceGui`/`BillboardGui` layers under `PlayerGui`, `CoreGui` and

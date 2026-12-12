@@ -717,6 +717,11 @@ pub struct Engine {
     gui_font: Option<Rc<PackageFonts>>,
     host_gui_layout: bool,
     chat_layout: ChatLayoutState,
+    /// Whether the chat input has been focused at least once. Until then the
+    /// log window stays closed and only the compact input bar shows.
+    chat_window_opened: bool,
+    /// Whether the one-time translation notice was added to the chat log.
+    chat_notice_sent: bool,
     chat_status_sent: bool,
     chat_status_frames: u8,
 }
@@ -726,12 +731,6 @@ pub struct Engine {
 struct ChatLayoutState {
     window: Option<Ref>,
     input: Option<Ref>,
-    applied: Option<(
-        rbx_math::Vector2,
-        rbx_math::Vector2,
-        rbx_math::Vector2,
-        rbx_math::Vector2,
-    )>,
 }
 
 impl fmt::Debug for Engine {
@@ -925,6 +924,8 @@ impl Engine {
             gui_font: None,
             host_gui_layout: false,
             chat_layout: ChatLayoutState::default(),
+            chat_window_opened: false,
+            chat_notice_sent: false,
             chat_status_sent: false,
             chat_status_frames: 30,
         })
@@ -1629,6 +1630,15 @@ impl Engine {
     /// frame pays one option check per phase.
     pub fn advance_profiled(&mut self, seconds: f64, mut phases: Option<&mut EngineFramePhases>) {
         self.ensure_character_scripts();
+        // The pinned desktop client keeps the translation first-run notice in
+        // the chat log as a system message; the floating bubble is disabled
+        // and the log itself stays closed until the input is first focused.
+        if self.context.kind() == ScriptContextKind::Client && !self.chat_notice_sent {
+            self.chat_notice_sent = self.context.display_system_message(
+                "RBXSystem",
+                "Chat translation is on — messages you send and receive will be translated.",
+            );
+        }
         let total_start = phases.as_ref().map(|_| std::time::Instant::now());
         time_into(phases.as_deref_mut().map(|p| &mut p.content), || {
             if let Some(content) = &self.content {
@@ -1723,9 +1733,11 @@ impl Engine {
     ///
     /// The chat UI reads `AbsolutePosition`/`AbsoluteSize` from the
     /// configuration object; the documented `WidthScale`/`HeightScale` and
-    /// alignments define the window inside the viewport. The values only
-    /// change when the viewport or a scale changes, so the steady-state frame
-    /// writes nothing and fires no signal.
+    /// alignments define the window inside the viewport. The desktop anchor
+    /// is the bottom-left: the compact input bar sits above the health bar
+    /// and hotbar, and the log window is directly above the bar. The UI also
+    /// writes its measured rect back, so the engine reasserts its rect when
+    /// a script has replaced it.
     fn sync_text_chat_layout(&mut self) {
         let Some(input) = &self.input else {
             return;
@@ -1768,47 +1780,84 @@ impl Engine {
         };
         self.chat_layout.window = Some(config.referent());
         self.chat_layout.input = input_config.as_ref().map(Instance::referent);
+        // The log mounts closed: until the chat input first takes focus only
+        // the compact input bar is on screen. The flag is sticky so the UI's
+        // own close timer and Escape handling own the window afterwards.
+        let focused = matches!(
+            input_config
+                .as_ref()
+                .and_then(|input| input.get_property("IsFocused")),
+            Some(rbx_variant::Variant::Bool(true))
+        );
+        if focused {
+            self.chat_window_opened = true;
+        }
+        let window_enabled = matches!(
+            config.get_property("Enabled"),
+            Some(rbx_variant::Variant::Bool(true))
+        );
+        if !self.chat_window_opened {
+            if window_enabled {
+                let _ = config.load_property("Enabled", rbx_variant::Variant::Bool(false));
+            }
+        } else if !window_enabled {
+            let _ = config.load_property("Enabled", rbx_variant::Variant::Bool(true));
+        }
         let width_scale = float_property(&config, "WidthScale", 1.0).clamp(0.5, 2.0);
         let height_scale = float_property(&config, "HeightScale", 1.0).clamp(0.5, 2.0);
         let horizontal = enum_property(&config, "HorizontalAlignment", 1);
-        let vertical = enum_property(&config, "VerticalAlignment", 1);
         let inset = input.gui_inset();
         let padding = 16.0;
         let width = (400.0 * width_scale)
             .min(viewport.x - padding * 2.0)
-            .max(1.0);
-        let height = (300.0 * height_scale)
-            .min(viewport.y - inset.y - padding * 2.0)
             .max(1.0);
         let x = match horizontal {
             2 => viewport.x - width - padding,
             0 => (viewport.x - width) * 0.5,
             _ => padding,
         };
-        let y = match vertical {
-            2 => viewport.y - height - padding,
-            0 => (viewport.y - height) * 0.5,
-            _ => inset.y + padding * 0.5,
-        };
-        let position = rbx_math::Vector2::new(x, y);
+        // The compact input bar sits above the health bar and the hotbar:
+        // the health bar's bottom edge is 88 px above the client bottom and
+        // 22 px high, and the chat sits one 8 px gap above it
+        // (`docs/spec/coregui.md` section 7.4). The log window is directly
+        // above the bar, so both stay clear of the topbar.
+        const CHAT_BOTTOM: f32 = 118.0;
+        const BAR_HEIGHT: f32 = 33.0;
+        let bar_bottom = viewport.y - CHAT_BOTTOM;
+        let bar_y = (bar_bottom - BAR_HEIGHT).max(inset.y);
+        let bar_position = rbx_math::Vector2::new(x, bar_y);
+        let bar_size = rbx_math::Vector2::new(width, BAR_HEIGHT);
+        let available = (bar_y - 4.0 - (inset.y + 8.0)).max(1.0);
+        let height = (300.0 * height_scale).min(available).max(1.0);
+        let position = rbx_math::Vector2::new(x, bar_y - 4.0 - height);
         let size = rbx_math::Vector2::new(width, height);
-        // The input bar is the message list's width, directly beneath it.
-        let input_position = rbx_math::Vector2::new(x, y + height + 4.0);
-        let input_size = rbx_math::Vector2::new(width, 33.0);
-        if self.chat_layout.applied == Some((position, size, input_position, input_size)) {
-            return;
+        // The chat UI writes its measured rect back to the configuration;
+        // the engine's rect is authoritative, so reassert it when a script
+        // has replaced it.
+        if config.get_property("AbsolutePosition") != Some(rbx_variant::Variant::Vector2(position))
+        {
+            let _ =
+                config.load_property("AbsolutePosition", rbx_variant::Variant::Vector2(position));
         }
-        let _ = config.load_property("AbsolutePosition", rbx_variant::Variant::Vector2(position));
-        let _ = config.load_property("AbsoluteSize", rbx_variant::Variant::Vector2(size));
+        if config.get_property("AbsoluteSize") != Some(rbx_variant::Variant::Vector2(size)) {
+            let _ = config.load_property("AbsoluteSize", rbx_variant::Variant::Vector2(size));
+        }
         if let Some(input_config) = &input_config {
-            let _ = input_config.load_property(
-                "AbsolutePosition",
-                rbx_variant::Variant::Vector2(input_position),
-            );
-            let _ = input_config
-                .load_property("AbsoluteSize", rbx_variant::Variant::Vector2(input_size));
+            if input_config.get_property("AbsolutePosition")
+                != Some(rbx_variant::Variant::Vector2(bar_position))
+            {
+                let _ = input_config.load_property(
+                    "AbsolutePosition",
+                    rbx_variant::Variant::Vector2(bar_position),
+                );
+            }
+            if input_config.get_property("AbsoluteSize")
+                != Some(rbx_variant::Variant::Vector2(bar_size))
+            {
+                let _ = input_config
+                    .load_property("AbsoluteSize", rbx_variant::Variant::Vector2(bar_size));
+            }
         }
-        self.chat_layout.applied = Some((position, size, input_position, input_size));
     }
 
     /// Declares that the host owns the GUI layout.
@@ -2051,16 +2100,73 @@ impl Engine {
     /// the input row of `docs/spec/frame-pipeline.md`. On a server the call is
     /// a no-op.
     pub fn push_input(&mut self, events: Vec<rbx_input::HostEvent>) {
+        let events = if self.chat_log_owns_escape() {
+            let mut kept = Vec::with_capacity(events.len());
+            let mut closed = false;
+            for event in events {
+                if matches!(
+                    event,
+                    rbx_input::HostEvent::Key {
+                        physical: rbx_input::HostKey::Escape,
+                        state: rbx_input::HostButtonState::Down,
+                        ..
+                    }
+                ) {
+                    // The log window is open and nothing is typing: Escape
+                    // closes the window and keeps the compact input bar. The
+                    // key does not reach the chat's own toggle or the escape
+                    // menu binding.
+                    closed = true;
+                    continue;
+                }
+                kept.push(event);
+            }
+            if closed {
+                self.chat_window_opened = false;
+            }
+            kept
+        } else {
+            events
+        };
         if let Some(input) = &self.input {
             input.push(events);
         }
     }
 
+    /// Whether an open chat log should consume the next Escape press.
+    ///
+    /// True when the chat window is enabled (it has been opened at least
+    /// once) and no `TextBox` is focused. The engine closes the window itself
+    /// so the compact bar stays on screen and the escape menu does not open.
+    fn chat_log_owns_escape(&self) -> bool {
+        if self.input.is_none() {
+            return false;
+        }
+        let focused = self
+            .window_input_state()
+            .is_some_and(|state| state.text_box.is_some());
+        if focused {
+            return false;
+        }
+        let dom = self.context.dom();
+        let Ok(Some(service)) = dom.root().find_service("TextChatService") else {
+            return false;
+        };
+        service
+            .children()
+            .into_iter()
+            .find(|child| child.class_name() == "ChatWindowConfiguration")
+            .is_some_and(|config| {
+                matches!(
+                    config.get_property("Enabled"),
+                    Some(rbx_variant::Variant::Bool(true))
+                )
+            })
+    }
+
     /// Queues one normalized host input event for the next client frame.
     pub fn push_input_event(&mut self, event: rbx_input::HostEvent) {
-        if let Some(input) = &self.input {
-            input.push([event]);
-        }
+        self.push_input(vec![event]);
     }
 
     /// Sets the client-area size used by input layout and the camera viewport.

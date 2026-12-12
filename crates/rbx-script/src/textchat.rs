@@ -729,6 +729,16 @@ fn ensure_configurations(
                 cached_face_id: None,
             }),
         )?;
+        if class == "ChatWindowConfiguration" {
+            // The desktop anchor is the bottom-left: the compact input bar
+            // sits above the health bar and hotbar and the log above the bar.
+            // The player engine keeps the log closed until the input is first
+            // focused, so the client joins with only the bar on screen.
+            configuration.load_property(
+                "VerticalAlignment",
+                Variant::Enum(rbx_variant::EnumValue(2)),
+            )?;
+        }
         configuration.set_parent(Some(service))?;
     }
     host.borrow_mut().chat.configurations_for = Some(service.referent());
@@ -953,7 +963,7 @@ fn send_async(
     Ok(message)
 }
 
-fn display_system_message(
+pub(crate) fn display_system_message(
     lua: &Lua,
     host: &Rc<RefCell<HostState>>,
     channel: &Instance,

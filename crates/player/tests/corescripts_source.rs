@@ -571,15 +571,15 @@ fn settings_rail_row_mounts_the_settings_page() {
     assert!(position_of(&rail_people).is_some());
 }
 
-/// Slash and the topbar chat control open the real chat, text reaches its
-/// input, Enter sends and Escape closes the window.
+/// The chat joins with only the compact bar, `/` opens the log with the
+/// translation notice and focus, Enter sends, and Escape closes the log
+/// while the bar remains.
 #[test]
 #[ignore = "needs Roblox CoreScripts in rbx-corescripts-cache"]
-fn slash_opens_chat_enter_sends_escape_closes_and_the_topbar_opens_it() {
+fn chat_joins_closed_and_slash_opens_enter_sends_escape_closes() {
     use player::client::FrameDriver;
     use player::client::host::{PlayHost, SessionClientView};
     use player::engine::MonospaceFontMetrics;
-    use rbx_input::HostMouseButton;
     use rbx_math::Vector2;
 
     let mut view = SessionClientView::new(source_session());
@@ -598,64 +598,43 @@ fn slash_opens_chat_enter_sends_escape_closes_and_the_topbar_opens_it() {
         let window = find(&chat, "chatWindow").expect("chat window");
         matches!(window.get_property("Visible"), Some(Variant::Bool(true)))
     };
-    let click_icon =
-        |view: &mut SessionClientView,
-         step: &mut dyn FnMut(&mut SessionClientView, Vec<HostEvent>)| {
-            let core = core_gui(view.engine());
-            let topbar = core
-                .find_first_child("TopBarApp", false)
-                .expect("TopBarApp folder")
-                .find_first_child("TopBarApp", false)
-                .expect("TopBarApp ScreenGui");
-            let icon = find(&topbar, "ChatIcon").expect("topbar chat button");
-            let position = position_of(&icon).expect("chat icon position");
-            let size = size_of(&icon).expect("chat icon size");
-            let point = position + size * 0.5;
-            step(
-                view,
-                vec![HostEvent::CursorMove {
-                    x: point.x,
-                    y: point.y,
-                    dx: 0.0,
-                    dy: 0.0,
-                }],
-            );
-            for state in [HostButtonState::Down, HostButtonState::Up] {
-                step(
-                    view,
-                    vec![HostEvent::MouseButton {
-                        button: HostMouseButton::Left,
-                        state,
-                    }],
-                );
-            }
-        };
 
-    // The topbar chat control toggles the window: closed, then opened.
-    assert!(chat_visible(&view), "the chat window shows at join");
-    click_icon(&mut view, &mut step);
-    for _ in 0..20 {
-        step(&mut view, Vec::new());
-    }
+    // At join the log is closed and only the compact input bar is on
+    // screen, anchored at the bottom-left above the health bar.
+    let bar = |view: &SessionClientView| {
+        let core = core_gui(view.engine());
+        let chat = find(&core, "ExperienceChat").expect("ExperienceChat ScreenGui");
+        find(&chat, "chatInputBar").expect("chat input bar")
+    };
+    let bar_visible = |view: &SessionClientView| {
+        matches!(bar(view).get_property("Visible"), Some(Variant::Bool(true)))
+    };
+    assert!(!chat_visible(&view), "the chat log is closed at join");
+    assert!(bar_visible(&view), "the compact input bar shows at join");
+    let position = position_of(&bar(&view)).expect("bar position");
     assert!(
-        !chat_visible(&view),
-        "the topbar chat control closes the open chat window"
+        position.y > 360.0,
+        "the compact input bar is in the lower half: {position:?}"
     );
-    click_icon(&mut view, &mut step);
-    for _ in 0..20 {
-        step(&mut view, Vec::new());
-    }
-    assert!(
-        chat_visible(&view),
-        "the topbar chat control opens the chat window"
-    );
+    bar(&view)
+        .descendants()
+        .into_iter()
+        .find(|node| {
+            matches!(
+                node.get_property("PlaceholderText"),
+                Some(Variant::String(text)) if text.contains("To chat click here")
+            )
+        })
+        .expect("the compact bar's placeholder");
 
-    // Slash opens and focuses the input.
+    // Slash opens the log, focuses the input, and the translation notice is
+    // the first system message in the log.
     step(&mut view, vec![key(HostKey::Slash, true)]);
     step(&mut view, vec![key(HostKey::Slash, false)]);
     for _ in 0..6 {
         step(&mut view, Vec::new());
     }
+    assert!(chat_visible(&view), "/ opens the chat log");
     let focused = view
         .engine()
         .window_input_state()
@@ -663,6 +642,24 @@ fn slash_opens_chat_enter_sends_escape_closes_and_the_topbar_opens_it() {
         .text_box
         .is_some();
     assert!(focused, "/ focuses the chat input");
+    let core = core_gui(view.engine());
+    let chat = find(&core, "ExperienceChat").expect("ExperienceChat ScreenGui");
+    let window = find(&chat, "chatWindow").expect("chat window");
+    let notice = window
+        .descendants()
+        .into_iter()
+        .find(|node| {
+            matches!(
+                node.get_property("Text"),
+                Some(Variant::String(text)) if text.contains("Chat translation is on")
+            )
+        })
+        .expect("the translation notice is a system message in the log");
+    assert_eq!(
+        notice.get_property("Visible"),
+        Some(Variant::Bool(true)),
+        "the notice shows when the log opens"
+    );
 
     step(
         &mut view,
@@ -712,13 +709,25 @@ fn slash_opens_chat_enter_sends_escape_closes_and_the_topbar_opens_it() {
         "the chat window stays open for the sent message"
     );
 
-    // Escape closes the window.
+    // Escape closes the log, keeps the bar, and does not open the escape
+    // menu (the open log owns the key).
     step(&mut view, vec![key(HostKey::Escape, true)]);
     step(&mut view, vec![key(HostKey::Escape, false)]);
     for _ in 0..40 {
         step(&mut view, Vec::new());
     }
-    assert!(!chat_visible(&view), "Escape closes the chat window");
+    assert!(!chat_visible(&view), "Escape closes the chat log");
+    assert!(
+        bar_visible(&view),
+        "the compact input bar remains after Escape"
+    );
+    let core = core_gui(view.engine());
+    let menu = find(&core, "MenuContainer").expect("the escape menu container");
+    let menu_y = position_of(&menu).map(|position| position.y).unwrap_or(0.0);
+    assert!(
+        menu_y >= 720.0,
+        "Escape does not open the escape menu: menu y={menu_y}"
+    );
 
     let engine = view.session_mut().client_mut(0).expect("client");
     for error in engine.take_errors() {
