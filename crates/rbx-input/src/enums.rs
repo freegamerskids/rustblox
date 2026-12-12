@@ -677,6 +677,14 @@ keycodes! {
     DPadDown = 1015,
     Thumbstick1 = 1016,
     Thumbstick2 = 1017,
+    Thumbstick1Up = 1018,
+    Thumbstick1Down = 1019,
+    Thumbstick1Left = 1020,
+    Thumbstick1Right = 1021,
+    Thumbstick2Up = 1022,
+    Thumbstick2Down = 1023,
+    Thumbstick2Left = 1024,
+    Thumbstick2Right = 1025,
     MouseLeftButton = 1026,
     MouseRightButton = 1027,
     MouseMiddleButton = 1028,
@@ -687,6 +695,26 @@ keycodes! {
     MousePosition = 1033,
     TouchPosition = 1034,
     MouseWheel = 1035,
+    TrackpadPan = 1040,
+    TrackpadPinch = 1045,
+    MouseDelta = 1048,
+    TouchDelta = 1049,
+    TouchPinch = 1050,
+    ButtonCenter = 1051,
+    ButtonBack = 1052,
+    ButtonUp = 1053,
+    ButtonDown = 1054,
+    ButtonLeft = 1055,
+    ButtonRight = 1056,
+    RotationRate = 1061,
+    PitchRate = 1062,
+    YawRate = 1063,
+    RollRate = 1064,
+    LinearAcceleration = 1070,
+    Gravity = 1075,
+    PitchTilt = 1080,
+    RollTilt = 1081,
+    SpatialOrientation = 1082,
 }
 
 impl KeyCode {
@@ -696,14 +724,18 @@ impl KeyCode {
     }
 
     /// Whether this code is a normalized gamepad control.
+    ///
+    /// Covers the face/shoulder buttons, the D-pad, the thumbsticks and their
+    /// directions, and the extended button set (`ButtonCenter` and the
+    /// directional `ButtonBack`/`ButtonUp`/... codes).
     pub const fn is_gamepad(self) -> bool {
         let value = self as u32;
-        value >= 1000 && value <= 1017
+        (value >= 1000 && value <= 1025) || (value >= 1051 && value <= 1056)
     }
 
     /// Whether this code is a mouse pseudo control.
     pub const fn is_mouse(self) -> bool {
         let value = self as u32;
-        value >= 1026 && value <= 1035
+        matches!(value, 1026..=1035 | 1040 | 1045 | 1048 | 1049 | 1050)
     }
 }
