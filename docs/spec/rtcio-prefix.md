@@ -395,7 +395,11 @@ QUIC/TLS requirements this implies:
   capture.
 * Standard QUIC Retry handling (the edge sends one; the Retry Integrity Tag
   verifies with the RFC 9001 v1 Retry key and the original DCID). The client's
-  post-Retry Initial carries the Retry token in the QUIC Token field.
+  post-Retry Initial carries the Retry token in the QUIC Token field. After
+  the Retry, derive Initial keys from the **raw Retry SCID** (the new DCID),
+  not from the server Initial's wire DCID; use `client in` for the client's
+  Initials and `server in` for the server's. The AEAD AAD uses the
+  HP-unmasked first byte.
 * The RUPP prefix is per datagram; a coalesced QUIC datagram (Initial +
   Handshake + 1-RTT) shares one prefix and one prefix length.
 
