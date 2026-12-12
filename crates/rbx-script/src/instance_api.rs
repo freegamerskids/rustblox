@@ -538,6 +538,20 @@ fn instance_signal(this: &InstanceData, key: &str) -> Option<HostSignal> {
 fn stored_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Option<Value>> {
     let instance = &this.instance;
     let class = instance.class_name();
+    if key == "TextBounds" && matches!(class, "TextLabel" | "TextButton" | "TextBox") {
+        let provider = this.host.borrow().text_bounds.clone();
+        if let Some(provider) = provider
+            && let Some(bounds) = provider.text_bounds(instance)
+        {
+            return Ok(Some(crate::api::property_value(
+                lua,
+                &this.host,
+                class,
+                key,
+                &Variant::Vector2(bounds),
+            )?));
+        }
+    }
     if let Some(value) = instance.get_property(key) {
         return Ok(Some(crate::api::property_value(
             lua, &this.host, class, key, &value,

@@ -113,7 +113,7 @@ pub use terrain::{
     TerrainApiError, TerrainChannel, TerrainChannelRead, TerrainChannelWrite, TerrainProvider,
     TerrainRegionCell, TerrainRegionSnapshot, TerrainVoxels,
 };
-pub use text::{MeasuredText, TextMeasure};
+pub use text::{MeasuredText, TextBoundsProvider, TextMeasure};
 pub use web_api::{WebApi, WebRequest, WebResponse};
 pub use world::{
     AssemblyVelocity, EventArg, NetworkOwnershipCheck, OverlapQuery, PhysicsStep,

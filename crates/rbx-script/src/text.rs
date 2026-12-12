@@ -43,6 +43,18 @@ pub trait TextMeasure: fmt::Debug {
     ) -> MeasuredText;
 }
 
+/// Computes a text object's read-only `TextBounds` on demand.
+///
+/// `TextBounds` is a computed property: it must reflect the label's current
+/// text and width constraint when a script reads it, not the value the GUI
+/// layout wrote at the end of the previous frame. The integration installs a
+/// provider over the same text layout and font metrics the renderer uses.
+pub trait TextBoundsProvider: fmt::Debug {
+    /// The bounds of `instance`'s text content, or `None` for a non-text
+    /// instance.
+    fn text_bounds(&self, instance: &rbx_dom::Instance) -> Option<Vector2>;
+}
+
 /// The font a `TextService` request names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TextFont {

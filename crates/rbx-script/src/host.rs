@@ -390,6 +390,8 @@ pub(crate) struct HostState {
     pub(crate) camera: Option<Rc<dyn crate::CameraProjection>>,
     /// The font-engine text measurement behind `TextService`.
     pub(crate) text_measure: Option<Rc<dyn crate::TextMeasure>>,
+    /// The on-demand text-layout provider behind `TextBounds`.
+    pub(crate) text_bounds: Option<Rc<dyn crate::TextBoundsProvider>>,
     /// The resolved style cascade behind `Instance:GetStyled`.
     pub(crate) styled: Option<Rc<dyn crate::style_api::StyledValueProvider>>,
     /// The `GuiService.SelectedObject` referent, when a script selected one.
@@ -577,6 +579,7 @@ impl HostState {
             gui: None,
             camera: None,
             text_measure: None,
+            text_bounds: None,
             styled: None,
             selected_object: None,
             core_gui: None,
@@ -1175,6 +1178,21 @@ impl ScriptContext {
     /// deterministic estimate.
     pub fn clear_text_measure(&mut self) {
         self.state.borrow_mut().text_measure = None;
+    }
+
+    /// Installs the provider that computes `TextBounds` when a script reads
+    /// it.
+    ///
+    /// A host that lays out text installs the same layout engine it renders
+    /// with; without a provider the last value written by the GUI sync is
+    /// returned.
+    pub fn set_text_bounds_provider(&mut self, provider: Rc<dyn crate::TextBoundsProvider>) {
+        self.state.borrow_mut().text_bounds = Some(provider);
+    }
+
+    /// Removes the on-demand `TextBounds` provider.
+    pub fn clear_text_bounds_provider(&mut self) {
+        self.state.borrow_mut().text_bounds = None;
     }
 
     /// Installs the app shell's engine-only web transport.
