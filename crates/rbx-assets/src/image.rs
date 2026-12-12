@@ -1,4 +1,4 @@
-//! PNG, JPEG and TGA decoding to top-left-origin, straight-alpha RGBA8.
+//! PNG, JPEG, TGA and DDS decoding to top-left-origin, straight-alpha RGBA8.
 
 use std::io::Cursor;
 
@@ -8,6 +8,9 @@ use crate::error::{LoadError, decode, too_large, unsupported};
 pub const MAX_IMAGE_DIMENSION: u32 = 4096;
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+/// The four-byte magic at the start of a DDS file, which official content
+/// packages use for sky, material and water maps (`.dds` and `.tex`).
+const DDS_SIGNATURE: [u8; 4] = *b"DDS ";
 
 /// A decoded image: tightly packed RGBA8 pixels with a top-left origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +79,9 @@ pub(crate) fn decode_image(bytes: &[u8], extension: Option<&str>) -> Result<Imag
     }
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return decode_jpeg(bytes);
+    }
+    if bytes.starts_with(&DDS_SIGNATURE) {
+        return decode_dds(bytes);
     }
     if extension.is_some_and(|extension| extension.eq_ignore_ascii_case("tga")) {
         return decode_tga(bytes);
@@ -407,6 +413,289 @@ fn decode_tga_rle(
     Ok(output)
 }
 
+/// The DirectDraw pixel format flags used by the DDS header.
+const DDPF_FOURCC: u32 = 0x4;
+const DDPF_RGB: u32 = 0x40;
+
+/// One compressed block family used by the official content packages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockFormat {
+    /// BC1 / DXT1: 4x4 colour, optional one-bit transparency.
+    Bc1,
+    /// BC2 / DXT3: 4x4 colour with explicit 4-bit alpha.
+    Bc2,
+    /// BC3 / DXT5: 4x4 colour with interpolated alpha.
+    Bc3,
+    /// BC5 / ATI2: two interpolated channels, the usual normal-map block.
+    Bc5,
+}
+
+fn decode_dds(bytes: &[u8]) -> Result<Image, LoadError> {
+    const HEADER_BYTES: usize = 128;
+    if bytes.len() < HEADER_BYTES {
+        return Err(decode("DDS header is truncated"));
+    }
+    if u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) != 124 {
+        return Err(decode("DDS header size is not 124"));
+    }
+    let height = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let width = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    check_dimensions(width, height)?;
+    let pixel_format_size = u32::from_le_bytes([bytes[76], bytes[77], bytes[78], bytes[79]]);
+    if pixel_format_size != 32 {
+        return Err(decode("DDS pixel format size is not 32"));
+    }
+    let pixel_flags = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]);
+    let four_cc = &bytes[84..88];
+    let data = &bytes[HEADER_BYTES..];
+    if pixel_flags & DDPF_FOURCC != 0 {
+        let format = match four_cc {
+            b"DXT1" => BlockFormat::Bc1,
+            b"DXT3" => BlockFormat::Bc2,
+            b"DXT5" => BlockFormat::Bc3,
+            b"ATI2" | b"BC5U" => BlockFormat::Bc5,
+            b"DX10" => return Err(unsupported("DDS DX10 header blocks are not supported")),
+            _ => return Err(unsupported("DDS compression is not supported")),
+        };
+        return decode_dds_blocks(width, height, data, format);
+    }
+    if pixel_flags & DDPF_RGB == 0 {
+        return Err(unsupported("DDS pixel format is not RGB"));
+    }
+    let bit_count = u32::from_le_bytes([bytes[88], bytes[89], bytes[90], bytes[91]]);
+    if bit_count != 32 {
+        return Err(unsupported("DDS uncompressed depth is not 32 bits"));
+    }
+    let masks = [
+        u32::from_le_bytes([bytes[92], bytes[93], bytes[94], bytes[95]]),
+        u32::from_le_bytes([bytes[96], bytes[97], bytes[98], bytes[99]]),
+        u32::from_le_bytes([bytes[100], bytes[101], bytes[102], bytes[103]]),
+        u32::from_le_bytes([bytes[104], bytes[105], bytes[106], bytes[107]]),
+    ];
+    decode_dds_uncompressed(width, height, data, masks)
+}
+
+fn decode_dds_blocks(
+    width: u32,
+    height: u32,
+    data: &[u8],
+    format: BlockFormat,
+) -> Result<Image, LoadError> {
+    let block_bytes = match format {
+        BlockFormat::Bc1 => 8,
+        BlockFormat::Bc2 | BlockFormat::Bc3 | BlockFormat::Bc5 => 16,
+    };
+    let blocks_x = width.div_ceil(4);
+    let blocks_y = height.div_ceil(4);
+    let expected = (blocks_x as usize)
+        .checked_mul(blocks_y as usize)
+        .and_then(|blocks| blocks.checked_mul(block_bytes))
+        .ok_or_else(|| too_large("DDS block count overflows"))?;
+    if data.len() < expected {
+        return Err(decode("DDS image data is truncated"));
+    }
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    let mut rgba = vec![0u8; width_usize * height_usize * 4];
+    for block_y in 0..blocks_y {
+        for block_x in 0..blocks_x {
+            let offset = ((block_y * blocks_x + block_x) as usize) * block_bytes;
+            let block = &data[offset..offset + block_bytes];
+            let pixels = decode_dds_block(block, format);
+            for row in 0..4 {
+                let y = block_y * 4 + row;
+                if y >= height {
+                    break;
+                }
+                for column in 0..4 {
+                    let x = block_x * 4 + column;
+                    if x >= width {
+                        break;
+                    }
+                    let destination = ((y as usize) * width_usize + x as usize) * 4;
+                    rgba[destination..destination + 4]
+                        .copy_from_slice(&pixels[(row * 4 + column) as usize]);
+                }
+            }
+        }
+    }
+    Image::new(width, height, rgba)
+}
+
+/// Decodes one compressed block into sixteen RGBA pixels in row-major order.
+fn decode_dds_block(block: &[u8], format: BlockFormat) -> [[u8; 4]; 16] {
+    let mut pixels = [[0u8; 4]; 16];
+    let (colours, transparent) = if format == BlockFormat::Bc5 {
+        // The first half of a BC5 block is the red channel and the second the
+        // green channel; reconstruct the tangent-space Z in blue.
+        let red = decode_bc3_alpha(&block[0..8], 0);
+        let green = decode_bc3_alpha(&block[8..16], 0);
+        for index in 0..16 {
+            let value = |channel: i32| channel.clamp(0, 255) as u8;
+            let nx = i32::from(red[index]) * 2 - 255;
+            let ny = i32::from(green[index]) * 2 - 255;
+            let nz = (255 * 255 - nx * nx - ny * ny).max(0).isqrt();
+            pixels[index] = [
+                value((nx + 255) / 2),
+                value((ny + 255) / 2),
+                value((nz + 255) / 2),
+                255,
+            ];
+        }
+        return pixels;
+    } else if format == BlockFormat::Bc1 {
+        decode_bc1_colours(block)
+    } else {
+        decode_bc1_colours(&block[8..16])
+    };
+    for (index, pixel) in pixels.iter_mut().enumerate() {
+        *pixel = colours[index];
+    }
+    match format {
+        BlockFormat::Bc1 => {
+            for (index, pixel) in pixels.iter_mut().enumerate() {
+                if transparent[index] {
+                    pixel[3] = 0;
+                }
+            }
+        }
+        BlockFormat::Bc2 => {
+            let alpha = u64::from_le_bytes(block[0..8].try_into().expect("eight bytes"));
+            for (index, pixel) in pixels.iter_mut().enumerate() {
+                pixel[3] = ((alpha >> (4 * index)) & 0xF) as u8 * 17;
+            }
+        }
+        BlockFormat::Bc3 => {
+            let alpha = decode_bc3_alpha(&block[0..8], 0);
+            for (index, pixel) in pixels.iter_mut().enumerate() {
+                pixel[3] = alpha[index];
+            }
+        }
+        BlockFormat::Bc5 => unreachable!("BC5 is decoded above"),
+    }
+    pixels
+}
+
+/// Decodes the eight-byte colour half of a BC1/BC2/BC3 block.
+fn decode_bc1_colours(block: &[u8]) -> ([[u8; 4]; 16], [bool; 16]) {
+    let first = u16::from_le_bytes([block[0], block[1]]);
+    let second = u16::from_le_bytes([block[2], block[3]]);
+    let indices = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+    let a = rgb565(first);
+    let b = rgb565(second);
+    let mut palette = [[0u8; 4]; 4];
+    palette[0] = [a.0, a.1, a.2, 255];
+    palette[1] = [b.0, b.1, b.2, 255];
+    let mut transparent = [false; 16];
+    if first > second {
+        palette[2] = [
+            ((2 * u16::from(a.0) + u16::from(b.0)) / 3) as u8,
+            ((2 * u16::from(a.1) + u16::from(b.1)) / 3) as u8,
+            ((2 * u16::from(a.2) + u16::from(b.2)) / 3) as u8,
+            255,
+        ];
+        palette[3] = [
+            ((u16::from(a.0) + 2 * u16::from(b.0)) / 3) as u8,
+            ((u16::from(a.1) + 2 * u16::from(b.1)) / 3) as u8,
+            ((u16::from(a.2) + 2 * u16::from(b.2)) / 3) as u8,
+            255,
+        ];
+    } else {
+        palette[2] = [
+            ((u16::from(a.0) + u16::from(b.0)) / 2) as u8,
+            ((u16::from(a.1) + u16::from(b.1)) / 2) as u8,
+            ((u16::from(a.2) + u16::from(b.2)) / 2) as u8,
+            255,
+        ];
+        palette[3] = [0, 0, 0, 255];
+    }
+    let mut pixels = [[0u8; 4]; 16];
+    for (index, pixel) in pixels.iter_mut().enumerate() {
+        let choice = ((indices >> (2 * index)) & 3) as usize;
+        *pixel = palette[choice];
+        transparent[index] = choice == 3 && first <= second;
+    }
+    (pixels, transparent)
+}
+
+fn decode_bc3_alpha(block: &[u8], offset: usize) -> [u8; 16] {
+    let a0 = block[offset];
+    let a1 = block[offset + 1];
+    let mut palette = [0u8; 8];
+    palette[0] = a0;
+    palette[1] = a1;
+    if a0 > a1 {
+        for step in 1..7 {
+            let left = u16::from(a0) * (7 - step) as u16;
+            let right = u16::from(a1) * step as u16;
+            palette[step + 1] = ((left + right) / 7) as u8;
+        }
+    } else {
+        for step in 1..5 {
+            let left = u16::from(a0) * (5 - step) as u16;
+            let right = u16::from(a1) * step as u16;
+            palette[step + 1] = ((left + right) / 5) as u8;
+        }
+        palette[6] = 0;
+        palette[7] = 255;
+    }
+    let mut bits = 0u64;
+    for (index, byte) in block[offset + 2..offset + 8].iter().enumerate() {
+        bits |= u64::from(*byte) << (8 * index);
+    }
+    let mut alpha = [0u8; 16];
+    for (index, value) in alpha.iter_mut().enumerate() {
+        *value = palette[((bits >> (3 * index)) & 7) as usize];
+    }
+    alpha
+}
+
+fn rgb565(value: u16) -> (u8, u8, u8) {
+    let red = ((value >> 11) & 0x1F) * 255 / 31;
+    let green = ((value >> 5) & 0x3F) * 255 / 63;
+    let blue = (value & 0x1F) * 255 / 31;
+    (red as u8, green as u8, blue as u8)
+}
+
+fn decode_dds_uncompressed(
+    width: u32,
+    height: u32,
+    data: &[u8],
+    masks: [u32; 4],
+) -> Result<Image, LoadError> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| too_large("DDS dimensions overflow"))?;
+    if data.len() < expected {
+        return Err(decode("DDS image data is truncated"));
+    }
+    let channels: Vec<Option<(u32, u32)>> = masks
+        .iter()
+        .map(|mask| {
+            if *mask == 0 {
+                None
+            } else {
+                Some((mask.trailing_zeros(), mask.count_ones()))
+            }
+        })
+        .collect();
+    let mut rgba = vec![0u8; expected];
+    for (index, pixel) in data[..expected].as_chunks::<4>().0.iter().enumerate() {
+        let word = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+        for channel in 0..4 {
+            let Some((shift, bits)) = channels[channel] else {
+                rgba[index * 4 + channel] = if channel == 3 { 255 } else { 0 };
+                continue;
+            };
+            let raw = (word >> shift) & ((1u32 << bits) - 1);
+            let maximum = (1u32 << bits) - 1;
+            rgba[index * 4 + channel] = ((u64::from(raw) * 255) / u64::from(maximum)) as u8;
+        }
+    }
+    Image::new(width, height, rgba)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,6 +895,99 @@ mod tests {
         assert_eq!(image.pixel(1, 0), Some([255, 255, 255, 255]));
         assert_eq!(image.pixel(0, 1), Some([0, 0, 255, 255]));
         assert_eq!(image.pixel(1, 1), Some([255, 0, 0, 255]));
+    }
+
+    fn dds_header(width: u32, height: u32, four_cc: &[u8; 4], pixel_flags: u32) -> Vec<u8> {
+        let mut header = vec![0u8; 128];
+        header[0..4].copy_from_slice(b"DDS ");
+        header[4..8].copy_from_slice(&124u32.to_le_bytes());
+        header[12..16].copy_from_slice(&height.to_le_bytes());
+        header[16..20].copy_from_slice(&width.to_le_bytes());
+        header[76..80].copy_from_slice(&32u32.to_le_bytes());
+        header[80..84].copy_from_slice(&pixel_flags.to_le_bytes());
+        header[84..88].copy_from_slice(four_cc);
+        header
+    }
+
+    fn bc1_block(first: u16, second: u16, indices: u32) -> Vec<u8> {
+        let mut block = Vec::with_capacity(8);
+        block.extend_from_slice(&first.to_le_bytes());
+        block.extend_from_slice(&second.to_le_bytes());
+        block.extend_from_slice(&indices.to_le_bytes());
+        block
+    }
+
+    #[test]
+    fn decodes_a_bc1_colour_block() {
+        // c0 is pure red, c1 pure blue; every index is c0.
+        let mut bytes = dds_header(4, 4, b"DXT1", 0x4);
+        bytes.extend_from_slice(&bc1_block(0xF800, 0x001F, 0));
+        let image = decode_image(&bytes, Some("dds")).unwrap();
+        assert_eq!((image.width(), image.height()), (4, 4));
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(image.pixel(x, y), Some([255, 0, 0, 255]));
+            }
+        }
+    }
+
+    #[test]
+    fn bc1_three_colour_mode_has_a_transparent_index() {
+        // c0 < c1 selects the three-colour mode; index 3 is transparent.
+        let mut bytes = dds_header(4, 4, b"DXT1", 0x4);
+        bytes.extend_from_slice(&bc1_block(0x001F, 0xF800, u32::MAX));
+        let image = decode_image(&bytes, Some("tex")).unwrap();
+        assert_eq!(image.pixel(0, 0), Some([0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn decodes_bc3_interpolated_alpha() {
+        let mut block = vec![255u8, 0];
+        let mut bits = 0u64;
+        // Pixel 0 index 0 (255), pixel 1 index 1 (0), pixel 2 index 7
+        // (one seventh of a0, the six-to-one interpolation endpoint).
+        bits |= 1 << 3;
+        bits |= 7 << 6;
+        for index in 0..6 {
+            block.push(((bits >> (8 * index)) & 0xFF) as u8);
+        }
+        block.extend_from_slice(&bc1_block(0xF800, 0xF800, 0));
+        let mut bytes = dds_header(4, 4, b"DXT5", 0x4);
+        bytes.extend_from_slice(&block);
+        let image = decode_image(&bytes, Some("dds")).unwrap();
+        assert_eq!(image.pixel(0, 0).unwrap()[3], 255);
+        assert_eq!(image.pixel(1, 0).unwrap()[3], 0);
+        assert_eq!(image.pixel(2, 0).unwrap()[3], 36);
+        assert_eq!(image.pixel(0, 0).unwrap()[0], 255);
+    }
+
+    #[test]
+    fn decodes_uncompressed_bgra_dds() {
+        let mut header = vec![0u8; 128];
+        header[0..4].copy_from_slice(b"DDS ");
+        header[4..8].copy_from_slice(&124u32.to_le_bytes());
+        header[12..16].copy_from_slice(&1u32.to_le_bytes());
+        header[16..20].copy_from_slice(&1u32.to_le_bytes());
+        header[76..80].copy_from_slice(&32u32.to_le_bytes());
+        header[80..84].copy_from_slice(&0x41u32.to_le_bytes()); // RGB | alphapixels
+        header[88..92].copy_from_slice(&32u32.to_le_bytes());
+        header[92..96].copy_from_slice(&0x00FF0000u32.to_le_bytes());
+        header[96..100].copy_from_slice(&0x0000FF00u32.to_le_bytes());
+        header[100..104].copy_from_slice(&0x000000FFu32.to_le_bytes());
+        header[104..108].copy_from_slice(&0xFF000000u32.to_le_bytes());
+        header.extend_from_slice(&[10, 20, 30, 40]);
+        let image = decode_image(&header, Some("dds")).unwrap();
+        assert_eq!(image.pixel(0, 0), Some([30, 20, 10, 40]));
+    }
+
+    #[test]
+    fn rejects_a_truncated_dds_block() {
+        let mut bytes = dds_header(4, 4, b"DXT1", 0x4);
+        bytes.extend_from_slice(&[0, 0, 0]);
+        assert_eq!(
+            decode_image(&bytes, Some("dds")).unwrap_err().kind(),
+            crate::LoadErrorKind::Decode
+        );
     }
 
     #[test]
