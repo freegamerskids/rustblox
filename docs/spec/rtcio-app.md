@@ -175,6 +175,13 @@ prefix declares the 2-byte payload `00 00`. This is not the 10-byte
 application data on receiving one on each control stream. The `00 00`
 message's semantics remain OPEN.
 
+**Live 2026-12-12 (deferred handshake).** The gate is both events, not the
+ack alone: the edge first opens its own app-0 and app-4 unidirectional
+control streams (streams 0 and 1), each beginning with the 7-byte header and
+then `80 00 00 02 00 00`. Waiting for both headers **and** both `00 00` acks
+before sending `OpenReliableChannelControl` is what removes the immediate
+close; see §8.6.
+
 ## 6. Applications
 
 `RBX::RbxTransport::Application` is a 1-byte enum, 0..8. The reflection table
@@ -346,6 +353,11 @@ the edge still does not answer the join: the control handshake/schema stage is
 incomplete. The earlier content matrix (§8.1) is therefore downstream of this
 control-ordering bug.
 
+§8.6 supersedes the timing part of this section: with both the peer stream
+headers and both acks required, the 2–8 ms close disappears at every settle
+interval tested, and the edge instead closes at ≈10.0 s with application
+close code 0 after sending no further application bytes.
+
 ### 8.3 Message shape sent for `0x90`
 
 Live `0x90` payload was 10,083 bytes, beginning
@@ -404,6 +416,64 @@ protocol version, 58-byte `security_key`, platform, product, ticket hash,
 ticket hash xor `0xF4520FF3`, empty `crypto_hash`, `SessionId`,
 `0xC001CAFE`. The build constants from that spec are already wired in; they
 are not the cause.
+
+### 8.6 Deferred control handshake and the item-wrapper test (2026-12-12)
+
+The live join now runs one explicit state machine, in `rbx-net`'s
+`RtcioTransport` (`RtcioHandshakeStage`):
+
+| Stage | Action / gate |
+|---|---|
+| `await-peer-control` | Open the app-0 and app-4 control streams. Send nothing. Wait until **both** edge uni control stream headers **and** both `00 00` acks have arrived. |
+| `settle` | Send `OpenReliableChannelControl` (`01 04 00 00 00 00`) on the app-4 control stream, then wait the settle interval (default 150 ms, `RUSTBLOX_RTCIO_SETTLE_MS`, `0` allowed). |
+| `open-data` | Open the app-4 data channel (bidirectional stream, header `06 01 04 00 00 00 00`). |
+| `ready` | Flush the queued session packets (`0x90`, `0x92`, `0x8A`, `0x8F`) as channel messages. |
+
+Live run (fresh Game Join, place 920587237, keep-join-token, drain receive,
+12 s observation):
+
+| Time (from control-stream open) | Event |
+|---:|---|
+| 0 ms | client opens bi stream 0 (app 0 `ctrl`) and 1 (app 4 `ctrl`); no control message |
+| 31 ms | edge's uni streams 0 (app 0) and 1 (app 4) deliver their headers and `00 00` acks; gate opens |
+| 31 ms | client sends `OpenReliableChannelControl` for (app 4, channel 0) |
+| 182–185 ms | settle elapsed; client opens bi stream 2 (app 4, channel 0) and writes the join |
+| 10,046–10,049 ms | edge closes: `closed by peer: 0` (`APPLICATION_CLOSE`, error code 0, empty reason) |
+
+Server bytes after the handshake, every path: exactly two new streams, the
+uni control streams 0 and 1, whose complete first messages (header + size
+prefix + payload) are
+
+```
+app 0: 06 01 00 63 74 72 6c 80 00 00 02 00 00
+app 4: 06 01 04 63 74 72 6c 80 00 00 02 00 00
+```
+
+i.e. payload `00 00` under a 4-byte size prefix. No third server stream, no
+DATAGRAM, no schema packet and no join-data item arrived on any run.
+
+Rows (12 s window each):
+
+| Row | Change | Server bytes after acks | Close |
+|---|---|---|---|
+| deferred, settle 150 ms | default | the two `00 00` acks only | 10,048 ms, code 0 |
+| deferred, settle 0 ms | no settle gap | the two `00 00` acks only | 10,046 ms, code 0 |
+| deferred, settle 150 ms, item wrapper | `00 00 00 08 00 00 00 00` before `0x90` | the two `00 00` acks only | 10,049 ms, code 0 |
+
+The item-wrapper row puts an eight-byte big-endian `<item type u32 = 8>
+<sequence u32 = 0>` prefix in front of the classic `0x90` packet only
+(`RUSTBLOX_RTCIO_ITEM_WRAPPER=1`; off by default). On the wire the app-4 data
+stream then carries the 7-byte header, the size prefix (message length +8) and
+`00 00 00 08 00 00 00 00 90 …`. **Result: identical to the unwrapped row.**
+The wrapper hypothesis is not confirmed; an eight-byte 8/0 header around
+`0x90` draws no more response than the bare packet. This does not rule out a
+full-item protocol that wraps every packet or a different envelope shape.
+
+The ≈10 s close is independent of the join content and of the wrapper: it
+arrives at the same time in every row (and just after the 4–9 s observation
+windows of §8.2, which is why the earlier runs reported "no close"). What the
+edge waits for before that close, and before it would send schema/join data,
+remains OPEN (§15).
 
 ## 9. Keys: exporter labels, install and use
 
@@ -581,6 +651,10 @@ A Rust client that wants to join over native `rbx-rtcio`:
       bidirectional stream whose first 7 bytes are
       `06 01 <app> <channelId u32be>`; use channelId `0x6374726c` for the
       control channel (receivers also accept `0x00000020`).
+- [ ] Defer `OpenReliableChannelControl` until the edge's own uni control
+      streams **and** their `00 00` acks have both arrived; sending it earlier
+      closes the connection in 2–8 ms (§8.2, §8.6). Open the data channel and
+      send the join only after that, optionally with a settle gap.
 - [ ] Frame every stream message with the size prefix of §4 (smallest form;
       must tolerate all four widths on receive) and read the declared payload.
 - [ ] On the control stream send `OpenReliableChannelControl`
@@ -588,6 +662,10 @@ A Rust client that wants to join over native `rbx-rtcio`:
       (`02 <app> <channelId> <wireId>`); accept `01 08 <u32> <u32>` as an
       acknowledgement/other control message and log it until its semantics are
       pinned down.
+- [ ] Do not add a `MegaReplicator`/item prefix to `0x90` unless a capture
+      shows one: the eight-byte `<type 8><seq 0>` experiment drew no response
+      (§8.6). Expect the edge to close ≈10 s after the join while it sends no
+      reply.
 - [ ] Use application 4 (`Replication`) for the game: header app byte 4, data
       channels `0x00..0x13` (send on 0 or 1 first; accept all 14 on receive).
 - [ ] Send the existing `0x8A` join as the payload of a channel message on a
@@ -653,3 +731,14 @@ A Rust client that wants to join over native `rbx-rtcio`:
    was found in the stream framing code.
 5. Unreliable-channel DATAGRAM prefix and how `wireId` is encoded on the
    datagram (see `quic-transport.md` §6.3).
+6. What the edge is waiting for before it sends a schema packet, a join-data
+   item or any other app-4 message. With the deferred handshake the
+   connection survives the join but the edge answers nothing (§8.6).
+7. The cause of the ≈10.0 s application close (code 0) that follows a
+   deferred-handshake join with no server reply; it is independent of join
+   content, the `0x90` item wrapper and the settle interval (§8.6).
+8. Whether 0.750 wraps app-4 items in a `MegaReplicator` envelope at all.
+   The eight-byte `<type 8><seq 0>` prefix before `0x90` changed nothing;
+   a full item protocol over every packet, or another shape, is not tested.
+9. Whether the app-4 data channel needs an additional control message
+   (beyond `OpenReliableChannelControl`) before the edge reads its messages.
