@@ -29,6 +29,7 @@ use crate::node::{
 };
 use crate::rich_text::TextStrokeStyle;
 use crate::text::{FontMetrics, TextLayout};
+use crate::world::{LayerWorld, SurfacePointerHit, WorldCamera};
 
 const EPSILON: f32 = 1e-4;
 
@@ -62,8 +63,12 @@ pub struct ResolvedLayer {
     pub anchor_point: Option<Vector2>,
     /// The billboard pixels-per-stud conversion, if this is a billboard.
     pub pixels_per_stud: Option<f32>,
+    /// The world-space placement of the layer.
+    pub world: LayerWorld,
     /// Node indices in paint order, back to front.
     pub paint: Vec<usize>,
+    /// This layer's commands inside [`GuiLayout::draws`].
+    pub draw_range: std::ops::Range<usize>,
 }
 
 /// One resolved `UIStroke` band.
@@ -234,11 +239,18 @@ impl GuiLayout {
         self.nodes.iter().find(|node| node.id == id)
     }
 
-    /// The ordered hit list for a point, front-most first.
+    /// The ordered screen-space hit list for a point, front-most first.
+    ///
+    /// World-space layers (`SurfaceGui`, `BillboardGui`) are excluded because
+    /// their canvas is not in screen space; use [`Self::hit_test_with_world`]
+    /// to include them.
     pub fn hit_test(&self, point: Vector2) -> Vec<&ResolvedObject> {
         let mut hits = Vec::new();
         for &index in self.paint_order.iter().rev() {
             let node = &self.nodes[index];
+            if self.layers[node.layer].class != LayerClass::Screen {
+                continue;
+            }
             if !node.visible || !rect_contains(self.layers[node.layer].canvas, point) {
                 continue;
             }
@@ -253,12 +265,137 @@ impl GuiLayout {
         hits
     }
 
-    /// The ordered hit identities for a point, front-most first.
+    /// The ordered hit identities for a screen-space point, front-most first.
     pub fn hit_ids(&self, point: Vector2) -> Vec<NodeId> {
         self.hit_test(point)
             .into_iter()
             .map(|node| node.id)
             .collect()
+    }
+
+    /// The ordered hit list for a point, including world-space layers.
+    ///
+    /// Screen layers are in front of every world canvas because the overlay is
+    /// composited after the scene. World layers follow, nearest canvas first,
+    /// and each layer's objects in reverse paint order. `camera` projects the
+    /// billboard rectangles and casts the surface ray.
+    pub fn hit_test_with_world(&self, camera: WorldCamera, point: Vector2) -> Vec<&ResolvedObject> {
+        let mut hits = self.hit_test(point);
+        let mut world = self.world_layer_hits(camera, point);
+        world.sort_by(|left, right| {
+            left.depth
+                .total_cmp(&right.depth)
+                .then_with(|| left.layer.cmp(&right.layer))
+        });
+        for hit in world {
+            hits.extend(self.hit_test_layer(hit.layer, hit.point));
+        }
+        hits
+    }
+
+    /// The ordered hit identities for a point, including world-space layers.
+    pub fn hit_ids_with_world(&self, camera: WorldCamera, point: Vector2) -> Vec<NodeId> {
+        self.hit_test_with_world(camera, point)
+            .into_iter()
+            .map(|node| node.id)
+            .collect()
+    }
+
+    /// The ordered hit list for a point inside one layer's canvas.
+    pub fn hit_test_layer(&self, layer: usize, point: Vector2) -> Vec<&ResolvedObject> {
+        let Some(resolved) = self.layers.get(layer) else {
+            return Vec::new();
+        };
+        if !rect_contains(resolved.canvas, point) {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        for &index in resolved.paint.iter().rev() {
+            let node = &self.nodes[index];
+            if !node.visible || !node.contains(point) {
+                continue;
+            }
+            if !self.clips[node.clip.0].contains(point) {
+                continue;
+            }
+            hits.push(node);
+        }
+        hits
+    }
+
+    /// The world layers under a screen point.
+    ///
+    /// A `SurfaceGui` candidate comes from its face raycast and a
+    /// `BillboardGui` candidate from its projected rectangle. Only layers with
+    /// `Active` participate; `MaxDistance` gates both. The result is
+    /// unsorted and excludes screen layers.
+    pub fn world_layer_hits(&self, camera: WorldCamera, point: Vector2) -> Vec<SurfacePointerHit> {
+        let ray = camera.ray(point);
+        let mut hits = Vec::new();
+        for (index, layer) in self.layers.iter().enumerate() {
+            match layer.world {
+                LayerWorld::Screen => {}
+                LayerWorld::Surface(placement) => {
+                    if !placement.active {
+                        continue;
+                    }
+                    if let Some(hit) = placement.ray_hit(ray) {
+                        hits.push(SurfacePointerHit {
+                            layer: index,
+                            point: hit.canvas,
+                            depth: hit.depth,
+                        });
+                    }
+                }
+                LayerWorld::Billboard(placement) => {
+                    if !placement.active {
+                        continue;
+                    }
+                    if let Some(canvas) = placement.screen_to_canvas(camera, point) {
+                        hits.push(SurfacePointerHit {
+                            layer: index,
+                            point: canvas,
+                            depth: placement.distance_to(camera),
+                        });
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    /// One layer's commands.
+    pub fn layer_draw_list(&self, layer: usize) -> Option<DrawList> {
+        let resolved = self.layers.get(layer)?;
+        Some(DrawList {
+            commands: self.draws[resolved.draw_range.clone()].to_vec(),
+            clips: self.clips.clone(),
+        })
+    }
+
+    /// The screen layers' commands, in paint order.
+    ///
+    /// Commands appended after layout, such as the gamepad selection outline,
+    /// follow the layers and are included.
+    pub fn screen_draw_list(&self) -> DrawList {
+        let mut commands = Vec::new();
+        for layer in &self.layers {
+            if layer.class == LayerClass::Screen {
+                commands.extend_from_slice(&self.draws[layer.draw_range.clone()]);
+            }
+        }
+        let end = self
+            .layers
+            .iter()
+            .map(|layer| layer.draw_range.end)
+            .max()
+            .unwrap_or(0)
+            .min(self.draws.len());
+        commands.extend_from_slice(&self.draws[end..]);
+        DrawList {
+            commands,
+            clips: self.clips.clone(),
+        }
     }
 
     /// The flat draw list.
@@ -358,6 +495,7 @@ impl<'a> Builder<'a> {
                 }
                 Layer::Surface(_) | Layer::Billboard(_) => Some(canvas),
             };
+            let world = self.layer_world(layer_index);
             let mut resolved_layer = ResolvedLayer {
                 id,
                 class,
@@ -365,7 +503,9 @@ impl<'a> Builder<'a> {
                 hit_clip,
                 anchor_point,
                 pixels_per_stud,
+                world,
                 paint: Vec::new(),
+                draw_range: 0..0,
             };
             let layer_slot = self.layers.len();
             let behavior = self.z_index_behavior(layer_index);
@@ -433,6 +573,14 @@ impl<'a> Builder<'a> {
                 Some(layer.anchor_point()),
                 Some(layer.pixels_per_stud),
             ),
+        }
+    }
+
+    fn layer_world(&self, layer_index: usize) -> LayerWorld {
+        match &self.gui.layers[layer_index] {
+            Layer::Screen(_) => LayerWorld::Screen,
+            Layer::Surface(layer) => LayerWorld::Surface(layer.placement()),
+            Layer::Billboard(layer) => LayerWorld::Billboard(layer.placement()),
         }
     }
 
@@ -1393,13 +1541,30 @@ impl<'a> Builder<'a> {
         result
     }
 
-    fn finish(self) -> GuiLayout {
+    fn finish(mut self) -> GuiLayout {
         let paint_order: Vec<usize> = self
             .layers
             .iter()
             .flat_map(|layer| layer.paint.iter().copied())
             .collect();
-        let draws = self.build_draws(&paint_order);
+        let mut draws = Vec::new();
+        let mut ranges = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let start = draws.len();
+            for &index in &layer.paint {
+                let node = &self.nodes[index];
+                let mut commands = Vec::new();
+                self.object_draws(node, &mut commands);
+                if !commands.is_empty() {
+                    draws.push(DrawCommand::Clip(ClipCommand(node.clip)));
+                    draws.extend(commands);
+                }
+            }
+            ranges.push(start..draws.len());
+        }
+        for (layer, range) in self.layers.iter_mut().zip(ranges) {
+            layer.draw_range = range;
+        }
         GuiLayout {
             layers: self.layers,
             nodes: self.nodes,
@@ -1407,20 +1572,6 @@ impl<'a> Builder<'a> {
             draws,
             paint_order,
         }
-    }
-
-    fn build_draws(&self, paint_order: &[usize]) -> Vec<DrawCommand> {
-        let mut draws = Vec::new();
-        for &index in paint_order {
-            let node = &self.nodes[index];
-            let mut commands = Vec::new();
-            self.object_draws(node, &mut commands);
-            if !commands.is_empty() {
-                draws.push(DrawCommand::Clip(ClipCommand(node.clip)));
-                draws.extend(commands);
-            }
-        }
-        draws
     }
 
     fn object_draws(&self, node: &ResolvedObject, commands: &mut Vec<DrawCommand>) {

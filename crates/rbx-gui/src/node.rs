@@ -7,7 +7,9 @@
 //! children of the object they affect, exactly as they are in the instance
 //! tree, and they are never layout items or paint objects.
 
-use rbx_math::{Color3, ColorSequence, NumberSequence, Rect, UDim, UDim2, Vector2, Vector3};
+use rbx_math::{
+    CFrame, Color3, ColorSequence, NormalId, NumberSequence, Rect, UDim, UDim2, Vector2, Vector3,
+};
 
 use crate::enums::{
     ApplyStrokeMode, AspectType, AutomaticSize, BorderMode, BorderStrokePosition, DominantAxis,
@@ -984,7 +986,9 @@ pub struct SurfaceGui {
     /// Whether the layer renders and hit-tests.
     pub enabled: bool,
     /// The adorned face.
-    pub face: rbx_math::NormalId,
+    pub face: NormalId,
+    /// The adorned part's world frame. This is an environment input.
+    pub adornee_cframe: CFrame,
     /// The adorned part's size in studs. This is an environment input.
     pub part_size: Vector3,
     /// How the logical canvas size is chosen.
@@ -993,6 +997,18 @@ pub struct SurfaceGui {
     pub canvas_size: Vector2,
     /// Logical pixels per stud for `PixelsPerStud`.
     pub pixels_per_stud: f32,
+    /// Outward canvas offset in studs.
+    pub z_offset: f32,
+    /// Whether the layer can receive input.
+    pub active: bool,
+    /// Whether the canvas ignores scene depth.
+    pub always_on_top: bool,
+    /// Canvas colour multiplier.
+    pub brightness: f32,
+    /// Blend towards the world light factor.
+    pub light_influence: f32,
+    /// Maximum camera distance, or a non-positive value for no limit.
+    pub max_distance: f32,
     /// Whether partial descendants are clipped for rendering.
     pub clips_descendants: bool,
     /// Children.
@@ -1006,19 +1022,25 @@ impl SurfaceGui {
         Self {
             id,
             enabled: true,
-            face: rbx_math::NormalId::Front,
+            face: NormalId::Front,
+            adornee_cframe: CFrame::IDENTITY,
             part_size: Vector3::new(4.0, 2.0, 1.0),
             sizing_mode: SurfaceGuiSizingMode::FixedSize,
             canvas_size: Vector2::new(800.0, 600.0),
             pixels_per_stud: 50.0,
+            z_offset: 0.0,
+            active: true,
+            always_on_top: false,
+            brightness: 1.0,
+            light_influence: 0.0,
+            max_distance: 0.0,
             clips_descendants: false,
             children: Vec::new(),
         }
     }
 
     /// The face extent in studs, `(U, V)`, for a part size and face.
-    pub fn face_extent(part_size: Vector3, face: rbx_math::NormalId) -> Vector2 {
-        use rbx_math::NormalId;
+    pub fn face_extent(part_size: Vector3, face: NormalId) -> Vector2 {
         match face {
             NormalId::Front | NormalId::Back => Vector2::new(part_size.x, part_size.y),
             NormalId::Top | NormalId::Bottom => Vector2::new(part_size.x, part_size.z),
@@ -1033,6 +1055,22 @@ impl SurfaceGui {
             SurfaceGuiSizingMode::PixelsPerStud => {
                 Self::face_extent(self.part_size, self.face) * self.pixels_per_stud
             }
+        }
+    }
+
+    /// The world-space placement of this layer.
+    pub fn placement(&self) -> crate::world::SurfacePlacement {
+        crate::world::SurfacePlacement {
+            cframe: self.adornee_cframe,
+            face: self.face,
+            part_size: self.part_size,
+            canvas_size: self.canvas_size(),
+            z_offset: self.z_offset,
+            active: self.active,
+            always_on_top: self.always_on_top,
+            brightness: self.brightness,
+            light_influence: self.light_influence,
+            max_distance: self.max_distance,
         }
     }
 }
@@ -1050,12 +1088,38 @@ pub struct BillboardGui {
     pub size_offset: Vector2,
     /// Current camera distance pixels-per-stud conversion.
     pub pixels_per_stud: f32,
+    /// World frame of the adorned part or attachment.
+    pub adornee_cframe: CFrame,
+    /// Adorned part size in studs; zero for an attachment.
+    pub adornee_size: Vector3,
+    /// Local-space offset in studs.
+    pub studs_offset: Vector3,
+    /// World-space offset in studs.
+    pub studs_offset_world_space: Vector3,
+    /// Offset scaled by the adornee's extents.
+    pub extents_offset: Vector3,
+    /// World-space offset from the adornee's extents.
+    pub extents_offset_world_space: Vector3,
+    /// Whether the layer can receive input.
+    pub active: bool,
     /// Whether partial descendants are clipped for rendering.
     pub clips_descendants: bool,
     /// Whether the canvas draws in front of world geometry.
     pub always_on_top: bool,
     /// Layer depth hint.
     pub z_offset: f32,
+    /// Canvas colour multiplier.
+    pub brightness: f32,
+    /// Blend towards the world light factor.
+    pub light_influence: f32,
+    /// Maximum camera distance, or a non-positive value for no limit.
+    pub max_distance: f32,
+    /// Rounds `CurrentDistance`.
+    pub distance_step: f32,
+    /// Lower `CurrentDistance` clamp; non-positive disables it.
+    pub distance_lower_limit: f32,
+    /// Upper `CurrentDistance` clamp; non-positive disables it.
+    pub distance_upper_limit: f32,
     /// Children.
     pub children: Vec<Node>,
 }
@@ -1069,9 +1133,22 @@ impl BillboardGui {
             size: UDim2::default(),
             size_offset: Vector2::ZERO,
             pixels_per_stud: 1.0,
+            adornee_cframe: CFrame::IDENTITY,
+            adornee_size: Vector3::ZERO,
+            studs_offset: Vector3::ZERO,
+            studs_offset_world_space: Vector3::ZERO,
+            extents_offset: Vector3::ZERO,
+            extents_offset_world_space: Vector3::ZERO,
+            active: false,
             clips_descendants: false,
             always_on_top: false,
             z_offset: 0.0,
+            brightness: 1.0,
+            light_influence: 0.0,
+            max_distance: f32::INFINITY,
+            distance_step: 0.0,
+            distance_lower_limit: 0.0,
+            distance_upper_limit: -1.0,
             children: Vec::new(),
         }
     }
@@ -1087,6 +1164,32 @@ impl BillboardGui {
     /// The anchor point derived from `SizeOffset`.
     pub fn anchor_point(&self) -> Vector2 {
         Vector2::new(0.5 - self.size_offset.x, 0.5 + self.size_offset.y)
+    }
+
+    /// The world-space anchor after both studs and extents offsets.
+    pub fn anchor(&self) -> Vector3 {
+        let local = self.studs_offset + self.extents_offset * self.adornee_size;
+        self.adornee_cframe * local
+            + self.studs_offset_world_space
+            + self.extents_offset_world_space
+    }
+
+    /// The world-space placement of this layer.
+    pub fn placement(&self) -> crate::world::BillboardPlacement {
+        crate::world::BillboardPlacement {
+            anchor: self.anchor(),
+            size: self.size,
+            size_offset: self.size_offset,
+            pixels_per_stud: self.pixels_per_stud,
+            active: self.active,
+            always_on_top: self.always_on_top,
+            brightness: self.brightness,
+            light_influence: self.light_influence,
+            max_distance: self.max_distance,
+            distance_lower_limit: self.distance_lower_limit,
+            distance_upper_limit: self.distance_upper_limit,
+            distance_step: self.distance_step,
+        }
     }
 }
 

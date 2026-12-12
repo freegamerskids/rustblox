@@ -17,6 +17,7 @@ pub mod node;
 pub mod rich_text;
 pub mod style;
 pub mod text;
+pub mod world;
 
 pub use draw::{
     ClipCommand, ClipId, DrawCommand, DrawList, GradientDraw, ImageDraw, PlacedRun, RectDraw,
@@ -52,4 +53,8 @@ pub use rich_text::{
 };
 pub use text::{
     FontMetrics, TextCaret, TextLayout, TextLine, TextLineOrigin, TextRun, TextSelection,
+};
+pub use world::{
+    BillboardPlacement, BillboardRect, LayerWorld, ProjectedGuiPoint, SurfaceFace, SurfaceHit,
+    SurfacePlacement, SurfacePointerHit, WorldCamera, face_normal, surface_face,
 };
