@@ -43,6 +43,30 @@
 //! is still recorded and exposed by [`crypto_hash_seed`] because it is the
 //! actual mixer output and future builds may carry a non-empty base string.
 
+/// The build word XORed into the `0x92` place nonce (`0x105aa0fbf`).
+///
+/// The official `0x92` writer (`0x1057c773f`) draws one random 32-bit word,
+/// calls the constant mixer at `0x105aa0fbf`, and writes the zigzag varint
+/// `(random << 32) | (random ^ PLACE_NONCE_MIX)`. The mixer is the desktop
+/// table mixer at `0x105aa0dc9` over
+/// `mix(0x10777a510 * 0x10777a514 * 0x8314B55D) ^ ((mix(0x10777a510 *
+/// 0x763A05DD) & 0xFFFF) | 0xF7B30000)`. This constant was checked by
+/// executing `0x105aa0dc9` from a relocated image:
+/// `mix(0x0867D029) = 0x47FD0700`, `mix(0xEAFBDF7F) = 0xB76A7F4F`, hence
+/// `0x47FD0700 ^ 0xF7B37F4F = 0xB04E784F`. The value is per build, not a
+/// secret; `docs/spec/join-ticket-encryption.md` §7 records the builder.
+pub const PLACE_NONCE_MIX: u32 = 0xB04E_784F;
+
+/// Builds the `0x92` nonce bit pattern from one random 32-bit word.
+///
+/// The wire value is the returned `u64` interpreted as an `i64` and written as
+/// a zigzag varint. The official client uses the same random word in both
+/// halves; only 32 bits are fresh per message.
+#[must_use]
+pub const fn place_nonce(random: u32) -> u64 {
+    ((random as u64) << 32) | ((random ^ PLACE_NONCE_MIX) as u64)
+}
+
 /// The 40-byte ASCII base of the `security_key` (`0x106d48734`).
 pub const SECURITY_KEY_BASE: &[u8; 40] = b"p85ns4s719soo715rr06p50s11nq32628rq3pp91";
 
@@ -210,6 +234,17 @@ mod tests {
             let _ = write!(text, "{byte:02X}");
         }
         text
+    }
+
+    #[test]
+    fn place_nonce_matches_the_image_constant() {
+        // `0x105aa0fbf` was executed from the relocated image:
+        // `mix(0x0867D029) = 0x47FD0700` and the low half of
+        // `mix(0xEAFBDF7F) | 0xF7B30000` is `0xF7B37F4F`, so the XOR is
+        // `0xB04E784F`. The high half is the random word itself.
+        assert_eq!(PLACE_NONCE_MIX, 0xB04E_784F);
+        assert_eq!(place_nonce(0), 0x0000_0000_B04E_784F);
+        assert_eq!(place_nonce(0x1234_5678), 0x1234_5678_A27A_2E37);
     }
 
     #[test]

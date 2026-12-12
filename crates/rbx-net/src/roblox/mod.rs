@@ -36,6 +36,7 @@ pub mod build_security;
 pub mod error;
 pub mod join;
 pub mod join_security;
+pub mod join_ticket;
 pub mod messages;
 pub mod physics;
 pub mod remote;
@@ -51,8 +52,8 @@ pub use application::{
     encode_chain,
 };
 pub use build_security::{
-    CRYPTO_HASH, SECURITY_KEY, SECURITY_KEY_BASE, SECURITY_MIX_1, SECURITY_MIX_2, crypto_hash_seed,
-    mix32, ticket_hash, ticket_hash_xor, xxh32,
+    CRYPTO_HASH, PLACE_NONCE_MIX, SECURITY_KEY, SECURITY_KEY_BASE, SECURITY_MIX_1, SECURITY_MIX_2,
+    crypto_hash_seed, mix32, place_nonce, ticket_hash, ticket_hash_xor, xxh32,
 };
 pub use error::{DecodeError, Error, JoinRejection, TransportError};
 pub use join::{
@@ -63,6 +64,7 @@ pub use join_security::{
     ChallengeSolver, LiveSessionCrypto, Ocr2Fields, SecretBytes, SecureTransport, SecurityError,
     TicketSealer,
 };
+pub use join_ticket::{JoinTicketError, decrypt_server_fields, public_point_for_scalar};
 pub use messages::{
     CLIENT_INFO_FLAGS, Challenge, ChallengeAnswer, ClientInfo, CurrentTicket, EarlyData,
     FeatureEntry, FeatureReply, Globals, JoinLimits, JoinReply, JoinRequest, LegacyTicket,

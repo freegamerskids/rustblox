@@ -37,7 +37,9 @@ use zeroize::Zeroize as _;
 use rbx_raknet::roblox::{BatchData, SchemaFormat};
 use rbx_raknet::wire::{Reader, Writer};
 
-use crate::roblox::build_security::{CRYPTO_HASH, SECURITY_KEY, ticket_hash, ticket_hash_xor};
+use crate::roblox::build_security::{
+    CRYPTO_HASH, SECURITY_KEY, place_nonce, ticket_hash, ticket_hash_xor,
+};
 use crate::roblox::error::{DecodeError, Error};
 
 /// Client information (`0x90`).
@@ -370,6 +372,27 @@ pub struct PlaceNonce {
 }
 
 impl PlaceNonce {
+    /// Builds the current build's `0x92` nonce from one fresh random word.
+    ///
+    /// The official writer (`0x1057c773f`) draws a 32-bit random value and
+    /// writes `(random << 32) | (random ^ build_word)` as a zigzag varint.
+    /// [`place_nonce`] and the build word are recorded in
+    /// [`crate::roblox::build_security`].
+    #[must_use]
+    pub fn fresh() -> Option<Self> {
+        let mut word = [0u8; 4];
+        getrandom::fill(&mut word).ok()?;
+        Some(Self::from_random(u32::from_le_bytes(word)))
+    }
+
+    /// Builds the current build's `0x92` nonce from a supplied random word.
+    #[must_use]
+    pub fn from_random(random: u32) -> Self {
+        Self {
+            value: place_nonce(random) as i64,
+        }
+    }
+
     /// Encodes the current (zigzag LEB128) form.
     pub fn encode(self) -> Vec<u8> {
         let mut writer = Writer::with_capacity(10);
