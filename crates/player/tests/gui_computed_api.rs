@@ -214,6 +214,111 @@ print("canvas", scroll.AbsoluteCanvasSize.X, scroll.AbsoluteCanvasSize.Y)
 }
 
 #[test]
+fn script_reads_content_sized_geometry_under_uipadding() {
+    let dom = Dom::new(PlaceClasses::default());
+    let root = dom.root();
+    let starter_gui = root
+        .get_service("StarterGui")
+        .expect("create StarterGui")
+        .expect("StarterGui is a service");
+    let screen = make(&dom, "ScreenGui", &starter_gui, "Screen");
+    let panel = make(&dom, "Frame", &screen, "Panel");
+    set(
+        &panel,
+        "Size",
+        Variant::UDim2(UDim2::from_offset(200.0, 100.0)),
+    );
+    set(
+        &panel,
+        "Position",
+        Variant::UDim2(UDim2::from_offset(10.0, 20.0)),
+    );
+    let padding = make(&dom, "UIPadding", &panel, "Padding");
+    for (side, value) in [
+        ("PaddingLeft", 6.0),
+        ("PaddingRight", 6.0),
+        ("PaddingTop", 6.0),
+        ("PaddingBottom", 6.0),
+    ] {
+        set(
+            &padding,
+            side,
+            Variant::UDim(rbx_math::UDim::new(0.0, value)),
+        );
+    }
+    let fill = make(&dom, "Frame", &panel, "Fill");
+    set(
+        &fill,
+        "Size",
+        Variant::UDim2(UDim2::new(1.0, 0.0, 1.0, 0.0)),
+    );
+
+    let player_scripts = dom
+        .create_for_load("PlayerScripts")
+        .expect("PlayerScripts is loadable");
+    player_scripts
+        .set_parent(Some(&root))
+        .expect("PlayerScripts is parentable");
+    let script = make(&dom, "LocalScript", &player_scripts, "Client");
+    set(
+        &script,
+        "Source",
+        Variant::ProtectedString(ProtectedString(
+            r#"
+task.wait()
+task.wait()
+local fill = game:GetService("StarterGui"):FindFirstChild("Screen").Panel.Fill
+print("fill-abs", fill.AbsolutePosition.X, fill.AbsolutePosition.Y,
+    fill.AbsoluteSize.X, fill.AbsoluteSize.Y)
+"#
+            .to_owned(),
+        )),
+    );
+
+    let mut engine = Engine::new(dom, ScriptContextKind::Client).expect("client engine");
+    engine.boot();
+    assert!(engine.errors().is_empty(), "{:?}", engine.errors());
+    engine
+        .set_client_size(CLIENT_SIZE)
+        .expect("client size is writable");
+    engine.set_gui_inset(Vector2::ZERO);
+    engine.advance(DT);
+    engine.advance(DT);
+    assert!(engine.errors().is_empty(), "{:?}", engine.errors());
+    assert_eq!(engine.gui_sync_error(), None);
+
+    let output: Vec<String> = engine
+        .take_output()
+        .into_iter()
+        .map(|record| record.text)
+        .collect();
+    let line = output
+        .iter()
+        .find_map(|line| line.strip_prefix("fill-abs "))
+        .expect("fill-abs line");
+    let values: Vec<f32> = line
+        .split_whitespace()
+        .map(|value| value.parse::<f32>().expect("numeric component"))
+        .collect();
+    // The panel's padded content rectangle: origin (16,26), size 188x88.
+    assert_eq!(values, [16.0, 26.0, 188.0, 88.0]);
+
+    let dom = engine.context().dom();
+    let scene = GuiScene::from_dom(&dom);
+    let layout = scene.layout(
+        &GuiViewport::desktop(CLIENT_SIZE, Vector2::ZERO),
+        &MonospaceFontMetrics::default(),
+    );
+    let fill_node = layout
+        .nodes
+        .iter()
+        .find(|node| node.id == NodeId(fill.referent().get()))
+        .expect("fill laid out");
+    assert_eq!(fill_node.absolute_position, Vector2::new(16.0, 26.0));
+    assert_eq!(fill_node.absolute_size, Vector2::new(188.0, 88.0));
+}
+
+#[test]
 fn canvas_group_clips_its_descendants() {
     let dom = Dom::new(PlaceClasses::default());
     let starter_gui = dom

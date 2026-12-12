@@ -117,7 +117,10 @@ section 12.
   integer offsets are added exactly and the result is not rounded to integers.
 - A `UDim` resolves against a base length `B` as `scale * B + offset`. Unless a
   section says otherwise, a child's `Position` and `Size` scales resolve
-  against the parent's `AbsoluteSize` on the corresponding axis.
+  against the parent's **content rectangle size** (section 6.1): the parent's
+  `AbsoluteSize` reduced by `UIPadding` and, for a `ScrollingFrame`, by its
+  window inset. A `ScreenGui` root is a content rectangle with no padding, so
+  child scales resolve against the layer's inset content size.
 - Negative resolved sizes are clamped to zero for layout and rendering. Negative
   `Position` offsets are allowed. `AnchorPoint` is used as given; values outside
   `0..1` are not clamped.
@@ -311,11 +314,11 @@ placement, not for `ScreenGui` layout. `TopbarInset` is out of scope.
 
 ### 4.1 Resolution pipeline
 
-For a `GuiObject` with parent absolute origin `O`, parent absolute size `S_p`,
-content rectangle `C` (section 6.1), and local `UIScale` multiplier `k` (product
-of the object's `UIScale` children, default `1`):
+For a `GuiObject` with parent content rectangle `C` (section 6.1) and local
+`UIScale` multiplier `k` (product of the object's `UIScale` children, default
+`1`):
 
-1. **Base size.** Resolve `Size` against `S_p` per axis. Clamp negative
+1. **Base size.** Resolve `Size` against `C.size` per axis. Clamp negative
    components to zero.
 2. **Content size.** If `AutomaticSize` is enabled on an axis, replace that
    component with `max(base, content extent + padding)` (section 6.8).
@@ -325,10 +328,11 @@ of the object's `UIScale` children, default `1`):
    `UIAspectRatioConstraint` (aspect fit). Constraints override layout-computed
    sizes.
 5. **Scale.** Multiply both components by `k` to obtain `AbsoluteSize`.
-6. **Position.** Resolve `Position` against `S_p`. If no layout controls the
-   object, `AbsolutePosition = O + Position - AnchorPoint * AbsoluteSize`. If a
-   layout controls it, the layout supplies an absolute top-left in the parent's
-   content rectangle; `Position` and `AnchorPoint` are ignored for that object.
+6. **Position.** Resolve `Position` against `C.size`. If no layout controls
+   the object, `AbsolutePosition = C.origin + Position - AnchorPoint * AbsoluteSize`.
+   If a layout controls it, the layout supplies an absolute top-left in the
+   parent's content rectangle; `Position` and `AnchorPoint` are ignored for
+   that object.
 
 The stored `Size` and `Position` properties are never modified by this pipeline.
 Only the observed `AbsoluteSize`/`AbsolutePosition` change. A layout controlling
@@ -614,14 +618,23 @@ Negative padding expands the content rectangle. `UIPadding` affects:
   rectangle, so padding moves text;
 - page sizes.
 
-`UIPadding` insets manually positioned children: a child's top-left is
-`content.origin + Position - AnchorPoint * Size`, so a child at `Position = 0`
-starts at the padding origin. `Position` scale components still resolve against
-the parent's `AbsoluteSize`, not the content size, and an `ImageLabel`'s image
-still fills its own rectangle. A `ScrollingFrame` canvas translation composes
-with the padding (`contentOrigin = F.origin - CanvasPosition + padding`). An
-object with more than one `UIPadding` child uses the first in child order
-*(Decision)*; the engine does not document a merge rule.
+`UIPadding` defines the coordinate space for every child: `Size` and `Position`
+scale components resolve against `content.size`, and a manually positioned
+child's top-left is `content.origin + Position(content.size) - AnchorPoint *
+AbsoluteSize`. A child at `Position = 0` therefore starts at the padding origin;
+a child with `Size = (1, 0, 1, 0)` is exactly the content rectangle; and a child
+at `Position = (1, 1)` with `AnchorPoint = (1, 1)` ends at the content
+rectangle's bottom-right. Padding therefore insets all four sides instead of
+letting an anchored child overflow the parent's right and bottom edges by the
+left and top padding. Offset components are unaffected: they are measured from
+the content origin, not multiplied or shifted by the padding.
+
+An `ImageLabel`'s image still fills its own rectangle. A `ScrollingFrame` canvas
+translation composes with the padding (`contentOrigin = F.origin -
+CanvasPosition + padding`), and child scales resolve against the window content
+size (the window excludes a scrollbar gutter when `ScrollBarInset` reserves
+one). An object with more than one `UIPadding` child uses the first in child
+order *(Decision)*; the engine does not document a merge rule.
 
 ### 6.2 Common rules for sibling layouts
 
@@ -903,7 +916,9 @@ The content extent is computed in the object's own coordinate space:
 - Every visible child's rendered rectangle contributes its right/bottom extent
   relative to the object's top-left; negative offsets contribute zero (the
   extent starts at the object's top-left). Invisible children contribute
-  nothing.
+  nothing. The rectangle is measured in the content rectangle's coordinates
+  (section 6.1): child scales resolve against the content size, so the extent
+  starts at the content origin and the padding is added once below.
 - A `UIListLayout`/`UIGridLayout`/`UITableLayout` child contributes its
   `AbsoluteContentSize` instead of its individual items.
 - A text object contributes its `TextBounds` (section 7.2), using the content
@@ -1510,7 +1525,7 @@ yOffset)`. "Abs" means `AbsolutePosition`; "Size" means `AbsoluteSize`.
 | G6 | Viewport `1920x1080`; `GuiService:GetGuiInset() = ((0,36),(0,0))`; `IgnoreGuiInset = false`; root frame Size `(0,100,0,100)` at `(0,0)`. | Frame abs `(0,36)`, size `100x100`. A child at Position `(0.5,0,0.5,0)`, Size `(0.25,0,0.25,0)`, AnchorPoint `(0.5,0.5)` has abs `(720,427.5)` and size `(480,261)`. |
 | G7 | `A` at `(100,100)` size `200x100`, `ClipsDescendants = true`. `B` child at `(150,50)` size `100x100`. | B abs `(250,150)`, size `100x100`; visible/hit area `(250,150)` to `(300,200)`. The point `(320,180)` is not hit; `(280,180)` is hit. |
 | G8 | `A` size `100x200` with `UICorner.CornerRadius = UDim.new(0.25, 0)`. | Radius `25`; own hit area is rounded at the corners. Same with `UDim.new(0, 60)` gives radius `50` (clamped to half the shorter side). |
-| G9 | Parent `200x100` at `(10,20)` with `UIPadding` left `10`, top `5`; child at `(0,0)` `50x40`; second child `Position (0.5,0.5)`, `AnchorPoint (0.5,0.5)`, `50x40`. | First child `(20,25)`; second child `(95,55)`: position resolves against `200x100`, then the padding origin applies. |
+| G9 | Parent `200x100` at `(10,20)` with `UIPadding` left `10`, right `6`, top `5`, bottom `4`; child `A` at `(0,0)` `50x40`; child `B` `Position (0.5,0.5)`, `AnchorPoint (0.5,0.5)`, `50x40`; child `C` `Position (1,1)`, `AnchorPoint (1,1)`, `30x20`; child `D` `Size (1,0,1,0)`. | Content origin `(20,25)`, content size `184x91`. `A` `(20,25)` size `50x40`; `B` `(87,50.5)` size `50x40`; `C` `(174,96)` size `30x20` (right edge `204`, bottom edge `116`, both inside the parent); `D` `(20,25)` size `184x91`. |
 
 ### 11.2 `UIListLayout`
 
@@ -1664,11 +1679,17 @@ what rustblox implements; the original may differ.
 
 4. **`UIPadding` scope.** The reference demonstrates padding moving text and
    describes padding as applying to the parent's contents. Canonical: padding
-   defines the layout/automatic-size content rectangle, insets manually
-   positioned child `GuiObject`s, and is the text content rectangle; it does
-   not change an `ImageLabel`'s own image rectangle or `Position` scale
-   resolution. The core SettingsHub relies on the inset: its page view has a
-   five-pixel top padding around the manually positioned page frame.
+   defines the layout/automatic-size content rectangle, is the coordinate space
+   for child `Size` and `Position` scales, and is the text content rectangle; it
+   does not change an `ImageLabel`'s own image rectangle. Evidence: the pinned
+   CoreScripts' chat input row and escape-menu footer set `UIPadding` and give
+   their child a scale-1 `Size`; resolving those scales against the unpadded
+   parent drew the chat bar 8 px past the window and every escape-menu row 40 px
+   wider than its drawer (clipped at the right edge). The same scripts use
+   `Position = (1, 0)` with `AnchorPoint = (1, 0)` inside padded rows, which
+   only fits when the anchor resolves against the content rectangle. The core
+   SettingsHub relies on the origin inset: its page view has a five-pixel top
+   padding around the manually positioned page frame.
 
 5. **`AutomaticSize` cycles.** Canonical: one top-down measurement pass; a
    parent's automatic size is applied after its children are measured. A cycle
@@ -2005,7 +2026,8 @@ local artefacts and are not committed.
 | Notification toast paints over the SettingsHub tabs | The toast `ScreenGui` declares `DisplayOrder = 9` and `OnTopOfCoreBlur`; the core `RobloxGui` layer is order `0`, and core layers keep their relative `DisplayOrder` above the reserved core band | Faithful stacking; no layout change. The toast body is the Luobu warning, which should be gated by the platform/region flags (flag-parity owner) | n/a |
 | Leaderboard takes the touch presentation: a local-player row above the "People" header | The desktop host reported `UserInputService.TouchEnabled = true` at boot, so `PlayerList` selected its small-touch layout | The host now boots with desktop capabilities (`TouchEnabled`/`TouchScreenEnabled` false) and upgrades them only when a touch is observed or `--touch` is passed | `input_capabilities` tests, `InputTranslator` touch test |
 | Tab leaderboard absent in early captures | `CoreGui.PlayerList` mounts late in the session; before it mounts the layer is an empty `ScreenGui` | No engine change; captures wait longer and the list is part of the compare set | n/a |
-| Settings pages sit flush under the tab divider; the page view's `UIPadding` top `5` had no effect | Manual children ignored `UIPadding`; only layout slots and text used the content origin | A manually positioned child's origin is now the padded content origin (`Position` scale still resolves against the full parent size) | `g9_ui_padding_insets_manual_children` |
+| Settings pages sit flush under the tab divider; the page view's `UIPadding` top `5` had no effect | Manual children ignored `UIPadding`; only layout slots and text used the content origin | A manually positioned child's origin is the padded content origin | `g9_ui_padding_insets_manual_children` |
+| Chat input bar 8 px past the chat window's right edge, send button half outside the bar; escape-menu Leave/Respawn/Buy Robux rows 40 px wider than the drawer and sliced at its right edge | Child `Size`/`Position` scale components resolved against the parent's `AbsoluteSize`, so `UIPadding` shortened only the origin: a scale-1 child took the full parent width and a `Position = 1` anchor landed at `parent right + left padding` | Resolve child scales against the padded content rectangle; `UIListLayout` items and manual children now fill the content box and anchors land inside it | `g9_ui_padding_insets_manual_children`, `padded_content_is_the_child_coordinate_space`, `list_items_fill_the_padded_content_width`, `automatic_size_adds_padding_around_offset_children`, `ui_scale_composes_with_padded_content`, `padded_clipping_keeps_descendants_inside_the_content_box`, `script_reads_content_sized_geometry_under_uipadding` |
 | Legacy pages render tiny text: Help section titles and People name labels at `8 px` | `FontSize`/`TextSize` and `Font`/`FontFace` were not linked, so CoreScripts that set only the deprecated `FontSize`/`Font` enums left `TextSize = 8` and the default face. The script property path also did not derive the legacy enum reads | Added the two linked views in the property path (set and derived get) and resolve legacy-only values on file import | `font_aliases_write_the_authoritative_properties`, `legacy_file_font_properties_fill_the_modern_ones` |
 | Bottom action-bar hint icons and labels overlap neighbours | The labels are auto-sized around the raw localization keys (`CoreScripts.InGameMenu.*`); those strings are several times longer than the translated button labels, so the flex row is wider than each button. The layout itself centres and orders the row correctly | Localization/flag owners supply the localized strings; no layout change | n/a |
 | Core UI inset is `40` while the legacy topbar is `36` high | `DEFAULT_TOPBAR_HEIGHT` boots at `40`; the pinned legacy bar reports no `SetTopbarInset` update | Topbar/inset parity owner | n/a |

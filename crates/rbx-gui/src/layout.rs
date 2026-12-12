@@ -464,7 +464,10 @@ impl Slot {
 
 #[derive(Debug, Clone, Copy)]
 struct Placement {
-    parent_abs: Vector2,
+    /// The parent's content size: `Position` and `Size` scale components
+    /// resolve against this, so `UIPadding` insets both the origin and the
+    /// space a child may occupy.
+    base_size: Vector2,
     origin_base: Vector2,
     content_size: Vector2,
     rotation: f32,
@@ -543,7 +546,7 @@ impl<'a> Builder<'a> {
                 layer_clip = self.push_clip(ClipId(0), Some(RotatedRect::new(canvas, 0.0)));
             }
             let placement = Placement {
-                parent_abs: rect_size(canvas),
+                base_size: rect_size(canvas),
                 origin_base: canvas.min(),
                 content_size: rect_size(canvas),
                 rotation: 0.0,
@@ -670,7 +673,7 @@ impl<'a> Builder<'a> {
         skip_children: bool,
     ) -> usize {
         let scale = scale_product(node);
-        let base = resolve_udim2(node.size, placement.parent_abs);
+        let base = resolve_udim2(node.size, placement.base_size);
         let mut unscaled = base;
         if node.automatic_size != AutomaticSize::None {
             let tentative = Vector2::new(base.x * scale, base.y * scale);
@@ -704,7 +707,7 @@ impl<'a> Builder<'a> {
         let absolute_position = match placement.slot {
             Some(slot) => slot.origin,
             None => {
-                placement.origin_base + resolve_udim2(node.position, placement.parent_abs)
+                placement.origin_base + resolve_udim2(node.position, placement.base_size)
                     - Vector2::new(
                         node.anchor_point.x * absolute_size.x,
                         node.anchor_point.y * absolute_size.y,
@@ -861,7 +864,7 @@ impl<'a> Builder<'a> {
                         if let Node::Object(object) = child
                             && object.visible
                         {
-                            let natural = self.natural_abs(object, absolute_size, content_size);
+                            let natural = self.natural_abs(object, content_size);
                             items.push(ItemInput {
                                 node: object,
                                 natural,
@@ -886,8 +889,10 @@ impl<'a> Builder<'a> {
                         continue;
                     };
                     let child_placement = Placement {
-                        parent_abs: absolute_size,
-                        // `UIPadding` insets manually positioned children too.
+                        // A child's scale components resolve against the padded
+                        // content rectangle, so a full-size child stays inside
+                        // its parent's padding.
+                        base_size: content_size,
                         origin_base: content_origin,
                         content_size,
                         rotation: absolute_rotation,
@@ -1278,7 +1283,7 @@ impl<'a> Builder<'a> {
             {
                 items.push(ItemInput {
                     node: object,
-                    natural: self.natural_abs(object, absolute_size, content_size),
+                    natural: self.natural_abs(object, content_size),
                 });
             }
         }
@@ -1314,7 +1319,7 @@ impl<'a> Builder<'a> {
             // The content extent uses the child's rendered top-left, so an
             // anchor point moves what the canvas must contain. Negative
             // positions never move the canvas origin.
-            let position = resolve_udim2(item.node.position, absolute_size)
+            let position = resolve_udim2(item.node.position, content_size)
                 - Vector2::new(
                     item.node.anchor_point.x * item.natural.x,
                     item.node.anchor_point.y * item.natural.y,
@@ -1340,7 +1345,7 @@ impl<'a> Builder<'a> {
             {
                 items.push(ItemInput {
                     node: object,
-                    natural: self.natural_abs(object, absolute_size, content_size),
+                    natural: self.natural_abs(object, content_size),
                 });
             }
         }
@@ -1371,29 +1376,25 @@ impl<'a> Builder<'a> {
                 )
                 .content_size;
         }
-        let pads = padding_edges(node, absolute_size);
         let mut extent = Vector2::ZERO;
         for item in &items {
-            let local = resolve_udim2(item.node.position, absolute_size)
+            // Child coordinates are content-local: `Position` scales resolve
+            // against the padded content rectangle, so the padding is already
+            // accounted for by the caller adding it around the extent.
+            let local = resolve_udim2(item.node.position, content_size)
                 - Vector2::new(
                     item.node.anchor_point.x * item.natural.x,
                     item.node.anchor_point.y * item.natural.y,
-                )
-                - Vector2::new(pads.left, pads.top);
+                );
             extent.x = extent.x.max((local.x + item.natural.x).max(0.0));
             extent.y = extent.y.max((local.y + item.natural.y).max(0.0));
         }
         extent
     }
 
-    fn natural_abs(
-        &self,
-        node: &ObjectNode,
-        parent_abs: Vector2,
-        parent_content_size: Vector2,
-    ) -> Vector2 {
+    fn natural_abs(&self, node: &ObjectNode, parent_content_size: Vector2) -> Vector2 {
         let scale = scale_product(node);
-        let base = resolve_udim2(node.size, parent_abs);
+        let base = resolve_udim2(node.size, parent_content_size);
         let mut unscaled = base;
         if node.automatic_size != AutomaticSize::None {
             let tentative = Vector2::new(base.x * scale, base.y * scale);
@@ -1520,7 +1521,7 @@ impl<'a> Builder<'a> {
                 context.layer,
                 Some(context.parent),
                 Placement {
-                    parent_abs: context.abs_size,
+                    base_size: context.content_size,
                     origin_base: context.origin,
                     content_size: context.content_size,
                     rotation: context.rotation,
@@ -1578,7 +1579,7 @@ impl<'a> Builder<'a> {
                     context.layer,
                     Some(group_index),
                     Placement {
-                        parent_abs: context.abs_size,
+                        base_size: cell_size,
                         origin_base: cell_origin,
                         content_size: cell_size,
                         rotation: group_rotation,
@@ -1603,7 +1604,6 @@ impl<'a> Builder<'a> {
             // Invisible cells are not table items, but they are still
             // resolved against the row/column they belong to so their
             // absolute geometry stays observable.
-            let group_abs = self.nodes[group_index].absolute_size;
             let group_content_size = self.nodes[group_index].content_size;
             for cell in &group.children {
                 let Node::Object(cell) = cell else {
@@ -1617,7 +1617,7 @@ impl<'a> Builder<'a> {
                     context.layer,
                     Some(group_index),
                     Placement {
-                        parent_abs: group_abs,
+                        base_size: group_content_size,
                         origin_base: self.nodes[group_index].content_origin,
                         content_size: group_content_size,
                         rotation: group_rotation,
@@ -1651,7 +1651,7 @@ impl<'a> Builder<'a> {
                 context.layer,
                 Some(context.parent),
                 Placement {
-                    parent_abs: context.abs_size,
+                    base_size: context.content_size,
                     origin_base: context.origin,
                     content_size: context.content_size,
                     rotation: context.rotation,

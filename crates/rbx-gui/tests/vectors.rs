@@ -125,20 +125,159 @@ fn g9_ui_padding_insets_manual_children() {
     parent.children.push(Node::Padding(Padding {
         id: NodeId(9),
         left: UDim::new(0.0, 10.0),
-        right: UDim::new(0.0, 0.0),
+        right: UDim::new(0.0, 6.0),
         top: UDim::new(0.0, 5.0),
-        bottom: UDim::new(0.0, 0.0),
+        bottom: UDim::new(0.0, 4.0),
     }));
     parent.children.push(object(frame(2, 0.0, 0.0, 50.0, 40.0)));
     let mut centred = frame(3, 0.0, 0.0, 50.0, 40.0);
     centred.position = UDim2::new(0.5, 0.0, 0.5, 0.0);
     centred.anchor_point = Vector2::new(0.5, 0.5);
     parent.children.push(object(centred));
+    let mut corner = frame(4, 0.0, 0.0, 30.0, 20.0);
+    corner.position = UDim2::new(1.0, 0.0, 1.0, 0.0);
+    corner.anchor_point = Vector2::ONE;
+    parent.children.push(object(corner));
+    let mut full = frame(5, 0.0, 0.0, 0.0, 0.0);
+    full.size = UDim2::new(1.0, 0.0, 1.0, 0.0);
+    parent.children.push(object(full));
     let laid = layout(&screen(1, vec![object(parent)]));
+    // `Position` and `Size` scales resolve against the padded content
+    // rectangle, so padding insets all four sides.
+    assert_abs(&laid, 1, (10.0, 20.0), (200.0, 100.0));
     assert_abs(&laid, 2, (20.0, 25.0), (50.0, 40.0));
-    // The position and anchor resolve against the full parent size, then the
-    // padding origin applies.
-    assert_abs(&laid, 3, (95.0, 55.0), (50.0, 40.0));
+    assert_abs(&laid, 3, (87.0, 50.5), (50.0, 40.0));
+    assert_abs(&laid, 4, (174.0, 96.0), (30.0, 20.0));
+    assert_abs(&laid, 5, (20.0, 25.0), (184.0, 91.0));
+    let parent = node(&laid, 1);
+    close_vec(parent.content_origin, Vector2::new(20.0, 25.0));
+    close_vec(parent.content_size, Vector2::new(184.0, 91.0));
+}
+
+#[test]
+fn padded_content_is_the_child_coordinate_space() {
+    let mut parent = frame(1, 0.0, 0.0, 100.0, 100.0);
+    parent.children.push(Node::Padding(Padding {
+        id: NodeId(9),
+        left: UDim::new(0.0, 6.0),
+        right: UDim::new(0.0, 6.0),
+        top: UDim::new(0.0, 6.0),
+        bottom: UDim::new(0.0, 6.0),
+    }));
+    let mut full = frame(2, 0.0, 0.0, 0.0, 0.0);
+    full.size = UDim2::new(1.0, 0.0, 1.0, 0.0);
+    parent.children.push(object(full));
+    let laid = layout(&screen(1, vec![object(parent)]));
+    // A scale-1 child is the padded content rectangle, 88x88, not the
+    // parent's 100x100 box.
+    assert_abs(&laid, 2, (6.0, 6.0), (88.0, 88.0));
+}
+
+#[test]
+fn list_items_fill_the_padded_content_width() {
+    let mut layout_node = ListLayout::new(NodeId(9));
+    layout_node.padding = UDim::new(0.0, 5.0);
+    let mut parent = list_parent(1, 200.0, 100.0, layout_node);
+    parent.children.push(Node::Padding(Padding {
+        id: NodeId(20),
+        left: UDim::new(0.0, 10.0),
+        right: UDim::new(0.0, 10.0),
+        top: UDim::new(0.0, 10.0),
+        bottom: UDim::new(0.0, 10.0),
+    }));
+    for id in 2..=4 {
+        let mut item = frame(id, 0.0, 0.0, 0.0, 20.0);
+        item.size = UDim2::new(1.0, 0.0, 0.0, 20.0);
+        parent.children.push(object(item));
+    }
+    let laid = layout(&screen(1, vec![object(parent)]));
+    for (id, y) in [(2, 10.0), (3, 35.0), (4, 60.0)] {
+        assert_abs(&laid, id, (10.0, y), (180.0, 20.0));
+    }
+    assert_eq!(
+        node(&laid, 1).layout_content_size,
+        Vector2::new(180.0, 70.0)
+    );
+}
+
+#[test]
+fn automatic_size_adds_padding_around_offset_children() {
+    let mut panel = frame(1, 0.0, 0.0, 0.0, 0.0);
+    panel.automatic_size = AutomaticSize::XY;
+    panel.children.push(Node::Padding(Padding {
+        id: NodeId(9),
+        left: UDim::new(0.0, 6.0),
+        right: UDim::new(0.0, 6.0),
+        top: UDim::new(0.0, 6.0),
+        bottom: UDim::new(0.0, 6.0),
+    }));
+    panel.children.push(object(frame(2, 0.0, 0.0, 120.0, 30.0)));
+    panel.children.push(object(frame(3, 0.0, 30.0, 40.0, 10.0)));
+    let laid = layout(&screen(1, vec![object(panel)]));
+    // The automatic size is the children's extent plus the padding, once.
+    assert_abs(&laid, 1, (0.0, 0.0), (132.0, 52.0));
+    assert_abs(&laid, 2, (6.0, 6.0), (120.0, 30.0));
+    assert_abs(&laid, 3, (6.0, 36.0), (40.0, 10.0));
+}
+
+#[test]
+fn ui_scale_composes_with_padded_content() {
+    let mut parent = frame(1, 100.0, 50.0, 100.0, 100.0);
+    parent.children.push(Node::Scale(rbx_gui::Scale {
+        id: NodeId(9),
+        scale: 2.0,
+    }));
+    // Scale-based padding (3% of the scaled 200 px box = 6 px) so the test
+    // checks the composition, not the offset-scaling rule.
+    parent.children.push(Node::Padding(Padding {
+        id: NodeId(8),
+        left: UDim::new(0.03, 0.0),
+        right: UDim::new(0.03, 0.0),
+        top: UDim::new(0.03, 0.0),
+        bottom: UDim::new(0.03, 0.0),
+    }));
+    let mut full = frame(2, 0.0, 0.0, 0.0, 0.0);
+    full.size = UDim2::new(1.0, 0.0, 1.0, 0.0);
+    parent.children.push(object(full));
+    let laid = layout(&screen(1, vec![object(parent)]));
+    // The scale doubles the parent box; padding insets the scaled content.
+    assert_abs(&laid, 1, (100.0, 50.0), (200.0, 200.0));
+    assert_abs(&laid, 2, (106.0, 56.0), (188.0, 188.0));
+}
+
+#[test]
+fn padded_clipping_keeps_descendants_inside_the_content_box() {
+    let mut parent = frame(1, 0.0, 0.0, 100.0, 100.0);
+    parent.clips_descendants = true;
+    parent.children.push(Node::Corner(Corner {
+        id: NodeId(9),
+        top_left: UDim::new(0.0, 12.0),
+        top_right: UDim::new(0.0, 12.0),
+        bottom_right: UDim::new(0.0, 12.0),
+        bottom_left: UDim::new(0.0, 12.0),
+    }));
+    parent.children.push(Node::Padding(Padding {
+        id: NodeId(20),
+        left: UDim::new(0.0, 8.0),
+        right: UDim::new(0.0, 8.0),
+        top: UDim::new(0.0, 8.0),
+        bottom: UDim::new(0.0, 8.0),
+    }));
+    let mut inside = frame(2, 0.0, 0.0, 20.0, 20.0);
+    inside.position = UDim2::new(1.0, 0.0, 1.0, 0.0);
+    inside.anchor_point = Vector2::ONE;
+    parent.children.push(object(inside));
+    let mut spilling = frame(3, 0.0, 0.0, 40.0, 40.0);
+    spilling.position = UDim2::new(1.0, 0.0, 1.0, 0.0);
+    parent.children.push(object(spilling));
+    let laid = layout(&screen(1, vec![object(parent)]));
+    // An anchored child ends at the content rectangle's bottom-right.
+    assert_abs(&laid, 2, (72.0, 72.0), (20.0, 20.0));
+    assert_abs(&laid, 3, (92.0, 92.0), (40.0, 40.0));
+    let hit = laid.hit_test(Vector2::new(80.0, 80.0));
+    assert!(hit.iter().any(|node| node.id == NodeId(2)));
+    let outside = laid.hit_test(Vector2::new(105.0, 105.0));
+    assert!(outside.iter().all(|node| node.id != NodeId(3)));
 }
 
 #[test]
