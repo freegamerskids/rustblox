@@ -297,7 +297,7 @@ fn collect_scene(
         scene.materials = Some(host.material_textures());
     }
     scene.sky = Some(sky_from(dom, content));
-    scene.clouds = clouds_from(dom, workspace);
+    scene.clouds = clouds_from(workspace);
     scene
 }
 
@@ -614,20 +614,20 @@ fn sky_from(dom: &Dom, content: &mut Option<RefMut<'_, ContentHost>>) -> Sky {
     sky
 }
 
-/// The `Clouds` layer: the first `Clouds` under `Lighting`.
+/// The `Clouds` layer: the first `Clouds` whose ancestor is `Terrain`.
 ///
-/// A place without one draws no volumetric clouds, matching the previous
-/// renderer. `Cover` is the reflected property name; `Coverage` is accepted
-/// for API revisions that use it. `Workspace.GlobalWind` advects the layer
+/// The dynamic-clouds guide is explicit: the object may be placed anywhere for
+/// organisation or replication, but "clouds only render if you parent the
+/// object under the `Terrain` class". A place without one draws no volumetric
+/// clouds. `Cover` is the reflected property name; `Coverage` is accepted for
+/// API revisions that use it. `Workspace.GlobalWind` advects the layer
 /// horizontally and a `Clouds.Offset` (when the client exposes one) shifts
 /// the pattern.
-fn clouds_from(dom: &Dom, workspace: &Instance) -> Option<Clouds> {
-    let instance = dom
-        .root()
-        .get_service("Lighting")
-        .ok()
-        .flatten()
-        .and_then(|lighting| lighting.find_first_child_which_is_a("Clouds", true))?;
+///
+/// <https://create.roblox.com/docs/environment/clouds>
+fn clouds_from(workspace: &Instance) -> Option<Clouds> {
+    let terrain = workspace.find_first_child_which_is_a("Terrain", false)?;
+    let instance = terrain.find_first_child_which_is_a("Clouds", true)?;
     let default = Clouds::default();
     let wind = vector3_property(workspace, "GlobalWind").unwrap_or(Vector3::ZERO);
     Some(Clouds {
@@ -1562,8 +1562,21 @@ mod tests {
             "GlobalWind",
             Variant::Vector3(rbx_math::Vector3::new(2.0, 3.0, 4.0)),
         );
-        let clouds = dom
+        // The object renders only under `Terrain`; anywhere else it is inert.
+        let terrain = dom.create_for_load("Terrain").expect("terrain");
+        terrain
+            .set_parent(Some(&workspace))
+            .expect("parent terrain");
+        let misplaced = dom
             .new_instance_with_parent("Clouds", Some(&lighting))
+            .expect("misplaced clouds");
+        set(&misplaced, "Cover", Variant::Float32(0.95));
+        assert!(
+            clouds_from(&workspace).is_none(),
+            "a Clouds under Lighting must not render"
+        );
+        let clouds = dom
+            .new_instance_with_parent("Clouds", Some(&terrain))
             .expect("clouds");
         set(
             &clouds,
@@ -1573,7 +1586,7 @@ mod tests {
         set(&clouds, "Cover", Variant::Float32(0.8));
         set(&clouds, "Density", Variant::Float32(0.3));
         set(&clouds, "Enabled", Variant::Bool(false));
-        let parsed = clouds_from(&dom, &workspace).expect("clouds layer");
+        let parsed = clouds_from(&workspace).expect("clouds layer");
         assert!((parsed.color.r - 0.2).abs() < 1e-6);
         assert!((parsed.color.g - 0.4).abs() < 1e-6);
         assert!((parsed.color.b - 0.6).abs() < 1e-6);
@@ -1588,7 +1601,7 @@ mod tests {
             .get_service("Workspace")
             .expect("workspace lookup")
             .expect("Workspace");
-        assert!(clouds_from(&empty, &workspace).is_none());
+        assert!(clouds_from(&workspace).is_none());
     }
 
     #[test]

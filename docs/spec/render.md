@@ -814,8 +814,13 @@ depth prepass and cast no SSAO; `occ` (the voxel sky-occlusion split) remains
 
 ### 2.18 Volumetric clouds — the `Clouds*` family
 
-A `Clouds` instance describes a cloud layer above the sky. The pinned reflection
-dump (`Full-API-Dump.json`, tracker commit `4b5c98b9`) declares four members:
+A `Clouds` instance describes a cloud layer above the sky. **It renders only
+when parented under `Terrain`** ("while you can place this object anywhere for
+organization or replication purposes, clouds only render if you parent the
+object under the `Terrain` class", Dynamic Clouds guide, read 2026-12-12); a
+`Clouds` elsewhere in the tree is inert and we draw nothing for it. The pinned
+reflection dump (`Full-API-Dump.json`, tracker commit `4b5c98b9`) declares four
+members:
 
 | Member | Type | Default | Meaning |
 |:--|:--|:--|:--|
