@@ -30,13 +30,13 @@ bytes in the paths inspected. Two limits on that statement:
 * The first client Initial is *proven* untouched: it decrypts byte-for-byte
   with the stock QUIC v1 salt, the standard HKDF labels and the wire DCID,
   yielding a TLS 1.3 ClientHello (§4).
-* The post-Retry Initials do not decrypt with any wire-derived key material.
-  If the cause is a QUIC connection-ID replacement (an internal CID different
-  from the wire DCID), that is a same-position *replace*, not a mask: the
-  visible Length, token and SCID stay exactly where they are and their values
-  stay self-consistent. It would have to happen outside, or at the boundary
-  of, the code inspected here. §5 states what dump distinguishes the two
-  remaining hypotheses.
+* The post-Retry key schedule is also standard. Initial secrets are derived
+  from the raw Retry SCID (the Source Connection ID of the Retry, which
+  becomes the client's post-Retry DCID), not from the server Initial's wire
+  DCID; the server direction uses label `server in`, the client direction
+  `client in`. Verified on 22 controlled server Initials across three live
+  attempts and on the earlier capture (§5). There is no connection-ID
+  replacement and no extra protection layer.
 
 Evidence for "no mask / payload transform":
 
@@ -52,12 +52,10 @@ Evidence for "no mask / payload transform":
   header. The only byte of the QUIC packet either class looks at is byte 0:
   the server transmit path tests bit `0x40` to distinguish a short header
   (1-RTT) from a long header (`0x3221adc`). No loop in these methods loads and
-  rewrites QUIC packet bytes. If a transform does exist elsewhere in the
-  stack, the only operations consistent with the post-Retry observations are
-  a same-position replacement of the QUIC DCID field or an extra encryption
-  layer over the AEAD ciphertext; a mask of the visible header, token or
-  Length is ruled out because those fields parse and their lengths are
-  self-consistent (§5).
+  rewrites QUIC packet bytes, and no extra layer is needed: the standard
+  RFC 9001 v1 schedule verifies every post-Retry server Initial once the
+  Initial secret is taken from the raw Retry SCID and the AAD uses the
+  HP-unmasked first byte (§5).
 * The RUPP token is an opaque routing / anti-spoof token (TLV1). It is echoed
   back by the server and adopted by the client (§3.2); it is not used as a
   cipher key by either prefix processor.
@@ -70,13 +68,12 @@ What did look like a transform, and what it really is:
   like garbage (`token length 128/16054`, `length 4/9163`). They are not: the
   client Initial after a Retry carries the 62-byte QUIC Retry token, then a
   **4-byte** QUIC varint Length, then the packet number. See §5.
-* The first Initial (before the Retry) already decrypts; the two post-Retry
-  client Initials and the server's Initial do **not** decrypt with the
-  standard initial-secret derivation from any CID visible on the wire. That
-  is a key-material/state question, not evidence of a datagram mask: their
-  headers parse and their coalescing is self-consistent, so the AEAD input is
-  structurally intact. §5 records the one runtime value that is still missing
-  and exactly how to obtain it.
+* The first Initial (before Retry) decrypts with its wire DCID; the
+  post-Retry Initials decrypt with the Retry SCID. In both cases the headers
+  parse and the AEAD verifies with the stock RFC 9001 v1 schedule. Earlier
+  offline tools reported `InvalidTag` for the post-Retry packets because
+  they authenticated the header-protection-protected first byte instead of
+  the unmasked one; that is an AAD-construction trap, not a Roblox transform.
 
 ## 2. The two classes and where they sit
 
@@ -253,105 +250,144 @@ The server Retry is likewise stock: first byte `f0`, version 1, DCID = client
 SCID, new SCID, 62-byte Retry token, and a 16-byte Retry Integrity Tag that
 verifies with the RFC 9001 v1 Retry key and the ODCID above.
 
-## 5. Post-Retry Initials and the one missing runtime value
+## 5. Post-Retry Initial keys: the Retry SCID
 
-After the Retry the client sends two more long-header Initials, and the
-server sends one:
+After a Retry the QUIC stack derives the new Initial secrets from the
+**Retry SCID**: the Source Connection ID of the Retry packet, which the client
+also installs as its post-Retry DCID. The server Initial's wire DCID is the
+peer's connection ID (our SCID) and plays no part in the key schedule. This is
+stock RFC 9001 §5.2 with the new DCID substituted for the original one.
 
-| Packet | Prefix | QUIC header | QUIC Length | Outcome |
-|---|---|---|---|---|
-| client Initial #2 | 31 B, token kind `0x01` | `c9`, DCID = Retry SCID `9106a14f…a15d`, SCID `78a2…2f60`, Token Length 62 = Retry token | 1086 | header parses; standard Initial decrypt fails |
-| client Initial #3 | 31 B, token kind `0x02` | `c8`, DCID = server SCID `0e9fda07…000000`, same SCID, same 62-byte token | 29, then a coalesced Handshake packet at offset 143 | header and coalescing parse; standard Initial decrypt fails |
-| server Initial | 23 B, token kind `0x02` | `ce`, DCID = `78a2…2f60`, SCID = `0e9f…000000`, Token Length 0 | 122, then Handshake 456 at offset 174, then 1-RTT at 681 | header and coalescing parse; standard Initial decrypt fails |
-
-Client Initial #2, first 64 QUIC bytes (token redacted):
+Controlled experiment: 22 server Initials captured across three live attempts
+(1 + 20 + 1; the second attempt is a PTO-retransmission series). For every
+file we tried 80 derivations: five inputs {pre-Retry DCID, Retry SCID, our
+SCID, server SCID, 62-byte Retry token} × eight forms {raw, `01||`, u8 len,
+u8 len+1, u16be len, u16be len+2, u32be len, u32be len+4} × two labels
+{`server in`, `client in`}. Only one combination verified the AEAD tag, on
+all 22 files:
 
 ```
-c9 00 00 00 01 14 91 06 a1 4f 68 00 d3 0d e0 ad
-af e8 85 6f 49 e6 9e c2 a1 5d 14 78 a2 8a 2c cf
-0f d1 d8 2e 6d 59 a7 e2 a0 b8 6d 24 74 2f 60 3e
-<62-byte Retry token> 80 00 04 3e …
+candidate = Retry SCID, raw bytes, no length prefix
+label     = "server in"
+secret    = HKDF-Expand-Label(
+                HKDF-Extract(QUIC v1 salt, candidate), "server in", "", 32)
 ```
 
-`3e` is the QUIC Token Length (62), not a Rupp length. The Retry token is the
-same 62-byte value the edge put in its Retry packet. `80 00 04 3e` is the
-4-byte varint Length 1086, which equals every byte after it. The packet number
-starts at QUIC offset 114. Client Initial #3 is identical through the token,
-but its Length is 29 (`80 00 00 1d`) and a second, coalesced Handshake packet
-starts at offset 143 (`e8 00 00 00 01 14 …`). The server Initial's Length is
-122 (`80 00 00 7a`) and its coalesced Handshake at offset 174 has Length 456
-(`80 00 01 c8`).
+Candidate table (22 server Initials; each cell counts files that
+AEAD-verified):
 
-What was tried for the AEAD keys (all with both `client in` and `server in`
-labels, all four PN lengths, standard and reconstructed AADs):
+| input | raw | 01‖ | u8 len | u8 len+1 | u16 len | u16 len+2 | u32 len | u32 len+4 |
+|---|---|---|---|---|---|---|---|---|
+| pre-Retry DCID | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Retry SCID | **22** | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| our SCID | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| server SCID | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Retry token (62 B) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
-* every connection ID visible in the capture: ODCID `2202…c5`, Retry SCID
-  `9106…5d`, client SCID `78a2…60`, server SCID `0e9f…0000`;
-* the 62-byte QUIC Retry token, its first/last 20 bytes, and hashes of it;
-* the 16-byte RUPP tokens (`fe7b…b5`, `5cf4…5f`) and their combinations with
-  the CIDs; length-prefixed variants; HKDF contexts containing them;
-* swapped labels, alternate salts built from the tokens, and re-inserting or
-  removing the QUIC token from the AEAD AAD.
+The raw Retry SCID is the only IKM; length-prefix bytes must not be added.
+All misses used the same AAD, PN and header-protection code as the hits.
+The RUPP server token (with or without the `02` kind byte) was not present in
+the inner-QUIC capture files (the RUPP prefix is stripped), so those two forms
+could not be tested there; in the older official-client capture the RUPP
+server token also misses. It is not needed, because the raw Retry SCID
+already verifies.
 
-None verified. This is not a header-parsing mistake: the Length values equal
-the remaining QUIC bytes, and the server datagram's 122/456/519 split lands
-exactly on three valid long/short headers.
+Controls on the same files: the first (pre-Retry) client Initial
+AEAD-verifies with its pre-Retry DCID and label `client in`; the Retry
+Integrity Tag verifies with the RFC 9001 v1 Retry key and ODCID = pre-Retry
+DCID. The earlier official-client capture behaves identically: server Initial
+→ Retry SCID / `server in`; the client's post-Retry Initial → Retry SCID /
+`client in`; the pre-Retry Initial → its own DCID / `client in`.
 
-Two hypotheses remain, and they are distinguishable with one runtime dump:
+Exact wire fields of the controlled server Initial (attempt 2, first file;
+attempts 1 and 3 differ only in the CID values):
 
-1. **Internal-CID mismatch (leading).** The QUIC stack derives the Initial
-   secrets from a length-prefixed CID it holds internally, and after the Retry
-   that CID is not the one placed in the wire header. In that case the wire
-   DCID may be a routing value, and the AEAD AAD uses the internal value. The
-   header would then also have been rewritten by the prefix layer as a
-   *replace* operation (not a mask), which matches the intact Length and
-   coalescing.
-2. **Extra protection layer (not supported by the code).** The RUPP token
-   keys an additional obfuscation of the AEAD ciphertext or DCID. No such code
-   was found in either prefix processor; the token is validated/echoed and is
-   not fed into any cipher in those classes.
+| Field | Value |
+|---|---|
+| version | `00000001` |
+| DCID length | 8 |
+| DCID | our SCID (8 B; redacted) |
+| SCID length | 20 |
+| SCID | server CID (20 B; redacted) |
+| Token Length | 0 |
+| Length | 1160 (4-byte varint `80 00 04 88`) |
+| packet number offset | 40 |
+| packet end | 1200 (single packet, no coalescing) |
+| first byte on wire | protected (`c9`, `cf`, … per file) |
+| first byte after HP | `c3` (Initial, 4-byte PN) |
+| PN | 4 bytes; e.g. `6eeb42e5` … `6eeb42f8` in the retransmission series |
 
-The binary shows the one input that is not on the wire. The Hkdf/Initial
-setup routine used by this stack (at `0x2b40cc0` in this build) reads a
-**length-prefixed connection ID**: it takes a byte `L` from the supplied
-buffer and passes `L` and the following `L` bytes as the HKDF-Extract IKM.
-One call site (`0x2b2942b`) passes the CID stored inside the ngtcp2 connection
-object at `conn + 0x4b7` (the same object's other CID fields are at `+0x4a2`,
-`+0x4a3`, `+0x478`, `+0x479`, `+0x4e1`). The client callback path
-(`0x2ad3fde` / `0x2ad45e7`) passes a CID out of a freshly built connection
-object. After a Retry the value in that slot is **not any CID printed on the
-wire** — that is why every wire-derived candidate fails while the packet
-structure is intact.
+SCID length is exactly 20, the QUIC maximum, so a malformed-SCID rejection is
+not the cause: quinn-proto's `ConnectionId::decode_long` accepts lengths
+`<= 20`. The server Initial's DCID is an exact match for the client SCID
+(`our_scid`) in every controlled attempt, so a DCID-ownership check should
+also pass.
 
-To close this, hook `libroblox.so + 0x2b40cc0` on a live client (Sober on
-Android via lldb/gdb, or frida) while joining any place, and dump, for each
-call, the byte at `[rdx]` and the following `[rdx+1 … rdx+1+*rdx]` bytes plus
-the direction flag (`ecx`). That is the missing initial-secret IKM for both
-directions. Equivalently, read the length-prefixed CID at ngtcp2
-`conn + 0x4b7` for the connection after it processes the Retry. With that
-value, the standard schedule in §4 must decrypt the three post-Retry Initials;
-if it does not, an additional Roblox datagram layer keyed by the RUPP token
-would have to be reconsidered — but none was found in the prefix-processor
-code, and the intact QUIC Length/coalescing boundaries argue against one
-(MED for that negative, pending the runtime dump).
+CID framing check against the sidecar (all three attempts):
 
-A second dump to take at the same breakpoint: the header bytes of the packet
-being processed and the wire DCID. If the internal CID differs from the wire
-DCID, hypothesis 1 is confirmed and the exact replace operation (which bytes,
-which side) is visible. If they are equal, the keys themselves must use
-additional material not visible in the capture, and hypothesis 2 comes back.
+| Capture | server Initial DCID | `our_scid` | match | server Initial SCID | = `retry_scid`? | = Retry token? | Token Length |
+|---|---|---|---|---|---|---|---|
+| attempt 1 | 8 B, `b385…b683` | 8 B, same | yes | 20 B, `8627…0000` | no | no | 0 |
+| attempt 2 | 8 B, `109e…380e` | 8 B, same | yes | 20 B, `5aa5…0000` | no | no | 0 |
+| attempt 3 | 8 B, `2ecd…1d77` | 8 B, same | yes | 20 B, `6ad4…0000` | no | no | 0 |
+
+The server Initial's SCID is a fresh 20-byte value, not the Retry SCID and not
+the Retry token. In all three attempts its last three bytes are `01 00 00`
+(last four: `18 01 00 00`, `19 01 00 00`, `1b 01 00 00`), but it does not
+decode as a length-prefixed CID: reading the first byte as a u8 length gives
+135/91/107 (not 19), and the u16be/u32be prefixes are far larger than the
+20-byte field. Its substrings also do not decrypt the server Initial; the
+Initial-key internal CID is the Retry SCID, which is on the wire as the Retry
+packet's SCID. The client should install the fresh SCID as the new remote CID
+for subsequent packets, but it is not an Initial-key input.
+
+The decrypted payload is a TLS 1.3 **HelloRetryRequest**, which is why a
+correct client answers with a second ClientHello rather than treating this as
+a key failure:
+
+* CRYPTO frame offset 0, length 56; handshake type 2, handshake length 52.
+* random = the standard HRR magic `cf21ad74…c8a8339c`; legacy_version `0303`;
+  session id empty.
+* cipher suite `0x1302` (AES-128-GCM-SHA256); supported_versions `0304`.
+* key_share selected_group `0x001d` (x25519); no cookie and no Roblox
+  extensions `0xff00`/`0xff02`.
+* ACK frame before it: largest_ack 1, no ranges; the rest of the 1200-byte
+  packet is padding.
+
+The client's first ClientHello offered cipher suites 1302/1301/1303 and
+supported_groups secp384r1/x25519/secp256r1, but only a secp384r1 key share,
+so the x25519 HRR is legitimate. The probe's ClientHello lacks the official
+client's `0xff00`/`0xff02` extensions; the server's later rejection of the
+second ClientHello is a TLS-content question, not a QUIC framing or CID one.
+
+Important AAD detail: the AEAD authenticates the header **after** header
+protection is removed, i.e. the first byte in the AAD is the unmasked `0xc3`,
+not the wire byte. An offline decoder that uses the wire first byte gets
+`InvalidTag` even with the correct key. This was the error in the first
+version of this section; it is not a Roblox datagram layer.
+
+Open: in the older official-client capture the client's third Initial (the
+one that follows the server's Initial, with the server's SCID as its wire
+DCID) does not verify with either the Retry SCID or the server SCID under the
+standard schedule. The immediate server-Initial interop fix (above) is
+settled; the third-packet case is tracked in §7.
 
 Confidence summary:
 
 | Claim | Confidence |
 |---|---|
-| RtcIo prefix = RUPP header, prepended/removed; no QUIC-byte mask | HIGH for the first Initial and the code paths; MED for "never under any session state" |
-| Client prefix 31 B (token + inner endpoint); server 23 B (token only) | HIGH |
+| RtcIo prefix = RUPP header, prepended/removed; no QUIC-byte mask | HIGH (first Initial decrypts; prefix code only serialises/parses RUPP) |
+| Client prefix 31 B (token + inner endpoint); server prefix 23 B (token only) | HIGH |
 | Token is echoed/validated, not used as a cipher key by the prefix processor | MED–HIGH |
 | Prefix lies outside QUIC header protection and AEAD | HIGH |
 | First Initial decrypts with stock QUIC v1 salt/DCID and carries a TLS ClientHello with ALPN `rbx-rtcio` | HIGH |
-| Post-Retry Initial keys need the ngtcp2 internal CID at `conn+0x4b7` (or equivalent), not the wire CID | MED–HIGH that a non-wire value is used; OPEN for its value |
-| No XOR/rotate mask of the QUIC header, token, or Length | HIGH (fields parse and lengths are self-consistent) |
+| Post-Retry Initial keys derive from the raw Retry SCID; `server in` for the server's Initial, `client in` for the client's | HIGH (22/22 controlled server Initials + earlier capture) |
+| The server Initial's wire DCID (our SCID) is not the Initial-key input | HIGH |
+| AEAD AAD must contain the HP-unmasked first byte, not the wire byte | HIGH (reproduces the earlier `InvalidTag`) |
+| Server Initial SCID length 20, so malformed-SCID rejection is not the cause | HIGH |
+| Server Initial DCID matches `our_scid` exactly; SCID is a fresh 20-byte CID, not the Retry SCID or Retry token | HIGH (3/3 controlled attempts) |
+| Server Initial SCID does not decode as a length-prefixed internal CID | HIGH (u8/u16/u32 checks fail) |
+| Decrypted server Initial is a TLS 1.3 HelloRetryRequest, cipher `0x1302`, key_share x25519 | HIGH |
 | Official client adopts the server token (`kind 0x02`) after Retry | HIGH in this capture |
 
 ## 6. Interop checklist
@@ -405,9 +441,18 @@ QUIC/TLS requirements this implies:
 
 ## 7. Open items
 
-* The internal length-prefixed CID used for post-Retry Initial key derivation
-  (§5). This is the only blocker to decrypting the second/third client
-  Initials and the server Initial; the datagram format itself is complete.
+* The client's third Initial after the server's first flight (older capture)
+  does not verify with the Retry SCID or the server SCID under the standard
+  schedule. It is not needed for the server-Initial interop fix, but it means
+  there is one more key-state transition to recover for full client parity.
+  Candidate space to try next: a new DCID introduced after the server Initial,
+  a re-derivation triggered by the server's transport parameters, or a
+  post-handshake Initial key update.
+* Why the server ignores the second ClientHello after its valid
+  HelloRetryRequest. The probe's first ClientHello lacks the official
+  client's `0xff00`/`0xff02` extensions and offers only a secp384r1 key share;
+  capture and decrypt the post-Retry client Initial to compare the second
+  ClientHello before blaming framing.
 * Why the official client keeps the new server token in its header
   (kind `0x02`) while `quic-transport.md` §3's A/B observed silence after
   adoption. Re-run the A/B with a token captured from a live server Retry and
@@ -427,3 +472,8 @@ QUIC/TLS requirements this implies:
 * Capture: `/tmp/sober-201800.pcap` (not committed), Sober Android x86_64
   client joining place `920587237`; packets quoted above are UDP payloads,
   not Ethernet frames.
+* Controlled probe capture: `/tmp/rtcio-live/20261212T200045Z-*`,
+  `/tmp/rtcio-live/20261212T200100Z-*`, `/tmp/rtcio-live/20261212T200115Z-*`
+  (not committed), raw RUPP-stripped inner QUIC datagrams with a
+  `rtcio-live-capture-v1` JSON sidecar. Triple-checked candidate matrix in
+  §5.
