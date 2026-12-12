@@ -436,9 +436,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | Callbacks | 21 |
 | Events | 11133 |
 | Reflected function/callback members | 44573 |
-| Members with dedicated behaviour | 30165 |
-| Members with the not-implemented placeholder | 14408 |
-| Distinct implemented member names | 2093 |
+| Members with dedicated behaviour | 30178 |
+| Members with the not-implemented placeholder | 14395 |
+| Distinct implemented member names | 2106 |
 
 
 | Class | Properties | Readable | Gated | Refused | Functions | Callbacks | Events | Implemented |
@@ -552,7 +552,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `BackendServerStorage` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 29 |
 | `Backpack` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 29 |
 | `BackpackItem` | 43 | 15 | 28 | 0 | 65 | 0 | 10 | 37 |
-| `BadgeService` | 23 | 8 | 15 | 0 | 51 | 0 | 12 | 29 |
+| `BadgeService` | 23 | 8 | 15 | 0 | 51 | 0 | 12 | 31 |
 | `BallSocketConstraint` | 39 | 22 | 17 | 0 | 44 | 0 | 10 | 29 |
 | `BanHistoryPages` | 24 | 9 | 15 | 0 | 44 | 0 | 10 | 29 |
 | `BaseCoreGuiConfiguration` | 24 | 9 | 15 | 0 | 42 | 0 | 10 | 29 |
@@ -809,7 +809,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `GuiLabel` | 79 | 49 | 30 | 0 | 48 | 0 | 29 | 32 |
 | `GuiMain` | 52 | 28 | 24 | 0 | 44 | 0 | 11 | 29 |
 | `GuiObject` | 79 | 49 | 30 | 0 | 48 | 0 | 29 | 32 |
-| `GuiService` | 48 | 21 | 27 | 0 | 107 | 1 | 32 | 92 |
+| `GuiService` | 48 | 21 | 27 | 0 | 107 | 1 | 32 | 94 |
 | `GuidRegistryService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 29 |
 | `HSRDataContentProvider` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 29 |
 | `HandleAdornment` | 34 | 18 | 16 | 0 | 42 | 0 | 14 | 29 |
@@ -1218,7 +1218,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `StartupMessageService` | 23 | 8 | 15 | 0 | 44 | 0 | 10 | 31 |
 | `StateMachineDefinition` | 24 | 8 | 16 | 0 | 42 | 0 | 10 | 29 |
 | `StateMachineTransitionDefinition` | 27 | 12 | 15 | 0 | 42 | 0 | 10 | 29 |
-| `Stats` | 47 | 32 | 15 | 0 | 53 | 0 | 10 | 31 |
+| `Stats` | 47 | 32 | 15 | 0 | 53 | 0 | 10 | 40 |
 | `StatsItem` | 24 | 8 | 16 | 0 | 44 | 0 | 10 | 31 |
 | `Status` | 41 | 13 | 28 | 0 | 65 | 0 | 10 | 37 |
 | `StopWatchReporter` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 32 |
