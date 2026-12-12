@@ -1283,7 +1283,7 @@ fn make_create_humanoid_model(
     let host = Rc::clone(host);
     Ok(lua.create_function(move |lua, args: MultiValue| {
         let this = args
-            .get(0)
+            .front()
             .ok_or_else(|| mlua::Error::RuntimeError("missing Players receiver".to_owned()))?;
         let this = match this {
             Value::UserData(userdata) => userdata.clone(),
