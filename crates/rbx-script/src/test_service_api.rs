@@ -21,7 +21,8 @@
 //! produce the same observable error or output the reference documents. The
 //! Studio-only capture, profiling and test-control members are part of the
 //! same disabled test session, so they raise the disabled message too.
-//! `isFeatureEnabled(name)` answers from the run's fast flags.
+//! `isFeatureEnabled(name)` answers from the engine feature table and the
+//! run's fast flags.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -196,11 +197,17 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     let feature_enabled_host = Rc::clone(host);
     let feature_enabled = lua.create_function(move |_, (this, name): (AnyUserData, String)| {
         test_service(&this, "isFeatureEnabled")?;
-        let enabled = matches!(
-            feature_enabled_host.borrow().flags.effective(&name),
+        // Engine features and fast flags are two stores over the same notion
+        // in the reference (its engine features *are* the `FFlagEngine*`
+        // family), so an enabled feature in either answers true.
+        let host = feature_enabled_host.borrow();
+        if host.flags.engine_feature(&name) {
+            return Ok(true);
+        }
+        Ok(matches!(
+            host.flags.effective(&name),
             Some(FlagValue::Bool(true))
-        );
-        Ok(enabled)
+        ))
     })?;
 
     // Members of the disabled test session.

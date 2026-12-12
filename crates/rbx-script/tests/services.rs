@@ -513,9 +513,10 @@ HttpService:RequestInternal({Url = "https://apis.roblox.com/offline"}):Start(
     assert!(context.errors().is_empty(), "{:?}", context.errors());
 }
 
-/// `TestService:isFeatureEnabled` reads the engine feature table, and the
-/// lowercase-only TestService/AuroraScriptService queries answer from the
-/// local engine state instead of the not-implemented placeholder.
+/// `TestService:isFeatureEnabled` reads the engine feature table, the
+/// session-provider query raises the reference's play-testing requirement,
+/// and the lowercase-only AuroraScriptService queries answer from the local
+/// engine state instead of the not-implemented placeholder.
 #[test]
 fn test_service_reports_engine_features_and_aurora_queries_are_empty() {
     let mut context = new_context(ScriptContextKind::Server);
@@ -530,8 +531,8 @@ fn test_service_reports_engine_features_and_aurora_queries_are_empty() {
 local test = Instance.new("TestService")
 print("feature-on", test:isFeatureEnabled("ExampleFeature"))
 print("feature-off", test:isFeatureEnabled("MissingFeature"))
-local stats = test:getTestSessionProviderStats("Provider")
-print("stats", type(stats) == "table", next(stats) == nil)
+local ok, err = pcall(function() return test:getTestSessionProviderStats("Provider") end)
+print("stats", ok, string.find(tostring(err), "playtesting") ~= nil)
 local aurora = Instance.new("AuroraScriptService")
 local behaviors = aurora:getBehaviors()
 print("behaviors", type(behaviors) == "table", #behaviors == 0)
@@ -546,7 +547,7 @@ print("for-behavior", #aurora:getInstancesForBehavior(aurora) == 0)
         vec![
             "feature-on true",
             "feature-off false",
-            "stats true true",
+            "stats false true",
             "behaviors true true",
             "for-instance true",
             "for-behavior true",
