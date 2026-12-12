@@ -96,6 +96,8 @@ pub enum RtcioEvent {
         app: u8,
         /// Channel id from the channel header.
         channel: u32,
+        /// QUIC stream index (`StreamId::index`) that opened the channel.
+        stream: u64,
     },
     /// One complete message from a reliable bidirectional stream.
     ///
@@ -110,6 +112,8 @@ pub enum RtcioEvent {
         app: u8,
         /// Channel id from the channel header.
         channel: u32,
+        /// QUIC stream index (`StreamId::index`) carrying the message.
+        stream: u64,
         /// Message payload, without its size prefix.
         data: Vec<u8>,
     },
@@ -119,6 +123,8 @@ pub enum RtcioEvent {
         app: u8,
         /// Channel id from the channel header.
         channel: u32,
+        /// QUIC stream index (`StreamId::index`) that finished.
+        stream: u64,
     },
     /// The QUIC connection is gone; no further events will arrive.
     ConnectionClosed {
@@ -597,9 +603,10 @@ async fn open_stream(
     send.write_all(&ChannelHeader::new(app, channel).encode())
         .await
         .map_err(|error| RtcioError::Stream(format!("writing the channel header: {error}")))?;
+    let stream = recv.id().index();
     let (payload_tx, payload_rx) = tokio_mpsc::channel(STREAM_QUEUE);
     tokio::spawn(write_stream(send, payload_rx));
-    tokio::spawn(read_stream(recv, app, channel, events));
+    tokio::spawn(read_stream(recv, app, channel, stream, events));
     Ok(payload_tx)
 }
 
@@ -621,6 +628,7 @@ async fn read_stream(
     mut recv: quinn::RecvStream,
     app: u8,
     channel: u32,
+    stream: u64,
     events: Sender<RtcioEvent>,
 ) {
     let mut framer = MessageFramer::new();
@@ -631,7 +639,8 @@ async fn read_stream(
             Ok(Some(count)) if count > 0 => {
                 if first_chunk {
                     log::debug!(
-                        "rbx-rtcio: reliable stream app={app} channel=0x{channel:08x} first bytes={}",
+                        "rbx-rtcio: reliable stream app={app} channel=0x{channel:08x} \
+                         stream={stream} first bytes={}",
                         hex(&chunk[..count])
                     );
                     first_chunk = false;
@@ -640,7 +649,12 @@ async fn read_stream(
                 while let Some(message) = framer.next_message() {
                     let data = message.to_vec();
                     if events
-                        .send(RtcioEvent::ReliableData { app, channel, data })
+                        .send(RtcioEvent::ReliableData {
+                            app,
+                            channel,
+                            stream,
+                            data,
+                        })
                         .is_err()
                     {
                         return;
@@ -656,7 +670,11 @@ async fn read_stream(
             Err(_) => break,
         }
     }
-    let _ = events.send(RtcioEvent::ReliableClosed { app, channel });
+    let _ = events.send(RtcioEvent::ReliableClosed {
+        app,
+        channel,
+        stream,
+    });
 }
 
 async fn read_datagrams(connection: quinn::Connection, events: Sender<RtcioEvent>) {
@@ -683,6 +701,7 @@ async fn read_datagrams(connection: quinn::Connection, events: Sender<RtcioEvent
 async fn accept_streams(connection: quinn::Connection, events: Sender<RtcioEvent>) {
     while let Ok((send, mut recv)) = connection.accept_bi().await {
         let events = events.clone();
+        let stream = recv.id().index();
         tokio::spawn(async move {
             let mut header = [0u8; CHANNEL_HEADER_LEN];
             if recv.read_exact(&mut header).await.is_err() {
@@ -696,12 +715,13 @@ async fn accept_streams(connection: quinn::Connection, events: Sender<RtcioEvent
                 .send(RtcioEvent::ChannelOpened {
                     app: header.app,
                     channel: header.channel,
+                    stream,
                 })
                 .is_err()
             {
                 return;
             }
-            read_stream(recv, header.app, header.channel, events).await;
+            read_stream(recv, header.app, header.channel, stream, events).await;
             drop(send);
         });
     }
@@ -724,6 +744,7 @@ async fn accept_uni_streams(connection: quinn::Connection, events: Sender<RtcioE
             log::debug!("rbx-rtcio: server uni stream ended before its header");
             continue;
         }
+        let stream = recv.id().index();
         let Some(header) = ChannelHeader::decode(&header) else {
             log::debug!(
                 "rbx-rtcio: peer uni stream without a valid RtcIo channel header: {}",
@@ -732,7 +753,7 @@ async fn accept_uni_streams(connection: quinn::Connection, events: Sender<RtcioE
             continue;
         };
         log::debug!(
-            "rbx-rtcio: server uni channel app={} channel=0x{:08x}",
+            "rbx-rtcio: server uni channel app={} channel=0x{:08x} stream={stream}",
             header.app,
             header.channel
         );
@@ -740,6 +761,7 @@ async fn accept_uni_streams(connection: quinn::Connection, events: Sender<RtcioE
             .send(RtcioEvent::ChannelOpened {
                 app: header.app,
                 channel: header.channel,
+                stream,
             })
             .is_err()
         {
@@ -747,7 +769,7 @@ async fn accept_uni_streams(connection: quinn::Connection, events: Sender<RtcioE
         }
         let events = events.clone();
         tokio::spawn(async move {
-            read_stream(recv, header.app, header.channel, events).await;
+            read_stream(recv, header.app, header.channel, stream, events).await;
         });
     }
     log::debug!("rbx-rtcio: server uni stream acceptance ended");
