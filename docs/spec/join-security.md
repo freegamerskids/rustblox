@@ -1287,19 +1287,26 @@ future rotation is visible instead of being mistaken for a per-join value.
    which returns before decryption. The matrix rows with a 33-byte chain are
    therefore the first rows that ever reached the box.
 5. The kex gate is a *category* test (`kex != 0` vs `conn+0x8c0`), so the
-   `kex = 1..4` rows are not distinct experiments at that check; and on this
-   edge the gate must be 1, because the kex-0 rows (which need no KeyRing and
-   use the built-in constants) are silent while the gate-off path would have
-   accepted one of the four constants.
-6. All four key materials the join exposes (the ephemeral key including its
-   rotation, the document's static key, and the four built-in constants) fail
-   in both digest halves with a Failover chain and with the post-open
-   variables varied. Since the wire layout and AEAD inputs are pinned by the
-   parser (§2.4 steps 7-8) and the KDF transcript agrees byte for byte with
-   the two-key client derivation (§2.4 step 5), the remaining rejection is the
-   peer's four-key key setup: either its KeyRing has no usable
-   `RakNetEphemeralEarlyPublicKey`/`SecretKey` v1 pair, or the pair does not
-   match the join's published ephemeral key.
+   `kex = 1..4` rows are not distinct experiments at that check. The kex-0
+   rows are **not** evidence about the gate either way: the four built-in
+   constants (`0x106706dd2`..`0x106706e52`) do not contain a usable
+   `(public, private)` pair in the slots the four-key derivation consumes.
+   Of the twelve ordered pairs, exactly one is an X25519 relation
+   (`X25519_base(constant 3) == constant 2`), and the derivation's two
+   `(own_public, own_private)` argument pairs never receive those two
+   constants together. So a client that knows the constants still cannot
+   compute the derivation the peer would compute, and the kex-0 silence is
+   expected on a gate-on *and* a gate-off peer. Treat kex 0 as a local /
+   Studio-only path, not as a gate-off probe.
+6. Both keys the join exposes — the ephemeral key (including its between-run
+   rotation) and the document's static key — fail in both digest halves, with
+   a Failover chain and with the post-open variables varied. Since the wire
+   layout and AEAD inputs are pinned by the parser (§2.4 steps 7-8) and the
+   KDF transcript agrees byte for byte with the two-key client derivation
+   (§2.4 step 5), the remaining rejection is the peer's four-key key setup:
+   either its KeyRing has no usable
+   `RakNetEphemeralEarlyPublicKey`/`SecretKey` v1 pair, or the pair's secret
+   is not the counterpart of the join's published ephemeral key.
 
 **What would move this forward (in order of cost).**
 
