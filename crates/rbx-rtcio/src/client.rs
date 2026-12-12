@@ -498,8 +498,19 @@ fn build_endpoint(params: &RuntimeParams) -> Result<Endpoint, RtcioError> {
 fn build_client_config(params: &RuntimeParams) -> Result<quinn::ClientConfig, RtcioError> {
     // The ring provider's classical TLS 1.3 suites match the pinned client; the
     // post-quantum hybrid provider is not part of the RbxTransport edge.
+    // rustls 0.23.48 orders its default groups SECP384R1, X25519, SECP256R1 and
+    // sends a key share only for the first: the edge then answers a
+    // HelloRetryRequest for X25519 and ignores the second ClientHello. The
+    // official client's first ClientHello carries an X25519 share
+    // (`rtcio-prefix.md` §4), so pin the group order explicitly.
     #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![
+        rustls::crypto::ring::kx_group::X25519,
+        rustls::crypto::ring::kx_group::SECP256R1,
+        rustls::crypto::ring::kx_group::SECP384R1,
+    ];
+    let provider = Arc::new(provider);
     let verifier = Arc::new(PinnedServerCertVerifier::new(
         params.config.cert_hashes.clone(),
         provider.clone(),
