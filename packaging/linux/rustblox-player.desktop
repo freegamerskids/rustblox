@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=rustblox
+GenericName=Game client
+Comment=Launch experiences with the rustblox player
+Exec=rustblox-player launch %u
+TryExec=rustblox-player
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/roblox-player;x-scheme-handler/roblox;
+Categories=Game;
+StartupNotify=false

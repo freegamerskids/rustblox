@@ -10,3 +10,4 @@
 pub mod app;
 pub mod client;
 pub mod engine;
+pub mod launcher;

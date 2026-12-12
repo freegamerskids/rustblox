@@ -51,9 +51,17 @@ Usage:
               [--frames N]
   player join --place <ID> [options]   (equivalent)
   player app [--headless]
+  player launch <URI> [options]
   player corescripts list --from <FILE|DIR> [--packages <FILE|DIR>]
   player corescripts extract --from <FILE|DIR> [--out <DIR>]
   player corescripts fetch-source [--version <V>] [--cache-dir <DIR>]
+
+Launch options (`player launch --help` lists them all):
+  --headless         Run the launched client offscreen
+  --frames <N>       Headless frames after the join
+  --credential-file <FILE>  Web session for the join (not needed with a
+                     redeemable launch URI ticket)
+  --dry-run          Parse and print the redacted launch plan
 
 Run options:
   --frames <N>       Frames to advance after boot (default 60)
@@ -239,6 +247,10 @@ fn main() -> ExitCode {
             let _ = writeln!(stderr, "error: {error}");
             ExitCode::from(1)
         }
+        Err(CliError::Launch(error)) => {
+            let _ = writeln!(stderr, "error: {error}");
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -263,6 +275,8 @@ enum CliError {
     Corescripts(String),
     /// The Lua app shell failed.
     App(String),
+    /// The launcher URI or launch client failed.
+    Launch(String),
 }
 
 /// A parsed invocation.
@@ -435,6 +449,13 @@ fn dispatch(
         .is_some_and(|command| command == "app")
     {
         return player::app::cli::run(&args[1..], stdout, stderr).map_err(CliError::App);
+    }
+    if args
+        .first()
+        .and_then(|argument| argument.to_str())
+        .is_some_and(|command| command == "launch")
+    {
+        return player::launcher::run(&args[1..], stdout, stderr).map_err(CliError::Launch);
     }
     match parse(args).map_err(CliError::Usage)? {
         Invocation::Help => {
