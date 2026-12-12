@@ -511,6 +511,93 @@ per-join inputs (§6.4; 0x105aa1439, 0x105aa1499–0x105aa14ac,
 0x1057c4007–0x1057c4017). This neither verifies the entire `0x8A`
 against a native session nor identifies the rejected hash.
 
+### 8.8 Live run with the official `0x92` nonce (2026-12-13)
+
+The baseline rows above sent the place id in `0x92`. The desktop writer is
+`0x1057c773f`: it draws one 32-bit random word and writes
+`(random32 << 32) | (random32 ^ 0xB04E784F)` as a zigzag varint. The build
+word `0xB04E784F` is the XOR of `mix(0x0867D029)` and the low 16 bits of
+`mix(0xEAFBDF7F) | 0xF7B30000`; the mixer `0x105aa0dc9` was executed from a
+relocated image to obtain it. The live client now sends that shape
+(`join-ticket-encryption.md` §10 Q7).
+
+One fresh join (place 920587237, RtcIo edge, keep-join-token, 3 s window)
+produced this sequence. Times are milliseconds from the first RUPP datagram;
+lengths are application/QUIC payload lengths, never contents.
+
+| t (ms) | Direction | Observation |
+|---:|---|---|
+| 2 | client | RUPP-wrapped QUIC Initial |
+| 21 | server | Retry |
+| 40 | client | post-Retry Initial |
+| 41 | client | TLS 1.3 completes; ALPN `rbx-rtcio`; exporter keys |
+| 42–64 | client | control streams and reliable channel open; `0x90`, `0x92`, `0x8A`, `0x8F` sent in the corrected shape |
+| 59 | server | 520-byte and 74-byte 1-RTT application packets |
+| 64 | client | queued join packets drain (several 1,231-byte writes at the path MTU) |
+| 83 | server | 73-byte and 65-byte 1-RTT packets |
+| 84 | server | session event `Rejected { code: 257, reason: BadHash, kick_message: None }`, then `Disconnected` |
+
+`257` is the same `ConnectionError.DisconnectBadhash` code recorded in §8.2;
+the corrected nonce did not change it. No `0x93` feature reply, `0x81`
+globals, `0x97` schema, join data or kick text was delivered. The edge's
+application packets at 59 ms arrive after the client's join burst, so they
+are not the join reply that would have preceded it in a successful join.
+The nonce fix is therefore necessary for parity but not sufficient for
+acceptance; the rejecting check remains the join hash (BadHash) and the
+`EncryptedServerFields` session material is unavailable without the account's
+P-256 scalar (`join-ticket-encryption.md` §5.7).
+
+### 8.9 `0x90`/`0x92`/`0x8A` field provenance audit (2026-12-13)
+
+This revision audits every computed value on the join path and classifies it as
+verified against the image, copied from the join script, or synthesised by
+rustblox. The static key tables and the live writer agree on this set.
+
+**`0x90` document keys (HIGH for the key names, MED for types).** The writer
+serializes a join-data object whose keys come from three sources:
+
+| Source | Keys |
+|---|---|
+| Join script / `SerializedClientFields` | `PlaceId`, `GameId`, `UserId`, `UserName`, `DisplayName`, `MembershipType`, `AccountAge`, `CharacterAppearanceId`, `UniverseId`, `SessionId`, `RandomSeed1`, `ClientPublicKeyData`, `EphemeralEarlyPubKey`, `RccVersion`, `PlaceVersion`, `APIsecurityToken`, `GameChatType`, `WhoCanWhisperChatWithMeInExperiences`, `MatchmakingAttributes`, `PartyId`, `FollowUserId`, `UgcLocale`, `PrivateServerID`, `PrivateServerOwnerID`, `CountryCode`, `AlternateName`, `HasVerifiedBadge`, `VerifiedAMP`, `SuperSafeChat`, `TextChatRestrictionStatus`, `VoiceMutingPlatformType`, `ClientDeviceRamMegabytes`, `PlatformName`, `OsPlatform`, `OsPlatformName`, `Locale2IdRef`, `Locale2Info`, `VrDevice` |
+| Client-generated transport/session data | `ClientVersion` (build constant `0.750.0.7502041`, `0x106cc00b4`), `Platform`, `ProductName`, `joinData` query, `RawJoinData`, `ClientJoinData`, `GameJoinContext`, `UserAgentStr`, `ClientRobloxVersion`, `ClientEngineVersion`, `ClientRobloxChannel`, `UdmuxToken`, `DebugGameId`, `Rm3Tier0CadenceSeconds` |
+| Ticket echo | `__joinTicket` (the whole `joinTicket` object, `0x106d28c5a`) |
+
+The key tables are at `0x1069a7d90`–`0x1069a7eb0` (join-script parser) and
+`0x106ccc7a2`–`0x106cccac5` (`Players.cpp` client-join-data builder); the
+`ClientJoinData`/`RawJoinData`/`GameJoinContext` keys are added by the
+PlayerConfigurer at `0x1058b1e00`–`0x1058b2200`. **No key in this set carries
+a P-256 point.** The only key-sized values are `ClientPublicKeyData` (a JSON
+document carrying the 32-byte X25519 `RakNetEarlyPublicKey`),
+`EphemeralEarlyPubKey` (32-byte X25519), `RandomSeed1` (64 bytes) and the
+`UdmuxToken`/`TokenValue`/`NetStackTokenValue` opaque tokens; none is derived
+from a P-256 pair.
+
+**`0x8A` fields (HIGH; builder `0x1057c3ef4`).** `UserId` from `[peer+0x200]`,
+`ClientTicket` from `[peer+0x208]`, protocol version from `[peer+0x138]`, the
+58-byte `security_key` build constant (`0x105aa12dc`), the platform and
+product varstrings, the two ticket-hash varuints (`XXH32(ticket, seed 1)` and the
+build mixer), an **empty** `crypto_hash` varstring, `SessionId` from
+`[peer+0xef8]`, and the `0xC001CAFE` marker. `[peer+0xef8]` is the merge
+target of the decrypted server fields (`join-ticket-encryption.md` §4.6), so a
+successful open replaces the join script's 1.1 KB `SessionId` JSON with the
+server-supplied value; without the open the join-script value is what the
+current client sends.
+
+**`0x92` nonce (HIGH; builder `0x1057c773f`).** One fresh random 32-bit word,
+written as `(r << 32) | (r ^ 0xB04E784F)` in a zigzag varint. The build word is
+derived from the mixer at `0x105aa0dc9`; the generator is `0x102e1aa90`. rustblox
+previously wrote the place id, which was synthesised; it now writes the
+official shape.
+
+**Verdict.** After the fix, every wire value on `0x90`/`0x8A` is either copied
+from the join response, a recorded build constant, or a value the client is
+supposed to generate (random nonce, platform strings). The only field still
+synthesised where the official client copies is the `SessionId` **after a
+ticket open**, and that is blocked on the P-256 scalar provenance
+(`join-ticket-encryption.md` §5.7), not on a value we could compute. The live
+`BadHash` rejection with the corrected nonce (§8.8) is therefore consistent
+with a server-side hash over the unmerged server fields.
+
 ## 9. Keys: exporter labels, install and use
 
 ### 9.1 Export

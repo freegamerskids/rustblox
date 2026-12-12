@@ -704,15 +704,30 @@ Resolved in this revision:
   build constant and are implemented in `rbx-net`.
 * **`0x1057c4400` mixer output (Q3).** §6.5 records the reduced mixer and the
   `h2` vectors; the wire `crypto_hash` is empty in this build.
+* **`0x92` nonce (Q7).** The official writer (`0x1057c773f`) sends
+  `(random32 << 32) | (random32 ^ 0xB04E784F)` as a zigzag varint, where
+  `0xB04E784F = mix(0x0867D029) ^ ((mix(0xEAFBDF7F) & 0xFFFF) | 0xF7B30000)`
+  and `mix` is the table mixer at `0x105aa0dc9` (checked by executing the
+  function from a relocated image). The implementation sent the place id
+  before this revision; it now sends a fresh random word in the official
+  shape. A live run with the corrected nonce still receives code `257`
+  (BadHash) after the edge's 520/74-byte app packets, so the nonce is not the
+  rejection trigger (`rtcio-app.md` §8.8).
 
 Still open:
 
-1. **Client scalar provenance (Q1).** §5.4 E1–E4. §5.5 rules out derivation
-   from the join response: the scalar is local key material and the public
-   half must be registered out-of-band. The exact channel (HTTP header,
-   pre-join call, or KeyRing) and the keygen-vs-KeyRing choice remain open and
-   block a from-scratch client from opening a live `EncryptedServerFields`
-   with only the response.
+1. **Client scalar provenance (Q1).** §5.4 E1–E4, §5.7. §5.5 rules out
+   derivation from the join response, and §5.7 rules out the join body and the
+   TCP/TLS client-certificate channel; the only P-256 keygen is the RtcIo
+   WebTransport certificate, which is not installed in the ticket settings.
+   The 930-recipe sweep (including the nested `RandomSeed2` and the session
+   cookie) still fails the tag. The scalar is therefore issuer-provisioned
+   account material or generated and registered through a channel outside our
+   captures; either way a from-scratch client without that material cannot
+   open the envelope. The envelope pipeline is implemented and tested
+   (`rbx-net::roblox::join_ticket`), and the player accepts a caller-supplied
+   scalar via `--join-ticket-key-file`; the provisioning channel is still the
+   open item.
 2. **RtcIo acceptance ordering (Q4).** §7: whether the server's control
    messages, channel ids, or the security-object `+0x40` pre-call are
    prerequisites.
@@ -778,3 +793,83 @@ not the P-256 scalar. Sending P-256 public keys in `rbxTransportEphemeralEarlyPu
 `raknetClientPublicKeyData`, `clientPublicKeyData` or `ephemeralEarlyPublicKey`
 (64-byte raw, 65-byte `0x04` form) does not make the server encrypt to our key
 (8 joins, all status 2, none decryptable).
+
+### 5.7 Join-request publication check, `RandomSeed2`, and the implemented envelope (2026-12-13)
+
+This revision closes the remaining *publication* questions in §5.5 and adds a
+KDF source that the earlier scans missed. The scalar itself is still not
+recovered; the section records exactly why.
+
+**The Game Join request carries no P-256 point (HIGH for the checked paths).**
+
+* The standard body builder's field set is unchanged (§5.2 and the fresh live
+  responses): `placeId`, `gameJoinAttemptId`, `browserTrackerId`,
+  `joinOrigin`, `eventId`, `gamerTag`, `isoContext`, `gameIdToExclude`,
+  `partyId`, `squadId`, `dataModelRecording`, `networkDatareport`,
+  `popUdpProbeReport`, `forcedPop`, plus the teleport/party variants. No field
+  is a key, point or certificate.
+* The join service does **not** request a TLS client certificate. A TLS 1.3
+  probe against `gamejoin.roblox.com:443` with a self-signed P-256 client
+  certificate reported `No client certificate CA names sent`; the server sent
+  no `CertificateRequest`, so the connection cannot carry a client point to
+  the join service. A Game Join response fetched with that certificate in the
+  client keystore returned status 2, and its fresh `EncryptedServerFields` did
+  not open with the certificate key (`InvalidTag`). HTTP/2/TCP mTLS is
+  therefore ruled out; HTTP/3 client certificates are not exercised by this
+  build's join path and would still have to be requested by the service.
+* The only P-256 key-generation path in the desktop image is the RtcIo
+  WebTransport certificate generator: `0x1031a33c6`
+  (`EVP_PKEY_Q_keygen(NULL, NULL, "EC", "prime256v1")`) called from
+  `0x1030f956f` inside `0x1030f94c2`, with the subject literal
+  `Roblox RtcIo WebTransport` (`0x106b7e1ec`) and the certificate
+  validity/rotation JSON (`0x106b7e0c0`). Its output struct is installed in
+  the transport configuration (`0x1030f9123`/`0x1030f9e98`), not in the
+  `Network::Server` ticket settings.
+* The ticket settings setter `0x105977704` remains dead in this image: no
+  direct call, no RIP-relative or data-pointer reference to its address, and
+  no vtable slot contains it. The pair at `[server+0x1090]`/`[server+0x10a8]`
+  is therefore filled through the object's description/configuration path,
+  which is not a join-script field parser and is not reached from the Game
+  Join body.
+
+**`RandomSeed2` is a new, previously missed server value (HIGH).** The join
+script's top-level `SessionId` is not a UUID; it is a JSON document of about
+1.1 KB. Its `RandomSeed2` member is 64 bytes of standard base64 (88 chars).
+Earlier base64 sweeps over the join script did not recurse into `SessionId` and
+so missed it. A fresh join therefore exposes two 64-byte seeds (`RandomSeed1`
+top-level and `RandomSeed2` nested) that are legitimate inputs both sides
+hold.
+
+**The KDF sweep still fails (HIGH for the tested forms).** Using a fresh live
+join, 930 distinct 32-byte candidates were tested as the P-256 scalar against
+the same `EncryptedServerFields` tag with the §4 pipeline:
+raw first/last halves, XOR of halves, SHA-256, SHA-512 halves, HMAC-SHA256
+with 17 labels, HKDF-SHA256 with zero/seed salts and those labels, and
+pairwise mixes of `RandomSeed1`/`RandomSeed2` (XOR, `SHA-256(r1‖r2)`, both HMAC
+directions, both HKDF salt directions). Bases included `RandomSeed1`,
+`RandomSeed2`, the whole `SessionId` document, its inner UUID, `ClientTicket`,
+`SerializedClientFields`, `APIsecurityToken`, `ClientPublicKeyData`,
+`EphemeralEarlyPubKey`, `NetStackConfig`, `TokenValue`, `NetStackTokenValue`
+and the session cookie. None opened the tag. This extends §5.4's 77-recipe
+sweep; the scalar is not a simple KDF over the values the client legitimately
+receives.
+
+**What the source must be.** The two remaining shapes are (a) issuer-
+provisioned per-account material delivered outside the join response (the
+launcher/KeyRing/config channel) and (b) a client-generated key registered
+with the service in a request that is not the standard body and not covered by
+our captures. The static negative in §5.5/§5.6 and the publication negative
+above leave no third shape. A from-scratch client that does not possess the
+account's material cannot open the envelope; that is a key-provisioning
+blocker, not a framing or algorithm bug.
+
+**Implemented seam.** `rbx-net::roblox::join_ticket` now implements the whole
+envelope: P-256 ECDH, HKDF-SHA256 with salt `32×0x00` and info
+`ServerFields`, and AES-256-GCM with no AAD. It is tested against the §9.1
+synthetic vector (64-byte and 65-byte server points, wrong scalar, wrong
+lengths) and exposes `public_point_for_scalar` for a client that generates its
+own pair. `player` parses the envelope, merges the plaintext fields into
+`PlaceJoin` (`SessionId`, `UserId`, `APIsecurityToken`, identity/profile) and
+into the `0x90` document, and lets the `0x8A` use the server-supplied session
+id; the scalar is supplied only through `--join-ticket-key-file` (base64 or
+hex, held in memory) until the provisioning channel above is identified.
