@@ -475,6 +475,26 @@ mod tests {
     }
 
     #[test]
+    fn header_length_counts_large_headers_and_payload_after_them() {
+        // u16be total length, not a TLV-list length: a 250-byte extra TLV
+        // puts the header past one byte and the payload must still start at
+        // the declared end.
+        let mut header = RuppHeader::phase1(&TOKEN, endpoint());
+        header.extra.push((0x03, vec![0xa5; 250]));
+        let mut datagram = header.encode();
+        assert_eq!(
+            u16::from_be_bytes([datagram[2], datagram[3]]) as usize,
+            datagram.len()
+        );
+        assert_eq!(datagram.len(), 4 + 19 + 8 + 2 + 250);
+        let payload = [0x7b, 0xde, 0xad];
+        datagram.extend_from_slice(&payload);
+        let (decoded, tail) = RuppHeader::decode(&datagram).expect("decode");
+        assert_eq!(decoded.extra, vec![(0x03, vec![0xa5; 250])]);
+        assert_eq!(tail, payload);
+    }
+
+    #[test]
     fn payload_is_preserved_exactly() {
         let payload = [0x7b, 0x00, 0xff, 0x00, 0xfe];
         let mut datagram = RuppHeader::phase1(&TOKEN, endpoint()).encode();

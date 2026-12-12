@@ -2463,6 +2463,7 @@ dependencies = [
  "rbx-variant",
  "ruzstd",
  "sha2",
+ "subtle",
  "zeroize",
 ]
 

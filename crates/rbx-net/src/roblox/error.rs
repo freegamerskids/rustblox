@@ -119,6 +119,9 @@ pub enum TransportError {
     Closed,
     /// An address cannot be represented by this transport.
     UnsupportedAddress,
+    /// A join security step failed while the transport was rewriting a
+    /// datagram.
+    Security(crate::roblox::join_security::SecurityError),
 }
 
 impl From<std::io::Error> for TransportError {
@@ -140,6 +143,7 @@ impl fmt::Display for TransportError {
             Self::UnsupportedAddress => {
                 formatter.write_str("transport cannot represent the address")
             }
+            Self::Security(error) => write!(formatter, "join security error: {error}"),
         }
     }
 }
@@ -305,6 +309,8 @@ pub enum Error {
     Visual(crate::roblox::visual::VisualError),
     /// A remote event or remote function message was invalid.
     Remote(crate::roblox::remote::RemoteError),
+    /// A live join security step failed.
+    Security(crate::roblox::join_security::SecurityError),
 }
 
 impl From<DecodeError> for Error {
@@ -343,6 +349,12 @@ impl From<crate::roblox::visual::VisualError> for Error {
     }
 }
 
+impl From<crate::roblox::join_security::SecurityError> for Error {
+    fn from(error: crate::roblox::join_security::SecurityError) -> Self {
+        Self::Security(error)
+    }
+}
+
 impl From<crate::roblox::remote::RemoteError> for Error {
     fn from(error: crate::roblox::remote::RemoteError) -> Self {
         Self::Remote(error)
@@ -366,6 +378,7 @@ impl fmt::Display for Error {
             Self::Physics(error) => write!(formatter, "physics error: {error}"),
             Self::Visual(error) => write!(formatter, "specialised property error: {error}"),
             Self::Remote(error) => write!(formatter, "remote error: {error}"),
+            Self::Security(error) => write!(formatter, "join security error: {error}"),
         }
     }
 }

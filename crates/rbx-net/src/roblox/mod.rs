@@ -34,6 +34,7 @@
 pub mod application;
 pub mod error;
 pub mod join;
+pub mod join_security;
 pub mod messages;
 pub mod physics;
 pub mod remote;
@@ -48,6 +49,9 @@ pub use application::{
     encode_chain,
 };
 pub use error::{DecodeError, Error, JoinRejection, TransportError};
+pub use join_security::{
+    Ocr2Fields, Ocr2Protector, Ocr2TailTransport, SecretBytes, SecurityError,
+};
 pub use join::{
     DeferredStrings, JoinData, JoinDataLimits, JoinError, JoinInstance, JoinSchema, NetworkValue,
     StringCache, WireType,
