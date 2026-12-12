@@ -594,9 +594,9 @@ pub(crate) fn capture_focus(
     if previous == Some(referent) {
         return Ok(());
     }
-    if let Some(previous) = previous
-        && let Some(previous_instance) = host.borrow().instance(previous)
-    {
+    let previous_instance = previous.and_then(|previous| host.borrow().instance(previous));
+    if let Some(previous_instance) = previous_instance {
+        let previous = previous_instance.referent();
         write_property(
             &previous_instance,
             "HasFocus",
