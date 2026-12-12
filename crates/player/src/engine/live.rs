@@ -1414,8 +1414,16 @@ fn rtcio_transport(
         _ => TokenAdoption::default(),
     };
     let envelope = Arc::new(RuppEnvelope::from_join_with(rtcio, adoption));
+    let before = rbx_rtcio::receive_segment_counters();
     let connection = RtcioClient::connect(&config, envelope, RTCIO_CONNECT_TIMEOUT)
         .map_err(|error| LiveError::Rtcio(redact_rtcio_error(&error.to_string(), join)))?;
+    let after = rbx_rtcio::receive_segment_counters();
+    log::debug!(
+        target: "rbx_rtcio",
+        "rbx-rtcio: live connect rx segments queued={} dropped={}",
+        after.0.saturating_sub(before.0),
+        after.1.saturating_sub(before.1)
+    );
     // The peer address labels inbound datagrams; the QUIC connection is
     // already bound to the edge.
     let edge = Address::V4 {
@@ -1741,6 +1749,7 @@ pub fn probe_rtcio(ticket: &PlaceTicket, wait: Duration) -> Result<RtcioProbeRep
         let mut reached_tls = false;
         for token in [
             TokenAdoption::KeepJoinToken,
+            TokenAdoption::AdoptServerToken,
             TokenAdoption::AdoptServerTokenAfterFirstServerPacket,
         ] {
             let label = format!(
@@ -1749,7 +1758,13 @@ pub fn probe_rtcio(ticket: &PlaceTicket, wait: Duration) -> Result<RtcioProbeRep
                 sni.as_str(),
                 token.as_str()
             );
+            let before = rbx_rtcio::receive_segment_counters();
             let attempt = probe_attempt(ticket, join, rtcio, sni, token, &label, wait);
+            let after = rbx_rtcio::receive_segment_counters();
+            let queued = after.0.saturating_sub(before.0);
+            let dropped = after.1.saturating_sub(before.1);
+            eprintln!("rtcio-trace {label} rx_segments queued={queued} dropped={dropped}");
+            log::debug!("rbx-rtcio: {label} rx segments queued={queued} dropped={dropped}");
             reached_tls |= attempt.reached(RtcioProbeStage::TlsEstablished);
             attempts.push(attempt);
             if attempts.len() >= max_attempts {
