@@ -957,9 +957,10 @@ Windows layout family remains the legacy bar.
 The V2 path needed four host calls before it would require:
 `LinkingService:RegisterLuaUrl`/`RegisterLuaUrlWithPolicy`,
 `AudioFocusService:GetFocusedContextId`, `VRService:GetUserCFrame` and
-`Player:GetMouse`. The host now records URL registrations (pattern, optional
-policy and callback) in per-context state; dispatch is not wired because the
-desktop host has no deep-link source. The other three are typed minimal
+`Player:GetMouse`. The host records URL registrations (pattern, optional
+policy and callback) in per-context state; `ScriptContext::dispatch_lua_url`
+matches a URL with the Lua pattern engine and calls the first callback. The
+desktop host still has no OS deep-link source. The other three are typed minimal
 answers: one stable audio-focus id, the identity user CFrame, and a mouse table
 with a `Move` signal, nil `Target` and zero `X`/`Y`. A full `Mouse` userdata
 remains open. Later in the mount it used `ReplicatedFirst:IsDefaultLoadingGuiRemoved`,

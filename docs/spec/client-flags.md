@@ -297,7 +297,7 @@ modules. None of them is an experiment service:
 
 | API | Host behaviour | Limit |
 |:----|:---------------|:------|
-| `LinkingService:RegisterLuaUrl(pattern, callback)` | records pattern, optional callback | no deep-link source dispatches callbacks |
+| `LinkingService:RegisterLuaUrl(pattern, callback)` | records pattern, optional callback | no OS deep-link source; a host may dispatch through `ScriptContext::dispatch_lua_url` |
 | `LinkingService:RegisterLuaUrlWithPolicy(pattern, policy, callback)` | records pattern, policy text, callback | same |
 | `AudioFocusService:GetFocusedContextId()` | one stable id (`1`) | no app/game split |
 | `VRService:GetUserCFrame(kind)` | identity `CFrame` | no tracked devices |

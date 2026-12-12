@@ -339,3 +339,62 @@ print("after")
     assert_eq!(context.printed_lines(), vec!["loaded", "after"]);
     assert!(context.errors().is_empty(), "{:?}", context.errors());
 }
+
+/// An app-shell transport that answers one HTTP error and one transport failure.
+#[derive(Debug)]
+struct ErrorWeb;
+
+impl rbx_script::WebApi for ErrorWeb {
+    fn request(&self, request: rbx_script::WebRequest) -> Result<rbx_script::WebResponse, String> {
+        if request.url.ends_with("/unauthorized") {
+            Ok(rbx_script::WebResponse {
+                success: false,
+                status: 401,
+                status_message: "Unauthorized".to_owned(),
+                headers: std::collections::BTreeMap::new(),
+                body: br#"{"errors":[{"message":"Authentication token is missing"}]}"#.to_vec(),
+            })
+        } else {
+            Ok(rbx_script::WebResponse::failure("offline"))
+        }
+    }
+
+    fn user_agent(&self) -> String {
+        "rustblox-test".to_owned()
+    }
+}
+
+#[test]
+fn request_internal_reports_response_arrival_separately_from_status() {
+    let mut context = new_context(ScriptContextKind::Client);
+    context.set_web_api(Rc::new(ErrorWeb));
+    let core_gui = service(&mut context, "CoreGui");
+    let script = make_script(
+        &mut context,
+        &core_gui,
+        "Errors",
+        "LocalScript",
+        r#"
+local HttpService = game:GetService("HttpService")
+HttpService:RequestInternal({Url = "https://apis.roblox.com/unauthorized"}):Start(
+    function(completed, response)
+        print("http", completed, response.StatusCode, response.Success)
+    end
+)
+HttpService:RequestInternal({Url = "https://apis.roblox.com/offline"}):Start(
+    function(completed, response)
+        print("transport", completed, response.StatusCode)
+    end
+)
+"#,
+    );
+    context.mark_core_script(&script);
+    context.boot();
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+    context.advance(1.0 / 60.0);
+    assert_eq!(
+        context.printed_lines(),
+        vec!["http true 401 false", "transport false 0"]
+    );
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+}

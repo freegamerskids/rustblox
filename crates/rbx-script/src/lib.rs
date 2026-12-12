@@ -92,6 +92,7 @@ pub use input::{
     InputProviderError, PLACE_ACTION_PRIORITY_LIMIT,
 };
 pub use metadata::{MemberSecurity, PropertySpec, ScriptMetadata};
+pub use mlua;
 pub use net::{
     ChatMessageData, MAX_REMOTE_TABLE_DEPTH, NetworkError, NetworkEvent, NetworkService,
     RemoteArgs, RemoteCall, RemoteGraph, RemoteTable, RemoteTableId, RemoteValue,

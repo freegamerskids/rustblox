@@ -1359,8 +1359,33 @@ pub(crate) fn member_function(
         | ("MessageBusService", "PublishProtocolMethodResponse") => {
             let host = Rc::clone(host);
             let member = key.to_owned();
-            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
+            lua.create_function(move |lua, args: mlua::Variadic<Value>| {
                 require_core(&host, &member)?;
+                let mut message = None;
+                let mut payload = None;
+                for value in args.iter().skip(1) {
+                    match value {
+                        Value::String(text) if message.is_none() => {
+                            message = Some(text.to_string_lossy().to_owned());
+                        }
+                        Value::Table(table) if payload.is_none() => {
+                            payload = Some(table.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                let message = message.ok_or_else(|| {
+                    mlua::Error::RuntimeError(format!(
+                        "MessageBusService:{member} expects a message id"
+                    ))
+                })?;
+                let payload = match payload {
+                    Some(table) => table,
+                    None => lua.create_table()?,
+                };
+                host.borrow_mut()
+                    .published_messages
+                    .push_back((message, payload));
                 Ok(())
             })
             .ok()
@@ -1370,9 +1395,9 @@ pub(crate) fn member_function(
         | ("MessageBusService", "GetLast") => {
             let host = Rc::clone(host);
             let member = key.to_owned();
-            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
+            lua.create_function(move |lua, _args: mlua::Variadic<Value>| {
                 require_core(&host, &member)?;
-                Ok(Value::Nil)
+                Ok(Value::Table(lua.create_table()?))
             })
             .ok()
         }
@@ -1381,10 +1406,53 @@ pub(crate) fn member_function(
         | ("MessageBusService", "SubscribeToProtocolMethodResponse") => {
             let host = Rc::clone(host);
             let member = key.to_owned();
-            lua.create_function(move |lua, _args: mlua::Variadic<Value>| {
+            lua.create_function(move |lua, args: mlua::Variadic<Value>| {
                 require_core(&host, &member)?;
+                let mut message = None;
+                let mut callback = None;
+                for value in args.iter().skip(1) {
+                    match value {
+                        Value::String(text) if message.is_none() => {
+                            message = Some(text.to_string_lossy().to_owned());
+                        }
+                        Value::Function(function) if callback.is_none() => {
+                            callback = Some(function.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                let message = message.ok_or_else(|| {
+                    mlua::Error::RuntimeError(format!(
+                        "MessageBusService:{member} expects a message id"
+                    ))
+                })?;
+                let callback = callback.ok_or_else(|| {
+                    mlua::Error::RuntimeError(format!(
+                        "MessageBusService:{member} expects a callback"
+                    ))
+                })?;
+                let id = {
+                    let mut state = host.borrow_mut();
+                    let id = state.next_message_subscription;
+                    state.next_message_subscription += 1;
+                    state
+                        .message_subscriptions
+                        .push(crate::host::MessageSubscription {
+                            id,
+                            message: message.clone(),
+                            callback,
+                        });
+                    id
+                };
                 let connection = lua.create_table()?;
-                let disconnect = lua.create_function(|_, _: Value| Ok(()))?;
+                let remove = Rc::clone(&host);
+                let disconnect = lua.create_function(move |_, _: Value| {
+                    remove
+                        .borrow_mut()
+                        .message_subscriptions
+                        .retain(|subscription| subscription.id != id);
+                    Ok(())
+                })?;
                 connection.set("Disconnect", disconnect.clone())?;
                 connection.set("disconnect", disconnect)?;
                 Ok(Value::Table(connection))

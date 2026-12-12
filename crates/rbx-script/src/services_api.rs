@@ -5166,7 +5166,14 @@ fn begin_request_internal(
     };
     let headers = lua.create_table()?;
     let response = lua.create_table()?;
-    let success = web_response
+    // `RequestInternal` reports whether a response arrived, not whether its
+    // status is 2xx: the app's network layer reads `StatusCode` itself and
+    // retries transport failures. Reporting a 401 as a failed exchange made
+    // every unauthenticated request retry forever.
+    let completed = web_response
+        .as_ref()
+        .is_some_and(|response| response.status != 0);
+    let response_success = web_response
         .as_ref()
         .is_some_and(|response| response.success);
     let status = web_response.as_ref().map_or(0, |response| response.status);
@@ -5177,7 +5184,7 @@ fn begin_request_internal(
     // The app's HTTP layer JSON-decodes every successful body. The web
     // attribution endpoint replies 200 with no body; give the decoder an
     // empty object so the request settles instead of rejecting.
-    if success && body_bytes.is_empty() {
+    if response_success && body_bytes.is_empty() {
         body_bytes = b"{}";
     }
     if let Some(response) = &web_response {
@@ -5185,7 +5192,7 @@ fn begin_request_internal(
             headers.set(lua.create_string(name)?, lua.create_string(value)?)?;
         }
     }
-    response.set("Success", success)?;
+    response.set("Success", response_success)?;
     response.set("StatusCode", i64::from(status))?;
     response.set("StatusMessage", message.clone())?;
     response.set("Body", lua.create_string(body_bytes)?)?;
@@ -5230,7 +5237,7 @@ fn begin_request_internal(
             // Delivery waits for the next frame, as the native engine never
             // calls the callback synchronously from `Start`.
             callback_host.borrow_mut().pending_web_callbacks.push_back((
-                success,
+                completed,
                 callback_response.clone(),
                 callback,
             ));

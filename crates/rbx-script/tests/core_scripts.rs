@@ -106,7 +106,9 @@ fn linking_service_records_url_registrations() {
         "LocalScript",
         r#"
 local service = game:GetService("LinkingService")
-print("plain", service:RegisterLuaUrl("roblox://plain/**", function() end))
+print("plain", service:RegisterLuaUrl("roblox://plain/.*", function(url)
+    print("opened", url)
+end))
 print(
     "policy",
     service:RegisterLuaUrlWithPolicy(
@@ -121,9 +123,25 @@ print(
     context.boot();
     assert!(context.errors().is_empty(), "{:?}", context.errors());
     assert_eq!(context.printed_lines(), vec!["plain true", "policy true"]);
+    assert_eq!(
+        context
+            .dispatch_lua_url("roblox://plain/games")
+            .expect("dispatch"),
+        Some("roblox://plain/.*".to_owned())
+    );
+    assert_eq!(
+        context.printed_lines(),
+        vec!["plain true", "policy true", "opened roblox://plain/games"]
+    );
+    assert_eq!(
+        context
+            .dispatch_lua_url("https://example.com/")
+            .expect("dispatch"),
+        None
+    );
     let registrations = context.registered_lua_urls();
     assert_eq!(registrations.len(), 2);
-    assert_eq!(registrations[0].url, "roblox://plain/**");
+    assert_eq!(registrations[0].url, "roblox://plain/.*");
     assert_eq!(registrations[0].policy, None);
     assert!(registrations[0].has_callback);
     assert_eq!(registrations[1].url, "roblox://policy/**");
@@ -166,5 +184,56 @@ print("profiled", true)
     assert_eq!(
         context.printed_lines(),
         vec!["remaining 0", "profiled true"]
+    );
+}
+
+#[test]
+fn message_bus_delivers_host_messages_and_disconnect() {
+    let mut context = new_context(ScriptContextKind::Client);
+    let core_gui = service(&mut context, "CoreGui");
+    let script = make_script(
+        &mut context,
+        &core_gui,
+        "Bus",
+        "LocalScript",
+        r#"
+local bus = game:GetService("MessageBusService")
+local id = bus:GetMessageId("Probe", "Ping")
+local first
+first = bus:Subscribe(id, function(payload)
+    print("first", payload.value)
+    if payload.value == "stop" then
+        first:Disconnect()
+    end
+end, false, false)
+bus:Subscribe(id, function(payload)
+    print("second", payload.value)
+end, false, false)
+bus:Subscribe(bus:GetMessageId("Probe", "Other"), function()
+    print("wrong")
+end, false, false)
+"#,
+    );
+    context.mark_core_script(&script);
+    context.boot();
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+
+    for (value, expected) in [("one", 2usize), ("stop", 2), ("two", 1)] {
+        let payload = context.create_table().expect("payload table");
+        payload.set("value", value).expect("payload value");
+        let delivered = context
+            .publish_message("Probe.Ping", &payload)
+            .expect("host publish");
+        assert_eq!(delivered, expected, "delivery count for {value}");
+    }
+    assert_eq!(
+        context.printed_lines(),
+        vec![
+            "first one",
+            "second one",
+            "first stop",
+            "second stop",
+            "second two"
+        ]
     );
 }

@@ -259,9 +259,8 @@ pub(crate) struct HostFunctions {
 
 /// One URL pattern registered through `LinkingService:RegisterLuaUrl`.
 ///
-/// The desktop host has no deep-link source yet, so a registration is recorded
-/// but never dispatched. The shape is documented in
-/// `docs/spec/corescripts-runtime.md`.
+/// A registration is recorded for the host's deep-link dispatcher. The shape
+/// is documented in `docs/spec/corescripts-runtime.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaUrlRegistration {
     /// The URL pattern the script registered.
@@ -270,6 +269,16 @@ pub struct LuaUrlRegistration {
     pub policy: Option<String>,
     /// Whether a Lua callback accompanied the registration.
     pub has_callback: bool,
+}
+
+/// One live `MessageBusService:Subscribe` callback.
+pub(crate) struct MessageSubscription {
+    /// The host-assigned subscription id.
+    pub(crate) id: u64,
+    /// The full message id (`namespace.name`).
+    pub(crate) message: String,
+    /// The subscriber's callback.
+    pub(crate) callback: Function,
 }
 
 /// Everything one script context owns besides the Luau state itself.
@@ -414,6 +423,12 @@ pub(crate) struct HostState {
     pub(crate) pending_web_callbacks: VecDeque<(bool, Table, Function)>,
     /// Marks a host-delivered callback as running with core-script access.
     pub(crate) callback_core: bool,
+    /// Live `MessageBusService:Subscribe` callbacks.
+    pub(crate) message_subscriptions: Vec<MessageSubscription>,
+    /// The next host-assigned message subscription id.
+    pub(crate) next_message_subscription: u64,
+    /// Messages Lua published, for the host to answer or act on.
+    pub(crate) published_messages: VecDeque<(String, Table)>,
     /// `MemStorageService` items.
     pub(crate) mem_storage: HashMap<String, String>,
     /// Localization entries by `LocalizationTable` instance.
@@ -633,6 +648,9 @@ impl HostState {
             gui_focused: false,
             local_storage: HashMap::new(),
             pending_web_callbacks: VecDeque::new(),
+            message_subscriptions: Vec::new(),
+            next_message_subscription: 0,
+            published_messages: VecDeque::new(),
             callback_core: false,
             localization_tables: HashMap::new(),
             core_localization_tables: Vec::new(),
@@ -1331,10 +1349,66 @@ impl ScriptContext {
         self.state.borrow().local_user_id
     }
 
+    /// Creates a Lua table for a host-to-script message payload.
+    pub fn create_table(&self) -> mlua::Result<Table> {
+        self.lua.create_table()
+    }
+
+    /// Delivers one MessageBus message to the subscribers of `message`.
+    ///
+    /// The native client's bus calls each subscriber in the publishing frame;
+    /// a subscriber may disconnect itself, and later subscribers still run.
+    /// Returns how many callbacks ran.
+    pub fn publish_message(
+        &mut self,
+        message: &str,
+        payload: &Table,
+    ) -> Result<usize, ScriptError> {
+        let subscriptions: Vec<Function> = {
+            let state = self.state.borrow();
+            state
+                .message_subscriptions
+                .iter()
+                .filter(|subscription| subscription.message == message)
+                .map(|subscription| subscription.callback.clone())
+                .collect()
+        };
+        let mut delivered = 0usize;
+        for callback in subscriptions {
+            self.state.borrow_mut().callback_core = true;
+            let result = callback.call::<()>(payload.clone());
+            self.state.borrow_mut().callback_core = false;
+            match result {
+                Ok(()) => delivered += 1,
+                Err(error) => {
+                    let message = error.to_string();
+                    self.state.borrow_mut().errors.push(crate::ErrorRecord {
+                        message: message.clone(),
+                        trace: message,
+                        script: None,
+                    });
+                }
+            }
+        }
+        Ok(delivered)
+    }
+
+    /// Drains the messages Lua published through `MessageBusService`.
+    ///
+    /// The app's native shell answers these outside the VM: the embedding host
+    /// takes each `(message, payload)` pair and publishes its response.
+    pub fn take_published_messages(&mut self) -> Vec<(String, Table)> {
+        self.state
+            .borrow_mut()
+            .published_messages
+            .drain(..)
+            .collect()
+    }
+
     /// The URL patterns registered through `LinkingService`.
     ///
-    /// Registration is recorded for diagnostics and tests; dispatch needs a
-    /// deep-link source the desktop host does not have yet.
+    /// Registration is recorded for diagnostics and tests; the host can
+    /// deliver a URL separately with [`ScriptContext::dispatch_lua_url`].
     pub fn registered_lua_urls(&self) -> Vec<LuaUrlRegistration> {
         self.state
             .borrow()
@@ -1342,6 +1416,53 @@ impl ScriptContext {
             .iter()
             .map(|(registration, _)| registration.clone())
             .collect()
+    }
+
+    /// Delivers one deep link to the first matching `LinkingService`
+    /// registration with a callback.
+    ///
+    /// Returns the pattern that accepted the URL. The callback receives the
+    /// URL as its only argument, matching the Lua registration API.
+    pub fn dispatch_lua_url(&mut self, url: &str) -> Result<Option<String>, ScriptError> {
+        let candidates: Vec<(String, Function)> = {
+            let state = self.state.borrow();
+            state
+                .linking_urls
+                .iter()
+                .filter_map(|(registration, callback)| {
+                    callback
+                        .clone()
+                        .map(|callback| (registration.url.clone(), callback))
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        // `LinkingService` URL patterns are Lua patterns, not globs.
+        let matcher = {
+            let globals = self.lua.globals();
+            let string: mlua::Table = globals
+                .get("string")
+                .map_err(|error| ScriptError::Lua(error.to_string()))?;
+            string
+                .get::<mlua::Function>("match")
+                .map_err(|error| ScriptError::Lua(error.to_string()))?
+        };
+        for (pattern, callback) in candidates {
+            let hit = matcher
+                .call::<mlua::Value>((url.to_owned(), pattern.clone()))
+                .map_err(|error| ScriptError::Lua(error.to_string()))?;
+            if matches!(hit, mlua::Value::Nil) {
+                continue;
+            }
+            self.state.borrow_mut().callback_core = true;
+            let result = callback.call::<()>(url.to_owned());
+            self.state.borrow_mut().callback_core = false;
+            result.map_err(|error| ScriptError::Lua(error.to_string()))?;
+            return Ok(Some(pattern));
+        }
+        Ok(None)
     }
 
     /// Protects an instance and its descendants from place-script deletion

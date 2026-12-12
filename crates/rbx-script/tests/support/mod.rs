@@ -26,6 +26,7 @@ const SERVICES: &[&str] = &[
     "AudioFocusService",
     "PolicyService",
     "MemStorageService",
+    "MessageBusService",
     "AvatarChatService",
     "TextService",
     "HttpService",
