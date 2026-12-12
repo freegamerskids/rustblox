@@ -908,6 +908,6 @@ The live transport now sends the sealed Open Connection Request 2, opens the
 sealed Reply 2 and switches to the steady AEAD (`join-security.md` sections
 1-2; `net-transport-roblox.md` 5.6a.1 records the capture-derived layout).
 The live edge still drops the sealed OCR2 because the official header and box
-carry a preauthentication/attestation payload whose producer is not identified
-yet. The headless path is complete and exercised by the local runner; it
+carry a preauthentication token chain generated from the runtime Rupp token
+material and `PreAuthKey`; that generator is not specified yet. The headless path is complete and exercised by the local runner; it
 produces captures as soon as a live join completes.

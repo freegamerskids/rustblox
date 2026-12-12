@@ -486,13 +486,15 @@ and implemented in `rbx-net`; the official-client capture now reconciles:
   words and an attested-echo block.
 
 Our client sends that layout with synthetic §1.7 conformance vectors passing.
-The live edge still does not answer it: the official header carries a
-35-byte high-entropy block (aad_len 90 = 55 fixed + 35) and its box is
-93 bytes, 32 more than the fields above plus the echo. Those bytes are the
-unknown preauthentication/attestation material (open question Q4 in
-`join-security.md`); without their producer a live join still stops after
-Reply 1. A plaintext client and an un-attested sealed client both reach
-Reply 1 and no further.
+The live edge still does not answer it: the official header's aad_len is 90,
+i.e. 55 fixed bytes plus a preauth block `tag 0x12 | len 0x21 | 33 bytes`,
+and the box is 93 bytes = 26 field bytes + `len 33 | 33` + `len 32 | 32`.
+The 33-byte header value is a chain of two 16-byte Rupp tokens around an
+algorithm byte; the paired 32-byte value goes in the box. A keyed digest
+under the runtime `PreAuthKey` setting validates each token
+(`join-security.md` Q4). Without the token generator and that setting a live
+join still stops after Reply 1: a plaintext client and a sealed client with
+an empty or guessed preauth record both reach Reply 1 and no further.
 
 The RbxTransport path is a separate QUIC listener. A probe with a
 standard QUIC v1 Initial (ALPN `h3` and `rbx-rtcio` both tried), the join's
@@ -3011,7 +3013,10 @@ The OCR2 tail, the handshake boxes and the steady AEAD now live in
   spec-following server opening the OCR2 box, tamper rejection, counter
   reordering and the RUPP total-length rules.
 
-What remains open is the live preauthentication/attestation payload: the
-official header carries 35 high-entropy bytes and a 93-byte box, and the
-edge drops any message without them. The QUIC path and the `0x9B` solver are
-also still open; see section 5.6a.1 and `join-security.md` Q4/Q6.
+What remains open is the live preauthentication token chain: the official
+header carries `tag 0x12 | 33-byte chain` and the box echoes both the chain
+and a 32-byte paired value, and the edge drops a message without a valid
+chain. Generating it needs the Rupp token processor's inputs (`TokenValue`,
+`PepperId`, `TokenGenAlgorithm`, `RandomSeed1`) and the runtime `PreAuthKey`
+setting; see section 5.6a.1 and `join-security.md` Q4. The QUIC path and the
+`0x9B` solver are also still open (Q6).
