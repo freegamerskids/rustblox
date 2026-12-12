@@ -734,7 +734,10 @@ impl RtcioTransport {
                     if app == self.app && channel <= REPLICATION_MAX_CHANNEL {
                         return Ok(Some(data));
                     }
-                    if app == self.app && channel == rbx_rtcio::channel::CONTROL_CHANNEL_SLOT {
+                    if channel == rbx_rtcio::channel::CONTROL_CHANNEL_SLOT
+                        && (app == APP_CONTROL || app == self.app)
+                    {
+                        log::debug!("rbx-net: rtcio control app={app} data={:02x?}", data);
                         match rbx_rtcio::channel::ControlMessage::decode(&data) {
                             Some(rbx_rtcio::channel::ControlMessage::AppControl {
                                 first,
@@ -758,7 +761,8 @@ impl RtcioTransport {
                 }
                 Ok(Some(RtcioEvent::Datagram { .. })) => {}
                 Ok(Some(RtcioEvent::ReliableClosed { .. })) => {}
-                Ok(Some(RtcioEvent::ConnectionClosed { .. })) => {
+                Ok(Some(RtcioEvent::ConnectionClosed { reason })) => {
+                    log::debug!("rbx-net: rtcio connection closed reason={reason}");
                     self.closed = true;
                     return Err(TransportError::Closed);
                 }
