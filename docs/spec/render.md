@@ -38,7 +38,7 @@ file maps it to the reference and lists the remaining gaps.
 | `DefaultUnifiedGlassFS`, `DefaultUnifiedGlassTintFS`, `DefaultUnifiedGlassTransparentFS`, `DefaultUnifiedForcefieldFS` | `shaders/scene.wgsl` transparent and additive paths | Partial | Glass refraction and tint layers and the animated ForceField pattern are not implemented; both draw as blended surfaces. |
 | `DefaultShadowFS`, `DefaultNewShadowFS_`, `DefaultShadowGeomVS_`, `DefaultShadowGeomWithUvOffsetVS_`, `ShadowEvsmClearFS`, `ShadowEvsmRemapFS`, `ShadowEvsmHBlurDFS_*`, `ShadowEvsmVBlurLFS_*`, `ShadowBlurFS`, `ShadowBlurMarkFS` | `shaders/shadow.wgsl`, `shaders/shadow_transmit.wgsl`, EVSM sampling in `scene.wgsl` and `terrain.wgsl` | Matched model | The reference stores and blurs four EVSM moments in separate passes; we accumulate positive moments over the 12-tap footprint in the shading pass. Transparent casters keep their separate transmittance target. Local-light shadow maps are not implemented. |
 | `SmoothClusterFSUnified`/`VSUnified`, `SmoothClusterFS_TextureArrays`, `SmoothClusterShadowFS_` | `shaders/terrain.wgsl` solid terrain | Partial | Each terrain vertex carries its dominant material; the shader projects the material's top/side/bottom maps by the surface normal and multiplies the palette colour. No 3D lightmap, texture arrays or Wang detiling. The lighting, shadow and fog model match. |
-| `GrassVSUnified`, `GrassFSUnified`, `GrassHQVSWindDepth`, `GrassVSDepth`, `GrassShadowVS_`, `GrassShadowPS_` | `grass.rs`, `shaders/grass.wgsl`, `shaders/grass_shadow.wgsl` | Partial | Blades are generated over the existing solid terrain mesh in a bounded radius, sway with the reference wind model and cast into the sun shadow map. No per-cluster grass streaming, occlusion-cull test or frame-rate density scaling. See section 2.14. |
+| `GrassVSUnified`, `GrassFSUnified`, `GrassHQVSWindDepth`, `GrassVSDepth`, `GrassShadowVS_`, `GrassShadowPS_` | `grass.rs`, `shaders/grass.wgsl`, `shaders/grass_shadow.wgsl` | Partial | Blades are generated over the existing solid terrain mesh in a bounded radius, sway with the reference wind model and cast into the sun shadow map. No per-cluster grass streaming, occlusion-cull test or frame-rate density scaling. See section 2.15. |
 | `SmoothWaterFSUnified`/`VSUnified`, `SmoothWaterFSClippedUnifiedFlow` | `shaders/terrain.wgsl` water path | Partial | Water samples two scrolling copies of the official water normal map, combines them with the analytic wave normal, and reflects the real skybox through the reference Fresnel response. Refraction and the flow-map permutation are still absent. |
 | `SkyFS`/`VS`, `SkyLinearFS`, `SkyRGBEFS`, `AdvSkyFS`/`VS`, `AdvSkyLinearFS`, `AdvSkyEnvFS`, `AdvSkyRGBEFS` | `shaders/sky.wgsl`, `gpu/sky.rs`, `common.wgsl` `sky_gradient`/`procedural_sky` | Matched model | The six `Sky` faces become a `Rgba8Unorm` cubemap in WebGPU face order and are gamma-2 decoded per the reference's `(2 * colour)^2` decode. `SkyboxOrientation` rotates the sampled direction; the atmosphere adds a horizon veil and sun glare. The reference's top/bottom gradient tint is approximated by that veil, and the procedural gradient remains the fallback when faces are missing. |
 | `AdvSunFS`/`VS`, `AdvStarsFS`/`VS` | `common.wgsl` sun/moon discs and star sheet, `shaders/sky.wgsl` textured sprites | Matched model | `SunTextureId`/`MoonTextureId` sprites are drawn in the tangent plane at `SunAngularSize`/`MoonAngularSize`; `StarCount` selects the density of the deterministic star sheet; `CelestialBodiesShown` hides all three. |
@@ -367,145 +367,7 @@ grass surface, a varied brick wall and a reflecting water region;
 `renders_a_terrain_shadow` keeps the shadow path green.
 
 Differs by: no terrain texture arrays, Wang detiling or screen-space water
-refraction. The top/side/bottom projection is implemented; see section 2.15.
-
-### 2.14 Terrain grass and wind — `GrassVSUnified`, `GrassFSUnified`, `GrassHQVSWindDepth`, `GrassVSDepth`, `GrassShadowVS_`, `GrassShadowPS_`
-
-The reference builds a grass blade mesh per smooth-cluster chunk (the client's
-`SmoothClusterGrassEntity`/`SmoothClusterGrassTask` and its `SC Grass Geometry`/
-`SC Grass Indices` buffers) and draws it in the scene, depth and sun-shadow
-passes. The shaders and the client strings give these observable rules:
-
-* **Blade geometry.** The mesh is a list of blade cards, one triangle per
-  blade (`gl_VertexID / 3` is the blade index in every grass vertex shader).
-  `POSITION` carries the camera-relative position and `POSITION.w` the
-  vertex's height on the blade; `NORMAL` packs the card normal and a
-  height/AO byte. The per-draw uniform `CB1[0].w` scales the blades (the
-  `GrassLength` factor) and `CB1[0].xyz` offsets the chunk.
-* **Placement.** A one-stud world-XZ lattice: the shader hashes
-  `floor(world.xz + 2*(wind.zw + 0.5*margin))` and interpolates the four cell
-  hashes with a smoothstep. The hash displaces the blade's base along the wind
-  direction by `0.4 * lengthFactor * (hash + push)`. Blades on vertical faces
-  (the high bit of the packed normal, unpacked in the newer variant) get no
-  lattice jitter.
-* **Density and distance.** `CB1[1].w` is a per-draw hash threshold that culls
-  whole blades, so the host can thin the grass for a distance band. `CB1[1].xy`
-  are the fade radius and slope: the vertex shader subtracts
-  `smoothstep(0, 1, 1 - (radius - |camera - vertex|) * slope) * POSITION.w`
-  from the vertex height, which sinks a blade fully into the ground at the
-  radius. The client's flags name the same knobs: `GrassDistanceMin`,
-  `GrassDistanceMax`, `FRMMinGrassDistance`, `FRMMaxGrassDistance`,
-  `RenderGrassDensityMin`, `RenderGrassDensityMax`,
-  `GrassLengthLerpLowerBound`/`UpperBound` and
-  `GrassMovementReducedMotionFactor`.
-* **Wind.** `GrassPerFrameParams` holds `grassColor0`, `data`, `wind` and
-  `height`. `wind.xy` is the horizontal wind direction and `wind.zw` an
-  advancing world offset that the host integrates; `data.z` is the cell margin
-  and `data.w` a constant push along the wind. There is no per-vertex bending
-  in the reference: the whole blade is displaced, and the moving offset makes
-  the field appear to travel.
-* **Lighting.** `GrassFSUnified` multiplies the map by `grassColor0`, lights it
-  with the sun, moon, ambient (including a fake AO term from the packed height
-  byte) and specular `VARYING3`, then applies the shared fog. The sun term is
-  `clamp((|dot(card normal, sun)| + 0.9) * 0.526, 0, 1)`: grass cards are lit
-  from both sides.
-* **Shadows.** `GrassShadowVS_` draws the same blade mesh into the sun map,
-  applies the camera-relative offset when `shadowCameraRelative` is set and
-  writes the light-space depth from `GrassShadowPS_`.
-
-rustblox renders the blades from a CPU mesh built over the solid terrain
-meshes the renderer already receives (`crates/rbx-render/src/grass.rs`), so no
-terrain pass or second surface extraction is added. Observable behaviour:
-
-| Property | Value | Note |
-|:--|:--|:--|
-| Blade lattice | 1-stud cells, two sub-cell positions, hashed jitter of ±0.16 studs | The reference's one-stud hash lattice |
-| Blades | one triangle per blade, base width `0.18 × height`, height `GrassLength × 1 stud × 0.75..1.25` | |
-| Material gate | only upward-facing (`normal.y >= 0.5`) triangles whose majority vertex material is `Grass` or `LeafyGrass` | |
-| Water gate | no blade within 0.05 studs of a water surface above its base | |
-| Fade radius | 40 studs horizontally, blades sink over the last 6 studs | `GRASS_RADIUS`, `GRASS_FADE_STUDS` |
-| Generated radius | 48 studs horizontally, rebuilt after 4 studs of camera travel | `GRASS_GENERATION_MARGIN` |
-| Density | full within 20 studs, hash-thinned to 25% at the generation radius | `GRASS_FULL_DENSITY_STUDS`, `GRASS_MIN_DENSITY` |
-| Wind | `Workspace.GlobalWind` direction and speed, or the default breeze (1.2 studs/s) | `GrassWind` |
-| Gust | `0.6 studs × sin(0.35 Hz × t)` added to the lattice travel | |
-| Sway | `(hash field + flutter) × 0.55 studs × height × tip²` along the wind, plus a 0.18-stud lean | Bases stay planted; the reference moves whole blades |
-| Shadow | blades cast into the existing sun shadow map with the same bend | |
-
-The reference expresses the wind as a host-integrated offset; our shader
-evaluates the same advancing, gusting lattice field from `time`, so a frame
-that changes only the clock moves the blades. Pressing matter: the reference's
-whole-blade displacement is replaced by a height-weighted bend so blades stay
-attached to sloped ground.
-
-Evidence: `grass_blades_sway_with_time_and_stay_off_other_materials` renders a
-grass terrain quad at 640×360 with the wind fixed and two clock times, writes
-`target/headless/grass/{blades-a,blades-b,blades-off}.png`, and checks that the
-blades are visible, that the two frames differ, and that a Brick quad is
-pixel-identical across the same two frames.
-
-Differs by: no per-cluster grass streaming, no occlusion-cull test, no
-frame-rate density scaling, and no `GrassMovementReducedMotionFactor` input.
-
-### 2.15 Terrain top/side/bottom projection — `SmoothClusterFSUnified`, `SmoothClusterFS_TextureArrays`
-
-The reference's terrain shader samples its albedo and specular atlases three
-times per fragment. The per-vertex projection axis is one-hot encoded in a
-packed coordinate (`|value| mod 4` selects top, side or bottom) and blends
-across a triangle, each material has its own UV basis (`CB2`) and atlas page,
-and the map is sampled as `(fract(uv) * tile + page)`. The vertex data also
-carries up to three materials per vertex. The pinned client's
-`PlatformContent/pc/terrain/materials.json` describes every terrain material:
-
-| Material | Top `tiling` | Side `tiling` | Bottom `tiling` | Top `blend` | Side `blend` | Bottom `blend` |
-|:--|--:|--:|--:|:--|:--|:--|
-| Grass | 0.25 | 0.2 | 0.45 | 0.0829, 1, 0.435 | 0.067, 0.933, 0.1998 | 0.05, 1.3329, 0.5399 |
-| LeafyGrass | 0.25 | 0.25 | — | 0.017, 0.767, 0.2898 | 0.133, 0.75, 0.1902 | — |
-| Sand | 0.25 | 0.25 | — | 0.017, 1.0499, 0.3552 | 0.1668, 0.9829, 0.3947 | — |
-| Concrete | 0.5 | 0.4 | — | -0.05, 1, 0.0552 | -0.05, 0.9498, 0.1602 | — |
-| Sandstone | 0.5 | 0.2998 | 0.45 | 0.067, 1.2, 0.2849 | 0.05, 0.6169, 0.225 | -0.0829, 1.1, 0.4199 |
-| Glacier | 0.23 | 0.2 | 0.23 | 0.2669, 0.967, 0.3552 | 0.1168, 0.833, 0.165 | 0.4499, 1.1, 0.3197 |
-| Asphalt | 0.25 | 0.2 | — | 0.3, 1.0326, 0.24 | -0.017, 0.967, 0.1096 | — |
-| Cobblestone | 0.23 | 0.2 | — | 0.133, 1.167, 0.2597 | -0.1, 0.5669, 0.1998 | — |
-| Ice | 0.25 | 0.25 | — | — | — | — |
-| Salt | 0.23 | 0.2 | — | 0.1668, 1, 0.3251 | -0.067, 0.9168, 0.2597 | — |
-| Limestone | 0.25 | 0.25 | — | 0.1668, 0.9168, 0.3498 | 0, 0.967, 0.135 | — |
-| Pavement | 0.46 | 0.46 | — | 0.2169, 0.9829, 0.12 | -0.133, 1.067, 0.1152 | — |
-
-(`tiling` is UV units per stud; `blend` is `min, max, scale`. The remaining
-terrain materials use a single `texture` entry with cube mapping.)
-
-rustblox keeps one diffuse atlas and adds optional side and bottom atlases
-with the same 8×8 tile grid (`TerrainDetailMaps`). A side or bottom atlas that
-has not loaded is replaced by the diffuse atlas at binding time, so a stock
-install projects the same tile three ways and the projection is still visible
-on slopes. The shader:
-
-```text
-weights = normalize( (max(n.y, 0), 1 - |n.y|, max(-n.y, 0))
-                     * mix(1, luminance(axis sample), 0.35) )
-uv_top   = world.xz / studs
-uv_side  = (world.zy | world.xy) / (studs * 1.25)
-uv_bottom = world.xz / (studs * 0.556)
-```
-
-The side plane is the dominant vertical plane. The top map is the material's
-diffuse tile; side and bottom maps load from the content directory as
-`textures/terrain/<material>_<top|side|bottom>.dds` when present. `1.25` and
-`0.556` are the manifest's common side/top and bottom/top `tiling` ratios
-(Grass, Concrete, Asphalt, Cobblestone and Salt use exactly them; Sand,
-LeafyGrass, Limestone, Pavement and Ice use 1.0). The height bias uses each
-projection's luminance at 0.35 strength; how the reference uses `blend.min`,
-`max` and `scale` is an open question (section 5), and the per-material tiling
-ratios are aggregated to two constants.
-
-Evidence: `terrain_side_map_colours_a_slope` renders a 45° Grass slope with
-the procedural atlases, then again with a red side map installed through
-`MaterialTextures::set_terrain_tile`, and checks that the slope's red channel
-rises while green falls (more than 500 pixels change). It writes
-`target/headless/terrain-detail/{plain,side}.png`.
-
-Differs by: no texture arrays, per-vertex material blending, Wang detiling or
-per-material tiling ratios.
+refraction. The top/side/bottom projection is implemented; see section 2.16.
 
 ### 2.14 Post chain — bloom layers and the post-curve colour matrix
 
@@ -614,6 +476,144 @@ Evidence: `post::tests::display_matrix_reproduces_the_public_correction_formula`
 vector V11 (`spec_vectors::v11_bloom_threshold`), and the GPU tests
 `gpu::tests::bloom_layer_model_uses_the_reference_bright_pass` and
 `gpu::tests::color_correction_matrix_matches_the_reference_position`.
+
+### 2.15 Terrain grass and wind — `GrassVSUnified`, `GrassFSUnified`, `GrassHQVSWindDepth`, `GrassVSDepth`, `GrassShadowVS_`, `GrassShadowPS_`
+
+The reference builds a grass blade mesh per smooth-cluster chunk (the client's
+`SmoothClusterGrassEntity`/`SmoothClusterGrassTask` and its `SC Grass Geometry`/
+`SC Grass Indices` buffers) and draws it in the scene, depth and sun-shadow
+passes. The shaders and the client strings give these observable rules:
+
+* **Blade geometry.** The mesh is a list of blade cards, one triangle per
+  blade (`gl_VertexID / 3` is the blade index in every grass vertex shader).
+  `POSITION` carries the camera-relative position and `POSITION.w` the
+  vertex's height on the blade; `NORMAL` packs the card normal and a
+  height/AO byte. The per-draw uniform `CB1[0].w` scales the blades (the
+  `GrassLength` factor) and `CB1[0].xyz` offsets the chunk.
+* **Placement.** A one-stud world-XZ lattice: the shader hashes
+  `floor(world.xz + 2*(wind.zw + 0.5*margin))` and interpolates the four cell
+  hashes with a smoothstep. The hash displaces the blade's base along the wind
+  direction by `0.4 * lengthFactor * (hash + push)`. Blades on vertical faces
+  (the high bit of the packed normal, unpacked in the newer variant) get no
+  lattice jitter.
+* **Density and distance.** `CB1[1].w` is a per-draw hash threshold that culls
+  whole blades, so the host can thin the grass for a distance band. `CB1[1].xy`
+  are the fade radius and slope: the vertex shader subtracts
+  `smoothstep(0, 1, 1 - (radius - |camera - vertex|) * slope) * POSITION.w`
+  from the vertex height, which sinks a blade fully into the ground at the
+  radius. The client's flags name the same knobs: `GrassDistanceMin`,
+  `GrassDistanceMax`, `FRMMinGrassDistance`, `FRMMaxGrassDistance`,
+  `RenderGrassDensityMin`, `RenderGrassDensityMax`,
+  `GrassLengthLerpLowerBound`/`UpperBound` and
+  `GrassMovementReducedMotionFactor`.
+* **Wind.** `GrassPerFrameParams` holds `grassColor0`, `data`, `wind` and
+  `height`. `wind.xy` is the horizontal wind direction and `wind.zw` an
+  advancing world offset that the host integrates; `data.z` is the cell margin
+  and `data.w` a constant push along the wind. There is no per-vertex bending
+  in the reference: the whole blade is displaced, and the moving offset makes
+  the field appear to travel.
+* **Lighting.** `GrassFSUnified` multiplies the map by `grassColor0`, lights it
+  with the sun, moon, ambient (including a fake AO term from the packed height
+  byte) and specular `VARYING3`, then applies the shared fog. The sun term is
+  `clamp((|dot(card normal, sun)| + 0.9) * 0.526, 0, 1)`: grass cards are lit
+  from both sides.
+* **Shadows.** `GrassShadowVS_` draws the same blade mesh into the sun map,
+  applies the camera-relative offset when `shadowCameraRelative` is set and
+  writes the light-space depth from `GrassShadowPS_`.
+
+rustblox renders the blades from a CPU mesh built over the solid terrain
+meshes the renderer already receives (`crates/rbx-render/src/grass.rs`), so no
+terrain pass or second surface extraction is added. Observable behaviour:
+
+| Property | Value | Note |
+|:--|:--|:--|
+| Blade lattice | 1-stud cells, two sub-cell positions, hashed jitter of ±0.16 studs | The reference's one-stud hash lattice |
+| Blades | one triangle per blade, base width `0.18 × height`, height `GrassLength × 1 stud × 0.75..1.25` | |
+| Material gate | only upward-facing (`normal.y >= 0.5`) triangles whose majority vertex material is `Grass` or `LeafyGrass` | |
+| Water gate | no blade within 0.05 studs of a water surface above its base | |
+| Fade radius | 40 studs horizontally, blades sink over the last 6 studs | `GRASS_RADIUS`, `GRASS_FADE_STUDS` |
+| Generated radius | 48 studs horizontally, rebuilt after 4 studs of camera travel | `GRASS_GENERATION_MARGIN` |
+| Density | full within 20 studs, hash-thinned to 25% at the generation radius | `GRASS_FULL_DENSITY_STUDS`, `GRASS_MIN_DENSITY` |
+| Wind | `Workspace.GlobalWind` direction and speed, or the default breeze (1.2 studs/s) | `GrassWind` |
+| Gust | `0.6 studs × sin(0.35 Hz × t)` added to the lattice travel | |
+| Sway | `(hash field + flutter) × 0.55 studs × height × tip²` along the wind, plus a 0.18-stud lean | Bases stay planted; the reference moves whole blades |
+| Shadow | blades cast into the existing sun shadow map with the same bend | |
+
+The reference expresses the wind as a host-integrated offset; our shader
+evaluates the same advancing, gusting lattice field from `time`, so a frame
+that changes only the clock moves the blades. Pressing matter: the reference's
+whole-blade displacement is replaced by a height-weighted bend so blades stay
+attached to sloped ground.
+
+Evidence: `grass_blades_sway_with_time_and_stay_off_other_materials` renders a
+grass terrain quad at 640×360 with the wind fixed and two clock times, writes
+`target/headless/grass/{blades-a,blades-b,blades-off}.png`, and checks that the
+blades are visible, that the two frames differ, and that a Brick quad is
+pixel-identical across the same two frames.
+
+Differs by: no per-cluster grass streaming, no occlusion-cull test, no
+frame-rate density scaling, and no `GrassMovementReducedMotionFactor` input.
+
+### 2.16 Terrain top/side/bottom projection — `SmoothClusterFSUnified`, `SmoothClusterFS_TextureArrays`
+
+The reference's terrain shader samples its albedo and specular atlases three
+times per fragment. The per-vertex projection axis is one-hot encoded in a
+packed coordinate (`|value| mod 4` selects top, side or bottom) and blends
+across a triangle, each material has its own UV basis (`CB2`) and atlas page,
+and the map is sampled as `(fract(uv) * tile + page)`. The vertex data also
+carries up to three materials per vertex. The pinned client's
+`PlatformContent/pc/terrain/materials.json` describes every terrain material:
+
+| Material | Top `tiling` | Side `tiling` | Bottom `tiling` | Top `blend` | Side `blend` | Bottom `blend` |
+|:--|--:|--:|--:|:--|:--|:--|
+| Grass | 0.25 | 0.2 | 0.45 | 0.0829, 1, 0.435 | 0.067, 0.933, 0.1998 | 0.05, 1.3329, 0.5399 |
+| LeafyGrass | 0.25 | 0.25 | — | 0.017, 0.767, 0.2898 | 0.133, 0.75, 0.1902 | — |
+| Sand | 0.25 | 0.25 | — | 0.017, 1.0499, 0.3552 | 0.1668, 0.9829, 0.3947 | — |
+| Concrete | 0.5 | 0.4 | — | -0.05, 1, 0.0552 | -0.05, 0.9498, 0.1602 | — |
+| Sandstone | 0.5 | 0.2998 | 0.45 | 0.067, 1.2, 0.2849 | 0.05, 0.6169, 0.225 | -0.0829, 1.1, 0.4199 |
+| Glacier | 0.23 | 0.2 | 0.23 | 0.2669, 0.967, 0.3552 | 0.1168, 0.833, 0.165 | 0.4499, 1.1, 0.3197 |
+| Asphalt | 0.25 | 0.2 | — | 0.3, 1.0326, 0.24 | -0.017, 0.967, 0.1096 | — |
+| Cobblestone | 0.23 | 0.2 | — | 0.133, 1.167, 0.2597 | -0.1, 0.5669, 0.1998 | — |
+| Ice | 0.25 | 0.25 | — | — | — | — |
+| Salt | 0.23 | 0.2 | — | 0.1668, 1, 0.3251 | -0.067, 0.9168, 0.2597 | — |
+| Limestone | 0.25 | 0.25 | — | 0.1668, 0.9168, 0.3498 | 0, 0.967, 0.135 | — |
+| Pavement | 0.46 | 0.46 | — | 0.2169, 0.9829, 0.12 | -0.133, 1.067, 0.1152 | — |
+
+(`tiling` is UV units per stud; `blend` is `min, max, scale`. The remaining
+terrain materials use a single `texture` entry with cube mapping.)
+
+rustblox keeps one diffuse atlas and adds optional side and bottom atlases
+with the same 8×8 tile grid (`TerrainDetailMaps`). A side or bottom atlas that
+has not loaded is replaced by the diffuse atlas at binding time, so a stock
+install projects the same tile three ways and the projection is still visible
+on slopes. The shader:
+
+```text
+weights = normalize( (max(n.y, 0), 1 - |n.y|, max(-n.y, 0))
+                     * mix(1, luminance(axis sample), 0.35) )
+uv_top   = world.xz / studs
+uv_side  = (world.zy | world.xy) / (studs * 1.25)
+uv_bottom = world.xz / (studs * 0.556)
+```
+
+The side plane is the dominant vertical plane. The top map is the material's
+diffuse tile; side and bottom maps load from the content directory as
+`textures/terrain/<material>_<top|side|bottom>.dds` when present. `1.25` and
+`0.556` are the manifest's common side/top and bottom/top `tiling` ratios
+(Grass, Concrete, Asphalt, Cobblestone and Salt use exactly them; Sand,
+LeafyGrass, Limestone, Pavement and Ice use 1.0). The height bias uses each
+projection's luminance at 0.35 strength; how the reference uses `blend.min`,
+`max` and `scale` is an open question (section 5), and the per-material tiling
+ratios are aggregated to two constants.
+
+Evidence: `terrain_side_map_colours_a_slope` renders a 45° Grass slope with
+the procedural atlases, then again with a red side map installed through
+`MaterialTextures::set_terrain_tile`, and checks that the slope's red channel
+rises while green falls (more than 500 pixels change). It writes
+`target/headless/terrain-detail/{plain,side}.png`.
+
+Differs by: no texture arrays, per-vertex material blending, Wang detiling or
+per-material tiling ratios.
 
 ## 3. Reference parameters adopted
 
@@ -747,8 +747,8 @@ targets plus the four mip levels), a 16.0 MB reduction.
 6. **SSAO.** The reference has an SSAO chain; we hard-code `occ = 0`.
 7. **Glass, ForceField, decals and terrain detail.** Refraction, the
    ForceField pattern and detiling remain our approximations. Terrain now
-   projects top/side/bottom maps with a height blend (section 2.15) and grows
-   animated grass (section 2.14); the remaining gaps there are texture arrays,
+   projects top/side/bottom maps with a height blend (section 2.16) and grows
+   animated grass (section 2.15); the remaining gaps there are texture arrays,
    per-vertex material blending, per-material tiling ratios and the exact
    meaning of the reference's `blend.min/max/scale`. Grass has no per-cluster
    streaming, occlusion-cull test or frame-rate density scaling. Official

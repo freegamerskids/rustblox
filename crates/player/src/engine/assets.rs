@@ -1604,7 +1604,7 @@ impl ContentHost {
         // material a top, side and bottom map; a content directory that ships
         // them under `textures/terrain/<material>_<axis>.dds` replaces the
         // projection for that axis, and every missing axis keeps the part
-        // material's tile. See docs/spec/render.md section 2.15.
+        // material's tile. See docs/spec/render.md section 2.16.
         for material in TERRAIN_MATERIALS {
             let Some(slug) = material.texture_slug() else {
                 continue;

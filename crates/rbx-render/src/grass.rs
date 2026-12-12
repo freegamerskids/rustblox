@@ -13,7 +13,7 @@
 //! time, so a frame only uploads the static blade mesh when the camera or the
 //! terrain changes.
 //!
-//! Observable rules, restated in `docs/spec/render.md` section 2.14:
+//! Observable rules, restated in `docs/spec/render.md` section 2.15:
 //!
 //! * blades exist only on upward-facing `Grass`/`LeafyGrass` terrain triangles;
 //! * no blade is placed where the water surface covers the solid surface;

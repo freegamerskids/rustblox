@@ -12,7 +12,7 @@
 //! The reference data is the pinned client's
 //! `PlatformContent/pc/terrain/materials.json`, which gives every terrain
 //! material's `texture_top`/`texture_side`/`texture_bottom` entry a `tiling`,
-//! a `detiling` and a `blend` triple. `docs/spec/render.md` section 2.15
+//! a `detiling` and a `blend` triple. `docs/spec/render.md` section 2.16
 //! records those values and how this module's projection uses them. The
 //! projection ratios below are the common `tiling` relationships in that
 //! table: a side map repeats at 1.25x the top map's world scale and a bottom
@@ -59,7 +59,7 @@ impl TerrainAxis {
 /// The world-space tiling ratio of each projection relative to the top map.
 ///
 /// The values are the reference manifest's common `tiling` ratio between the
-/// top and side/bottom entries; `docs/spec/render.md` section 2.15 records the
+/// top and side/bottom entries; `docs/spec/render.md` section 2.16 records the
 /// per-material table.
 pub const TERRAIN_SIDE_TILING_RATIO: f32 = 1.25;
 /// The bottom map's tiling ratio relative to the top map.
