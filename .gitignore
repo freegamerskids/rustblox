@@ -12,4 +12,6 @@
 # Reference captures of the official client (Sober): never committed.
 /rbx-reference
 
+/rbx-data
+
 .roblosecurity
