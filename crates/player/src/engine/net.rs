@@ -71,7 +71,11 @@ use super::{CharacterSystem, Engine, EngineError, PlaceClasses, ReflectionMetada
 const JOIN_POLL_LIMIT: u64 = 240_000;
 
 /// The largest join-data batch the session sends in one chain item.
-const JOIN_BATCH_BYTES: usize = 32 * 1024;
+///
+/// Terrain blobs live in one creation record, which the join encoder cannot
+/// split, so the batch must comfortably exceed a realistic `SmoothGrid`; the
+/// RakNet chain cap is 8 MiB.
+const JOIN_BATCH_BYTES: usize = 1024 * 1024;
 
 /// The server's referent namespace, also sent in `0x81`.
 const SERVER_PEER: u32 = 1;
@@ -739,11 +743,13 @@ fn build_schema() -> Result<JoinSchema, JoinError> {
         .iter()
         .map(|class| class.name.as_str())
         .collect::<Vec<_>>();
-    let schema = JoinSchema::from_reflection_with_specialized(
-        database,
-        &classes,
-        SPECIALIZED_PROPERTY_NAMES,
-    )?;
+    // Terrain's voxel blobs are `NotReplicated` and travel on a specialised
+    // terrain channel in the live client. The in-process session has no such
+    // channel yet, so the join snapshot carries them; including the names in
+    // the schema is what lets the creation records encode them.
+    let mut specialized = SPECIALIZED_PROPERTY_NAMES.to_vec();
+    specialized.extend_from_slice(&["SmoothGrid", "PhysicsGrid", "MaterialColors"]);
+    let schema = JoinSchema::from_reflection_with_specialized(database, &classes, &specialized)?;
     with_remote_events(schema)
 }
 
@@ -1332,6 +1338,23 @@ fn build_record(
                 if let Some(value) = sendable_value(class, name, value, scope) {
                     properties.insert(name.clone(), value);
                 }
+            }
+        }
+    }
+    // Terrain's serialized voxel channels are `NotReplicated` properties and
+    // travel on a specialised terrain channel in the live client. The
+    // in-process session has no such channel yet, so the join snapshot carries
+    // the blobs directly; the import path then installs the same terrain the
+    // server booted with.
+    if class == "Terrain" {
+        for name in ["SmoothGrid", "PhysicsGrid", "MaterialColors"] {
+            let Some(value) = source.get(name) else {
+                continue;
+            };
+            if matches!(value, Variant::BinaryString(_))
+                && wire_type_for_variant(value.ty()).is_some()
+            {
+                properties.insert(name.to_owned(), value.clone());
             }
         }
     }

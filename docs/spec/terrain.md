@@ -2171,6 +2171,14 @@ Buoyancy and drag:
 ### 8.4 Rendering
 
 `TerrainEngine::render_draws` rebuilds a chunk cache after an edit. The
+in-process session's join snapshot carries the `Terrain` instance's
+`SmoothGrid`, `PhysicsGrid` and `MaterialColors` blobs directly (they are
+`NotReplicated` and the session has no specialised terrain channel yet), so a
+client sees the same voxels the server booted with; live terrain edits after a
+join are not replicated yet. Terrain solid surfaces sample the same official
+material maps as parts, selected by the terrain material index; the documented
+Current Terrain side/bottom maps are not loaded yet. Water uses the
+`normal_01.dds` wave normal. The
 solid and water meshes from `rbx-terrain` are split into 64-stud render chunks
 (16 cells, `RENDER_CHUNK_SIZE`); each triangle is placed by its centroid and
 becomes a `TerrainDraw` with its own `Arc<TerrainMeshData>`. Repeated frames
@@ -2196,9 +2204,11 @@ rebuilt chunks.
   `(palette_colour * diffuse)^2`; a tangent-space normal map perturbs the
   surface normal, and a specular mask scales the specular response. Official
   maps come from `PlatformContent/pc/textures/<family>/` when the content
-  packages provide them and are never committed; otherwise the deterministic
-  generated tile is used. This is appearance only: queries, collision and
-  buoyancy keep the flat voxel surface.
+  packages provide them, then from the official asset-delivery texture packs
+  the pinned client's `PartMaterialInfos2022` references; both are fetched at
+  runtime and never committed, and the deterministic generated tile is the
+  fallback. This is appearance only: queries, collision and buoyancy keep the
+  flat voxel surface.
 - **Water normals:** the `Water` tile is sampled twice with world-space UVs
   scrolling at different rates and scales. The two tangent-space samples are
   combined with the analytic wave normal, and the reflected sky (the real

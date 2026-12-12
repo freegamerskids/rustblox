@@ -706,6 +706,309 @@ impl PackageTransport for UreqPackageTransport {
     }
 }
 
+/// One official material texture pack's map asset ids.
+///
+/// Roblox publishes material maps as asset-delivery `TexturePack` assets. The
+/// pinned client's `PartMaterialInfos2022` table references them by asset id;
+/// the ids below are the public 2022/2023 texture pack maps for the same
+/// material families (`MaximumADHD/Roblox-Materials` is the public snapshot
+/// used to pair names with the ids, and the client's own 2026 re-uploads were
+/// matched image-for-image where available). They are references only: the
+/// maps are fetched at runtime into the git-ignored asset cache and are never
+/// committed.
+#[derive(Debug, Clone, Copy)]
+struct OfficialMaterialMaps {
+    material: Material,
+    color: Option<u64>,
+    normal: Option<u64>,
+    roughness: Option<u64>,
+    metalness: Option<u64>,
+}
+
+const OFFICIAL_MATERIAL_MAPS: &[OfficialMaterialMaps] = &[
+    OfficialMaterialMaps {
+        material: Material::Asphalt,
+        color: Some(93760483062426),
+        normal: Some(71222370436216),
+        roughness: Some(127460315677368),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Basalt,
+        color: Some(131167826494038),
+        normal: Some(102996046482757),
+        roughness: Some(72747052710943),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Brick,
+        color: Some(105907702570155),
+        normal: Some(95213713051668),
+        roughness: Some(110687931552947),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::CeramicTiles,
+        color: Some(17429425079),
+        normal: Some(17429425915),
+        roughness: Some(17429426861),
+        metalness: Some(17429426100),
+    },
+    OfficialMaterialMaps {
+        material: Material::ClayRoofTiles,
+        color: Some(18147681935),
+        normal: Some(18147683410),
+        roughness: Some(18147684855),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Cobblestone,
+        color: Some(109233253581313),
+        normal: Some(110426889496760),
+        roughness: Some(123079738217401),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Concrete,
+        color: Some(94397632175722),
+        normal: Some(137750621165234),
+        roughness: Some(84678414820053),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::CorrodedMetal,
+        color: Some(93432967062797),
+        normal: Some(79556365947166),
+        roughness: Some(119971623184180),
+        metalness: Some(136935150640534),
+    },
+    OfficialMaterialMaps {
+        material: Material::CrackedLava,
+        color: Some(128637515301892),
+        normal: Some(75628265850422),
+        roughness: Some(102491078275449),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::DiamondPlate,
+        color: Some(95903085020032),
+        normal: Some(100666168561647),
+        roughness: Some(97389960444754),
+        metalness: Some(77782999269575),
+    },
+    OfficialMaterialMaps {
+        material: Material::Fabric,
+        color: Some(9920517696),
+        normal: Some(9873280412),
+        roughness: Some(9873282563),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Foil,
+        color: Some(120653673994996),
+        normal: Some(89740061683493),
+        roughness: Some(126792397501721),
+        metalness: Some(9424786272),
+    },
+    OfficialMaterialMaps {
+        material: Material::Glacier,
+        color: Some(89957474648016),
+        normal: Some(102830670878238),
+        roughness: Some(99794383278188),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Glass,
+        color: Some(9438868521),
+        normal: Some(7547304785),
+        roughness: Some(7547304892),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Granite,
+        color: Some(92094901657909),
+        normal: Some(72852823001993),
+        roughness: Some(78702300616915),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Grass,
+        color: Some(135785243529195),
+        normal: Some(125141052412328),
+        roughness: Some(102189931454389),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Ground,
+        color: Some(99369780443350),
+        normal: Some(118762838103482),
+        roughness: Some(72785313750716),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Ice,
+        color: Some(86858312383681),
+        normal: Some(118351132266496),
+        roughness: Some(73692667264047),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::LeafyGrass,
+        color: Some(134235782589747),
+        normal: Some(74631298728768),
+        roughness: Some(93255287985745),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Limestone,
+        color: Some(75149607824260),
+        normal: Some(82212494843564),
+        roughness: Some(129711949925452),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Marble,
+        color: Some(113384602784146),
+        normal: Some(120223557836613),
+        roughness: Some(106225584030787),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Metal,
+        color: Some(9920574687),
+        normal: Some(9873295432),
+        roughness: Some(9873318890),
+        metalness: Some(9873318201),
+    },
+    OfficialMaterialMaps {
+        material: Material::Mud,
+        color: Some(82130076242912),
+        normal: Some(112041271350774),
+        roughness: Some(121260006493034),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Pavement,
+        color: Some(120209472751245),
+        normal: Some(124047559416349),
+        roughness: Some(77910665687263),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Pebble,
+        color: Some(104768367926186),
+        normal: Some(99000704060990),
+        roughness: Some(89182353472856),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Plastic,
+        color: None,
+        normal: Some(9475362634),
+        roughness: None,
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Rock,
+        color: Some(94709519840310),
+        normal: Some(82372403221805),
+        roughness: Some(94800402410939),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::RoofShingles,
+        color: Some(119722544879522),
+        normal: Some(77534750680073),
+        roughness: Some(129397260312247),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Rubber,
+        color: Some(14108673018),
+        normal: Some(14108674698),
+        roughness: Some(14108675142),
+        metalness: Some(14108674894),
+    },
+    OfficialMaterialMaps {
+        material: Material::Salt,
+        color: Some(71928448827421),
+        normal: Some(131613202488773),
+        roughness: Some(96381469374994),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Sand,
+        color: Some(9920596120),
+        normal: Some(9439596530),
+        roughness: Some(9439596711),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Sandstone,
+        color: Some(75311569459836),
+        normal: Some(86625778869912),
+        roughness: Some(93308437897556),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Slate,
+        color: Some(87694454713126),
+        normal: Some(78438403538623),
+        roughness: Some(111124347732838),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Snow,
+        color: Some(122516838846611),
+        normal: Some(113863498687141),
+        roughness: Some(97961283809970),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::Wood,
+        color: Some(96118387554944),
+        normal: Some(93921150047881),
+        roughness: Some(80341899353501),
+        metalness: None,
+    },
+    OfficialMaterialMaps {
+        material: Material::WoodPlanks,
+        color: Some(87745764101174),
+        normal: Some(137375490342653),
+        roughness: Some(89312947414631),
+        metalness: None,
+    },
+];
+
+/// One pending official map role inside [`ContentHost`].
+#[derive(Debug)]
+struct PendingOfficialMap {
+    material: Material,
+    role: u8,
+    content: String,
+}
+
+/// Official maps are requested asynchronously; loaded roles are applied to the
+/// generated atlas as they arrive.
+#[derive(Debug, Default)]
+struct OfficialMaterialLoader {
+    pending: Vec<PendingOfficialMap>,
+}
+
+fn set_material_role(
+    textures: &mut MaterialTextures,
+    material: Material,
+    role: u8,
+    texture: &TextureData,
+) {
+    match role {
+        0 => textures.set_tile(material, Some(texture), None, None, None, None),
+        1 => textures.set_tile(material, None, Some(texture), None, None, None),
+        2 => textures.set_tile(material, None, None, None, Some(texture), None),
+        _ => textures.set_tile(material, None, None, None, None, Some(texture)),
+    }
+}
+
 /// The engine's content backend for one run or one shared session.
 ///
 /// A session shares one host, so a status transition happens once and must be
@@ -729,6 +1032,7 @@ pub struct ContentHost {
     textures: HashMap<String, Arc<TextureData>>,
     material_textures: Option<Arc<MaterialTextures>>,
     model_textures: HashMap<Ref, (u64, Arc<ModelTextureMap>)>,
+    official_materials: OfficialMaterialLoader,
     warnings: Vec<String>,
 }
 
@@ -811,6 +1115,7 @@ impl ContentHost {
             textures: HashMap::new(),
             material_textures: None,
             model_textures: HashMap::new(),
+            official_materials: OfficialMaterialLoader::default(),
             warnings,
         })
     }
@@ -1180,16 +1485,39 @@ impl ContentHost {
         Some(texture)
     }
 
-    /// The material texture atlases, generated once per host.
+    /// A texture that resolves from the local store without touching the
+    /// network. Official asset ids that are not cached are requested by the
+    /// asynchronous loader instead.
+    fn local_texture(&mut self, content: &str) -> Option<Arc<TextureData>> {
+        let reference = ContentRef::parse(content);
+        reference.key()?;
+        self.provider
+            .store()
+            .resolve(&reference, AssetKind::Image)
+            .ok()?;
+        self.load_texture_untracked(content)
+    }
+
+    /// The material texture atlases.
     ///
-    /// Every material starts with the deterministic generated tile; official
-    /// `PlatformContent/pc/textures/<map>/` images replace a tile when the
-    /// content packages provide them. Nothing is fetched from the network
-    /// beyond the normal `rbxasset://` package resolution.
+    /// Every material starts with the deterministic generated tile. Official
+    /// `rbxasset://` maps in the local content directory replace a tile
+    /// immediately; the official texture-pack maps referenced by the pinned
+    /// client are requested once through the content provider and applied as
+    /// they arrive. No asset bytes are committed.
     pub fn material_textures(&mut self) -> Arc<MaterialTextures> {
-        if let Some(textures) = &self.material_textures {
-            return Arc::clone(textures);
+        if self.material_textures.is_none() {
+            self.start_material_textures();
         }
+        self.refresh_official_materials();
+        Arc::clone(
+            self.material_textures
+                .as_ref()
+                .expect("material textures are built on first use"),
+        )
+    }
+
+    fn start_material_textures(&mut self) {
         let mut textures = MaterialTextures::procedural();
         for material in Material::ALL {
             let Some(slug) = material.texture_slug() else {
@@ -1215,16 +1543,71 @@ impl ContentHost {
                     diffuse.as_deref(),
                     normal.as_deref(),
                     specular.as_deref(),
+                    None,
+                    None,
                 );
             }
         }
         if let Some(normal) = self.load_texture_untracked("rbxasset://textures/water/normal_01.dds")
         {
-            textures.set_tile(Material::Water, None, Some(&normal), None);
+            textures.set_tile(Material::Water, None, Some(&normal), None, None, None);
         }
-        let textures = Arc::new(textures);
-        self.material_textures = Some(Arc::clone(&textures));
-        textures
+
+        let mut pending = Vec::new();
+        for entry in OFFICIAL_MATERIAL_MAPS {
+            for (role, id) in [
+                (0, entry.color),
+                (1, entry.normal),
+                (2, entry.roughness),
+                (3, entry.metalness),
+            ] {
+                let Some(id) = id else {
+                    continue;
+                };
+                let content = format!("rbxassetid://{id}");
+                if let Some(texture) = self.local_texture(&content) {
+                    set_material_role(&mut textures, entry.material, role, &texture);
+                } else {
+                    self.provider.request(&content, AssetKind::Image);
+                    pending.push(PendingOfficialMap {
+                        material: entry.material,
+                        role,
+                        content,
+                    });
+                }
+            }
+        }
+        self.official_materials = OfficialMaterialLoader { pending };
+        self.material_textures = Some(Arc::new(textures));
+    }
+
+    /// Applies official map roles that finished loading since the last frame.
+    fn refresh_official_materials(&mut self) {
+        if self.official_materials.pending.is_empty() {
+            return;
+        }
+        let Some(textures) = self.material_textures.take() else {
+            return;
+        };
+        let mut textures = match Arc::try_unwrap(textures) {
+            Ok(textures) => textures,
+            Err(shared) => (*shared).clone(),
+        };
+        let pending = std::mem::take(&mut self.official_materials.pending);
+        let mut remaining = Vec::with_capacity(pending.len());
+        for request in pending {
+            match self.provider.status(&request.content) {
+                rbx_assets::AssetFetchStatus::Success => {
+                    if let Some(texture) = self.texture(&request.content) {
+                        set_material_role(&mut textures, request.material, request.role, &texture);
+                    }
+                }
+                rbx_assets::AssetFetchStatus::Failure | rbx_assets::AssetFetchStatus::TimedOut => {}
+                _ => remaining.push(request),
+            }
+        }
+        self.official_materials.pending = remaining;
+        self.material_textures = Some(Arc::new(textures));
     }
 
     /// Requests an image if needed, then returns its render texture.

@@ -192,6 +192,10 @@ impl TerrainEngine {
         if created {
             engine.write_blobs()?;
         }
+        // Loading a serialized terrain happens without an edit, so a fresh
+        // render cache would look up to date and stay empty. Start at a new
+        // revision so the first `render_draws` builds the meshes.
+        engine.revision = 1;
         Ok(Rc::new(RefCell::new(engine)))
     }
 

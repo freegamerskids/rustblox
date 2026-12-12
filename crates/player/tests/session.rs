@@ -797,3 +797,51 @@ print("client stats missing")
         "{lines:?}"
     );
 }
+
+#[test]
+fn the_join_snapshot_carries_the_terrain_voxel_blobs() {
+    let dom = Dom::new(engine::PlaceClasses::default());
+    let workspace = dom
+        .root()
+        .get_service("Workspace")
+        .expect("workspace")
+        .expect("Workspace service");
+    let mut terrain = rbx_terrain::Terrain::new();
+    terrain
+        .fill_block(
+            rbx_math::CFrame::new(0.0, -2.0, 0.0),
+            rbx_math::Vector3::new(32.0, 4.0, 32.0),
+            rbx_terrain::Material::Grass,
+        )
+        .expect("terrain fill");
+    let serialized = terrain.to_serialized();
+    assert!(!serialized.smooth_grid.is_empty());
+    let instance = dom
+        .new_instance_with_parent("Terrain", Some(&workspace))
+        .expect("Terrain instance");
+    set(
+        &instance,
+        "SmoothGrid",
+        Variant::BinaryString(serialized.smooth_grid),
+    );
+    set(
+        &instance,
+        "PhysicsGrid",
+        Variant::BinaryString(serialized.physics_grid),
+    );
+    set(
+        &instance,
+        "MaterialColors",
+        Variant::BinaryString(serialized.material_colors),
+    );
+
+    let mut session = Session::new(dom, 1, DT).expect("session");
+    session.run(2);
+    let client = session.client(0).expect("client engine");
+    let terrain = client.terrain();
+    let draws = terrain.borrow_mut().render_draws().len();
+    assert!(
+        draws > 0,
+        "the client received no terrain chunks in the join snapshot"
+    );
+}

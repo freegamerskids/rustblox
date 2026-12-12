@@ -1114,3 +1114,42 @@ fn official_material_maps_replace_the_generated_atlas_tile() {
     let brick_index = ((brick_origin.1 * textures.diffuse().width + brick_origin.0) * 4) as usize;
     assert_ne!(textures.diffuse().rgba[brick_index], 57);
 }
+
+#[test]
+fn official_texture_pack_maps_replace_the_generated_atlas_tile() {
+    let directory = TempDir::new("official-materials");
+    directory.write(
+        "content/files/grass.png",
+        &png(2, 2, &[[200, 200, 200, 255]; 4]),
+    );
+    manifest(
+        &directory,
+        &[(
+            Entry {
+                id: "rbxassetid://135785243529195",
+                kind: "image",
+                path: "files/grass.png",
+                name: None,
+            },
+            png(2, 2, &[[200, 200, 200, 255]; 4]),
+        )],
+    );
+    let place = directory.path().join("place.rbxlx");
+    std::fs::write(&place, b"<roblox/>").expect("place");
+    let config = ContentConfig::resolve(&place, Some(directory.path().join("content")))
+        .expect("content config");
+    let mut host = ContentHost::new(&config).expect("content host");
+    let textures = host.material_textures();
+    let tile = rbx_render::MATERIAL_TILE_SIZE;
+    let layer = rbx_render::Material::Grass.atlas_index();
+    let origin = (
+        (layer % rbx_render::MATERIAL_ATLAS_COLUMNS) * tile,
+        (layer / rbx_render::MATERIAL_ATLAS_COLUMNS) * tile,
+    );
+    let index = ((origin.1 * textures.diffuse().width + origin.0) * 4) as usize;
+    assert_eq!(
+        textures.diffuse().rgba[index],
+        200,
+        "the official texture-pack map did not replace the generated tile"
+    );
+}
