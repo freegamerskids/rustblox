@@ -83,6 +83,17 @@ Recovered from the streaming header decoder at 0x3298224 (complete, with a
 | 3 | 4 | channel id, **u32 big-endian** | loaded with `mov esi,[p+3]; bswap`; the decoder returns `(channelId << 32) \| app` |
 
 After byte 6 the stream payload is a sequence of size-prefixed messages (§4).
+
+**Directionality (live, 2026-12-12, MED).** A live edge answered a
+client-opened app-4 control/data pair on **server-initiated unidirectional
+streams**, each beginning with the same 7-byte header (magic 6, version 1,
+app 4, channel id) followed by a 6-byte size-prefixed message consistent with
+`OpenReliableChannelControl`. The client-initiated bidirectional streams
+carried only the client's direction. A Rust client must accept
+`accept_uni` streams and apply the same header and framing rules there; it
+must not assume the server replies on the client's bidirectional stream.
+The 6-byte payload itself was not decoded because the edge closed the
+connection in the same flight; its shape is the reliable-open message of §5.
 The header is not encrypted separately: it is inside the TLS-protected QUIC
 stream and is needed to demultiplex before any payload processing.
 
