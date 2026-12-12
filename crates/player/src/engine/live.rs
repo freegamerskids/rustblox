@@ -36,7 +36,7 @@ use rbx_formats::dom::ImportReport;
 use rbx_net::roblox::join::NetValueLimits;
 use rbx_net::roblox::{
     ApplicationMessage, ClientEvent, ClientSession, JoinError, JoinRejection, JoinSchema, Referent,
-    RuppHeader, RuppTransport, Transport, UdpTransport, with_remote_events,
+    RuppHeader, RuppTransport, SecurityError, Transport, UdpTransport, with_remote_events,
 };
 use rbx_raknet::{Address, DisconnectReason};
 use rbx_script::{ErrorRecord, NetworkError, NetworkService, OutputRecord, ScriptContextKind};
@@ -63,6 +63,8 @@ pub enum LiveError {
     Bind(io::ErrorKind),
     /// The session or transport failed.
     Session(rbx_net::roblox::Error),
+    /// A live join security step failed.
+    Security(SecurityError),
     /// The join schema or snapshot could not be decoded.
     Join(JoinError),
     /// The join snapshot could not be imported.
@@ -102,6 +104,9 @@ impl fmt::Display for LiveError {
             }
             Self::Bind(kind) => write!(formatter, "could not bind a local UDP socket ({kind:?})"),
             Self::Session(error) => write!(formatter, "the live session failed: {error}"),
+            Self::Security(error) => {
+                write!(formatter, "the live join's security step failed: {error}")
+            }
             Self::Join(error) => write!(formatter, "the join snapshot is invalid: {error}"),
             Self::Export(error) => {
                 write!(formatter, "the join snapshot could not be copied: {error}")
@@ -152,6 +157,12 @@ impl From<EngineError> for LiveError {
     }
 }
 
+impl From<SecurityError> for LiveError {
+    fn from(error: SecurityError) -> Self {
+        Self::Security(error)
+    }
+}
+
 impl From<rbx_dom::DomError> for LiveError {
     fn from(error: rbx_dom::DomError) -> Self {
         Self::Dom(error)
@@ -162,6 +173,7 @@ impl std::error::Error for LiveError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Session(error) => Some(error),
+            Self::Security(error) => Some(error),
             Self::Join(error) => Some(error),
             Self::Export(error) => Some(error),
             Self::Dom(error) => Some(error),
