@@ -376,6 +376,214 @@ impl Material {
     pub const fn casts_shadow(self) -> bool {
         !matches!(self, Self::Neon | Self::ForceField)
     }
+
+    /// Every material in atlas order.
+    pub const ALL: [Material; 45] = [
+        Self::Plastic,
+        Self::SmoothPlastic,
+        Self::Neon,
+        Self::Wood,
+        Self::WoodPlanks,
+        Self::Marble,
+        Self::Basalt,
+        Self::Slate,
+        Self::CrackedLava,
+        Self::Concrete,
+        Self::Limestone,
+        Self::Granite,
+        Self::Pavement,
+        Self::Brick,
+        Self::Pebble,
+        Self::Cobblestone,
+        Self::Rock,
+        Self::Sandstone,
+        Self::CorrodedMetal,
+        Self::DiamondPlate,
+        Self::Foil,
+        Self::Metal,
+        Self::Grass,
+        Self::LeafyGrass,
+        Self::Sand,
+        Self::Fabric,
+        Self::Snow,
+        Self::Mud,
+        Self::Ground,
+        Self::Asphalt,
+        Self::Salt,
+        Self::Ice,
+        Self::Glacier,
+        Self::Glass,
+        Self::ForceField,
+        Self::Air,
+        Self::Water,
+        Self::Cardboard,
+        Self::Carpet,
+        Self::CeramicTiles,
+        Self::ClayRoofTiles,
+        Self::RoofShingles,
+        Self::Leather,
+        Self::Plaster,
+        Self::Rubber,
+    ];
+
+    /// The tile slot of this material in a [`crate::MaterialTextures`] atlas.
+    pub const fn atlas_index(self) -> u32 {
+        match self {
+            Self::Plastic => 0,
+            Self::SmoothPlastic => 1,
+            Self::Neon => 2,
+            Self::Wood => 3,
+            Self::WoodPlanks => 4,
+            Self::Marble => 5,
+            Self::Basalt => 6,
+            Self::Slate => 7,
+            Self::CrackedLava => 8,
+            Self::Concrete => 9,
+            Self::Limestone => 10,
+            Self::Granite => 11,
+            Self::Pavement => 12,
+            Self::Brick => 13,
+            Self::Pebble => 14,
+            Self::Cobblestone => 15,
+            Self::Rock => 16,
+            Self::Sandstone => 17,
+            Self::CorrodedMetal => 18,
+            Self::DiamondPlate => 19,
+            Self::Foil => 20,
+            Self::Metal => 21,
+            Self::Grass => 22,
+            Self::LeafyGrass => 23,
+            Self::Sand => 24,
+            Self::Fabric => 25,
+            Self::Snow => 26,
+            Self::Mud => 27,
+            Self::Ground => 28,
+            Self::Asphalt => 29,
+            Self::Salt => 30,
+            Self::Ice => 31,
+            Self::Glacier => 32,
+            Self::Glass => 33,
+            Self::ForceField => 34,
+            Self::Air => 35,
+            Self::Water => 36,
+            Self::Cardboard => 37,
+            Self::Carpet => 38,
+            Self::CeramicTiles => 39,
+            Self::ClayRoofTiles => 40,
+            Self::RoofShingles => 41,
+            Self::Leather => 42,
+            Self::Plaster => 43,
+            Self::Rubber => 44,
+        }
+    }
+
+    /// The world size in studs covered by one material texture tile.
+    ///
+    /// The classic material maps are authored as small repeating tiles; these
+    /// scales keep them looking like the official client's surfaces.
+    pub const fn texture_studs(self) -> f32 {
+        match self {
+            Self::Metal
+            | Self::DiamondPlate
+            | Self::Foil
+            | Self::CorrodedMetal
+            | Self::CeramicTiles
+            | Self::ClayRoofTiles
+            | Self::RoofShingles => 2.0,
+            Self::Ice | Self::Glacier | Self::Water => 8.0,
+            Self::Fabric | Self::Carpet | Self::Leather | Self::Plastic => 3.0,
+            _ => 4.0,
+        }
+    }
+
+    /// Whether the material samples its atlas tile with the generated pattern.
+    pub const fn has_texture(self) -> bool {
+        !matches!(
+            self,
+            Self::SmoothPlastic | Self::Neon | Self::Glass | Self::ForceField | Self::Air
+        )
+    }
+
+    /// The canonical material name, matching `Enum.Material`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Plastic => "Plastic",
+            Self::SmoothPlastic => "SmoothPlastic",
+            Self::Neon => "Neon",
+            Self::Wood => "Wood",
+            Self::WoodPlanks => "WoodPlanks",
+            Self::Marble => "Marble",
+            Self::Basalt => "Basalt",
+            Self::Slate => "Slate",
+            Self::CrackedLava => "CrackedLava",
+            Self::Concrete => "Concrete",
+            Self::Limestone => "Limestone",
+            Self::Granite => "Granite",
+            Self::Pavement => "Pavement",
+            Self::Brick => "Brick",
+            Self::Pebble => "Pebble",
+            Self::Cobblestone => "Cobblestone",
+            Self::Rock => "Rock",
+            Self::Sandstone => "Sandstone",
+            Self::CorrodedMetal => "CorrodedMetal",
+            Self::DiamondPlate => "DiamondPlate",
+            Self::Foil => "Foil",
+            Self::Metal => "Metal",
+            Self::Grass => "Grass",
+            Self::LeafyGrass => "LeafyGrass",
+            Self::Sand => "Sand",
+            Self::Fabric => "Fabric",
+            Self::Snow => "Snow",
+            Self::Mud => "Mud",
+            Self::Ground => "Ground",
+            Self::Asphalt => "Asphalt",
+            Self::Salt => "Salt",
+            Self::Ice => "Ice",
+            Self::Glacier => "Glacier",
+            Self::Glass => "Glass",
+            Self::ForceField => "ForceField",
+            Self::Air => "Air",
+            Self::Water => "Water",
+            Self::Cardboard => "Cardboard",
+            Self::Carpet => "Carpet",
+            Self::CeramicTiles => "CeramicTiles",
+            Self::ClayRoofTiles => "ClayRoofTiles",
+            Self::RoofShingles => "RoofShingles",
+            Self::Leather => "Leather",
+            Self::Plaster => "Plaster",
+            Self::Rubber => "Rubber",
+        }
+    }
+
+    /// The classic content-package folder for this material's maps.
+    ///
+    /// The official client's `PlatformContent/pc/textures/` layout names a few
+    /// families differently from the enum (`rust` for `CorrodedMetal`,
+    /// `diamondplate`, `woodplanks`, and so on). Materials without a shipped
+    /// map return `None` and use the generated atlas tile.
+    pub const fn texture_slug(self) -> Option<&'static str> {
+        match self {
+            Self::Plastic => Some("plastic"),
+            Self::Wood => Some("wood"),
+            Self::WoodPlanks => Some("woodplanks"),
+            Self::Marble => Some("marble"),
+            Self::Slate => Some("slate"),
+            Self::Concrete => Some("concrete"),
+            Self::Granite => Some("granite"),
+            Self::Brick => Some("brick"),
+            Self::Pebble => Some("pebble"),
+            Self::Cobblestone => Some("cobblestone"),
+            Self::CorrodedMetal => Some("rust"),
+            Self::DiamondPlate => Some("diamondplate"),
+            Self::Foil => Some("aluminum"),
+            Self::Metal => Some("metal"),
+            Self::Grass | Self::LeafyGrass => Some("grass"),
+            Self::Sand | Self::Sandstone => Some("sand"),
+            Self::Fabric | Self::Carpet => Some("fabric"),
+            Self::Ice | Self::Glacier => Some("ice"),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

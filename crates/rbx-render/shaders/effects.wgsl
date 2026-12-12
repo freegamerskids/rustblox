@@ -47,6 +47,8 @@ struct FrameUniforms {
     lighting_params: vec4<f32>,
     sky_params: vec4<f32>,
     water_params: vec4<f32>,
+    sky_orientation: mat3x3<f32>,
+    sky_celestial: vec4<f32>,        // star count, celestial bodies, sky faces, sprite mask
 };
 
 struct EffectUniforms {

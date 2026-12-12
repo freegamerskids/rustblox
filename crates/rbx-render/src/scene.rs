@@ -16,6 +16,7 @@ use crate::decal::{DecalUv, TextureUv, decal_uv, face_corners, texture_st};
 use crate::lighting::{Lighting, LightingSnapshot};
 use crate::local_light::LocalLight;
 use crate::material::Material;
+use crate::material_texture::MaterialTextures;
 use crate::mesh::{Bounds, MeshData, PartShape, clamp_part_size};
 use crate::post::{PostEffect, PostEffectKind};
 use crate::quality::{QualityLevel, ResolvedQuality};
@@ -113,6 +114,149 @@ impl Geometry {
         match self {
             Self::Primitive { shape, .. } => Some(*shape),
             Self::Mesh { .. } => None,
+        }
+    }
+}
+
+/// One face of a `Sky` cubemap, in WebGPU cube-layer order.
+///
+/// WebGPU samples cubemaps by a direction and expects the six layers in
+/// `+X, -X, +Y, -Y, +Z, -Z` order; the `Sky` properties use the documented
+/// front/back/right/left/up/down names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SkyFace {
+    /// `SkyboxRightContent` / `SkyboxRt`, local `+X`.
+    Right = 0,
+    /// `SkyboxLeftContent` / `SkyboxLf`, local `-X`.
+    Left = 1,
+    /// `SkyboxUpContent` / `SkyboxUp`, local `+Y`.
+    Up = 2,
+    /// `SkyboxDownContent` / `SkyboxDn`, local `-Y`.
+    Down = 3,
+    /// `SkyboxBackContent` / `SkyboxBk`, local `+Z`.
+    Back = 4,
+    /// `SkyboxFrontContent` / `SkyboxFt`, local `-Z`.
+    Front = 5,
+}
+
+/// A `Sky` instance's render description.
+///
+/// The integration loads the six face images and the optional sun and moon
+/// sprites; the renderer draws them as a cubemap at infinity. Missing faces
+/// fall back to the procedural sky.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sky {
+    /// Six faces in [`SkyFace`] order; `None` for a missing or unreadable face.
+    pub faces: [Option<Arc<TextureData>>; 6],
+    /// Sun sprite texture.
+    pub sun: Option<Arc<TextureData>>,
+    /// Moon sprite texture.
+    pub moon: Option<Arc<TextureData>>,
+    /// Whether the sun, moon and stars are drawn.
+    pub celestial_bodies_shown: bool,
+    /// Number of stars to distribute over the sphere.
+    pub star_count: u32,
+    /// Angular diameter of the sun sprite in degrees.
+    pub sun_angular_size: f32,
+    /// Angular diameter of the moon sprite in degrees.
+    pub moon_angular_size: f32,
+    /// `SkyboxOrientation` in degrees, applied in `XYZ` Euler order.
+    pub orientation: Vector3,
+}
+
+impl Default for Sky {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sky {
+    /// The reflection defaults, with no images loaded.
+    pub fn new() -> Self {
+        Self {
+            faces: Default::default(),
+            sun: None,
+            moon: None,
+            celestial_bodies_shown: true,
+            star_count: 3000,
+            sun_angular_size: 21.0,
+            moon_angular_size: 11.0,
+            orientation: Vector3::ZERO,
+        }
+    }
+
+    /// Whether every face image is present, so the cubemap can be drawn.
+    pub fn has_faces(&self) -> bool {
+        self.faces.iter().all(Option::is_some)
+    }
+
+    /// The values with their documented ranges applied.
+    pub fn clamped(mut self) -> Self {
+        self.star_count = self.star_count.min(100_000);
+        self.sun_angular_size = crate::finite_clamp(self.sun_angular_size, 0.0, 180.0, 21.0);
+        self.moon_angular_size = crate::finite_clamp(self.moon_angular_size, 0.0, 180.0, 11.0);
+        let orientation = self.orientation;
+        self.orientation = Vector3::new(
+            crate::finite_or(orientation.x, 0.0),
+            crate::finite_or(orientation.y, 0.0),
+            crate::finite_or(orientation.z, 0.0),
+        );
+        self
+    }
+}
+
+/// The runtime maps of a `MaterialVariant` applied to a part.
+///
+/// The part colour still tints the colour map; the maps replace the built-in
+/// material's generated appearance. `studs_per_tile` is the variant's
+/// `StudsPerTile` (default `10`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaterialMaps {
+    /// Gamma-2-encoded colour map.
+    pub color: Option<Arc<TextureData>>,
+    /// Tangent-space normal map.
+    pub normal: Option<Arc<TextureData>>,
+    /// Roughness map, green channel.
+    pub roughness: Option<Arc<TextureData>>,
+    /// Metalness map, blue channel.
+    pub metalness: Option<Arc<TextureData>>,
+    /// Emissive mask.
+    pub emissive: Option<Arc<TextureData>>,
+    /// Emissive tint.
+    pub emissive_tint: Color3,
+    /// Emissive tint strength.
+    pub emissive_strength: f32,
+    /// World studs covered by one texture tile.
+    pub studs_per_tile: f32,
+}
+
+impl Default for MaterialMaps {
+    fn default() -> Self {
+        Self {
+            color: None,
+            normal: None,
+            roughness: None,
+            metalness: None,
+            emissive: None,
+            emissive_tint: Color3::new(1.0, 1.0, 1.0),
+            emissive_strength: 1.0,
+            studs_per_tile: 10.0,
+        }
+    }
+}
+
+impl MaterialMaps {
+    /// The values with their documented ranges applied.
+    pub fn clamped(self) -> Self {
+        Self {
+            emissive_tint: Color3::new(
+                crate::finite_clamp(self.emissive_tint.r, 0.0, 1.0, 1.0),
+                crate::finite_clamp(self.emissive_tint.g, 0.0, 1.0, 1.0),
+                crate::finite_clamp(self.emissive_tint.b, 0.0, 1.0, 1.0),
+            ),
+            emissive_strength: crate::finite_or(self.emissive_strength, 1.0).max(0.0),
+            studs_per_tile: crate::finite_clamp(self.studs_per_tile, 0.05, 1000.0, 10.0),
+            ..self
         }
     }
 }
@@ -387,6 +531,8 @@ pub struct ScenePart {
     pub appearance: Appearance,
     /// A child `SurfaceAppearance`'s PBR maps, when present.
     pub surface: Option<SurfaceMaps>,
+    /// A `MaterialVariant`'s maps, when one is applied.
+    pub material_maps: Option<MaterialMaps>,
     /// Child decals and textures.
     pub decals: Vec<DecalPlacement>,
 }
@@ -402,6 +548,7 @@ impl Default for ScenePart {
             texture: None,
             appearance: Appearance::default(),
             surface: None,
+            material_maps: None,
             decals: Vec::new(),
         }
     }
@@ -548,6 +695,8 @@ pub struct TerrainVertex {
     /// The material colour from the terrain palette, in the engine's linear
     /// colour space.
     pub color: Color3,
+    /// Terrain material of the surface, selecting its texture tile.
+    pub material: Material,
 }
 
 /// The vertices and triangles of one terrain chunk.
@@ -603,6 +752,10 @@ pub struct Scene {
     /// Particle billboards and beam/trail ribbon geometry from the effects
     /// phase.
     pub effects: Vec<crate::effects::EffectDraw>,
+    /// The first `Sky` under `Lighting`, when one exists.
+    pub sky: Option<Sky>,
+    /// Material texture atlases for this frame.
+    pub materials: Option<Arc<MaterialTextures>>,
 }
 
 /// One decal or texture ready for drawing.
@@ -655,6 +808,8 @@ pub struct DrawItem {
     pub appearance: Appearance,
     /// `SurfaceAppearance` PBR maps, when the part has one.
     pub surface: Option<SurfaceMaps>,
+    /// `MaterialVariant` maps, when one is applied.
+    pub material_maps: Option<MaterialMaps>,
     /// Whether the part surface itself is visible. A fully transparent part
     /// with visible decals keeps an item with this flag false.
     pub surface_visible: bool,
@@ -781,6 +936,7 @@ impl FrameInput {
             let sort_depth = camera.world_to_view_space(center).z;
             let offset = center - camera_position;
             let surface = part.surface.clone().map(SurfaceMaps::clamped);
+            let material_maps = part.material_maps.clone().map(MaterialMaps::clamped);
             let surface_blend = surface
                 .as_ref()
                 .is_some_and(|surface| surface.blends_alpha(surface_transparency));
@@ -793,6 +949,7 @@ impl FrameInput {
                 texture: part.texture.clone(),
                 appearance: part.appearance,
                 surface,
+                material_maps,
                 surface_visible,
                 effective_transparency: surface_transparency,
                 bounds,
@@ -923,6 +1080,8 @@ impl FrameInput {
             highlight_targets,
             effects: self.scene.effects.clone(),
             post_effects,
+            sky: self.scene.sky.clone().map(Sky::clamped),
+            materials: self.scene.materials.clone(),
         })
     }
 
@@ -972,6 +1131,10 @@ pub struct RenderSnapshot {
     pub effects: Vec<crate::effects::EffectDraw>,
     /// Enabled post effects in canonical pass order.
     pub post_effects: Vec<PostEffect>,
+    /// The sky background, when a `Sky` or the default skybox is available.
+    pub sky: Option<Sky>,
+    /// Material texture atlases for this frame.
+    pub materials: Option<Arc<MaterialTextures>>,
 }
 
 impl RenderSnapshot {
@@ -1094,6 +1257,7 @@ mod tests {
 
     #[test]
     fn terrain_draws_reach_the_snapshot() {
+        use crate::Material;
         use rbx_math::Color3;
         let mesh = TerrainMeshData {
             vertices: vec![
@@ -1101,16 +1265,19 @@ mod tests {
                     position: rbx_math::Vector3::new(-2.0, 0.0, -2.0),
                     normal: rbx_math::Vector3::Y_AXIS,
                     color: Color3::new(0.4, 0.5, 0.2),
+                    material: Material::Grass,
                 },
                 TerrainVertex {
                     position: rbx_math::Vector3::new(2.0, 0.0, -2.0),
                     normal: rbx_math::Vector3::Y_AXIS,
                     color: Color3::new(0.4, 0.5, 0.2),
+                    material: Material::Grass,
                 },
                 TerrainVertex {
                     position: rbx_math::Vector3::new(0.0, 0.0, 2.0),
                     normal: rbx_math::Vector3::Y_AXIS,
                     color: Color3::new(0.4, 0.5, 0.2),
+                    material: Material::Grass,
                 },
             ],
             indices: vec![0, 1, 2],

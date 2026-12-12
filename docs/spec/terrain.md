@@ -2178,9 +2178,10 @@ reuse the same allocations, and the GPU mesh cache keys uploads by the `Arc`
 identity, so an unchanged terrain uploads once and an edit uploads only the
 rebuilt chunks.
 
-- each vertex carries the material colour from `MaterialColors`; water
-  vertices carry `WaterColor`. `SetMaterialColor` therefore changes the next
-  rebuilt chunk.
+- each vertex carries the dominant material and the material colour from
+  `MaterialColors`; water vertices carry `WaterColor`. `SetMaterialColor`
+  therefore changes the next rebuilt chunk, and the renderer selects the
+  material's texture tile from the vertex material.
 - materials outside the 21-entry palette use the documented part base colour;
   rustblox has no part-colour table, so it uses the `Plastic` grey
   `(0.639, 0.635, 0.647)` until one exists. This is the only visible gap in
@@ -2188,8 +2189,22 @@ rebuilt chunks.
 - `terrain.wgsl` is authored for this crate. It consumes the shared frame and
   draw uniform layouts, shades with the sun, moon, local lights, ambient and
   fog, and applies the water reflectance and transparency. Water opacity is
-  `1 - WaterTransparency`; the reflected sky blends in with
-  `WaterReflectance * (0.02 + 0.98 * (1 - n·v)^5)`.
+  `1 - WaterTransparency`.
+- **Material textures:** the solid surface samples the shared material atlas
+  with one planar world-space projection chosen by the dominant normal axis,
+  using the same 128-pixel tile and 4-stud repeat as parts. The albedo is
+  `(palette_colour * diffuse)^2`; a tangent-space normal map perturbs the
+  surface normal, and a specular mask scales the specular response. Official
+  maps come from `PlatformContent/pc/textures/<family>/` when the content
+  packages provide them and are never committed; otherwise the deterministic
+  generated tile is used. This is appearance only: queries, collision and
+  buoyancy keep the flat voxel surface.
+- **Water normals:** the `Water` tile is sampled twice with world-space UVs
+  scrolling at different rates and scales. The two tangent-space samples are
+  combined with the analytic wave normal, and the reflected sky (the real
+  `Sky` cubemap when one is loaded) blends in with
+  `WaterReflectance * clamp(0.78 - 2.5 * |n·v| + 0.3, 0, 1.3)`, matching the
+  reference water Fresnel response.
 - **Waves (rustblox choice):** a water vertex's world height is displaced by
   the exact section 3.8.1 formula,
   `WaterWaveSize * sin(2π * (WaterWaveSpeed / 60) * t + (x + z) / 32)`, and its

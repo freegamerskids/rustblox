@@ -1067,3 +1067,50 @@ print("ready", player.IsReady, player.TimeLength)
     );
     assert!(engine.take_errors().is_empty());
 }
+
+/// Builds a one-block BC1 DDS whose every texel is `value`.
+fn solid_dds(value: u8) -> Vec<u8> {
+    let mut bytes = vec![0u8; 128];
+    bytes[0..4].copy_from_slice(b"DDS ");
+    bytes[4..8].copy_from_slice(&124u32.to_le_bytes());
+    bytes[12..16].copy_from_slice(&4u32.to_le_bytes());
+    bytes[16..20].copy_from_slice(&4u32.to_le_bytes());
+    bytes[76..80].copy_from_slice(&32u32.to_le_bytes());
+    bytes[80..84].copy_from_slice(&0x4u32.to_le_bytes());
+    bytes[84..88].copy_from_slice(b"DXT1");
+    let grey = u16::from(value >> 3) << 11 | u16::from(value >> 2) << 5 | u16::from(value >> 3);
+    bytes.extend_from_slice(&grey.to_le_bytes());
+    bytes.extend_from_slice(&grey.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn official_material_maps_replace_the_generated_atlas_tile() {
+    let directory = TempDir::new("materials");
+    directory.write("textures/grass/diffuse.dds", &solid_dds(63));
+    let place = directory.path().join("place.rbxlx");
+    std::fs::write(&place, b"<roblox/>").expect("place");
+    let config = ContentConfig::resolve(&place, Some(directory.path().to_path_buf()))
+        .expect("content config");
+    let mut host = ContentHost::new(&config).expect("content host");
+    let textures = host.material_textures();
+    let tile = rbx_render::MATERIAL_TILE_SIZE;
+    let layer = rbx_render::Material::Grass.atlas_index();
+    let origin = (
+        (layer % rbx_render::MATERIAL_ATLAS_COLUMNS) * tile,
+        (layer / rbx_render::MATERIAL_ATLAS_COLUMNS) * tile,
+    );
+    let index = ((origin.1 * textures.diffuse().width + origin.0) * 4) as usize;
+    let pixel = textures.diffuse().rgba[index];
+    // The 5-bit red field of 63 expands to 57 on decode.
+    assert_eq!(pixel, 57, "the official grass map did not replace the tile");
+    // A material without an official file keeps its generated pattern.
+    let brick = rbx_render::Material::Brick.atlas_index();
+    let brick_origin = (
+        (brick % rbx_render::MATERIAL_ATLAS_COLUMNS) * tile,
+        (brick / rbx_render::MATERIAL_ATLAS_COLUMNS) * tile,
+    );
+    let brick_index = ((brick_origin.1 * textures.diffuse().width + brick_origin.0) * 4) as usize;
+    assert_ne!(textures.diffuse().rgba[brick_index], 57);
+}

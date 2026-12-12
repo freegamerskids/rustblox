@@ -136,11 +136,13 @@ impl TextureCache {
         if self.materials.len() >= CACHE_LIMIT {
             self.materials.clear();
         }
-        let base = self.get(device, queue, base, true);
+        // Colour maps stay UNORM: the reference material shaders decode
+        // authored colours and colour maps with `(2 * colour)^2` themselves.
+        let base = self.get(device, queue, base, false);
         let normal = self.get(device, queue, normal, false);
         let roughness = self.get(device, queue, roughness, false);
         let metalness = self.get(device, queue, metalness, false);
-        let emissive = self.get(device, queue, emissive, true);
+        let emissive = self.get(device, queue, emissive, false);
         let bind_group = Arc::new(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rbx-render material"),
             layout,
@@ -204,9 +206,9 @@ impl TextureCache {
         if self.effects.len() >= CACHE_LIMIT {
             self.effects.clear();
         }
-        let base = self.get(device, queue, base, true);
-        let detail = self.get(device, queue, detail, true);
-        let warp = self.get(device, queue, warp, true);
+        let base = self.get(device, queue, base, false);
+        let detail = self.get(device, queue, detail, false);
+        let warp = self.get(device, queue, warp, false);
         let bind_group = Arc::new(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rbx-render effects textures"),
             layout,

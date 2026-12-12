@@ -20,8 +20,10 @@ pub(crate) enum BindingKind {
     Uniform,
     /// A read-only storage buffer.
     StorageRead,
-    /// A sampled float texture.
+    /// A sampled float 2D texture.
     Texture,
+    /// A sampled float cubemap.
+    CubeTexture,
     /// A depth texture.
     DepthTexture,
     /// A filtering sampler for colour textures.
@@ -80,6 +82,14 @@ const SCENE_BINDINGS: &[BindingSpec] = &[
     ),
     binding(0, 4, BindingKind::Texture, ShaderStages::FRAGMENT),
     binding(0, 5, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+    binding(0, 6, BindingKind::CubeTexture, ShaderStages::FRAGMENT),
+    binding(0, 7, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+    binding(0, 8, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 9, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 10, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 11, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 12, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 13, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
     binding(2, 0, BindingKind::Texture, ShaderStages::FRAGMENT),
     binding(2, 1, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
@@ -102,6 +112,12 @@ const TERRAIN_BINDINGS: &[BindingSpec] = &[
     ),
     binding(0, 4, BindingKind::Texture, ShaderStages::FRAGMENT),
     binding(0, 5, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+    binding(0, 6, BindingKind::CubeTexture, ShaderStages::FRAGMENT),
+    binding(0, 7, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+    binding(0, 10, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 11, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 12, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 13, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
 ];
 
@@ -154,7 +170,13 @@ const HIGHLIGHT_COMPOSITE_BINDINGS: &[BindingSpec] = &[
     binding(0, 3, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
 ];
 
-const SKY_BINDINGS: &[BindingSpec] = &[binding(0, 0, BindingKind::Uniform, ShaderStages::FRAGMENT)];
+const SKY_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::FRAGMENT),
+    binding(0, 6, BindingKind::CubeTexture, ShaderStages::FRAGMENT),
+    binding(0, 7, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+    binding(0, 8, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 9, BindingKind::Texture, ShaderStages::FRAGMENT),
+];
 
 const WORLD_GUI_BINDINGS: &[BindingSpec] = &[
     binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
@@ -324,6 +346,11 @@ fn binding_type(kind: BindingKind) -> wgpu::BindingType {
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         },
+        BindingKind::CubeTexture => wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::Cube,
+            multisampled: false,
+        },
         BindingKind::DepthTexture => wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Depth,
             view_dimension: wgpu::TextureViewDimension::D2,
@@ -430,7 +457,7 @@ mod tests {
         match kind {
             BindingKind::Uniform => StructuralKind::Uniform,
             BindingKind::StorageRead => StructuralKind::StorageRead,
-            BindingKind::Texture => StructuralKind::Texture,
+            BindingKind::Texture | BindingKind::CubeTexture => StructuralKind::Texture,
             BindingKind::DepthTexture => StructuralKind::DepthTexture,
             BindingKind::FilteringSampler | BindingKind::NonFilteringSampler => {
                 StructuralKind::Sampler
@@ -486,9 +513,9 @@ mod tests {
 
     #[test]
     fn uniform_structs_match_the_wgsl_sizes() {
-        assert_eq!(std::mem::size_of::<FrameUniforms>(), 512);
+        assert_eq!(std::mem::size_of::<FrameUniforms>(), 576);
         assert_eq!(std::mem::size_of::<EffectUniforms>(), 160);
-        assert_eq!(std::mem::size_of::<DrawUniforms>(), 192);
+        assert_eq!(std::mem::size_of::<DrawUniforms>(), 208);
         assert_eq!(std::mem::size_of::<LightUniform>(), 112);
         assert_eq!(std::mem::size_of::<ShadowUniforms>(), 64);
         assert_eq!(std::mem::size_of::<BlurUniforms>(), 256);

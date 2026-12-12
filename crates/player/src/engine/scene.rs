@@ -37,6 +37,7 @@
 //! frame hand-off; `rbx-render` draws its own procedural sky.
 
 use std::cell::RefMut;
+use std::collections::HashMap;
 
 use rbx_dom::{Dom, Instance};
 use rbx_math::{CFrame, Color3, NormalId, Vector2, Vector3};
@@ -44,10 +45,10 @@ use rbx_render::{
     Appearance, Atmosphere, Bloom, Blur, Camera, CameraType, ColorCorrection, ColorGrading,
     DecalPlacement, DecalUv, DepthOfField, FieldOfViewMode, Fog, FrameInput, Geometry, Highlight,
     HighlightDepthMode, HighlightTargets, LightAttenuationMode, Lighting, LightingStyle,
-    LocalLight, LocalLightKind, Material, OrthographicMode, OverlayPlacement, PartShape,
-    PostEffect, ProjectionType, QualityLevel, RenderId, RenderSnapshot, ResampleMode, Scene,
-    ScenePart, SunRays, SurfaceAlphaMode, SurfaceMaps, Technology, TextureUv, TonemapperPreset,
-    Viewport, WaterAppearance,
+    LocalLight, LocalLightKind, Material, MaterialMaps, OrthographicMode, OverlayPlacement,
+    PartShape, PostEffect, ProjectionType, QualityLevel, RenderId, RenderSnapshot, ResampleMode,
+    Scene, ScenePart, Sky, SkyFace, SunRays, SurfaceAlphaMode, SurfaceMaps, Technology, TextureUv,
+    TonemapperPreset, Viewport, WaterAppearance,
 };
 use rbx_variant::{EnumValue, Variant};
 
@@ -231,11 +232,12 @@ fn collect_scene(
     content: &mut Option<RefMut<'_, ContentHost>>,
 ) -> Scene {
     let mut scene = Scene::default();
+    let variants = MaterialVariants::new(dom);
     let mut stack: Vec<Instance> = workspace.children().into_iter().rev().collect();
     while let Some(instance) = stack.pop() {
         let class = instance.class_name();
         if is_primitive_part(class) {
-            let mut part = part_from(&instance, class, content);
+            let mut part = part_from(&instance, class, content, &variants);
             collect_part_children(&instance, &mut part, &mut scene.lights);
             scene.parts.push(part);
         } else if class == "Highlight" {
@@ -250,6 +252,10 @@ fn collect_scene(
             stack.push(child);
         }
     }
+    if let Some(host) = content.as_mut() {
+        scene.materials = Some(host.material_textures());
+    }
+    scene.sky = Some(sky_from(dom, content));
     scene
 }
 
@@ -293,6 +299,7 @@ fn part_from(
     instance: &Instance,
     class: &str,
     content: &mut Option<RefMut<'_, ContentHost>>,
+    variants: &MaterialVariants,
 ) -> ScenePart {
     let size = vector3_property(instance, "Size").unwrap_or(Vector3::new(4.0, 1.0, 2.0));
     let shape = match class {
@@ -356,8 +363,201 @@ fn part_from(
         texture: base_texture,
         appearance,
         surface,
+        material_maps: variants
+            .variant_for(instance, material)
+            .and_then(|variant| material_maps_from(&variant, content)),
         decals: decals_for(instance, content),
     }
+}
+
+/// Resolves `MaterialVariant` names against `MaterialService`.
+///
+/// A part's own `MaterialVariant` wins; otherwise a `MaterialService`
+/// `<Material>Name` override selects the default variant for that base
+/// material, matching the public Material Overrides behaviour. The variant's
+/// `BaseMaterial` must match the part's material.
+struct MaterialVariants {
+    variants: HashMap<String, Instance>,
+    overrides: HashMap<Material, String>,
+}
+
+impl MaterialVariants {
+    fn new(dom: &Dom) -> Self {
+        let Some(service) = dom.root().get_service("MaterialService").ok().flatten() else {
+            return Self {
+                variants: HashMap::new(),
+                overrides: HashMap::new(),
+            };
+        };
+        let variants = service
+            .children()
+            .into_iter()
+            .filter(|child| child.class_name() == "MaterialVariant")
+            .filter_map(|child| string_property(&child, "Name").map(|name| (name, child)))
+            .collect();
+        let mut overrides = HashMap::new();
+        for material in Material::ALL {
+            // The MaterialService `<Material>Name` overrides are serialized,
+            // not scriptable; read the stored value.
+            let property = format!("{}Name", material.name());
+            if let Some(Variant::String(name)) = service.get_property_for_load(&property)
+                && !name.is_empty()
+            {
+                overrides.insert(material, name);
+            }
+        }
+        Self {
+            variants,
+            overrides,
+        }
+    }
+
+    fn variant_for(&self, part: &Instance, material: Material) -> Option<Instance> {
+        let name = string_property(part, "MaterialVariant")
+            .filter(|name| !name.is_empty())
+            .or_else(|| self.overrides.get(&material).cloned())?;
+        let variant = self.variants.get(&name)?.clone();
+        let base = enum_property(&variant, "BaseMaterial")
+            .and_then(|value| Material::from_enum_value(value as u16))
+            .unwrap_or(Material::Plastic);
+        (base == material).then_some(variant)
+    }
+}
+
+/// Loads a `MaterialVariant`'s maps.
+fn material_maps_from(
+    variant: &Instance,
+    content: &mut Option<RefMut<'_, ContentHost>>,
+) -> Option<MaterialMaps> {
+    let mut map = |properties: &[&str]| {
+        effective_ref(variant, properties).and_then(|asset| {
+            content
+                .as_mut()
+                .and_then(|host| host.ensure_texture(&asset))
+        })
+    };
+    let color = map(&["ColorMapContent", "ColorMap"]);
+    let normal = map(&["NormalMapContent", "NormalMap"]);
+    let roughness = map(&["RoughnessMapContent", "RoughnessMap"]);
+    let metalness = map(&["MetalnessMapContent", "MetalnessMap"]);
+    let emissive = map(&["EmissiveMaskContent", "EmissiveMask"]);
+    if color.is_none()
+        && normal.is_none()
+        && roughness.is_none()
+        && metalness.is_none()
+        && emissive.is_none()
+    {
+        return None;
+    }
+    let default = MaterialMaps::default();
+    Some(MaterialMaps {
+        color,
+        normal,
+        roughness,
+        metalness,
+        emissive,
+        emissive_tint: color3_property(variant, "EmissiveTint").unwrap_or(default.emissive_tint),
+        emissive_strength: f32_property(variant, "EmissiveStrength")
+            .unwrap_or(default.emissive_strength),
+        studs_per_tile: f32_property(variant, "StudsPerTile").unwrap_or(default.studs_per_tile),
+    })
+}
+
+/// The `Sky` background: the first `Sky` under `Lighting`, or the default
+/// skybox when none is authored.
+///
+/// The default face and sprite references are the reflection defaults, so a
+/// stock client still renders the official skybox from its content packages.
+/// A missing image leaves that role empty; the shader then falls back to the
+/// procedural colour or flat disc.
+fn sky_from(dom: &Dom, content: &mut Option<RefMut<'_, ContentHost>>) -> Sky {
+    let sky_instance = dom
+        .root()
+        .get_service("Lighting")
+        .ok()
+        .flatten()
+        .and_then(|lighting| lighting.find_first_child_which_is_a("Sky", true));
+    let default = Sky::default();
+    let mut sky = Sky::new();
+    let source = sky_instance.as_ref();
+    let face = |properties: &[&str], fallback: &str| -> String {
+        source
+            .and_then(|instance| effective_ref(instance, properties))
+            .unwrap_or_else(|| fallback.to_owned())
+    };
+    let faces = [
+        (
+            SkyFace::Right,
+            ["SkyboxRightContent", "SkyboxRt"],
+            "rbxasset://textures/sky/sky512_rt.tex",
+        ),
+        (
+            SkyFace::Left,
+            ["SkyboxLeftContent", "SkyboxLf"],
+            "rbxasset://textures/sky/sky512_lf.tex",
+        ),
+        (
+            SkyFace::Up,
+            ["SkyboxUpContent", "SkyboxUp"],
+            "rbxasset://textures/sky/sky512_up.tex",
+        ),
+        (
+            SkyFace::Down,
+            ["SkyboxDownContent", "SkyboxDn"],
+            "rbxasset://textures/sky/sky512_dn.tex",
+        ),
+        (
+            SkyFace::Front,
+            ["SkyboxFrontContent", "SkyboxFt"],
+            "rbxasset://textures/sky/sky512_ft.tex",
+        ),
+        (
+            SkyFace::Back,
+            ["SkyboxBackContent", "SkyboxBk"],
+            "rbxasset://textures/sky/sky512_bk.tex",
+        ),
+    ];
+    for (face_index, properties, fallback) in faces {
+        let asset = face(&properties, fallback);
+        if let Some(texture) = content
+            .as_mut()
+            .and_then(|host| host.load_texture_untracked(&asset))
+        {
+            sky.faces[face_index as usize] = Some(texture);
+        }
+    }
+    if let Some(instance) = source {
+        sky.celestial_bodies_shown = bool_property(instance, "CelestialBodiesShown")
+            .unwrap_or(default.celestial_bodies_shown);
+        sky.star_count = i32_property(instance, "StarCount")
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(default.star_count);
+        sky.sun_angular_size =
+            f32_property(instance, "SunAngularSize").unwrap_or(default.sun_angular_size);
+        sky.moon_angular_size =
+            f32_property(instance, "MoonAngularSize").unwrap_or(default.moon_angular_size);
+        sky.orientation =
+            vector3_property(instance, "SkyboxOrientation").unwrap_or(default.orientation);
+    }
+    let sun = source
+        .and_then(|instance| effective_ref(instance, &["SunTextureContent", "SunTextureId"]))
+        .unwrap_or_else(|| "rbxasset://sky/sun.jpg".to_owned());
+    if let Some(texture) = content
+        .as_mut()
+        .and_then(|host| host.load_texture_untracked(&sun))
+    {
+        sky.sun = Some(texture);
+    }
+    let moon = source
+        .and_then(|instance| effective_ref(instance, &["MoonTextureContent", "MoonTextureId"]))
+        .unwrap_or_else(|| "rbxasset://sky/moon.jpg".to_owned());
+    if let Some(texture) = content
+        .as_mut()
+        .and_then(|host| host.load_texture_untracked(&moon))
+    {
+        sky.moon = Some(texture);
+    }
+    sky
 }
 
 /// The decoded `SurfaceAppearance` of a `MeshPart`, when one is present.
@@ -900,5 +1100,146 @@ pub(crate) fn ref_property(instance: &Instance, name: &str) -> Option<rbx_varian
     match instance.get_property(name)? {
         Variant::Ref(value) => value,
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rbx_dom::Dom;
+    use rbx_variant::{EnumValue, Variant};
+
+    use super::{MaterialVariants, material_maps_from, sky_from};
+    use rbx_render::Material;
+
+    fn set(instance: &rbx_dom::Instance, name: &str, value: Variant) {
+        instance
+            .set_property(name, value.clone())
+            .or_else(|_| instance.load_property(name, value))
+            .expect("property is writable");
+    }
+
+    fn variant(dom: &Dom, service: &rbx_dom::Instance, name: &str, base: u32) -> rbx_dom::Instance {
+        let variant = dom
+            .new_instance_with_parent("MaterialVariant", Some(service))
+            .expect("variant");
+        set(&variant, "Name", Variant::String(name.to_owned()));
+        set(&variant, "BaseMaterial", Variant::Enum(EnumValue(base)));
+        variant
+    }
+
+    #[test]
+    fn material_variants_require_a_matching_base_material() {
+        let dom = Dom::with_reflection();
+        let root = dom.root();
+        let service = root
+            .get_service("MaterialService")
+            .expect("service lookup")
+            .expect("MaterialService");
+        let brick = variant(&dom, &service, "BrickVariant", 848);
+        variant(&dom, &service, "ConcreteVariant", 816);
+        let workspace = root
+            .get_service("Workspace")
+            .expect("workspace lookup")
+            .expect("Workspace");
+        let part = dom
+            .new_instance_with_parent("Part", Some(&workspace))
+            .expect("part");
+        set(&part, "Material", Variant::Enum(EnumValue(848)));
+        set(
+            &part,
+            "MaterialVariant",
+            Variant::String("BrickVariant".to_owned()),
+        );
+        let resolver = MaterialVariants::new(&dom);
+        let selected = resolver
+            .variant_for(&part, Material::Brick)
+            .expect("variant");
+        assert_eq!(selected.referent(), brick.referent());
+        assert!(resolver.variant_for(&part, Material::Concrete).is_none());
+        set(
+            &part,
+            "MaterialVariant",
+            Variant::String("Missing".to_owned()),
+        );
+        assert!(resolver.variant_for(&part, Material::Brick).is_none());
+    }
+
+    #[test]
+    fn material_service_name_overrides_select_the_matching_variant() {
+        let dom = Dom::with_reflection();
+        let root = dom.root();
+        let service = root
+            .get_service("MaterialService")
+            .expect("service lookup")
+            .expect("MaterialService");
+        let custom = variant(&dom, &service, "CustomGrass", 1280);
+        set(
+            &service,
+            "GrassName",
+            Variant::String("CustomGrass".to_owned()),
+        );
+        let workspace = root
+            .get_service("Workspace")
+            .expect("workspace lookup")
+            .expect("Workspace");
+        let part = dom
+            .new_instance_with_parent("Part", Some(&workspace))
+            .expect("part");
+        let resolver = MaterialVariants::new(&dom);
+        let selected = resolver
+            .variant_for(&part, Material::Grass)
+            .expect("variant");
+        assert_eq!(selected.referent(), custom.referent());
+        assert!(resolver.variant_for(&part, Material::Brick).is_none());
+    }
+
+    #[test]
+    fn sky_reads_the_documented_properties_and_defaults() {
+        let dom = Dom::with_reflection();
+        let lighting = dom
+            .root()
+            .get_service("Lighting")
+            .expect("lighting lookup")
+            .expect("Lighting");
+        let sky = dom
+            .new_instance_with_parent("Sky", Some(&lighting))
+            .expect("sky");
+        set(&sky, "StarCount", Variant::Int32(1234));
+        set(&sky, "SunAngularSize", Variant::Float32(30.0));
+        set(&sky, "MoonAngularSize", Variant::Float32(7.5));
+        set(&sky, "CelestialBodiesShown", Variant::Bool(false));
+        set(
+            &sky,
+            "SkyboxOrientation",
+            Variant::Vector3(rbx_math::Vector3::new(10.0, 20.0, 30.0)),
+        );
+        let mut content = None;
+        let parsed = sky_from(&dom, &mut content);
+        assert_eq!(parsed.star_count, 1234);
+        assert!((parsed.sun_angular_size - 30.0).abs() < 1e-6);
+        assert!((parsed.moon_angular_size - 7.5).abs() < 1e-6);
+        assert!(!parsed.celestial_bodies_shown);
+        assert_eq!(parsed.orientation, rbx_math::Vector3::new(10.0, 20.0, 30.0));
+
+        let empty = Dom::with_reflection();
+        let mut content = None;
+        let defaulted = sky_from(&empty, &mut content);
+        assert_eq!(defaulted.star_count, 3000);
+        assert!((defaulted.sun_angular_size - 21.0).abs() < 1e-6);
+        assert!((defaulted.moon_angular_size - 11.0).abs() < 1e-6);
+        assert!(defaulted.celestial_bodies_shown);
+    }
+
+    #[test]
+    fn a_variant_without_maps_is_not_reported() {
+        let dom = Dom::with_reflection();
+        let root = dom.root();
+        let service = root
+            .get_service("MaterialService")
+            .expect("service lookup")
+            .expect("MaterialService");
+        let variant = variant(&dom, &service, "Plain", 848);
+        let mut content = None;
+        assert!(material_maps_from(&variant, &mut content).is_none());
     }
 }

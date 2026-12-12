@@ -38,7 +38,7 @@ use rbx_formats::dom::tree_to_dom;
 use rbx_formats::xml::XmlReader;
 use rbx_math::{Vector2, Vector3};
 use rbx_physics::{CollisionFidelity, PartCollision};
-use rbx_render::{MeshData, TextureData};
+use rbx_render::{Material, MaterialTextures, MeshData, TextureData};
 use rbx_script::{
     ContentEvent, ContentKind, ContentService, ContentStatus, SoundAsset, SoundAssetResolver,
 };
@@ -724,6 +724,7 @@ pub struct ContentHost {
     special_meshes: HashMap<String, Arc<MeshData>>,
     mesh_collisions: HashMap<String, Arc<PartCollision>>,
     textures: HashMap<String, Arc<TextureData>>,
+    material_textures: Option<Arc<MaterialTextures>>,
     warnings: Vec<String>,
 }
 
@@ -804,6 +805,7 @@ impl ContentHost {
             special_meshes: HashMap::new(),
             mesh_collisions: HashMap::new(),
             textures: HashMap::new(),
+            material_textures: None,
             warnings,
         })
     }
@@ -1132,6 +1134,78 @@ impl ContentHost {
         self.mesh_collisions
             .insert(cache_key, Arc::clone(&collision));
         Some(collision)
+    }
+
+    /// Loads and decodes a texture synchronously without creating a fetch
+    /// status record, queue entry or event.
+    ///
+    /// This is the path for official client content and for `Sky`/material
+    /// maps, whose appearance must be available on the first frame and which
+    /// scripts cannot observe through `ContentProvider`.
+    pub fn load_texture_untracked(&mut self, content: &str) -> Option<Arc<TextureData>> {
+        let key = ContentRef::parse(content).key()?.to_owned();
+        if let Some(texture) = self.textures.get(&key) {
+            return Some(Arc::clone(texture));
+        }
+        let artifact = self
+            .provider
+            .load_untracked(content, AssetKind::Image)
+            .ok()?;
+        let image = artifact.as_image()?;
+        let texture = Arc::new(TextureData::new(
+            image.width(),
+            image.height(),
+            image.rgba().to_vec(),
+        )?);
+        self.textures.insert(key, Arc::clone(&texture));
+        Some(texture)
+    }
+
+    /// The material texture atlases, generated once per host.
+    ///
+    /// Every material starts with the deterministic generated tile; official
+    /// `PlatformContent/pc/textures/<map>/` images replace a tile when the
+    /// content packages provide them. Nothing is fetched from the network
+    /// beyond the normal `rbxasset://` package resolution.
+    pub fn material_textures(&mut self) -> Arc<MaterialTextures> {
+        if let Some(textures) = &self.material_textures {
+            return Arc::clone(textures);
+        }
+        let mut textures = MaterialTextures::procedural();
+        for material in Material::ALL {
+            let Some(slug) = material.texture_slug() else {
+                continue;
+            };
+            if material == Material::Plastic {
+                // The plastic package stores surface stud patterns in a tall
+                // sheet, not a tiling material map.
+                continue;
+            }
+            let diffuse = self
+                .load_texture_untracked(&format!("rbxasset://textures/{slug}/diffuse.dds"))
+                .filter(|texture| texture.width == texture.height);
+            let normal = self
+                .load_texture_untracked(&format!("rbxasset://textures/{slug}/normal.dds"))
+                .filter(|texture| texture.width == texture.height);
+            let specular = self
+                .load_texture_untracked(&format!("rbxasset://textures/{slug}/specular.dds"))
+                .filter(|texture| texture.width == texture.height);
+            if diffuse.is_some() || normal.is_some() || specular.is_some() {
+                textures.set_tile(
+                    material,
+                    diffuse.as_deref(),
+                    normal.as_deref(),
+                    specular.as_deref(),
+                );
+            }
+        }
+        if let Some(normal) = self.load_texture_untracked("rbxasset://textures/water/normal_01.dds")
+        {
+            textures.set_tile(Material::Water, None, Some(&normal), None);
+        }
+        let textures = Arc::new(textures);
+        self.material_textures = Some(Arc::clone(&textures));
+        textures
     }
 
     /// Requests an image if needed, then returns its render texture.

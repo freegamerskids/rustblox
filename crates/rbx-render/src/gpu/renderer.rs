@@ -6,9 +6,12 @@ use std::sync::Arc;
 use bytemuck::bytes_of;
 use wgpu::util::DeviceExt;
 
+use rbx_math::CFrame;
+
 use crate::RenderId;
-use crate::decal::{face_corners, face_normal_direction};
+use crate::decal::{face_basis, face_corners, face_normal_direction};
 use crate::material::Material;
+use crate::material_texture::MaterialTextures;
 use crate::mesh::MeshData;
 use crate::scene::{Appearance, DecalDraw, DrawItem, Geometry, RenderSnapshot, TerrainDraw};
 
@@ -17,6 +20,7 @@ use super::math::Mat4;
 use super::mesh_cache::{GpuEffectVertex, GpuMesh, MeshCache};
 use super::overlay::{ImageHandle, OverlayPass, OverlaySubmission, OverlayTextures};
 use super::pipelines::{FINAL_FORMAT, PassLayouts, Pipelines, ScenePipelines};
+use super::sky::SkyTextures;
 use super::targets::{Samplers, ShadowTargets, Targets, placeholder_shadow, shadow_texture};
 use super::texture_cache::TextureCache;
 use super::uniforms::{
@@ -74,6 +78,15 @@ struct PreparedEffect {
     bind_group: wgpu::BindGroup,
 }
 
+#[derive(Debug)]
+/// The uploaded material atlases, keyed by the CPU atlases' identity.
+struct MaterialImages {
+    key: usize,
+    diffuse: Arc<super::texture_cache::GpuImage>,
+    normal: Arc<super::texture_cache::GpuImage>,
+    specular: Arc<super::texture_cache::GpuImage>,
+}
+
 /// The wgpu-backed renderer for an immutable [`RenderSnapshot`].
 ///
 /// Create it from a device and queue obtained through
@@ -89,6 +102,10 @@ pub struct GpuRenderer {
     samplers: Samplers,
     meshes: MeshCache,
     textures: TextureCache,
+    sky: SkyTextures,
+    materials: MaterialImages,
+    default_materials: Option<Arc<MaterialTextures>>,
+    frame_key: (u32, u64, usize),
     frame_buffer: wgpu::Buffer,
     light_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
@@ -121,6 +138,15 @@ impl GpuRenderer {
         let shadow = placeholder_shadow(&device);
         let overlay = OverlayPass::new(&device, &queue);
         let world_gui = WorldGuiPass::new(&device);
+        let mut textures = TextureCache::default();
+        let sky = SkyTextures::new(&device, &queue, &mut textures);
+        let white = textures.placeholder(&device, &queue, false);
+        let materials = MaterialImages {
+            key: 0,
+            diffuse: Arc::clone(&white),
+            normal: Arc::clone(&white),
+            specular: white,
+        };
         let frame_bind_group = create_frame_bind_group(
             &device,
             &layouts,
@@ -130,6 +156,9 @@ impl GpuRenderer {
             &samplers.depth,
             &shadow.transmittance.view,
             &samplers.color,
+            &sky,
+            &materials,
+            &samplers.color,
         );
         Self {
             device,
@@ -138,7 +167,11 @@ impl GpuRenderer {
             pipelines,
             samplers,
             meshes: MeshCache::default(),
-            textures: TextureCache::default(),
+            textures,
+            sky,
+            materials,
+            default_materials: None,
+            frame_key: (0, 0, 0),
             frame_buffer,
             light_buffer,
             frame_bind_group,
@@ -403,6 +436,8 @@ impl GpuRenderer {
         {
             self.targets = Some(Targets::new(&self.device, width, height));
         }
+        self.ensure_content(snapshot);
+        self.refresh_frame_bind_group();
         let shadow = uniforms::shadow_state(snapshot, shadow_size);
         let frame = uniforms::frame_uniforms(snapshot, shadow, self.elapsed_time);
         self.queue
@@ -525,6 +560,64 @@ impl GpuRenderer {
         Ok(())
     }
 
+    /// Uploads the frame's material atlases and sky textures when their
+    /// identities changed.
+    fn ensure_content(&mut self, snapshot: &RenderSnapshot) {
+        let materials = snapshot.materials.clone().unwrap_or_else(|| {
+            Arc::clone(
+                self.default_materials
+                    .get_or_insert_with(|| Arc::new(MaterialTextures::procedural())),
+            )
+        });
+        let key = Arc::as_ptr(&materials) as usize;
+        if self.materials.key != key {
+            let diffuse =
+                self.textures
+                    .get(&self.device, &self.queue, Some(materials.diffuse()), false);
+            let normal =
+                self.textures
+                    .get(&self.device, &self.queue, Some(materials.normal()), false);
+            let specular =
+                self.textures
+                    .get(&self.device, &self.queue, Some(materials.specular()), false);
+            self.materials = MaterialImages {
+                key,
+                diffuse,
+                normal,
+                specular,
+            };
+        }
+        self.sky.update(
+            &self.device,
+            &self.queue,
+            &mut self.textures,
+            snapshot.sky.as_ref(),
+        );
+    }
+
+    /// Recreates the frame bind group when the shadow map, sky or material
+    /// resources changed.
+    fn refresh_frame_bind_group(&mut self) {
+        let key = (self.shadow_size, self.sky.generation(), self.materials.key);
+        if key == self.frame_key {
+            return;
+        }
+        self.frame_key = key;
+        self.frame_bind_group = create_frame_bind_group(
+            &self.device,
+            &self.layouts,
+            &self.frame_buffer,
+            &self.light_buffer,
+            &self.shadow.depth.view,
+            &self.samplers.depth,
+            &self.shadow.transmittance.view,
+            &self.samplers.color,
+            &self.sky,
+            &self.materials,
+            &self.samplers.color,
+        );
+    }
+
     fn set_shadow_size(&mut self, size: u32) {
         if size == self.shadow_size {
             return;
@@ -535,16 +628,6 @@ impl GpuRenderer {
             placeholder_shadow(&self.device)
         };
         self.shadow_size = size;
-        self.frame_bind_group = create_frame_bind_group(
-            &self.device,
-            &self.layouts,
-            &self.frame_buffer,
-            &self.light_buffer,
-            &self.shadow.depth.view,
-            &self.samplers.depth,
-            &self.shadow.transmittance.view,
-            &self.samplers.color,
-        );
     }
 
     fn prepare_draws(
@@ -735,9 +818,22 @@ impl GpuRenderer {
         let positions: Vec<_> = corners.iter().map(|corner| *corner + offset).collect();
         let normals = vec![normal; 4];
         let uvs = decal.uvs.to_vec();
-        let indices = vec![0, 1, 2, 0, 2, 3];
+        // The face corner order is not uniformly counter-clockwise around the
+        // outward normal: the six face bases alternate handedness. Winding the
+        // quad outward keeps the decal's front face lit by its own normal.
+        let basis = face_basis(decal.face, size);
+        let outward = basis.u_axis.cross(basis.v_axis).dot(normal) >= 0.0;
+        let indices = if outward {
+            vec![0, 1, 2, 0, 2, 3]
+        } else {
+            vec![0, 2, 1, 0, 3, 2]
+        };
         let mesh = Arc::new(MeshData::new(positions, normals, uvs, indices).ok()?);
         let mesh_size = mesh.bounds.size();
+        // The mesh pipeline normalises an imported mesh around its bounds
+        // centre; a decal's quad is authored in part-local coordinates, so
+        // translate the frame by that centre to cancel it.
+        let decal_center = mesh.bounds.center();
         let appearance = Appearance {
             color: decal.color,
             material: Material::Plastic,
@@ -751,7 +847,7 @@ impl GpuRenderer {
             id: decal.id,
             path: decal.path.clone(),
             creation_order: decal.creation_order,
-            cframe: item.cframe,
+            cframe: item.cframe * CFrame::from_position(decal_center),
             geometry: Geometry::Mesh {
                 mesh: Arc::clone(&mesh),
                 size: mesh_size,
@@ -759,6 +855,7 @@ impl GpuRenderer {
             texture: Some(texture_data),
             appearance,
             surface: None,
+            material_maps: None,
             surface_visible: true,
             effective_transparency: decal.effective_transparency,
             bounds: item.bounds,
@@ -1382,6 +1479,9 @@ fn create_frame_bind_group(
     depth_sampler: &wgpu::Sampler,
     transmittance_view: &wgpu::TextureView,
     color_sampler: &wgpu::Sampler,
+    sky: &SkyTextures,
+    materials: &MaterialImages,
+    material_sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("rbx-render frame"),
@@ -1410,6 +1510,38 @@ fn create_frame_bind_group(
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: wgpu::BindingResource::Sampler(color_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(sky.cube()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::Sampler(color_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(sky.sun()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: wgpu::BindingResource::TextureView(sky.moon()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: wgpu::BindingResource::TextureView(materials.diffuse.view()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 11,
+                resource: wgpu::BindingResource::TextureView(materials.normal.view()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 12,
+                resource: wgpu::BindingResource::TextureView(materials.specular.view()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 13,
+                resource: wgpu::BindingResource::Sampler(material_sampler),
             },
         ],
     })
@@ -1607,6 +1739,7 @@ mod tests {
 
         const WIDTH: u32 = 96;
         const HEIGHT: u32 = 96;
+        let _guard = crate::gpu::test_guard();
         let Ok((device, queue)) = open_default_device(&crate::gpu::GpuOptions::default()) else {
             eprintln!("no GPU adapter available; skipping the ignored 3D + overlay test");
             return;

@@ -840,7 +840,7 @@ mod tests {
         match kind {
             BindingKind::Uniform => 0,
             BindingKind::StorageRead => 1,
-            BindingKind::Texture => 2,
+            BindingKind::Texture | BindingKind::CubeTexture => 2,
             BindingKind::DepthTexture => 3,
             BindingKind::FilteringSampler | BindingKind::NonFilteringSampler => 4,
         }
@@ -946,6 +946,7 @@ mod tests {
             }
         }
 
+        let _guard = crate::gpu::test_guard();
         let Ok((device, queue)) =
             crate::gpu::open_default_device(&crate::gpu::GpuOptions::default())
         else {

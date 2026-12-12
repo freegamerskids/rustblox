@@ -21,6 +21,7 @@ mod overlay;
 mod pipelines;
 mod renderer;
 mod shaders;
+mod sky;
 mod targets;
 mod texture_cache;
 mod uniforms;
@@ -138,6 +139,20 @@ pub async fn request_device(options: &GpuOptions) -> Result<(wgpu::Device, wgpu:
         .map_err(|error| GpuError::Device(error.to_string()))
 }
 
+/// Serialises GPU tests inside one test binary.
+///
+/// Each ignored test creates its own device; a driver that limits concurrent
+/// device creation can crash the process when the default test harness runs
+/// them in parallel. The lock keeps the ignored suite green with the default
+/// thread count without changing the tests themselves.
+#[cfg(test)]
+pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GPU_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Blocking convenience wrapper around [`request_device`].
 pub fn open_default_device(options: &GpuOptions) -> Result<(wgpu::Device, wgpu::Queue), GpuError> {
     pollster::block_on(request_device(options))
@@ -195,6 +210,7 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU adapter"]
     fn renders_a_lit_cube_offscreen() {
+        let _guard = super::test_guard();
         let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
             eprintln!("no GPU adapter available; skipping the ignored GPU render test");
             return;
@@ -246,6 +262,7 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU adapter"]
     fn renders_post_effects_and_transparency() {
+        let _guard = super::test_guard();
         let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
             eprintln!("no GPU adapter available; skipping the ignored post-effect test");
             return;
@@ -346,6 +363,7 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU adapter"]
     fn renders_filled_terrain() {
+        let _guard = super::test_guard();
         let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
             eprintln!("no GPU adapter available; skipping the ignored terrain test");
             return;
@@ -361,21 +379,25 @@ mod tests {
                 position: Vector3::new(-8.0, -2.0, -8.0),
                 normal: Vector3::Y_AXIS,
                 color: green,
+                material: crate::Material::Grass,
             },
             TerrainVertex {
                 position: Vector3::new(-8.0, -2.0, 8.0),
                 normal: Vector3::Y_AXIS,
                 color: green,
+                material: crate::Material::Grass,
             },
             TerrainVertex {
                 position: Vector3::new(8.0, -2.0, 8.0),
                 normal: Vector3::Y_AXIS,
                 color: green,
+                material: crate::Material::Grass,
             },
             TerrainVertex {
                 position: Vector3::new(8.0, -2.0, -8.0),
                 normal: Vector3::Y_AXIS,
                 color: green,
+                material: crate::Material::Grass,
             },
         ];
         let mesh = TerrainMeshData {
@@ -418,6 +440,7 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU adapter"]
     fn renders_a_normal_mapped_surface() {
+        let _guard = super::test_guard();
         let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
             eprintln!("no GPU adapter available; skipping the ignored normal-map test");
             return;
@@ -476,6 +499,7 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU adapter"]
     fn renders_a_terrain_shadow() {
+        let _guard = super::test_guard();
         let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
             eprintln!("no GPU adapter available; skipping the ignored terrain-shadow test");
             return;
@@ -492,6 +516,7 @@ mod tests {
                     position: Vector3::new(x, 0.0, z),
                     normal: Vector3::Y_AXIS,
                     color: green,
+                    material: crate::Material::Grass,
                 }
             });
         let terrain = TerrainDraw {
@@ -561,6 +586,7 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU adapter"]
     fn renders_a_highlight() {
+        let _guard = super::test_guard();
         let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
             eprintln!("no GPU adapter available; skipping the ignored highlight test");
             return;
@@ -642,6 +668,7 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU adapter"]
     fn neon_outshines_diffuse_and_follows_the_reference_tonemap() {
+        let _guard = super::test_guard();
         let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
             eprintln!("no GPU adapter available; skipping the ignored neon test");
             return;
@@ -768,6 +795,7 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU adapter"]
     fn highlight_fill_and_outline_respect_transparency() {
+        let _guard = super::test_guard();
         let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
             eprintln!("no GPU adapter available; skipping the ignored highlight-overlay test");
             return;
@@ -872,6 +900,7 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU adapter"]
     fn glass_and_force_field_still_render_sanely() {
+        let _guard = super::test_guard();
         let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
             eprintln!("no GPU adapter available; skipping the ignored glass/force-field test");
             return;
@@ -991,6 +1020,7 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU adapter; writes the demo screenshot to the temp directory"]
     fn gpu_screenshots_demo_neon_and_highlight() {
+        let _guard = super::test_guard();
         let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
             eprintln!("no GPU adapter available; skipping the ignored demo screenshot");
             return;
@@ -1077,6 +1107,7 @@ mod tests {
             }
         }
 
+        let _guard = super::test_guard();
         let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
             eprintln!("no GPU adapter available; skipping the ignored world GUI test");
             return;
@@ -1208,6 +1239,7 @@ mod tests {
             }
         }
 
+        let _guard = super::test_guard();
         let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
             eprintln!("no GPU adapter available; skipping the ignored world GUI depth test");
             return;
@@ -1310,6 +1342,7 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU adapter; writes the reference screenshot to target/"]
     fn gpu_screenshots_render_reference() {
+        let _guard = super::test_guard();
         let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
             eprintln!("no GPU adapter available; skipping the ignored reference screenshot");
             return;
@@ -1401,6 +1434,286 @@ mod tests {
             ..Scene::default()
         };
         (camera, scene)
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn a_texture_child_draws_over_the_material_atlas() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored decal test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 64_u32;
+        let height = 64_u32;
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 0.0, 8.0), Vector3::ZERO),
+            ..Camera::with_viewport(Vector2::new(width as f32, height as f32))
+        };
+        let texture = Arc::new(
+            crate::TextureData::new(8, 8, [255, 0, 0, 255].repeat(64)).expect("decal texture"),
+        );
+        let part = ScenePart {
+            id: RenderId(1),
+            path: "Workspace.Brick".to_owned(),
+            cframe: CFrame::IDENTITY,
+            geometry: Geometry::Primitive {
+                shape: PartShape::Block,
+                size: Vector3::new(6.0, 6.0, 1.0),
+            },
+            appearance: crate::Appearance {
+                color: Color3::from_rgb(168.0, 96.0, 63.0),
+                material: crate::Material::Brick,
+                ..crate::Appearance::default()
+            },
+            decals: vec![crate::DecalPlacement {
+                face: rbx_math::NormalId::Back,
+                placement: crate::OverlayPlacement::Texture(crate::TextureUv {
+                    studs_per_tile: Vector2::new(6.0, 6.0),
+                    ..crate::TextureUv::default()
+                }),
+                texture: Some(texture),
+                z_index: 1,
+                ..crate::DecalPlacement::default()
+            }],
+            ..ScenePart::default()
+        };
+        let input = FrameInput {
+            camera: Some(camera),
+            scene: Scene {
+                parts: vec![part],
+                materials: Some(Arc::new(crate::MaterialTextures::procedural())),
+                ..Scene::default()
+            },
+            ..FrameInput::default()
+        };
+        let snapshot = input.build().expect("camera present");
+        let pixels = renderer
+            .render_to_rgba(&snapshot, width, height)
+            .expect("decal render succeeds");
+        let center = pixel_rgba(&pixels, width as usize, 32, 32);
+        assert!(
+            center[0] > 150 && center[1] < 60 && center[2] < 60,
+            "the Texture child did not draw over the material: {center:?}"
+        );
+    }
+
+    fn sky_face(r: u8, g: u8, b: u8) -> Arc<crate::TextureData> {
+        Arc::new(
+            crate::TextureData::new(4, 4, [r, g, b, 255].repeat(16)).expect("sky face texture"),
+        )
+    }
+
+    fn solid_sky() -> crate::Sky {
+        crate::Sky {
+            faces: [
+                Some(sky_face(255, 0, 0)),     // +X
+                Some(sky_face(0, 255, 0)),     // -X
+                Some(sky_face(0, 0, 255)),     // +Y
+                Some(sky_face(255, 255, 255)), // -Y
+                Some(sky_face(255, 255, 0)),   // +Z
+                Some(sky_face(255, 0, 255)),   // -Z
+            ],
+            ..crate::Sky::new()
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn sky_cubemap_samples_the_face_for_the_view_direction() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored sky cubemap test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 32_u32;
+        let height = 32_u32;
+        let render = |renderer: &mut GpuRenderer, direction: Vector3, orientation: Vector3| {
+            let camera = Camera {
+                cframe: CFrame::look_at(Vector3::ZERO, direction),
+                ..Camera::with_viewport(Vector2::new(width as f32, height as f32))
+            };
+            let scene = Scene {
+                sky: Some(crate::Sky {
+                    orientation,
+                    ..solid_sky()
+                }),
+                ..Scene::default()
+            };
+            let input = FrameInput {
+                camera: Some(camera),
+                scene,
+                ..FrameInput::default()
+            };
+            let snapshot = input.build().expect("camera present");
+            renderer
+                .render_to_rgba(&snapshot, width, height)
+                .expect("sky render succeeds")
+        };
+        let center = |pixels: &[u8]| pixel_rgba(pixels, width as usize, 16, 16);
+        let back = center(&render(
+            &mut renderer,
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::ZERO,
+        ));
+        assert!(
+            back[0] > 200 && back[1] > 200 && back[2] < 40,
+            "back face {back:?}"
+        );
+        let front = center(&render(
+            &mut renderer,
+            Vector3::new(0.0, 0.0, -1.0),
+            Vector3::ZERO,
+        ));
+        assert!(
+            front[0] > 200 && front[1] < 60 && front[2] > 200,
+            "front face {front:?}"
+        );
+        // A 180-degree SkyboxOrientation samples the opposite face.
+        let rotated = center(&render(
+            &mut renderer,
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(0.0, 180.0, 0.0),
+        ));
+        assert!(
+            rotated[0] > 200 && rotated[1] < 60 && rotated[2] > 200,
+            "rotated face {rotated:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; writes target/headless/materials/terrain-after.png"]
+    fn gpu_screenshots_material_terrain_and_water() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored material screenshot");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 640_u32;
+        let height = 360_u32;
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 6.0, 14.0), Vector3::new(0.0, 2.0, 0.0)),
+            ..Camera::with_viewport(Vector2::new(width as f32, height as f32))
+        };
+        let grass = Color3::new(0.42, 0.5, 0.25);
+        let terrain = |positions: [(f32, f32); 4], water: bool, material: crate::Material| {
+            let vertices = positions
+                .map(|(x, z)| TerrainVertex {
+                    position: Vector3::new(x, 0.0, z),
+                    normal: Vector3::Y_AXIS,
+                    color: if water {
+                        Color3::new(0.05, 0.33, 0.36)
+                    } else {
+                        grass
+                    },
+                    material,
+                })
+                .to_vec();
+            let bounds = Bounds::new(
+                Vector3::new(-24.0, 0.0, -24.0),
+                Vector3::new(24.0, 0.0, 24.0),
+            );
+            TerrainDraw {
+                key: if water { 2 } else { 1 },
+                mesh: Arc::new(TerrainMeshData {
+                    vertices,
+                    indices: vec![0, 1, 2, 0, 2, 3],
+                }),
+                water,
+                opacity: 0.7,
+                bounds,
+            }
+        };
+        let ground = terrain(
+            [(-24.0, -24.0), (-24.0, 24.0), (24.0, 24.0), (24.0, -24.0)],
+            false,
+            crate::Material::Grass,
+        );
+        let water = terrain(
+            [(-12.0, 2.0), (-12.0, 14.0), (12.0, 14.0), (12.0, 2.0)],
+            true,
+            crate::Material::Water,
+        );
+        let wall = ScenePart {
+            id: RenderId(3),
+            path: "Workspace.BrickWall".to_owned(),
+            cframe: CFrame::new(0.0, 3.0, -6.0),
+            geometry: Geometry::Primitive {
+                shape: PartShape::Block,
+                size: Vector3::new(16.0, 6.0, 1.0),
+            },
+            appearance: crate::Appearance {
+                color: Color3::from_rgb(168.0, 96.0, 63.0),
+                material: crate::Material::Brick,
+                ..crate::Appearance::default()
+            },
+            ..ScenePart::default()
+        };
+        let scene = Scene {
+            parts: vec![wall],
+            terrain: vec![ground, water],
+            sky: Some(crate::Sky {
+                faces: std::array::from_fn(|_| Some(sky_face(120, 175, 235))),
+                ..crate::Sky::new()
+            }),
+            materials: Some(Arc::new(crate::MaterialTextures::procedural())),
+            ..Scene::default()
+        };
+        let input = FrameInput {
+            camera: Some(camera),
+            scene,
+            ..FrameInput::default()
+        };
+        let snapshot = input.build().expect("camera present");
+        let pixels = renderer
+            .render_to_rgba(&snapshot, width, height)
+            .expect("material render succeeds");
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/headless/materials");
+        std::fs::create_dir_all(&directory).expect("materials directory");
+        let path = directory.join("terrain-after.png");
+        std::fs::write(&path, encode_png(&pixels, width, height)).expect("screenshot written");
+        println!("wrote {}", path.display());
+
+        let grass_pixel = pixel_rgba(&pixels, width as usize, 100, 220);
+        assert!(
+            grass_pixel[1] > grass_pixel[0] && grass_pixel[1] > grass_pixel[2],
+            "terrain grass is not green: {grass_pixel:?}"
+        );
+        let mut distinct = std::collections::BTreeSet::new();
+        for x in 20..180 {
+            let pixel = pixel_rgba(&pixels, width as usize, x, 220);
+            distinct.insert((pixel[0] / 4, pixel[1] / 4, pixel[2] / 4));
+        }
+        assert!(
+            distinct.len() > 6,
+            "the terrain material map has no texture variation: {distinct:?}"
+        );
+        let mut wall_colours = std::collections::BTreeSet::new();
+        for x in 250..390 {
+            for y in 100..170 {
+                let pixel = pixel_rgba(&pixels, width as usize, x, y);
+                wall_colours.insert((pixel[0] / 6, pixel[1] / 6, pixel[2] / 6));
+            }
+        }
+        assert!(
+            wall_colours.len() > 8,
+            "the brick wall is untextured: {wall_colours:?}"
+        );
+        let water_pixels = (200..440)
+            .flat_map(|x| (250..340).map(move |y| (x, y)))
+            .filter(|(x, y)| {
+                let pixel = pixel_rgba(&pixels, width as usize, *x, *y);
+                pixel[2] > pixel[0].saturating_add(15) && pixel[2] > pixel[1]
+            })
+            .count();
+        assert!(
+            water_pixels > 100,
+            "the water surface is missing: {water_pixels}"
+        );
     }
 
     fn encode_png(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {

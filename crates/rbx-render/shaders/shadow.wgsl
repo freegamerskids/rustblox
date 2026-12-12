@@ -15,6 +15,7 @@ struct DrawUniforms {
     emission: vec4<f32>,
     emissive: vec4<f32>,
     flags: vec4<u32>,
+    texture_params: vec4<f32>,  // x material tile, y studs per tile, z uv mode, w unused
 };
 
 @group(0) @binding(0) var<uniform> shadow: ShadowUniforms;

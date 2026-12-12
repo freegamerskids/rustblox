@@ -487,13 +487,20 @@ struct ChunkBuilder {
 }
 
 impl ChunkBuilder {
-    fn push_triangle(&mut self, positions: [Vector3; 3], normals: [Vector3; 3], color: Color3) {
+    fn push_triangle(
+        &mut self,
+        positions: [Vector3; 3],
+        normals: [Vector3; 3],
+        color: Color3,
+        material: rbx_render::Material,
+    ) {
         let base = self.vertices.len() as u32;
         for index in 0..3 {
             self.vertices.push(TerrainVertex {
                 position: positions[index],
                 normal: normals[index],
                 color,
+                material,
             });
             self.minimum = Some(match self.minimum {
                 Some(minimum) => minimum.min(positions[index]),
@@ -574,6 +581,7 @@ fn append_chunk_mesh(
             positions,
             normals,
             color(triangle.material),
+            render_material(triangle.material),
         );
     }
 }
@@ -598,6 +606,12 @@ fn append_collider_mesh(
             triangles.push(triangle);
         }
     }
+}
+
+/// Maps a terrain material to the render material whose atlas tile shades it.
+fn render_material(material: rbx_terrain::Material) -> rbx_render::Material {
+    rbx_render::Material::from_enum_value(material.enum_value())
+        .unwrap_or(rbx_render::Material::Grass)
 }
 
 fn material_color(palette: MaterialColors, material: rbx_terrain::Material) -> Color3 {

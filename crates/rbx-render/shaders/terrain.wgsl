@@ -42,6 +42,8 @@ struct FrameUniforms {
     lighting_params: vec4<f32>,      // attenuation mode, brightness, technology, ambient maximum
     sky_params: vec4<f32>,
     water_params: vec4<f32>,  // wave size, wave speed per minute, reflectance, time
+    sky_orientation: mat3x3<f32>,
+    sky_celestial: vec4<f32>,        // star count, celestial bodies, sky faces, sprite mask
 };
 
 struct DrawUniforms {
@@ -52,6 +54,7 @@ struct DrawUniforms {
     emission: vec4<f32>,
     emissive: vec4<f32>,
     flags: vec4<u32>,        // x water
+    texture_params: vec4<f32>,  // x material tile, y studs per tile, z uv mode, w unused
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -60,12 +63,19 @@ struct DrawUniforms {
 @group(0) @binding(3) var shadow_sampler: sampler;
 @group(0) @binding(4) var shadow_transmittance: texture_2d<f32>;
 @group(0) @binding(5) var shadow_transmittance_sampler: sampler;
+@group(0) @binding(6) var env_cube: texture_cube<f32>;
+@group(0) @binding(7) var sky_sampler: sampler;
+@group(0) @binding(10) var material_diffuse: texture_2d<f32>;
+@group(0) @binding(11) var material_normal: texture_2d<f32>;
+@group(0) @binding(12) var material_specular: texture_2d<f32>;
+@group(0) @binding(13) var material_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: DrawUniforms;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) color: vec3<f32>,
+    @location(3) material: f32,
 };
 
 struct VertexOutput {
@@ -73,6 +83,7 @@ struct VertexOutput {
     @location(0) world_position: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) color: vec3<f32>,
+    @location(3) material: f32,
 };
 
 // The rustblox wave model of docs/spec/terrain.md 3.8.1. It is visual only:
@@ -103,6 +114,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.world_position = world.xyz;
     output.world_normal = normal;
     output.color = input.color;
+    output.material = input.material;
     return output;
 }
 
@@ -189,12 +201,89 @@ fn local_radiance(light: LocalLight, point: vec3<f32>) -> f32 {
     return clamp(value * value / max(distance * distance, 1.0), 0.0, 1.0);
 }
 
+fn environment_radiance(direction: vec3<f32>, sun_direction: vec3<f32>, moon_direction: vec3<f32>) -> vec3<f32> {
+    if frame.sky_celestial.z >= 0.5 {
+        let rotated = normalize(frame.sky_orientation * direction);
+        let sample = textureSampleLevel(env_cube, sky_sampler, rotated, 0.0).rgb;
+        return sample * sample;
+    }
+    return procedural_sky(
+        direction,
+        sun_direction,
+        moon_direction,
+        frame.sun_color.rgb,
+        frame.sun_direction.w,
+        frame.moon_direction.w,
+        frame.sky_params.x,
+        frame.sky_params.y,
+        frame.sky_celestial.x,
+        frame.sky_celestial.y,
+    );
+}
+
+/// Two scrolling samples of the water normal tile, combined into a world
+/// tangent-space normal for a horizontal water surface.
+fn water_surface_normal(position: vec3<f32>, layer: f32) -> vec3<f32> {
+    let time = frame.water_params.w;
+    let scale = max(draw.texture_params.y, 0.05);
+    let first = sample_atlas(
+        material_normal,
+        material_sampler,
+        layer,
+        position.xz / scale + vec2<f32>(time * 0.013, time * 0.009),
+    ).rgb * 2.0 - 1.0;
+    let second = sample_atlas(
+        material_normal,
+        material_sampler,
+        layer,
+        position.xz / (scale * 1.7) - vec2<f32>(time * 0.007, time * 0.017),
+    ).rgb * 2.0 - 1.0;
+    let combined = normalize(first + second);
+    return normalize(vec3<f32>(combined.x, combined.z * 1.5, combined.y));
+}
+
 @fragment
 fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    let n = normalize(select(input.world_normal, -input.world_normal, !front_facing));
+    var n = normalize(select(input.world_normal, -input.world_normal, !front_facing));
+    let water = draw.flags.x != 0u;
+    let material_scale = max(draw.texture_params.y, 0.05);
+    if water {
+        n = normalize(water_surface_normal(input.world_position, draw.texture_params.x) + n * 0.35);
+    } else {
+        n = planar_atlas_normal(
+            material_normal,
+            material_sampler,
+            input.material,
+            input.world_position,
+            n,
+            material_scale,
+        );
+    }
     let v = normalize(frame.camera_position.xyz - input.world_position);
     // Terrain palette colours are gamma-2 encoded like part colours.
-    let albedo = input.color * input.color;
+    var albedo = input.color * input.color;
+    var specular_balance = 1.0;
+    if !water {
+        let diffuse = sample_planar_atlas(
+            material_diffuse,
+            material_sampler,
+            input.material,
+            input.world_position,
+            n,
+            material_scale,
+        );
+        albedo = albedo * diffuse * diffuse;
+        specular_balance = mix(
+            0.5,
+            1.5,
+            sample_atlas(
+                material_specular,
+                material_sampler,
+                input.material,
+                planar_uv(input.world_position, n, material_scale),
+            ).r,
+        );
+    }
     var diffuse_energy = vec3<f32>(0.0);
     let sun_shadow = shadow_factor(input.world_position, n);
     let sun_direction = normalize(frame.sun_direction.xyz);
@@ -214,20 +303,11 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
     }
     let diffuse = albedo * (1.0 - draw.material.y) * diffuse_energy;
     var shaded = diffuse + albedo * (1.0 - draw.material.y) * ambient_irradiance(n);
-    if draw.flags.x != 0u {
+    if water {
         // The reference water Fresnel: strong reflection at grazing angles,
         // about 0.3 looking straight down, scaled by WaterReflectance.
         let fresnel = clamp(0.78 - 2.5 * abs(dot(n, v)), 0.0, 1.0) + 0.3;
-        let reflected = procedural_sky(
-            reflect(-v, n),
-            sun_direction,
-            moon_direction,
-            frame.sun_color.rgb,
-            frame.sun_direction.w,
-            frame.moon_direction.w,
-            frame.sky_params.x,
-            frame.sky_params.y,
-        );
+        let reflected = environment_radiance(reflect(-v, n), sun_direction, moon_direction);
         let reflectance = clamp(draw.material.z, 0.0, 1.0) * clamp(fresnel, 0.0, 1.0);
         shaded = mix(shaded, reflected, reflectance);
     }

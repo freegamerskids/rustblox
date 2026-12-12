@@ -69,6 +69,8 @@ pub(crate) struct FrameUniforms {
     pub lighting_params: [f32; 4],
     pub sky_params: [f32; 4],
     pub water_params: [f32; 4],
+    pub sky_orientation: [[f32; 4]; 3],
+    pub sky_celestial: [f32; 4],
 }
 
 /// Per-frame uniforms for the effects pass, mirroring `EffectUniforms` in
@@ -116,6 +118,7 @@ pub(crate) struct DrawUniforms {
     pub emission: [f32; 4],
     pub emissive: [f32; 4],
     pub flags: [u32; 4],
+    pub texture_params: [f32; 4],
 }
 
 /// One local light, mirroring `LocalLight` in `scene.wgsl`.
@@ -244,6 +247,16 @@ pub(crate) fn terrain_draw_uniforms(
         emission: [0.0, 0.0, 0.0, 0.0],
         emissive: [0.0, 0.0, 0.0, 0.0],
         flags: [if draw.water { 1 } else { 0 }, 0, 0, 0],
+        texture_params: [
+            if draw.water {
+                crate::Material::Water.atlas_index() as f32
+            } else {
+                0.0
+            },
+            4.0,
+            if draw.water { 2.0 } else { 1.0 },
+            0.0,
+        ],
     }
 }
 
@@ -309,6 +322,41 @@ pub(crate) fn frame_uniforms(
         };
     let sun_cos_radius = (SUN_ANGULAR_HALF_DEGREES.to_radians()).cos();
     let moon_cos_radius = (MOON_ANGULAR_HALF_DEGREES.to_radians()).cos();
+    let (sky_orientation, sky_celestial) = snapshot.sky.as_ref().map_or(
+        (
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            [3000.0, 1.0, 0.0, 0.0],
+        ),
+        |sky| {
+            let radians = Vector3::new(
+                sky.orientation.x.to_radians(),
+                sky.orientation.y.to_radians(),
+                sky.orientation.z.to_radians(),
+            );
+            let inverse = rbx_math::CFrame::angles(radians.x, radians.y, radians.z).inverse();
+            let right = inverse.right_vector();
+            let up = inverse.up_vector();
+            let back = -inverse.look_vector();
+            (
+                [
+                    [right.x, right.y, right.z, 0.0],
+                    [up.x, up.y, up.z, 0.0],
+                    [back.x, back.y, back.z, 0.0],
+                ],
+                [
+                    sky.star_count as f32,
+                    if sky.celestial_bodies_shown { 1.0 } else { 0.0 },
+                    if sky.has_faces() { 1.0 } else { 0.0 },
+                    if sky.sun.is_some() { 1.0 } else { 0.0 }
+                        + if sky.moon.is_some() { 2.0 } else { 0.0 },
+                ],
+            )
+        },
+    );
     FrameUniforms {
         view_proj: view_proj.columns,
         inv_view_proj: inv_view_proj.columns,
@@ -362,7 +410,7 @@ pub(crate) fn frame_uniforms(
         sky_params: [
             sun_cos_radius,
             moon_cos_radius,
-            0.0,
+            (-celestial.sun_direction.y / 0.1).clamp(0.0, 1.0),
             if lighting.specular { 1.0 } else { 0.0 },
         ],
         water_params: [
@@ -371,6 +419,8 @@ pub(crate) fn frame_uniforms(
             snapshot.water.reflectance,
             finite_or(water_time, 0.0).max(0.0),
         ],
+        sky_orientation,
+        sky_celestial,
     }
 }
 
@@ -447,6 +497,7 @@ pub(crate) fn draw_uniforms(item: &DrawItem) -> DrawUniforms {
     let mut map_mask = 0_u32;
     let mut alpha_mode = 0_u32;
     let mut emissive = [1.0, 1.0, 1.0, 0.0];
+    let mut texture_params = [0.0; 4];
     if let Some(surface) = &item.surface {
         map_mask |= 16;
         if surface.normal.is_some() {
@@ -467,6 +518,37 @@ pub(crate) fn draw_uniforms(item: &DrawItem) -> DrawUniforms {
             surface.emissive_tint.g,
             surface.emissive_tint.b,
             surface.emissive_strength,
+        ];
+    } else if let Some(maps) = &item.material_maps {
+        // A MaterialVariant supplies its own colour and PBR maps; the part
+        // colour still tints the colour map.
+        map_mask |= 32;
+        if maps.normal.is_some() {
+            map_mask |= 1;
+        }
+        if maps.roughness.is_some() {
+            map_mask |= 2;
+        }
+        if maps.metalness.is_some() {
+            map_mask |= 4;
+        }
+        if maps.emissive.is_some() {
+            map_mask |= 8;
+        }
+        emissive = [
+            maps.emissive_tint.r,
+            maps.emissive_tint.g,
+            maps.emissive_tint.b,
+            maps.emissive_strength,
+        ];
+        texture_params = [0.0, maps.studs_per_tile, 2.0, 0.0];
+    } else if item.texture.is_none() {
+        map_mask |= 64;
+        texture_params = [
+            appearance.material.atlas_index() as f32,
+            appearance.material.texture_studs(),
+            1.0,
+            0.0,
         ];
     }
     DrawUniforms {
@@ -492,6 +574,7 @@ pub(crate) fn draw_uniforms(item: &DrawItem) -> DrawUniforms {
             map_mask,
             alpha_mode,
         ],
+        texture_params,
     }
 }
 

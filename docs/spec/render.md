@@ -30,17 +30,17 @@ file maps it to the reference and lists the remaining gaps.
 | Reference shader family | Our pass | Status | Differences |
 |:--|:--|:--|:--|
 | `DefaultUnifiedPlasticFS`/`VS`, `DefaultUnifiedTiledFS`/`VS`, `DefaultUnifiedDetiledFS`, `DefaultUnifiedFlatOpaqueFS`, `DefaultUnifiedFlatPBROpaqueFS`, `DefaultUnifiedFlatTransparentFS`, `DefaultUnifiedFlatPBRTransparentFS` | `shaders/scene.wgsl` mesh pass (opaque and transparent draws) | Matched model | The reference computes the legacy light sum per vertex (`DefaultUnifiedPlasticVS`) and resumes PBR per fragment in the tiled variants; rustblox is per fragment throughout. Ambient cube, 3D lightmap/light-grid and prefiltered env cube are replaced by the snapshot's ambient colours and the procedural sky. The reference stores its lit output with a sqrt-encoded HDR convention; we render linear HDR targets and skip that output encode/decode round trip. |
-| `DefaultUnifiedGridFS`, `DefaultUnifiedWangFS`, `DefaultUnifiedWangFallbackFS`, `DefaultUnifiedTiledDitheredFS`, `DefaultUnifiedDetiledDitheredFS`, `DefaultUnifiedTiledHideAllRepFS`, `DefaultUnifiedTiledHideDiffuseRepFS`, `DefaultUnifiedTiledEmissiveHideDiffuseRepFS`, `DefaultMaterialVariantDitheredDepthFS` | `shaders/scene.wgsl` material path | Partial | These are pattern/tiling/dithering permutations of the same lighting model. rustblox materials have no procedural tiling or dithered LOD, so only the shared shading model applies. |
+| `DefaultUnifiedGridFS`, `DefaultUnifiedWangFS`, `DefaultUnifiedWangFallbackFS`, `DefaultUnifiedTiledDitheredFS`, `DefaultUnifiedDetiledDitheredFS`, `DefaultUnifiedTiledHideAllRepFS`, `DefaultUnifiedTiledHideDiffuseRepFS`, `DefaultUnifiedTiledEmissiveHideDiffuseRepFS`, `DefaultMaterialVariantDitheredDepthFS` | `shaders/scene.wgsl` material path, `MaterialTextures` atlases | Partial | rustblox samples the documented material maps with a single planar world-space projection per face and has no Wang-tile detiling, dithered LOD or procedural tiling permutation. The lighting model is shared with the unified shaders. |
 | `DefaultModelLodFS`/`VS`, `DefaultUnifiedModelLodFS`/`VS`, `ModelLodDepthFS`/`VS`, `DefaultDepthFS`/`VS_`, `DefaultUnifiedModelLodVS`, `DefaultSurfaceAppearanceDitheredDepth*` | scene pass meshes, `shaders/shadow.wgsl` | Partial | rustblox draws each part's own mesh; there is no LOD selection or separate depth prepass, and the shadow pass uses the same geometry as the visible pass. |
 | `DefaultUnifiedDetiledFS`, `DetileTransparentShadowFS_`, `ImageProcessAlphaFS` | decals in `scene.wgsl` | Partial | Decals sample their albedo through the scene shader; there is no detiling, alpha/decal post pass or transparent-shadow detiling. |
 | `DefaultUnifiedSurfaceAppearanceFS`/`VS`, `DefaultUnifiedSurfaceAppearanceEditableImageFS` | `shaders/scene.wgsl` `SurfaceAppearance` path | Matched model | Same map roles; no editable-image or resample-mode permutation. |
 | `DefaultUnifiedNeonFS`/`VS`, `DefaultUnifiedNeonInGuiFS`, `DefaultUnifiedNeonFFlagRenderMobileNeonHighlightFixFS` | `shaders/scene.wgsl` unlit emission path | Matched model | The reference blends the fog/environment colour by distance; we blend to `FogColor` by the same visibility and keep the emission unlit. The mobile highlight-fix permutation is not modelled. |
 | `DefaultUnifiedGlassFS`, `DefaultUnifiedGlassTintFS`, `DefaultUnifiedGlassTransparentFS`, `DefaultUnifiedForcefieldFS` | `shaders/scene.wgsl` transparent and additive paths | Partial | Glass refraction and tint layers and the animated ForceField pattern are not implemented; both draw as blended surfaces. |
 | `DefaultShadowFS`, `DefaultNewShadowFS_`, `DefaultShadowGeomVS_`, `DefaultShadowGeomWithUvOffsetVS_`, `ShadowEvsmClearFS`, `ShadowEvsmRemapFS`, `ShadowEvsmHBlurDFS_*`, `ShadowEvsmVBlurLFS_*`, `ShadowBlurFS`, `ShadowBlurMarkFS` | `shaders/shadow.wgsl`, `shaders/shadow_transmit.wgsl`, EVSM sampling in `scene.wgsl` and `terrain.wgsl` | Matched model | The reference stores and blurs four EVSM moments in separate passes; we accumulate positive moments over the 12-tap footprint in the shading pass. Transparent casters keep their separate transmittance target. Local-light shadow maps are not implemented. |
-| `SmoothClusterFSUnified`/`VSUnified`, `SmoothClusterFS_TextureArrays`, `SmoothClusterShadowFS_`, `GrassFSUnified`, `GrassVSUnified`, `GrassHQVSWindDepth` | `shaders/terrain.wgsl` solid terrain | Partial | We have per-chunk vertex colour and no 3D lightmap, grass blades, wind or texture arrays. The lighting, shadow and fog model match. |
-| `SmoothWaterFSUnified`/`VSUnified`, `SmoothWaterFSClippedUnifiedFlow` | `shaders/terrain.wgsl` water path | Partial | Water uses the reference Fresnel response and fog, but one analytic wave instead of the normal-map flow and refraction of the reference. |
-| `SkyFS`/`VS`, `SkyLinearFS`, `SkyRGBEFS`, `AdvSkyFS`/`VS`, `AdvSkyLinearFS`, `AdvSkyEnvFS`, `AdvSkyRGBEFS` | `shaders/sky.wgsl`, `common.wgsl` `sky_gradient`/`procedural_sky` | Partial | The reference tints a six-face skybox by a top/bottom gradient and an exposure-scaled atmosphere term. We have no skybox payload, so a fixed procedural gradient with sun, moon and stars stands in; `EnvironmentDiffuseScale` samples that gradient as sky irradiance. |
-| `AdvSunFS`/`VS`, `AdvStarsFS`/`VS` | `common.wgsl` sun/moon discs and star sheet | Partial | Angular sizes and star density come from `rendering.md` §3.13; the reference draws textured billboards. |
+| `SmoothClusterFSUnified`/`VSUnified`, `SmoothClusterFS_TextureArrays`, `SmoothClusterShadowFS_`, `GrassFSUnified`, `GrassVSUnified`, `GrassHQVSWindDepth` | `shaders/terrain.wgsl` solid terrain | Partial | Each terrain vertex carries its dominant material; the shader samples the material atlas in world space and multiplies the palette colour. No 3D lightmap, grass blades or wind. The lighting, shadow and fog model match. |
+| `SmoothWaterFSUnified`/`VSUnified`, `SmoothWaterFSClippedUnifiedFlow` | `shaders/terrain.wgsl` water path | Partial | Water samples two scrolling copies of the official water normal map, combines them with the analytic wave normal, and reflects the real skybox through the reference Fresnel response. Refraction and the flow-map permutation are still absent. |
+| `SkyFS`/`VS`, `SkyLinearFS`, `SkyRGBEFS`, `AdvSkyFS`/`VS`, `AdvSkyLinearFS`, `AdvSkyEnvFS`, `AdvSkyRGBEFS` | `shaders/sky.wgsl`, `gpu/sky.rs`, `common.wgsl` `sky_gradient`/`procedural_sky` | Matched model | The six `Sky` faces become a `Rgba8Unorm` cubemap in WebGPU face order and are gamma-2 decoded per the reference's `(2 * colour)^2` decode. `SkyboxOrientation` rotates the sampled direction; the atmosphere adds a horizon veil and sun glare. The reference's top/bottom gradient tint is approximated by that veil, and the procedural gradient remains the fallback when faces are missing. |
+| `AdvSunFS`/`VS`, `AdvStarsFS`/`VS` | `common.wgsl` sun/moon discs and star sheet, `shaders/sky.wgsl` textured sprites | Matched model | `SunTextureId`/`MoonTextureId` sprites are drawn in the tangent plane at `SunAngularSize`/`MoonAngularSize`; `StarCount` selects the density of the deterministic star sheet; `CelestialBodiesShown` hides all three. |
 | `CloudsVS`, `CloudsCompFS`, `CloudsCompSingleTapFS`, `CloudsWindFS`, `CloudsWind2dFS`, `CloudsBsmFS`, `CloudsSunCoverFS`, `CloudsDistFS`, `CloudsClearToSkyColorFS` | — | Not implemented | No volumetric cloud model or cloud shadow map. |
 | `ParticleCustomFS`/`VS`, `ParticleCustomVS_Soft`, `ParticleCurveFS`/`VS`, `ParticleCurveAddFS`, `ParticleCurveModulateFS`, `ParticleCurveCrazyFS`, `ParticleLightingFS`/`VS`, `TrailFS`, `TrailFSLight`, `TrailFSLightUnified`, `TrailVS`, `TrailVSLight`, `TrailVSLightUnified` | `shaders/effects.wgsl` | Partial | Our effects pass covers the billboard/ribbon geometry, layered textures, lighting influence and fog fade. The reference's `LightingAtlas` 3D grid, soft-particle depth fade and curve-driven blend modes are not modelled. |
 | `ImageProcessFS`, `ImageProcessBloomFS`, `ImageProcessBlurBloomFS`, `ImageProcessAlphaFS`, `ImageProcessLQNeonFS` | `shaders/tonemap.wgsl`, `shaders/bloom.wgsl`, `post.rs` | Matched curve, partial chain | The reference applies its rational curve per channel, then a 3×3 colour matrix with per-channel offsets. We match the curve, exposure placement and sRGB encode; corrections use the display-referred formula in `rendering.md` §3.12.6 and bloom uses a bright pass plus Gaussian rather than the reference's `sqrt(Σ x²·4)` composite. |
@@ -253,6 +253,93 @@ The reference multiplies particle colour and alpha by the fog visibility
 (`_502`), fading out with distance instead of tinting towards the fog colour.
 `effects.wgsl` does the same, and its ambient composition follows §2.3.
 
+### 2.11 Sky and atmosphere — `SkyFS`/`SkyVS`, `AdvSkyFS`
+
+`gpu/sky.rs` uploads the six `Sky` face images as one `Rgba8Unorm`
+cubemap in WebGPU layer order (`+X, -X, +Y, -Y, +Z, -Z`). The shader
+reconstructs the view direction from `inv_view_proj`, applies
+`SkyboxOrientation` (degrees, `XYZ` Euler) as the inverse rotation, samples the
+cube and squares the texel:
+
+```text
+sampled = texture(cube, inverse(orientation) * direction)
+sky = sampled.rgb^2
+```
+
+The square is the same gamma-2 decode the reference sky fragment shader
+performs before its exposure scale. `SunTextureId`/`MoonTextureId` are drawn
+as tangent-plane sprites at `SunAngularSize`/`MoonAngularSize`; the tangent
+basis is built from the celestial direction. Stars use the deterministic
+`star_sheet` and a density threshold `1 - StarCount/45000`. When faces are
+missing the procedural gradient from `rendering.md` §3.13 stands in, with the
+same celestial rules. The default face references and sun/moon images are the
+reflection defaults (`rbxasset://textures/sky/sky512_*.tex`,
+`rbxasset://sky/sun.jpg`, `rbxasset://sky/moon.jpg`), loaded at runtime from the
+content packages and never committed.
+
+An `Atmosphere` veils the horizon by `Haze` (hardness from `Offset`) and adds
+`Glare * cos(sun)^32`; the fog path is unchanged. Evidence:
+`sky_cubemap_samples_the_face_for_the_view_direction` renders six solid face
+colours and checks the +Z, -Z and 180°-rotated samples, and
+`target/headless/materials/materials-after.png` shows the default skybox.
+
+Differs by: no top/bottom gradient tint pass and no cloud model; the procedural
+fallback's exact colours remain rustblox choices.
+
+### 2.12 Material maps and `MaterialVariant`
+
+Every material owns one 128×128 tile in three atlases (`material_texture.rs`):
+diffuse, tangent-space normal and specular mask. `Material::atlas_index`
+selects the tile. The host loads the official maps from
+`PlatformContent/pc/textures/<family>/{diffuse,normal,specular}.dds` at
+runtime and replaces the generated tile; a missing map keeps the deterministic
+generated pattern, so a stock install is still textured and no asset bytes are
+committed. `MaterialService` `<Material>Name` overrides and a part's
+`MaterialVariant` select a `MaterialVariant` whose `BaseMaterial` matches; its
+`ColorMap`, `NormalMap`, `RoughnessMap`, `MetalnessMap`, `EmissiveMask`,
+`EmissiveTint`, `EmissiveStrength` and `StudsPerTile` replace the generated
+tile for that part. `Texture`/`Decal` children keep their own face UVs and are
+drawn after the base surface.
+
+Surface maps use a planar projection chosen by the dominant world normal:
+
+```text
+uv = (world.xz | world.zy | world.xy) / StudsPerTile
+albedo = (Color * map.rgb)^2
+```
+
+The normal map's decoded `(x, y, z)` is rotated into world space by the same
+projection basis. The specular mask scales the sun/moon and environment
+specular response by `mix(0.5, 1.5, mask.r)`. Gamma-2 decoding is manual for
+all colour maps; the GPU texture formats are UNORM.
+
+Evidence: `material_texture` tests check determinism, per-material coverage,
+non-flat patterns and one-tile override; the ignored
+`gpu_screenshots_material_terrain_and_water` checks textured grass, brick and a
+reflecting water surface and writes `target/headless/materials/terrain-after.png`.
+
+Differs by: the reference's Wang tiling, detiling and dithered LOD; the 2022
+generated material atlas is approximated by the generated patterns when the
+classic official maps are absent.
+
+### 2.13 Terrain materials and water normals — `SmoothClusterFSUnified`, `SmoothWaterFSUnified`
+
+`TerrainVertex` carries the dominant material; chunk meshing fills it from the
+surface-nets vertex weights, so an edit updates the atlas tile without a
+per-chunk colour table. `terrain.wgsl` samples the material diffuse and normal
+tiles in world space, multiplies the gamma-2 palette colour, and applies the
+same specular mask as parts. Water uses the `Water` tile as a normal map:
+two copies scroll at different rates and scales, combine with the analytic
+wave normal, and reflect the real skybox through the reference Fresnel term.
+
+Evidence: `gpu_screenshots_material_terrain_and_water` writes
+`target/headless/materials/terrain-after.png` and checks a green textured
+grass surface, a varied brick wall and a reflecting water region;
+`renders_a_terrain_shadow` keeps the shadow path green.
+
+Differs by: no terrain texture arrays, top/side/bottom atlas slices, grass
+blades, wind or screen-space water refraction.
+
 ## 3. Reference parameters adopted
 
 | Parameter | Value | Where |
@@ -268,36 +355,48 @@ The reference multiplies particle colour and alpha by the fog visibility
 | Authored colour decode | `albedo = colour^2` (gamma-2 encoded) | `scene.wgsl`, `terrain.wgsl`, `effects.wgsl` |
 | EVSM moment exponent | `8.0` | `common.wgsl` |
 | Water Fresnel | `0.78 - 2.5*|n_dot_v| + 0.3`, scaled by reflectance | `terrain.wgsl` |
+| Material atlas | 128-pixel tiles, 8×8 grid, half-texel inset | `material_texture.rs`, `common.wgsl` |
+| Star sheet density | 45000 cells; threshold `1 - StarCount/45000` | `common.wgsl` |
+| Sky face order | `+X, -X, +Y, -Y, +Z, -Z` | `gpu/sky.rs`, `scene.rs` `SkyFace` |
+| Default sky faces | `rbxasset://textures/sky/sky512_{rt,lf,up,dn,ft,bk}.tex` | reflection defaults, loaded at runtime |
 
 ## 4. Before/after evidence
 
-The demo place `/tmp/demo.rbxlx` (a grass base, eight Neon blocks in a ring,
-one `Highlight` and a `PointLight`) is rendered at 1280×720. The ignored test
-`gpu::tests::gpu_screenshots_render_reference` writes the current frame to
-`target/render-reference-after.png`; `target/render-reference-before.png` was
-produced by the parent revision's demo screenshot test (the same scene and
-camera) before the shader changes and is kept for comparison. Both images are build outputs under the git-ignored
-`target/` directory and are never committed.
+The place `target/headless/materials/materials-demo.rbxlx` is a 220×220 grass
+terrain block with a slate outcrop and pond (serialised into the `Terrain`
+instance), an 28×16 Brick wall and a 5×20 Slate pillar, rendered at 1280×720
+with the default skybox. `materials-before.png` is the parent revision's
+renderer (flat material colours, procedural sky); `materials-after.png` is the
+current renderer with the generated material atlas and the default skybox.
+The ignored `headless_materials_and_sky_capture` test rebuilds the after image.
+The GPU test `gpu_screenshots_material_terrain_and_water` renders the terrain
+and water variant to `target/headless/materials/terrain-after.png`.
 
-The frame covers the matched passes 2.1–2.7: the tonemapped sky and sun, the
-grass base under outdoor ambient and the sun, the Neon ring under the unlit
-path with fog, the highlight composite, and the blocks' sun shadows.
+Both captures and the place are build outputs under the git-ignored `target/`
+directory and are never committed.
 
 Observed differences (mean of sampled regions, sRGB bytes):
 
 | Region | Before | After | Cause |
 |:--|--:|--:|:--|
-| Sky (horizon band) | 197, 211, 229 | 215, 221, 226 | per-channel reference curve, exposure placement |
-| Grass base | 60, 90, 74 | 24, 90, 49 | gamma-2 albedo decode, no `1/pi` diffuse |
-| Blue Neon pixels | 165, 199, 243 (5118 px) | 142, 208, 238 (3410 px) | gamma-2 albedo, per-channel curve |
+| Sky (horizon band, 600..900 × 250..320) | 210, 217, 226 | 163, 211, 220 | real `sky512` cubemap, gamma-2 decode |
+| Brick wall (100..700 × 430..520) | 119, 67, 42 | 84, 47, 30 | generated brick map multiplied into the gamma-2 albedo |
+| Slate pillar (1030..1180 × 320..480) | 71, 93, 104 | 54, 72, 82 | generated slate map and normal |
+| Terrain (GPU capture) | flat palette colour | textured grass, brick and water | material atlas, planar world mapping, water normal flow |
+
+The play-session capture does not show the terrain because the in-process
+session's initial replication snapshot does not yet carry the `Terrain`
+property blobs; the terrain path is verified through the GPU capture above and
+the engine's terrain tests. That replication gap is tracked with the
+session/network slice, not with the renderer.
 
 ## 5. Gaps and open questions
 
-1. **Skybox assets.** The reference's sky is a six-face texture tinted by a
-   top/bottom gradient (`SkyFS`/`SkyVS`). Our snapshot has no sky payload, so
-   the procedural gradient in `common.wgsl` stands in and its colours are
-   rustblox choices; sky appearance will not match a place that authors a
-   `Sky` until the snapshot carries the faces.
+1. **Sky tint and clouds.** The reference's `SkyFS` also tints the faces by a
+   top/bottom gradient; rustblox approximates that with the atmosphere veil.
+   The reference's volumetric cloud model (`CloudsVS`/`CloudsCompFS`) is still
+   unimplemented, although the default skybox face images themselves already
+   contain the stock cloud layer.
 2. **Colour matrix.** `ImageProcessFS` applies a 3×3 matrix plus offsets after
    the curve. We apply the public `ColorCorrectionEffect` formula in display
    space instead; the two differ for extreme saturation/contrast values.
@@ -311,15 +410,24 @@ Observed differences (mean of sampled regions, sRGB bytes):
    colour plus the procedural sky, and local lights are a capped list.
 6. **SSAO.** The reference has an SSAO chain; we hard-code `occ = 0`.
 7. **Glass, ForceField, decals and terrain detail.** Refraction, the
-   ForceField pattern, detiling and grass/wind remain our approximations.
+   ForceField pattern, detiling, terrain texture arrays and grass/wind remain
+   our approximations. Official material maps are used where the content
+   packages ship them; otherwise the generated atlas tile stands in for the
+   2022 generated material pack, which is not shipped in this client's
+   packages.
 8. **Colour-map encoding.** We now assume colour maps are gamma-2 encoded,
    as the reference's decode implies. A place that ships linear colour maps
    would look darker than authored; the reference has the same assumption.
-8. **UI.** Reference `UIFS`/`ImGui` shading is not part of our chrome by
+9. **UI.** Reference `UIFS`/`ImGui` shading is not part of our chrome by
    design; `overlay.wgsl` implements the rustblox design system.
-9. **World-space GUI.** `SurfaceGui` and `BillboardGui` canvases are authored
+10. **World-space GUI.** `SurfaceGui` and `BillboardGui` canvases are authored
    from `docs/spec/world-gui.md`. They rasterise through the 2D overlay into
    display-referred textures and composite after the tone curve, with a manual
    scene-depth test for non-`AlwaysOnTop` quads. The reference's world-UI pass
    has no separate named shader family we can match; its exact depth bias and
    lightmap sampling are open questions there.
+11. **Session terrain replication.** The in-process play session's initial
+    snapshot omits the `Terrain` blobs, so `player play` captures show no
+    terrain even though the engine's terrain tests and the GPU tests do. The
+    renderer is ready; the session/network slice needs to replicate the
+    terrain properties.

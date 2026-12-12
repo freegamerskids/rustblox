@@ -41,6 +41,8 @@ struct FrameUniforms {
     lighting_params: vec4<f32>,      // attenuation mode, brightness, technology, ambient maximum
     sky_params: vec4<f32>,           // sun cos radius, moon cos radius, star fade, specular flag
     water_params: vec4<f32>,         // wave size, wave speed per minute, reflectance, time
+    sky_orientation: mat3x3<f32>,    // inverse SkyboxOrientation
+    sky_celestial: vec4<f32>,        // star count, celestial bodies, sky faces, sprite mask
 };
 
 struct DrawUniforms {
@@ -51,6 +53,7 @@ struct DrawUniforms {
     emission: vec4<f32>,     // rgb, w unlit flag
     emissive: vec4<f32>,     // SurfaceAppearance emissive tint rgb, w strength
     flags: vec4<u32>,        // double sided, additive, map mask, alpha mode
+    texture_params: vec4<f32>,  // x material tile, y studs per tile, z uv mode, w unused
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -59,6 +62,14 @@ struct DrawUniforms {
 @group(0) @binding(3) var shadow_sampler: sampler;
 @group(0) @binding(4) var shadow_transmittance: texture_2d<f32>;
 @group(0) @binding(5) var shadow_transmittance_sampler: sampler;
+@group(0) @binding(6) var env_cube: texture_cube<f32>;
+@group(0) @binding(7) var sky_sampler: sampler;
+@group(0) @binding(8) var sun_texture: texture_2d<f32>;
+@group(0) @binding(9) var moon_texture: texture_2d<f32>;
+@group(0) @binding(10) var material_diffuse: texture_2d<f32>;
+@group(0) @binding(11) var material_normal: texture_2d<f32>;
+@group(0) @binding(12) var material_specular: texture_2d<f32>;
+@group(0) @binding(13) var material_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: DrawUniforms;
 @group(2) @binding(0) var albedo_texture: texture_2d<f32>;
 @group(2) @binding(1) var albedo_sampler: sampler;
@@ -263,6 +274,28 @@ fn ambient_irradiance(normal: vec3<f32>) -> vec3<f32> {
     return min(ambient, vec3<f32>(frame.lighting_params.w)) + shift;
 }
 
+/// The radiance arriving from `direction`: the real skybox when the host
+/// supplied one, the procedural gradient otherwise.
+fn environment_radiance(direction: vec3<f32>, sun_direction: vec3<f32>, moon_direction: vec3<f32>) -> vec3<f32> {
+    if frame.sky_celestial.z >= 0.5 {
+        let rotated = normalize(frame.sky_orientation * direction);
+        let sample = textureSampleLevel(env_cube, sky_sampler, rotated, 0.0).rgb;
+        return sample * sample;
+    }
+    return procedural_sky(
+        direction,
+        sun_direction,
+        moon_direction,
+        frame.sun_color.rgb,
+        frame.sun_direction.w,
+        frame.moon_direction.w,
+        frame.sky_params.x,
+        frame.sky_params.y,
+        frame.sky_celestial.x,
+        frame.sky_celestial.y,
+    );
+}
+
 @fragment
 fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     let technology = i32(frame.lighting_params.z + 0.5);
@@ -270,7 +303,11 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
     let additive = draw.flags.y != 0u;
     let map_mask = draw.flags.z;
     let has_surface = (map_mask & 16u) != 0u;
+    let has_variant = (map_mask & 32u) != 0u;
+    let has_atlas = (map_mask & 64u) != 0u;
     let alpha_mode = draw.flags.w;
+    let atlas_layer = draw.texture_params.x;
+    let material_scale = max(draw.texture_params.y, 0.05);
     let face = select(-1.0, 1.0, front_facing);
     var n = normalize(input.world_normal) * face;
     if has_surface && (map_mask & 1u) != 0u {
@@ -288,9 +325,52 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         n = normalize(
             tangent * tangent_sample.x + bitangent * tangent_sample.y + n * tangent_sample.z
         );
+    } else if has_variant && (map_mask & 1u) != 0u {
+        n = planar_plain_normal(
+            normal_texture,
+            surface_sampler,
+            input.world_position,
+            n,
+            material_scale,
+        );
+    } else if has_atlas && (map_mask & 1u) != 0u {
+        n = planar_atlas_normal(
+            material_normal,
+            material_sampler,
+            atlas_layer,
+            input.world_position,
+            n,
+            material_scale,
+        );
     }
     let v = normalize(frame.camera_position.xyz - input.world_position);
-    let sampled = textureSample(albedo_texture, albedo_sampler, input.uv);
+    var sampled: vec4<f32>;
+    if has_atlas {
+        sampled = vec4<f32>(
+            sample_planar_atlas(
+                material_diffuse,
+                material_sampler,
+                atlas_layer,
+                input.world_position,
+                n,
+                material_scale,
+            ),
+            1.0,
+        );
+    } else if has_variant {
+        sampled = vec4<f32>(
+            sample_planar_plain(
+                albedo_texture,
+                albedo_sampler,
+                input.world_position,
+                n,
+                material_scale,
+            ),
+            1.0,
+        );
+    } else {
+        sampled = textureSample(albedo_texture, albedo_sampler, input.uv);
+    }
     // Authored colours and colour maps are gamma-2 encoded; the reference
     // material shaders decode them with `(2 * colour)^2`.
     let encoded = draw.albedo.rgb * sampled.rgb;
@@ -321,9 +401,29 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         // The reference remaps the roughness map's green channel into
         // [0.089, 1] so a black texel is not a perfect mirror.
         roughness = 0.089 + 0.911 * textureSample(roughness_texture, surface_sampler, input.uv).g;
+    } else if has_variant && (map_mask & 2u) != 0u {
+        let uv = fract(planar_uv(input.world_position, n, material_scale));
+        roughness = 0.089
+            + 0.911 * textureSampleLevel(roughness_texture, surface_sampler, uv, 0.0).g;
     }
     if has_surface && (map_mask & 4u) != 0u {
         metalness = textureSample(metalness_texture, surface_sampler, input.uv).b;
+    } else if has_variant && (map_mask & 4u) != 0u {
+        let uv = fract(planar_uv(input.world_position, n, material_scale));
+        metalness = textureSampleLevel(metalness_texture, surface_sampler, uv, 0.0).b;
+    }
+    var specular_balance = 1.0;
+    if has_atlas {
+        specular_balance = mix(
+            0.5,
+            1.5,
+            sample_atlas(
+                material_specular,
+                material_sampler,
+                atlas_layer,
+                planar_uv(input.world_position, n, material_scale),
+            ).r,
+        );
     }
     roughness = clamp(roughness, 0.02, 1.0);
     metalness = clamp(metalness, 0.0, 1.0);
@@ -331,6 +431,10 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
     var emission = draw.emission.rgb;
     if has_surface && (map_mask & 8u) != 0u {
         let mask = textureSample(emissive_texture, surface_sampler, input.uv).r;
+        emission = emission + draw.emissive.rgb * mask * draw.emissive.w;
+    } else if has_variant && (map_mask & 8u) != 0u {
+        let uv = fract(planar_uv(input.world_position, n, material_scale));
+        let mask = textureSampleLevel(emissive_texture, surface_sampler, uv, 0.0).r;
         emission = emission + draw.emissive.rgb * mask * draw.emissive.w;
     }
     var shaded = emission;
@@ -386,6 +490,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
                         * light.color.rgb * radiance;
             }
         }
+        specular_energy = specular_energy * specular_balance;
         // The reference multiplies albedo by the accumulated diffuse light
         // without a 1/pi, and scales only the metal part away.
         let diffuse = albedo * (vec3<f32>(1.0) - vec3<f32>(metalness)) * diffuse_energy;
@@ -393,18 +498,10 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         shaded = diffuse + specular_energy + ambient + emission;
         if specular_enabled {
             let reflected = reflect(-v, n);
-            let env = procedural_sky(
-                reflected,
-                sun_direction,
-                moon_direction,
-                frame.sun_color.rgb,
-                frame.sun_direction.w,
-                frame.moon_direction.w,
-                frame.sky_params.x,
-                frame.sky_params.y,
-            );
+            let env = environment_radiance(reflected, sun_direction, moon_direction);
             let response = environment_brdf(f0, roughness, n_dot_v);
-            shaded = shaded + env * response * frame.atmosphere_params.z;
+            shaded = shaded
+                + env * response * frame.atmosphere_params.z * specular_balance;
             let reflectance = clamp(draw.material.z * draw.material.w, 0.0, 1.0);
             shaded = mix(shaded, env, reflectance);
         }

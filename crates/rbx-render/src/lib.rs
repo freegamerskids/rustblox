@@ -19,6 +19,7 @@ mod effects;
 mod lighting;
 mod local_light;
 mod material;
+mod material_texture;
 mod mesh;
 mod post;
 mod quality;
@@ -53,6 +54,9 @@ pub use local_light::{
     face_direction, falloff, spot_cone, surface_light_sample_count,
 };
 pub use material::{Material, MaterialCategory, MaterialProperties};
+pub use material_texture::{
+    MATERIAL_ATLAS_COLUMNS, MATERIAL_ATLAS_ROWS, MATERIAL_TILE_SIZE, MaterialTextures,
+};
 pub use mesh::{Bounds, MeshData, MeshError, PartShape, clamp_part_size, primitive_mesh};
 pub use post::{
     Bloom, Blur, ColorCorrection, ColorGrading, ColorLut, ColorLutError, DepthOfField,
@@ -65,9 +69,10 @@ pub use quality::{
 };
 pub use scene::{
     Appearance, DecalDraw, DecalPlacement, DrawItem, FrameInput, Geometry, Highlight,
-    HighlightDepthMode, HighlightTargets, MAX_HIGHLIGHTS, OverlayPlacement, RenderSnapshot,
-    ResampleMode, Scene, ScenePart, SurfaceAlphaMode, SurfaceMaps, TerrainDraw, TerrainMeshData,
-    TerrainVertex, TextureData, WATER_WAVELENGTH, WaterAppearance, water_wave_height,
+    HighlightDepthMode, HighlightTargets, MAX_HIGHLIGHTS, MaterialMaps, OverlayPlacement,
+    RenderSnapshot, ResampleMode, Scene, ScenePart, Sky, SkyFace, SurfaceAlphaMode, SurfaceMaps,
+    TerrainDraw, TerrainMeshData, TerrainVertex, TextureData, WATER_WAVELENGTH, WaterAppearance,
+    water_wave_height,
 };
 pub use transparency::{
     RenderPass, decal_alpha, decal_effective_transparency, effective_transparency,

@@ -21,7 +21,7 @@ pub(crate) const CACHE_LIMIT: usize = 512;
 
 /// The vertex layout consumed by `terrain.wgsl`.
 pub(crate) fn terrain_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 3] = [
+    const ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
         wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Float32x3,
             offset: 0,
@@ -37,9 +37,14 @@ pub(crate) fn terrain_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
             offset: 24,
             shader_location: 2,
         },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32,
+            offset: 36,
+            shader_location: 3,
+        },
     ];
     wgpu::VertexBufferLayout {
-        array_stride: 36,
+        array_stride: 40,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &ATTRIBUTES,
     }
@@ -354,6 +359,7 @@ struct TerrainVertex {
     position: [f32; 3],
     normal: [f32; 3],
     color: [f32; 3],
+    material: f32,
 }
 
 fn upload_terrain(device: &wgpu::Device, mesh: &Arc<TerrainMeshData>) -> Option<GpuMesh> {
@@ -367,6 +373,7 @@ fn upload_terrain(device: &wgpu::Device, mesh: &Arc<TerrainMeshData>) -> Option<
             position: [vertex.position.x, vertex.position.y, vertex.position.z],
             normal: [vertex.normal.x, vertex.normal.y, vertex.normal.z],
             color: [vertex.color.r, vertex.color.g, vertex.color.b],
+            material: vertex.material.atlas_index() as f32,
         })
         .collect();
     let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -391,6 +398,14 @@ fn upload_terrain(device: &wgpu::Device, mesh: &Arc<TerrainMeshData>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::{MeshCache, MeshKey, vertex_layout};
+
+    #[test]
+    fn terrain_vertex_layout_matches_the_struct() {
+        let layout = super::terrain_vertex_layout();
+        assert_eq!(layout.array_stride, 40);
+        assert_eq!(layout.attributes.len(), 4);
+        assert_eq!(layout.attributes[3].offset, 36);
+    }
 
     #[test]
     fn vertex_layout_matches_the_struct() {
