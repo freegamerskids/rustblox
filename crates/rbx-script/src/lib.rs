@@ -11,10 +11,13 @@
 //! caller supplies the instance tree. The Luau-facing environment follows
 //! `docs/spec/script-host.md`.
 
+mod analytics_api;
 mod anim;
 mod anim_api;
 mod api;
+mod asset_service_api;
 mod audio;
+mod avatar_editor_api;
 mod badge_api;
 mod camera_api;
 mod character;
@@ -42,7 +45,9 @@ mod metadata;
 mod mouse;
 mod net;
 mod pathfinding_api;
+mod place_settings_api;
 mod require;
+mod selector;
 mod services;
 mod services_api;
 mod settings;
@@ -52,6 +57,7 @@ mod style_api;
 mod task;
 mod terrain;
 mod terrain_api;
+mod test_service_api;
 mod text;
 mod textchat;
 mod tool_api;

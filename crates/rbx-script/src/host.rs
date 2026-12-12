@@ -361,6 +361,10 @@ pub(crate) struct HostState {
     pub(crate) web_api: Option<Rc<dyn crate::web_api::WebApi>>,
     /// Calls parked until their content phase snapshot is terminal.
     pub(crate) content_waits: Vec<crate::content::ContentWait>,
+    /// Per-asset decryption keys registered through `ContentProvider`.
+    pub(crate) content_asset_keys: std::collections::BTreeMap<i64, String>,
+    /// The fallback decryption key registered through `ContentProvider`.
+    pub(crate) content_default_key: Option<String>,
     /// Remote-function callbacks assigned on the server.
     pub(crate) on_server_invoke: HashMap<Ref, Function>,
     /// Remote-function callbacks assigned on the client.
@@ -375,6 +379,9 @@ pub(crate) struct HostState {
     pub(crate) service_host: crate::services::HostServices,
     /// The persisted user settings shared with the engine.
     pub(crate) settings_store: Rc<RefCell<rbx_services::settings::SettingsStore>>,
+    /// The per-place settings behind `PlaceSettings`.
+    pub(crate) place_settings_store:
+        Rc<RefCell<rbx_services::place_settings::PlaceSettingsStore>>,
     /// The Lua tables of the settings surface.
     pub(crate) settings_binding: Option<crate::settings::SettingsBinding>,
     /// The input provider installed by the integration layer.
@@ -579,6 +586,8 @@ impl HostState {
             content: None,
             web_api: None,
             content_waits: Vec::new(),
+            content_asset_keys: std::collections::BTreeMap::new(),
+            content_default_key: None,
             on_server_invoke: HashMap::new(),
             on_client_invoke: HashMap::new(),
             remote_calls: HashMap::new(),
@@ -588,6 +597,9 @@ impl HostState {
             services: None,
             service_host: crate::services::HostServices::default(),
             settings_store: Rc::new(RefCell::new(rbx_services::settings::SettingsStore::new())),
+            place_settings_store: Rc::new(RefCell::new(
+                rbx_services::place_settings::PlaceSettingsStore::new(),
+            )),
             settings_binding: None,
             input: None,
             input_service: None,
@@ -1926,6 +1938,26 @@ impl ScriptContext {
     /// Fires script-visible changes host code wrote to the settings store.
     pub fn flush_user_settings(&mut self) -> Result<(), ScriptError> {
         crate::settings::flush_changes(&self.lua, &self.state)
+    }
+
+    /// The place settings store this context exposes through `PlaceSettings`.
+    pub fn place_settings_store(
+        &self,
+    ) -> Rc<RefCell<rbx_services::place_settings::PlaceSettingsStore>> {
+        Rc::clone(&self.state.borrow().place_settings_store)
+    }
+
+    /// Replaces the place settings store.
+    ///
+    /// The player calls this before boot with the store loaded from the data
+    /// directory for the current place, so the first accessor already reads
+    /// the persisted values. The registered methods capture the host, not the
+    /// store, so no reinstall is needed.
+    pub fn set_place_settings_store(
+        &mut self,
+        store: Rc<RefCell<rbx_services::place_settings::PlaceSettingsStore>>,
+    ) {
+        self.state.borrow_mut().place_settings_store = store;
     }
 
     /// The Lua state, for in-crate tests and host helpers.

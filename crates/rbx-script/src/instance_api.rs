@@ -1288,6 +1288,93 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         let (descendant, _) = instance_self(&descendant)?;
         Ok(instance.is_ancestor_of(&descendant))
     });
+    method!(state, "FindFirstDescendant", |_,
+                                            (this, _name): (
+        AnyUserData,
+        String
+    )| {
+        let (_instance, _) = instance_self(&this)?;
+        // The reference client disables this method; the class reference says
+        // to use the recursive form of FindFirstChild instead.
+        Err::<Value, _>(mlua::Error::RuntimeError(
+            "FindFirstDescendant is not enabled".to_owned(),
+        ))
+    });
+    method!(state, "GetActor", |lua, this: AnyUserData| {
+        let (instance, host) = instance_self(&this)?;
+        let mut node = Some(instance);
+        while let Some(current) = node {
+            if current.class_name() == "Actor" {
+                return Ok(Value::UserData(instance_value(lua, &host, &current)?));
+            }
+            node = current.parent();
+        }
+        Ok(Value::Nil)
+    });
+    method!(state, "IsPropertyModified", |_,
+                                          (this, name): (
+        AnyUserData,
+        String
+    )| {
+        let (instance, host) = instance_self(&this)?;
+        let class = instance.class_name();
+        let metadata = host.borrow().metadata.clone();
+        let Some(spec) = metadata.property_spec(class, &name) else {
+            return Err(mlua::Error::RuntimeError(format!(
+                "Invalid argument to IsPropertyModified(): Class {class} has no property named `{name}`"
+            )));
+        };
+        if !spec.readable {
+            return Err(mlua::Error::RuntimeError(format!(
+                "Invalid argument to IsPropertyModified(): {class}.{name} is write-only"
+            )));
+        }
+        if !spec.writable {
+            return Err(mlua::Error::RuntimeError(format!(
+                "Invalid argument to IsPropertyModified(): {class}.{name} is read-only"
+            )));
+        }
+        let default = metadata.default_property(class, &name);
+        let current = instance.get_property(&name);
+        Ok(match (current, default) {
+            (Some(current), Some(default)) => current != default,
+            _ => false,
+        })
+    });
+    method!(state, "QueryDescendants", |lua,
+                                          (this, selector): (
+        AnyUserData,
+        String
+    )| {
+        let (instance, host) = instance_self(&this)?;
+        let selector = crate::selector::Selector::parse(&selector).map_err(|error| {
+            mlua::Error::RuntimeError(format!("Instance:QueryDescendants: {error}"))
+        })?;
+        let descendants = instance.descendants();
+        let matched = selector.filter(descendants.iter());
+        let table = lua.create_table()?;
+        for (index, child) in matched.iter().enumerate() {
+            table.raw_set(
+                index + 1,
+                Value::UserData(instance_value(lua, &host, child)?),
+            )?;
+        }
+        Ok(table)
+    });
+    method!(state, "Remove", |lua, this: AnyUserData| {
+        let (instance, host) = instance_self(&this)?;
+        {
+            let state = host.borrow();
+            if state.is_protected(&instance) && !state.is_core_script_current() {
+                return Err(mlua::Error::RuntimeError(
+                    "CoreGui is protected from place scripts".to_owned(),
+                ));
+            }
+        }
+        instance.set_parent(None).lua()?;
+        flush(lua, &host)?;
+        Ok(())
+    });
     method!(state, "GetAttribute", |lua,
                                     (this, name): (
         AnyUserData,

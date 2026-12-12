@@ -62,7 +62,78 @@ pub(crate) fn install_globals(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Resul
         "UserSettings",
         lua.create_function(move |_, ()| Ok(user_settings.clone()))?,
     )?;
+    install_service_members(lua, host, &store)?;
     host.borrow_mut().settings_binding = Some(SettingsBinding { store });
+    Ok(())
+}
+
+/// Registers the `UserGameSettings` service's member functions.
+///
+/// `game:GetService("UserGameSettings")` is an ordinary reflected instance,
+/// separate from the table `settings()` returns, so it needs its own method
+/// entries. Each answers from the same [`SettingsStore`] and fires the same
+/// signals, following `docs/spec/settings.md` §3.1.
+fn install_service_members(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    store: &Rc<RefCell<SettingsStore>>,
+) -> Result<(), ScriptError> {
+    let mut methods: Vec<(&'static str, mlua::Function)> = Vec::new();
+
+    let invert_value = {
+        let store = Rc::clone(store);
+        lua.create_function(move |_, _this: mlua::AnyUserData| {
+            let inverted = store.borrow().get_bool("CameraYInverted").unwrap_or(false);
+            Ok(if inverted { -1i64 } else { 1i64 })
+        })?
+    };
+    methods.push(("GetCameraYInvertValue", invert_value));
+
+    for (member, property) in [
+        ("SetCameraYInvertVisible", "IsUsingCameraYInverted"),
+        (
+            "SetGamepadCameraSensitivityVisible",
+            "IsUsingGamepadCameraSensitivity",
+        ),
+    ] {
+        let host = Rc::clone(host);
+        let store = Rc::clone(store);
+        let function = lua.create_function(move |lua, _this: mlua::AnyUserData| {
+            set_store_value(
+                lua,
+                &host,
+                &store,
+                property,
+                SettingsValue::Bool(true),
+            )
+        })?;
+        methods.push((member, function));
+    }
+
+    let fullscreen = {
+        let store = Rc::clone(store);
+        lua.create_function(move |_, _this: mlua::AnyUserData| {
+            Ok(store.borrow().get_bool("Fullscreen").unwrap_or(false))
+        })?
+    };
+    methods.push(("InFullScreen", fullscreen));
+    let studio_mode = lua.create_function(|_, _this: mlua::AnyUserData| Ok(false))?;
+    methods.push(("InStudioMode", studio_mode));
+    let framerate_cap = lua.create_function(|_, _this: mlua::AnyUserData| Ok(60i64))?;
+    methods.push(("GetDefaultFramerateCap", framerate_cap));
+    let onboarding = lua.create_function(|_, _this: mlua::AnyUserData| Ok(false))?;
+    methods.push(("GetOnboardingCompleted", onboarding));
+    let set_onboarding =
+        lua.create_function(|_, (_this, _id, _value): (mlua::AnyUserData, String, bool)| Ok(()))?;
+    methods.push(("SetOnboardingCompleted", set_onboarding));
+
+    let mut state = host.borrow_mut();
+    for (name, function) in methods {
+        state
+            .functions
+            .service_methods
+            .insert(("UserGameSettings".to_owned(), name.to_owned()), function);
+    }
     Ok(())
 }
 

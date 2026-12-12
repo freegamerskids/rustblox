@@ -283,7 +283,166 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         ),
         latest,
     );
+
+    // Encryption-key registration. The keys are engine-side state: a fetch
+    // consults the per-asset key first and the default key second. The host
+    // records them for `ListEncryptedAssets`; decrypting a downloaded artifact
+    // is the content host's job.
+    let register_asset = {
+        let host = Rc::clone(host);
+        lua.create_function(
+            move |_, (this, asset_id, encryption_key): (AnyUserData, Value, String)| {
+                content_provider(&this, "RegisterEncryptedAsset")?;
+                let asset_id = asset_id_argument(&asset_id, "RegisterEncryptedAsset")?;
+                host.borrow_mut()
+                    .content_asset_keys
+                    .insert(asset_id, encryption_key);
+                Ok(())
+            },
+        )?
+    };
+    let unregister_asset = {
+        let host = Rc::clone(host);
+        lua.create_function(move |_, (this, asset_id): (AnyUserData, Value)| {
+            content_provider(&this, "UnregisterEncryptedAsset")?;
+            let asset_id = asset_id_argument(&asset_id, "UnregisterEncryptedAsset")?;
+            host.borrow_mut().content_asset_keys.remove(&asset_id);
+            Ok(())
+        })?
+    };
+    let register_default = {
+        let host = Rc::clone(host);
+        lua.create_function(move |_, (this, encryption_key): (AnyUserData, String)| {
+            content_provider(&this, "RegisterDefaultEncryptionKey")?;
+            host.borrow_mut().content_default_key = Some(encryption_key);
+            Ok(())
+        })?
+    };
+    let unregister_default = {
+        let host = Rc::clone(host);
+        lua.create_function(move |_, this: AnyUserData| {
+            content_provider(&this, "UnregisterDefaultEncryptionKey")?;
+            host.borrow_mut().content_default_key = None;
+            Ok(())
+        })?
+    };
+    let register_session_asset = {
+        lua.create_function(
+            move |_, (this, asset_id, _session_key): (AnyUserData, Value, String)| {
+                content_provider(&this, "RegisterSessionEncryptedAsset")?;
+                let _ = asset_id_argument(&asset_id, "RegisterSessionEncryptedAsset")?;
+                Err::<(), _>(mlua::Error::RuntimeError(
+                    "ContentProvider:RegisterSessionEncryptedAsset requires a session encryption context"
+                        .to_owned(),
+                ))
+            },
+        )?
+    };
+    let register_default_session = lua.create_function(
+        move |_, (this, _session_key): (AnyUserData, String)| {
+            content_provider(&this, "RegisterDefaultSessionKey")?;
+            Err::<(), _>(mlua::Error::RuntimeError(
+                "ContentProvider:RegisterDefaultSessionKey requires a session encryption context"
+                    .to_owned(),
+            ))
+        },
+    )?;
+    let list_encrypted = {
+        let host = Rc::clone(host);
+        lua.create_function(move |lua, this: AnyUserData| {
+            content_provider(&this, "ListEncryptedAssets")?;
+            let table = lua.create_table()?;
+            let ids: Vec<i64> = host.borrow().content_asset_keys.keys().copied().collect();
+            for (index, id) in ids.into_iter().enumerate() {
+                table.raw_set(index + 1, id)?;
+            }
+            Ok(table)
+        })?
+    };
+    functions.content_methods.insert(
+        (
+            "ContentProvider".to_owned(),
+            "RegisterEncryptedAsset".to_owned(),
+        ),
+        register_asset,
+    );
+    functions.content_methods.insert(
+        (
+            "ContentProvider".to_owned(),
+            "UnregisterEncryptedAsset".to_owned(),
+        ),
+        unregister_asset,
+    );
+    functions.content_methods.insert(
+        (
+            "ContentProvider".to_owned(),
+            "RegisterDefaultEncryptionKey".to_owned(),
+        ),
+        register_default,
+    );
+    functions.content_methods.insert(
+        (
+            "ContentProvider".to_owned(),
+            "UnregisterDefaultEncryptionKey".to_owned(),
+        ),
+        unregister_default,
+    );
+    functions.content_methods.insert(
+        (
+            "ContentProvider".to_owned(),
+            "RegisterSessionEncryptedAsset".to_owned(),
+        ),
+        register_session_asset,
+    );
+    functions.content_methods.insert(
+        (
+            "ContentProvider".to_owned(),
+            "RegisterDefaultSessionKey".to_owned(),
+        ),
+        register_default_session,
+    );
+    functions.content_methods.insert(
+        (
+            "ContentProvider".to_owned(),
+            "ListEncryptedAssets".to_owned(),
+        ),
+        list_encrypted,
+    );
     Ok(())
+}
+
+/// Requires a `ContentProvider` receiver.
+fn content_provider(this: &AnyUserData, member: &str) -> mlua::Result<()> {
+    let data = this
+        .borrow::<InstanceData>()
+        .map_err(|_| mlua::Error::RuntimeError(format!("{member} expects a ContentProvider")))?;
+    if data.instance.class_name() != "ContentProvider" {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{member} is a ContentProvider method"
+        )));
+    }
+    Ok(())
+}
+
+/// Reads an asset id argument: an integer or an `rbxassetid://` string.
+fn asset_id_argument(value: &Value, member: &str) -> mlua::Result<i64> {
+    let invalid = || {
+        mlua::Error::RuntimeError(format!(
+            "ContentProvider:{member} expects valid ContentId"
+        ))
+    };
+    match value {
+        Value::Integer(id) => Ok(*id),
+        Value::Number(id) if id.is_finite() && *id >= 0.0 && id.fract() == 0.0 => Ok(*id as i64),
+        Value::String(text) => {
+            let text = text.to_str()?.to_string();
+            let digits = text
+                .strip_prefix("rbxassetid://")
+                .unwrap_or(text.as_str());
+            digits.parse::<i64>().map_err(|_| invalid())
+        }
+        _ => Err(invalid()),
+    }
 }
 
 /// Returns the Luau function for a content method of `key` on `instance`.

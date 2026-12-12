@@ -2575,6 +2575,53 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         ),
         policy_can_view_brand_project,
     ));
+    // ScriptService:ResolveModulePath resolves a module path relative to an
+    // instance. The reference client keeps it behind the
+    // `ScriptServiceResolveModulePath` flag and raises
+    // `ScriptService:ResolveModulePath is not enabled` while the flag is off,
+    // which is the default.
+    let resolve_module_path = {
+        let host = Rc::clone(host);
+        lua.create_function(
+            move |lua, (this, relative_to, path): (AnyUserData, Value, String)| -> mlua::Result<Value> {
+                {
+                    let data = this.borrow::<InstanceData>().map_err(|_| {
+                        mlua::Error::RuntimeError(
+                            "ResolveModulePath is a ScriptService method".to_owned(),
+                        )
+                    })?;
+                    if data.instance.class_name() != "ScriptService" {
+                        return Err(mlua::Error::RuntimeError(
+                            "ResolveModulePath is a ScriptService method".to_owned(),
+                        ));
+                    }
+                }
+                let enabled = matches!(
+                    host.borrow().flags.effective("ScriptServiceResolveModulePath"),
+                    Some(crate::flags::FlagValue::Bool(true))
+                );
+                if !enabled {
+                    return Err(mlua::Error::RuntimeError(
+                        "ScriptService:ResolveModulePath is not enabled".to_owned(),
+                    ));
+                }
+                let base = dom_instance_argument(&relative_to, "ResolveModulePath", 1)?;
+                let Some(resolved) = resolve_relative_module(&base, &path) else {
+                    return Ok(Value::Nil);
+                };
+                Ok(Value::UserData(instance_api::instance_value(
+                    lua, &host, &resolved,
+                )?))
+            },
+        )?
+    };
+    methods.push((
+        (
+            "ScriptService".to_owned(),
+            "ResolveModulePath".to_owned(),
+        ),
+        resolve_module_path,
+    ));
     // Voice chat is not available to an offline client. The CoreVoiceManager
     // treats a false answer as "the user is not eligible" and leaves the voice
     // UI hidden.
@@ -2697,6 +2744,35 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         state.functions.service_methods.insert(key, function);
     }
     Ok(())
+}
+
+/// Resolves the documented relative module path form: `./Name` stays at the
+/// base, `../Name` climbs one ancestor, and dots inside a path descend through
+/// children by name. A missing segment resolves to `nil`.
+fn resolve_relative_module(base: &Instance, path: &str) -> Option<Instance> {
+    let mut node = base.clone();
+    let mut rest = path.trim();
+    while let Some(stripped) = rest.strip_prefix("./") {
+        rest = stripped;
+    }
+    while let Some(stripped) = rest.strip_prefix("../") {
+        node = node.parent()?;
+        rest = stripped;
+    }
+    if rest.is_empty() || rest == "." {
+        return Some(node);
+    }
+    if rest == ".." {
+        return node.parent();
+    }
+    for segment in rest.split('.') {
+        match segment {
+            "" | "." => {}
+            ".." => node = node.parent()?,
+            name => node = node.find_first_child(name, false)?,
+        }
+    }
+    Some(node)
 }
 
 /// Requires the receiver of a `PolicyService` method.
@@ -2899,6 +2975,10 @@ pub(crate) fn property(
 ) -> Result<Option<Value>, ScriptError> {
     let class = instance.class_name();
     match (class, key) {
+        // The live client runs no Studio test session, so the test runner is
+        // disabled. `TestService`'s class reference documents that every test
+        // API throws while this property is false.
+        ("TestService", "Enabled") => Ok(Some(Value::Boolean(false))),
         ("HttpService", "HttpEnabled") => {
             let enabled = runtime(host)
                 .and_then(|runtime| runtime.http())
@@ -2956,6 +3036,16 @@ pub(crate) fn write_member(
             }
         }
         ("HttpService", "HttpEnabled") => {
+            let _ = (lua, host);
+            if from_script {
+                Err(ScriptError::ReadOnlyProperty(name.to_owned()))
+            } else {
+                Ok(true)
+            }
+        }
+        // A live session cannot be turned into a Studio playtest from a
+        // script; only a test harness can enable the runner.
+        ("TestService", "Enabled") => {
             let _ = (lua, host);
             if from_script {
                 Err(ScriptError::ReadOnlyProperty(name.to_owned()))
