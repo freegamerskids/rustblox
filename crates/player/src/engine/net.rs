@@ -485,6 +485,17 @@ impl Session {
             let bindings = snapshot_bindings(&replica.tree, &replica.imported)?;
             let identity = Rc::new(RefCell::new(ClientIdentity::new(bindings)));
             let local_player = find_local_player(&replica.dom, join.player_id);
+            // `DisplayName` is client-only and not part of the replicated
+            // schema; the local replica takes it from the server's account
+            // data. The offline session has no account layer, so a synthetic
+            // player's display name equals its username.
+            if let Some(player) = &local_player
+                && player
+                    .get_property("DisplayName")
+                    .is_none_or(|value| matches!(&value, Variant::String(text) if text.is_empty()))
+            {
+                let _ = player.load_property("DisplayName", Variant::String(player.name()));
+            }
             copy_starter_player_scripts(&server_dom, &replica.dom, local_player.as_ref())?;
             let mut engine = Engine::with_metadata_and_content(
                 replica.dom,
@@ -705,7 +716,9 @@ fn player_id_of(index: usize) -> i64 {
 /// Creates one player on the server and parents it to `Players`.
 fn create_player(dom: &Dom, players: &Instance, index: usize) -> Result<Instance, SessionError> {
     let player = dom.create_for_load("Player")?;
-    player.load_property("Name", Variant::String(format!("Player{}", index + 1)))?;
+    let name = format!("Player{}", index + 1);
+    player.load_property("Name", Variant::String(name.clone()))?;
+    player.load_property("DisplayName", Variant::String(name))?;
     player.load_property("UserId", Variant::Int64(player_id_of(index)))?;
     player.load_property("Neutral", Variant::Bool(true))?;
     player.load_property(
