@@ -885,15 +885,49 @@ sheet from opening):
   inherits that even when the firing thread is a host thread with no owning
   script. This removed the repeated `GetFastFlag`/`CoreGui`/`SelectedCoreObject`
   "lacking capability" failures from the new menu's React handlers.
-- `Instance:GetStyled(name, selector?)` is not implemented. Foundation's
-  interactable sidebar controls call it while rendering, and the failure
-  leaves the icon controls absent; the modern in-game menu's sidebar page
-  navigation (Settings, Help, ...) is therefore not reachable headlessly from
-  the interim host. The escape menu itself mounts and the People page renders.
+- **`Instance:GetStyled` and styled property signals.** Resolved. Every
+  instance exposes `GetStyled(name, selector?)`,
+  `GetStyledPropertyChangedSignal(property)` and `StyledPropertiesChanged`.
+  `GetStyled` answers from the same resolved cascade the renderer uses, with
+  explicit-property precedence and the class default as the fallback; the
+  optional selector reads a pseudo-instance (`"::UICorner"`, `"::UIStroke
+  #Outer"`, or a bare class). `rbx-script` holds a `StyledValueProvider`; the
+  player implements it over the style resolver, and the frame driver diffs
+  successive resolutions to fire the per-property and aggregate events once
+  per changed value. Foundation's interactable sidebar controls render their
+  icons and the modern in-game menu's rail switches pages by click; the
+  Settings and Help pages are reachable headlessly (see the capture status).
   The reference `115-menu-people.png` was captured with the tabbed (legacy)
   in-game menu; the pinned desktop settings select the modern sidebar
   (`FFlagEnableInGameMenuModernization`/`EnableInGameMenuChrome`), so the
   layout family differs independently of the style-token gap.
+- **`GuiObject.Size` default.** Resolved. The all-instances fixture
+  serializes every concrete GUI class at `0, 0, 0, 0`; Studio's inserter adds
+  the familiar 100×100, which the earlier curated default had recorded as the
+  class default. Foundation's `auto-xy` rows and full-size children depend on
+  the zero minimum: with 100×100 the modern topbar's unibar row grew to a
+  100-pixel child, the People row's `NameContainer` became 100×208, and the
+  Help page's wrapped columns collapsed. The reflected default, the GUI
+  engine's `ObjectNode` default and the player's mapping fallback are zero.
+- **Automatic text measurement.** Resolved for the core UI: an unwrapped
+  automatically-sized text label measures its natural glyph width instead of
+  wrapping into a zero-width box; a wrapped one measures inside the width the
+  parent offers; a wrapped label with no parent bound measures its natural
+  line. Truncation now compares the shaped run extent, so a label sized to its
+  own `AutomaticSize` no longer loses a character to the ellipsis.
+- **GUI overlay colour space.** Resolved. The display target is encoded
+  `Rgba8Unorm`; GUI colours are display-referred sRGB fractions and are
+  written unchanged into it (a host sRGB target receives them decoded to
+  linear). The previous shader encoded them again, lifting every mid-tone:
+  the People row's `#202227` surface rendered as a grey bar and the topbar's
+  accessible-transparency surfaces were washed out.
+- **`task.cancel` of a dead thread and timer generations.** Resolved.
+  Cancelling an already-finished or already-cancelled thread is a no-op, as
+  the core UI's focus cleanup requires; a `task.delay` function starts a new
+  scheduler slice at the caller's generation depth rather than deepening the
+  event re-entrancy chain. This removed the `cannot cancel a dead thread` and
+  `Maximum re-entrancy depth (10) exceeded` reports from the menu's React
+  focus effects (`docs/spec/script-host.md` 8.5, T17 and item 50).
 - **Compiled-patch translation.** Resolved. The discrepancy was `FASTCALL`
   (opcode 68) being walked as a two-word instruction: stock `getOpLength`
   treats it as one word, so the following `GETIMPORT`/`GETUPVAL` kept its
@@ -914,9 +948,11 @@ core script confirmed the arithmetic: without the settings
 `FFlagTopBarRefactor=false`, `Chrome.Enabled()=false`; with the settings all
 four are `true`. The legacy bar draws in the before capture; with the settings
 the V2 tree mounts a `TopBarApp` `Folder` under `CoreGui` and draws its menu,
-unibar and popup host. Its Foundation surface and grouped-pill layout are still
-incomplete compared with `rbx-reference/114-ingame-default.png`; that gap is in
-the shared style host path, not in the flag source.
+unibar and popup host. Its Foundation surface and grouped-pill layout are
+still incomplete compared with `rbx-reference/114-ingame-default.png`, which
+was captured with the legacy bar; the V2 unibar row now sizes from its
+children after the GUI default and automatic-text fixes, but the pinned
+Windows layout family remains the legacy bar.
 
 The V2 path needed four host calls before it would require:
 `LinkingService:RegisterLuaUrl`/`RegisterLuaUrlWithPolicy`,
@@ -1012,16 +1048,30 @@ image is already loaded.
 
 **Capture status at the end of this burn-down.** With the desktop settings,
 `114`-style join capture shows no Luobu warning toast and no Cloud Play
-snackbar, and the leaderboard is hidden. Tab shows its panel; the single-row
-layout inside that panel is still visually incomplete compared with the
-leaderstats reference `72-ingame-leaderboard.png`, which is a layout issue,
-not a mount/visibility one. The modern escape menu
-mounts the People page (sidebar + page panel) but the sidebar's page switching
-is blocked by the `Instance:GetStyled` gap above, so the Settings and Help
-pages have no capture yet. A synthetic `rbxthumb://type=AvatarHeadShot&id=1&w=150&h=150`
-image resolves through the public API and draws; the local offline player has
-`UserId = 0`, so its People row correctly draws the fallback silhouette
-instead of a stranger's avatar.
+snackbar, and the leaderboard is hidden. Tab shows its panel; its header and
+row are laid out from the leaderstats count (the panel widens by the stat
+columns and the row's name frame grows with them). The overlay now draws the
+authored surface colours, so the row is the dark `BackgroundSurface` surface
+rather than a grey bar, and the display name and `@username` are both present
+and fully measured. A place that creates leaderstats during server boot does
+not get stat *value* columns in the in-process session: the client replica
+snapshot predates server boot, and the leaderboard store's player records are
+built from that snapshot. The columns are a store/data-timing gap, not a
+layout one; the layout path is exercised by the panel width and row sizing.
+The modern escape menu's People, Settings and Help pages are reachable by
+clicking their rail entries in an input script; the rail rows are at
+`People y=152`, `Settings y=200`, `Leaderboard y=248`, `Inventory y=296`,
+`Help y=344`, `Report y=392` and `Music y=440` at 1280×720. The People page's
+player row shows the compact avatar/display-name/username layout; the page
+panel uses the desktop `BackgroundUIContrast` transparency because
+`GuiService.PreferredTransparency` is 1.0 (`UserSettings.GameSettings` uses
+the same default). A synthetic
+`rbxthumb://type=AvatarHeadShot&id=1&w=150&h=150` image resolves through the
+public API and draws; the local offline player has `UserId = 0`, so its People
+row draws the thumbnail component's fallback surface instead of a stranger's
+avatar. The final side-by-side captures are
+`target/headless/styled/compare-topbar.png`,
+`compare-people.png` and `compare-leaderboard.png`.
 
 ## 12. Open questions
 
