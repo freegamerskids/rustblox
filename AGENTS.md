@@ -18,9 +18,12 @@ This project is an independent reimplementation. Roblox's code is proprietary.
 - **One exception, approved by the owner:** `rbx-reflection` commits a database *generated* from a pinned `Full-API-Dump.json` by its own generator tool. The database holds functional facts only: class, member and enum names, types, tags, security, serialization flags, enum values and defaults. It records the tracker commit it came from and never includes description text. The raw dump itself stays uncommitted.
 - **Off-limits for vendoring:** `shaders/`, `scripts/`, `LuaPackages/`, `BuiltInPlugins/`, `BuiltInStandalonePlugins/`, `CompiledPackages/`, `textures/`, `avatar/`, `studio-svg-textures/`, `QtResources/` and `translations/`. These hold Roblox's code and assets and are never committed. Reading `scripts/` and `LuaPackages/` is allowed only to learn which engine APIs the CoreScripts call (see "CoreScripts and LuaApp").
 
-### Network protocol target (owner decision, 2026-12-11)
+### Network protocol target (owner decisions, 2026-12-11, 2026-12-12)
 
-`rbx-net` speaks Roblox's own client/server wire protocol. Roblox account authentication and connections to Roblox's live services are outside its scope.
+`rbx-net` speaks Roblox's own client/server wire protocol. Roblox account authentication and connections to Roblox's live services are in scope (owner decision, 2026-12-12): the client signs in with an owner-supplied session cookie (`--credential-file`) or by redeeming a launch URI's one-time auth ticket exactly as the official client does, fetches join tickets, and joins live servers.
+
+- **Credentials:** cookies and redeemed sessions live in memory for the run; never written to disk by rustblox, never logged, never committed (`.roblosecurity` is gitignored). Auth tickets are used once.
+- **Account safety:** agents never purchase, post, send friend requests or change account settings; live joins in tests are short and leave cleanly.
 
 - **Sources:** public protocol documentation and community write-ups, plus black-box observation. Never decompiled or disassembled client code, and never copied protocol-implementation source.
 - **Migration:** complete. The interim protocol was deleted when the compatible transport became the default; no dual-protocol shims remain.
@@ -32,7 +35,7 @@ This project is an independent reimplementation. Roblox's code is proprietary.
 - **Never commit fetched content.** The cache directory is gitignored; no asset bytes land in git, in test fixtures or in release bundles. Tests use synthetic fixtures or a fake transport.
 - **Precedence:** a local `--content-dir` entry wins over the cache, and the cache wins over the network.
 - **Injectable transport:** `rbx-assets` defines the request/response trait; the player supplies the HTTP client. No test touches the network.
-- **Public assets only** until account authentication lands; `401`/`403` are typed failures, not retry targets.
+- **Authenticated fetches** use the run's session (cookie or redeemed ticket) only on Roblox hosts; without one, public assets only. `401`/`403` are typed failures, not retry targets.
 - **Polite by default:** bounded concurrency, exponential backoff on `429`/`5xx`, a per-run request budget, and a user agent naming rustblox.
 
 ### Parity target (owner decision, 2026-12-12)
