@@ -155,6 +155,13 @@ pub(crate) fn member_function(
                 Ok(1.0)
             })
             .ok(),
+        ("GuiService", "ToggleFullscreen") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |lua, _args: Variadic<Value>| {
+                crate::settings::toggle_fullscreen(lua, &host).map_err(mlua::Error::from)
+            })
+            .ok()
+        }
         ("GuiService", "AddSpecialKey")
         | ("GuiService", "RemoveSpecialKey")
         | ("GuiService", "AddKey")
@@ -173,7 +180,6 @@ pub(crate) fn member_function(
         | ("GuiService", "SetSafeZoneOffsets")
         | ("GuiService", "SetHardwareSafeAreaInsets")
         | ("GuiService", "SetGlobalGuiInset")
-        | ("GuiService", "ToggleFullscreen")
         | ("GuiService", "CloseInspectMenu") => lua
             .create_function(move |_, _args: Variadic<Value>| Ok(()))
             .ok(),

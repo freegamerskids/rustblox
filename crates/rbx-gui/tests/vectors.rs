@@ -1744,3 +1744,21 @@ fn nested_automatic_size_with_list_and_padding() {
     close_vec(node(&laid, 3).absolute_size, Vector2::new(840.0, 108.0));
     close_vec(node(&laid, 3).absolute_position, Vector2::new(100.0, 100.0));
 }
+
+#[test]
+fn scrolled_clip_rectangles_stay_in_canvas_space() {
+    let mut frame_node = scrolling(1, (200.0, 400.0), (0.0, 200.0), AutomaticSize::None);
+    let mut inner = frame(2, 0.0, 0.0, 200.0, 100.0);
+    inner.clips_descendants = true;
+    inner
+        .children
+        .push(object(frame(3, 0.0, 250.0, 200.0, 20.0)));
+    frame_node.children.push(object(inner));
+    let laid = layout(&screen(1, vec![object(frame_node)]));
+    assert_abs(&laid, 2, (0.0, -200.0), (200.0, 100.0));
+    assert_abs(&laid, 3, (0.0, 50.0), (200.0, 20.0));
+    assert!(
+        laid.hit_ids(Vector2::new(10.0, 60.0)).contains(&NodeId(3)),
+        "a row below the viewport-sized content frame must stay hittable after scrolling"
+    );
+}

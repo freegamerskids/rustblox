@@ -373,6 +373,10 @@ pub(crate) struct HostState {
     pub(crate) services: Option<Rc<dyn crate::ServiceRuntime>>,
     /// Host-owned server data-service state.
     pub(crate) service_host: crate::services::HostServices,
+    /// The persisted user settings shared with the engine.
+    pub(crate) settings_store: Rc<RefCell<rbx_services::settings::SettingsStore>>,
+    /// The Lua tables of the settings surface.
+    pub(crate) settings_binding: Option<crate::settings::SettingsBinding>,
     /// The input provider installed by the integration layer.
     pub(crate) input: Option<Rc<dyn crate::InputProvider>>,
     /// The `UserInputService` instance that owns script-visible input signals.
@@ -581,6 +585,8 @@ impl HostState {
             equipped_tools: HashSet::new(),
             services: None,
             service_host: crate::services::HostServices::default(),
+            settings_store: Rc::new(RefCell::new(rbx_services::settings::SettingsStore::new())),
+            settings_binding: None,
             input: None,
             input_service: None,
             player_mouse: HashMap::new(),
@@ -1894,6 +1900,35 @@ impl ScriptContext {
         let instance = dom.new_instance_with_parent(class, parent)?;
         flush(&self.lua, &self.state)?;
         Ok(instance)
+    }
+
+    /// The user settings store this context shares with its engine.
+    pub fn user_settings_store(&self) -> Rc<RefCell<rbx_services::settings::SettingsStore>> {
+        Rc::clone(&self.state.borrow().settings_store)
+    }
+
+    /// Replaces the user settings store and rebuilds the settings globals.
+    ///
+    /// The player calls this before boot with the store loaded from the data
+    /// directory, so the first core-script line already sees the persisted
+    /// values.
+    pub fn set_user_settings_store(
+        &mut self,
+        store: Rc<RefCell<rbx_services::settings::SettingsStore>>,
+    ) -> Result<(), ScriptError> {
+        self.state.borrow_mut().settings_store = store;
+        crate::settings::install_globals(&self.lua, &self.state)
+    }
+
+    /// Fires script-visible changes host code wrote to the settings store.
+    pub fn flush_user_settings(&mut self) -> Result<(), ScriptError> {
+        crate::settings::flush_changes(&self.lua, &self.state)
+    }
+
+    /// The Lua state, for in-crate tests and host helpers.
+    #[cfg(test)]
+    pub(crate) fn lua(&self) -> &Lua {
+        &self.lua
     }
 
     /// Fetches a service from the `DataModel`, creating it when needed.

@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 
 flate2.workspace = true
+quick-xml.workspace = true
 fs2.workspace = true
 ruzstd.workspace = true
 serde.workspace = true

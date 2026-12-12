@@ -132,6 +132,8 @@ pub struct AudioHost {
     detached_audio: BTreeSet<Ref>,
     local_serial: u64,
     mixer_time: f64,
+    /// The user's `UserGameSettings.MasterVolume`, applied to the final mix.
+    master_volume: f32,
     events: Vec<AudioEvent>,
     /// Tree revision the mirror was last reconciled with.
     synced_revision: Option<u64>,
@@ -171,6 +173,7 @@ impl AudioHost {
             detached_audio: BTreeSet::new(),
             local_serial: 1,
             mixer_time: 0.0,
+            master_volume: 1.0,
             events: Vec::new(),
             synced_revision: None,
         }
@@ -191,6 +194,24 @@ impl AudioHost {
     pub fn clear_resolver(&mut self) {
         self.resolver = None;
         self.probe = None;
+    }
+
+    /// Applies the user's master volume to the final device mix.
+    ///
+    /// The value is clamped to `0..=1`; `0` silences the output without
+    /// changing any `Sound.Volume`, so script-visible playback state is
+    /// unchanged.
+    pub fn set_master_volume(&mut self, volume: f32) {
+        self.master_volume = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// The master volume currently applied to the final mix.
+    pub fn master_volume(&self) -> f32 {
+        self.master_volume
     }
 
     /// Retries sounds and players whose key just became `Success`.
@@ -361,9 +382,10 @@ impl AudioHost {
             }
         }
         self.mix_graph(&mut output, frames);
+        let master = self.master_volume;
         for sample in &mut output {
             *sample = if sample.is_finite() {
-                sample.clamp(-1.0, 1.0)
+                (*sample * master).clamp(-1.0, 1.0)
             } else {
                 0.0
             };
@@ -425,9 +447,10 @@ impl AudioHost {
             }
         }
         self.mix_graph_channels(&mut output, frames, STEREO_CHANNELS);
+        let master = self.master_volume;
         for sample in &mut output {
             *sample = if sample.is_finite() {
-                sample.clamp(-1.0, 1.0)
+                (*sample * master).clamp(-1.0, 1.0)
             } else {
                 0.0
             };

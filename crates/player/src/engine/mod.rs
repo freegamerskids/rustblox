@@ -678,6 +678,10 @@ pub struct Engine {
     content: Option<SharedContentHost>,
     context_content: Option<Rc<RefCell<ContextContentService>>>,
     audio: Rc<RefCell<AudioHost>>,
+    /// The persisted `UserGameSettings` shared with the script context.
+    user_settings: Rc<RefCell<rbx_services::settings::SettingsStore>>,
+    /// Problems reading the settings document at startup.
+    settings_warnings: Vec<String>,
     input: Option<Rc<input::InputRuntime>>,
     characters: Rc<RefCell<CharacterSystem>>,
     physics: Rc<RefCell<PhysicsWorldProvider>>,
@@ -788,6 +792,7 @@ impl Engine {
             content.borrow_mut().prime(&dom);
         }
         let mut context = ScriptContext::new(kind, dom, Rc::clone(&metadata))?;
+        let context_user_settings = context.user_settings_store();
         if kind == ScriptContextKind::Client {
             let dom = context.dom();
             context.set_styled_value_provider(style::StyledHost::new(&dom));
@@ -877,6 +882,8 @@ impl Engine {
         }
         Ok(Self {
             context,
+            user_settings: context_user_settings,
+            settings_warnings: Vec::new(),
             content,
             context_content,
             audio,
@@ -924,6 +931,104 @@ impl Engine {
     /// The live terrain value for this engine.
     pub fn terrain(&self) -> Rc<RefCell<TerrainEngine>> {
         Rc::clone(&self.terrain)
+    }
+
+    /// The persisted user settings shared with script code.
+    pub fn user_settings(&self) -> Rc<RefCell<rbx_services::settings::SettingsStore>> {
+        Rc::clone(&self.user_settings)
+    }
+
+    /// Replaces the settings store and rebuilds the `settings` globals.
+    pub fn set_user_settings_store(
+        &mut self,
+        store: Rc<RefCell<rbx_services::settings::SettingsStore>>,
+    ) -> Result<(), EngineError> {
+        self.user_settings = Rc::clone(&store);
+        self.context.set_user_settings_store(store)?;
+        self.sync_user_settings();
+        Ok(())
+    }
+
+    /// Loads the client settings document and installs it before boot.
+    ///
+    /// A missing document is a first launch and leaves the defaults in place.
+    /// A malformed document produces warnings and defaults, so a broken file
+    /// never stops the client.
+    pub fn set_user_settings_path(&mut self, path: std::path::PathBuf) -> Result<(), EngineError> {
+        let load = rbx_services::settings::SettingsStore::load(path);
+        self.settings_warnings = load.warnings;
+        self.set_user_settings_store(Rc::new(RefCell::new(load.store)))
+    }
+
+    /// Recoverable problems reading the settings document at startup.
+    pub fn settings_warnings(&self) -> &[String] {
+        &self.settings_warnings
+    }
+
+    /// Whether the settings request a fullscreen window.
+    pub fn fullscreen(&self) -> bool {
+        self.user_settings
+            .borrow()
+            .get_bool("Fullscreen")
+            .unwrap_or(false)
+    }
+
+    /// The master volume the audio mixer applies, in `0..=1`.
+    ///
+    /// Only a client owns the device output; a server engine renders its mixer
+    /// for inspection at unity gain.
+    pub fn master_volume(&self) -> f32 {
+        if self.context.kind() != ScriptContextKind::Client {
+            return 1.0;
+        }
+        self.user_settings
+            .borrow()
+            .get_float("MasterVolume")
+            .unwrap_or(1.0)
+    }
+
+    /// The render quality level the renderer uses, `0` for automatic.
+    pub fn render_quality(&self) -> u8 {
+        self.user_settings.borrow().rendering_quality().clamp(0, 21) as u8
+    }
+
+    /// Applies the audio and native-controller settings for this frame.
+    fn sync_user_settings(&mut self) {
+        let (
+            master_volume,
+            mouse_sensitivity,
+            camera_inverted,
+            control_mode,
+            rotation_type,
+            camera_mode,
+            movement_mode,
+        ) = {
+            let settings = self.user_settings.borrow();
+            (
+                if self.context.kind() == ScriptContextKind::Client {
+                    settings.get_float("MasterVolume").unwrap_or(1.0)
+                } else {
+                    1.0
+                },
+                settings.get_float("MouseSensitivity").unwrap_or(1.0),
+                settings.get_bool("CameraYInverted").unwrap_or(false),
+                settings.get_int("ControlMode").unwrap_or(1) as u32,
+                settings.get_int("RotationType").unwrap_or(0) as u32,
+                settings.get_int("ComputerCameraMovementMode").unwrap_or(0) as u32,
+                settings.get_int("ComputerMovementMode").unwrap_or(0) as u32,
+            )
+        };
+        self.audio.borrow_mut().set_master_volume(master_volume);
+        if let Some(controller) = self.controller.as_mut() {
+            controller.set_user_settings(
+                mouse_sensitivity,
+                camera_inverted,
+                control_mode,
+                rotation_type,
+                camera_mode,
+                movement_mode,
+            );
+        }
     }
 
     /// The engine's effects state and script methods.
@@ -1003,12 +1108,14 @@ impl Engine {
     /// meshes.
     pub fn build_frame_input(&mut self, settings: &SceneSettings) -> rbx_render::FrameInput {
         let dom = self.context.dom();
+        let mut resolved = *settings;
+        resolved.quality = rbx_render::QualityLevel(self.render_quality());
         let terrain = Rc::clone(&self.terrain);
         let mut terrain = terrain.borrow_mut();
         let effects = self.effects.borrow();
         scene::build_frame_input_with_content_terrain_effects(
             &dom,
-            settings,
+            &resolved,
             self.content.as_ref(),
             Some(&mut terrain),
             Some(&effects.render_data()),
@@ -1032,14 +1139,6 @@ impl Engine {
     /// Runs the initial resumption point, filling optional phase timings.
     pub fn boot_profiled(&mut self, mut phases: Option<&mut EngineBootPhases>) {
         let start = phases.as_ref().map(|_| std::time::Instant::now());
-        if self.context.kind() == ScriptContextKind::Client {
-            // The desktop client starts with chat visible in its saved
-            // settings. The service singleton is created lazily, so repeat the
-            // signed-in default before core scripts read it.
-            if let Ok(Some(settings)) = self.context.get_service("UserGameSettings") {
-                let _ = settings.load_property("ChatVisible", rbx_variant::Variant::Bool(true));
-            }
-        }
         self.install_player_module();
         self.ensure_character_scripts();
         if let (Some(phases), Some(start)) = (phases.as_deref_mut(), start) {
@@ -1500,6 +1599,9 @@ impl Engine {
         if let (Some(phases), Some(start)) = (phases.as_deref_mut(), scheduler_start) {
             phases.scheduler += start.elapsed();
         }
+        // CoreScripts write settings during the frame; apply them before the
+        // controller, GUI and render snapshot read the values.
+        self.sync_user_settings();
         if self.context.kind() == ScriptContextKind::Client && !self.chat_status_sent {
             if self.chat_status_frames > 0 {
                 self.chat_status_frames -= 1;
@@ -1952,12 +2054,7 @@ impl Engine {
     /// `None` when the service or property is missing, so a front end can
     /// tell "off" from "this host has no settings tree".
     pub fn user_game_setting_bool(&self, name: &str) -> Option<bool> {
-        let dom = self.context.dom();
-        let settings = dom.root().get_service("UserGameSettings").ok().flatten()?;
-        match settings.get_property(name)? {
-            Variant::Bool(value) => Some(value),
-            _ => None,
-        }
+        self.user_settings.borrow().get_bool(name)
     }
 
     /// Writes one `UserGameSettings` property from the host.
@@ -1965,21 +2062,21 @@ impl Engine {
     /// The write goes through the script lifecycle, so scripts reading the
     /// property or listening to its change signal observe the new value.
     pub fn set_user_game_setting(&mut self, name: &str, value: Variant) -> Result<(), EngineError> {
-        let settings = self
-            .context
-            .get_service("UserGameSettings")
-            .map_err(EngineError::Script)?
-            .ok_or_else(|| {
-                EngineError::Config(format!(
-                    "the client has no UserGameSettings service for {name}"
-                ))
-            })?;
-        if settings.get_property(name).as_ref() == Some(&value) {
-            return Ok(());
-        }
-        self.context
-            .set_property(&settings, name, value)
-            .map_err(EngineError::Script)
+        let value = match value {
+            Variant::Bool(value) => rbx_services::settings::SettingsValue::Bool(value),
+            other => {
+                return Err(EngineError::Config(format!(
+                    "setting {name} expects a boolean, got {other:?}"
+                )));
+            }
+        };
+        self.user_settings
+            .borrow_mut()
+            .set(name, value)
+            .map_err(|error| EngineError::Config(error.to_string()))?;
+        self.context.flush_user_settings()?;
+        self.sync_user_settings();
+        Ok(())
     }
 
     /// Whether this client's platform reports a touch screen.

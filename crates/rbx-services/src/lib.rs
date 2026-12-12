@@ -19,6 +19,7 @@ pub mod messaging;
 pub mod path;
 pub mod rng;
 pub mod root;
+pub mod settings;
 pub mod teleport;
 pub mod value;
 
@@ -36,5 +37,6 @@ pub use marketplace::{MarketplacePolicy, MarketplaceService};
 pub use memorystore::MemoryStoreService;
 pub use messaging::MessagingService;
 pub use rng::{DeterministicRng, GuidGenerator, uuid_from_bytes};
+pub use settings::{SettingsError, SettingsProperty, SettingsStore, SettingsValue};
 pub use teleport::{TeleportPolicy, TeleportService};
 pub use value::{Table, TableKey, UnsupportedType, Value};

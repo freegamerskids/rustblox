@@ -63,6 +63,9 @@ impl UserData for EnumData {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("Enum.{}", this.name))
+        });
         methods.add_meta_method(MetaMethod::Index, |lua, this, key: Value| {
             let key = expect_string(&key, "Enum")?;
             if key == "Name" {
@@ -90,6 +93,9 @@ impl UserData for EnumItemData {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("Enum.{}.{}", this.enum_name, this.item_name))
+        });
         methods.add_meta_method(MetaMethod::Index, |lua, this, key: Value| {
             let key = expect_string(&key, "EnumItem")?;
             match key.as_str() {

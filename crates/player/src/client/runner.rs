@@ -471,6 +471,13 @@ pub(crate) fn build_play_session_profiled(
     if let (Some(boot), Some(start)) = (boot.as_deref_mut(), start) {
         boot.content += start.elapsed();
     }
+    let settings_path = services
+        .as_ref()
+        .map_or_else(
+            || std::path::PathBuf::from("./rbx-data"),
+            |config| config.data_dir.clone(),
+        )
+        .join(rbx_services::settings::SETTINGS_FILE_NAME);
     let services = services.map(ServicesHost::new).transpose()?;
     let corescripts_dir = options.corescripts_dir.clone();
     let corescripts_source = options.corescripts_source.clone();
@@ -547,9 +554,19 @@ pub(crate) fn build_play_session_profiled(
             ));
             host.set_identity(None);
             client.set_avatar_host(host);
+            if let Err(error) = client.set_user_settings_path(settings_path.clone()) {
+                eprintln!("warning: user settings: {error}");
+            }
         },
         boot.as_deref_mut().map(|boot| &mut boot.session_detail),
     )?;
+    for warning in session
+        .client(0)
+        .map(|client| client.settings_warnings().to_vec())
+        .unwrap_or_default()
+    {
+        eprintln!("warning: user settings: {warning}");
+    }
     if let (Some(boot), Some(start)) = (boot.as_deref_mut(), start) {
         boot.session += start.elapsed();
     }
@@ -623,6 +640,8 @@ pub fn run_play_with_image_resolver(
                 .unwrap_or_else(rbx_assets::ClientVersion::pinned),
         )
     });
+    let settings_path =
+        std::path::PathBuf::from("./rbx-data").join(rbx_services::settings::SETTINGS_FILE_NAME);
     let mut session = Session::with_content_and_setups(
         loaded.dom,
         options.session_clients,
@@ -660,8 +679,18 @@ pub fn run_play_with_image_resolver(
             ));
             host.set_identity(None);
             client.set_avatar_host(host);
+            if let Err(error) = client.set_user_settings_path(settings_path.clone()) {
+                eprintln!("warning: user settings: {error}");
+            }
         },
     )?;
+    for warning in session
+        .client(0)
+        .map(|client| client.settings_warnings().to_vec())
+        .unwrap_or_default()
+    {
+        eprintln!("warning: user settings: {warning}");
+    }
     if let Some(client) = session.client_mut(0) {
         client.install_package_fonts();
     }

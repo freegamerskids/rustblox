@@ -20,7 +20,9 @@ use rbx_math::{CFrame, Vector2, Vector3};
 use rbx_script::{AnimProvider, CharacterService, QueryFilter};
 use rbx_variant::{EnumValue, Ref, Variant};
 
-use super::camera::{CameraBounds, CameraController, player_occlusion_mode};
+use super::camera::{
+    CAMERA_TYPE_CUSTOM, CAMERA_TYPE_ORBITAL, CameraBounds, CameraController, player_occlusion_mode,
+};
 use super::character::{self, state};
 use super::humanoid::CharacterSystem;
 use super::input::InputRuntime;
@@ -83,6 +85,36 @@ impl Default for ControlConfig {
             touch_jump_height: 0.6,
             click_ray_length: 4096.0,
             default_field_of_view: 70.0,
+        }
+    }
+}
+
+/// The `UserGameSettings` values that change the native controls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UserControlSettings {
+    /// `UserGameSettings.MouseSensitivity`, a multiplier on the base scale.
+    pub mouse_sensitivity: f32,
+    /// `UserGameSettings.CameraYInverted`.
+    pub camera_y_inverted: bool,
+    /// `Enum.ControlMode`: `1` is `MouseLockSwitch`.
+    pub control_mode: u32,
+    /// `Enum.RotationType`: `1` is `CameraRelative`.
+    pub rotation_type: u32,
+    /// `Enum.ComputerCameraMovementMode`.
+    pub camera_mode: u32,
+    /// `Enum.ComputerMovementMode`.
+    pub movement_mode: u32,
+}
+
+impl Default for UserControlSettings {
+    fn default() -> Self {
+        Self {
+            mouse_sensitivity: 1.0,
+            camera_y_inverted: false,
+            control_mode: 1,
+            rotation_type: 0,
+            camera_mode: 0,
+            movement_mode: 0,
         }
     }
 }
@@ -390,6 +422,8 @@ pub struct PlayerController {
     input_state: InputTracker,
     frame_dt: f32,
     last_client_size: Vector2,
+    user: UserControlSettings,
+    camera_type_applied: Option<u32>,
 }
 
 impl Default for PlayerController {
@@ -416,6 +450,8 @@ impl PlayerController {
             input_state: InputTracker::default(),
             frame_dt: 0.0,
             last_client_size: Vector2::ZERO,
+            user: UserControlSettings::default(),
+            camera_type_applied: None,
         }
     }
 
@@ -447,6 +483,82 @@ impl PlayerController {
     /// Replaces the numeric control configuration.
     pub fn set_config(&mut self, config: ControlConfig) {
         self.config = config;
+    }
+
+    /// Applies the user-facing settings that change the default controls.
+    ///
+    /// `mouse_sensitivity` is `UserGameSettings.MouseSensitivity`, a
+    /// multiplier on [`ControlConfig::mouse_sensitivity`]. The mode values are
+    /// the reflected enum values.
+    pub fn set_user_settings(
+        &mut self,
+        mouse_sensitivity: f32,
+        camera_y_inverted: bool,
+        control_mode: u32,
+        rotation_type: u32,
+        camera_mode: u32,
+        movement_mode: u32,
+    ) {
+        self.user = UserControlSettings {
+            mouse_sensitivity: if mouse_sensitivity.is_finite() {
+                mouse_sensitivity.max(0.0)
+            } else {
+                1.0
+            },
+            camera_y_inverted,
+            control_mode,
+            rotation_type,
+            camera_mode,
+            movement_mode,
+        };
+    }
+
+    /// The user-facing settings the controller is applying.
+    pub fn user_settings(&self) -> UserControlSettings {
+        self.user
+    }
+
+    /// Radians of camera rotation per pixel of pointer motion.
+    fn pointer_sensitivity(&self) -> f32 {
+        self.config.mouse_sensitivity * self.user.mouse_sensitivity
+    }
+
+    /// Maps the saved computer camera mode onto the current camera's type.
+    ///
+    /// `Orbital` selects the engine camera type of the same name;
+    /// `Classic`, `Follow` and `CameraToggle` use the custom follow camera.
+    /// Only a camera type the controller itself applied is replaced, so a
+    /// script that takes over the camera keeps control.
+    fn apply_camera_mode(&mut self, dom: &Dom) {
+        let wanted = match self.user.camera_mode {
+            3 => CAMERA_TYPE_ORBITAL,
+            1 | 2 | 4 => CAMERA_TYPE_CUSTOM,
+            _ => return,
+        };
+        let Some(workspace) = dom.root().find_service("Workspace").ok().flatten() else {
+            return;
+        };
+        let camera = match workspace.get_property("CurrentCamera") {
+            Some(Variant::Ref(Some(referent))) => dom.instance(referent),
+            _ => None,
+        };
+        let Some(camera) = camera else {
+            return;
+        };
+        let current = enum_property(&camera, "CameraType").unwrap_or(CAMERA_TYPE_CUSTOM);
+        if current == wanted {
+            self.camera_type_applied = Some(wanted);
+            return;
+        }
+        let replace = self.camera_type_applied == Some(current)
+            || (wanted == CAMERA_TYPE_ORBITAL && current == CAMERA_TYPE_CUSTOM);
+        if !replace {
+            return;
+        }
+        dom.without_event_observer(|| {
+            let _ = camera.load_property("CameraType", Variant::Enum(EnumValue(wanted)));
+        });
+        self.camera_type_applied = Some(wanted);
     }
 
     /// Runs only the procedural animator for one frame.
@@ -514,8 +626,16 @@ impl PlayerController {
             self.pinch = None;
         }
 
-        let movement_mode = enum_property(&player, "DevComputerMovementMode").unwrap_or(0);
+        let mut movement_mode = enum_property(&player, "DevComputerMovementMode").unwrap_or(0);
+        if movement_mode == 0 {
+            // `UserChoice` defers to the player's saved preference.
+            movement_mode = match self.user.movement_mode {
+                2 => MOVEMENT_CLICK_TO_MOVE,
+                _ => 1,
+            };
+        }
         let camera_mode = enum_property(&player, "CameraMode").unwrap_or(0);
+        self.apply_camera_mode(frame.dom);
         // The reflection dump stores a type-zero default for these fields;
         // the public defaults are 0.5 and 128, so a non-positive value is
         // treated as unset here.
@@ -536,7 +656,7 @@ impl PlayerController {
             .as_ref()
             .is_none_or(|starter| bool_property(starter, "EnableMouseLockOption", true));
         let mouse_lock_allowed = player_mouse_lock || starter_mouse_lock;
-        if mouse_lock_allowed && !input.text_box_focused {
+        if mouse_lock_allowed && self.user.control_mode == 1 && !input.text_box_focused {
             let shift = input.keys.contains(&KeyCode::LeftShift)
                 || input.keys.contains(&KeyCode::RightShift);
             let previous_shift = self.previous_keys.contains(&KeyCode::LeftShift)
@@ -546,7 +666,8 @@ impl PlayerController {
             }
         }
         let first_person_forced = camera_mode == 1;
-        let camera_relative = first_person_forced || self.camera.mouse_locked();
+        let camera_relative =
+            first_person_forced || self.camera.mouse_locked() || self.user.rotation_type == 1;
 
         self.update_look(&input, first_person_forced);
         self.update_zoom(&input, frame.time);
@@ -612,8 +733,14 @@ impl PlayerController {
             || forced_first_person
             || input.mouse_buttons.contains(&UserInputType::MouseButton2)
         {
-            yaw += input.mouse_motion.x * self.config.mouse_sensitivity;
-            pitch += input.mouse_motion.y * self.config.mouse_sensitivity;
+            let sensitivity = self.pointer_sensitivity();
+            let inversion = if self.user.camera_y_inverted {
+                -1.0
+            } else {
+                1.0
+            };
+            yaw += input.mouse_motion.x * sensitivity;
+            pitch += input.mouse_motion.y * sensitivity * inversion;
             rotated_by_pointer = true;
         }
 
@@ -635,8 +762,14 @@ impl PlayerController {
             if let Some(touch) = self.camera_touch(input) {
                 let current = touch.current;
                 if let Some(previous) = self.camera_touch_last {
-                    yaw += (current.x - previous.x) * self.config.mouse_sensitivity;
-                    pitch += (current.y - previous.y) * self.config.mouse_sensitivity;
+                    let sensitivity = self.pointer_sensitivity();
+                    let inversion = if self.user.camera_y_inverted {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    yaw += (current.x - previous.x) * sensitivity;
+                    pitch += (current.y - previous.y) * sensitivity * inversion;
                 }
                 self.camera_touch_last = Some(current);
             } else {

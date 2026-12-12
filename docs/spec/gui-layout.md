@@ -1478,6 +1478,12 @@ not modified by automatic sizing.
 - Hit testing uses the canvas-shifted children and clips to the window; a child
   outside the window is not hit, and a point in the gutter over a scrollbar is
   handled by the scrolling input path rather than by a child `GuiObject`.
+- A `ClipsDescendants` frame that is a direct child of a `ScrollingFrame`
+  expresses its clip rectangle in canvas coordinates: the scroll window
+  already clips the viewport, so the frame's rectangle is not shifted again by
+  `CanvasPosition`. A viewport-sized content frame with
+  `ClipsDescendants = true` therefore does not hide every row below the
+  viewport height; the settings hub relies on this rule.
 
 ## 11. Test vectors
 

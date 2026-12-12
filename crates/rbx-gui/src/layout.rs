@@ -450,6 +450,13 @@ struct Placement {
     slot: Option<Slot>,
     parent_render_center: Vector2,
     parent_layout_center: Vector2,
+    /// Total `CanvasPosition` of the scrolling ancestors above this object.
+    ///
+    /// A clipping rectangle inside a scrolling canvas is expressed in canvas
+    /// coordinates so it moves with the content, while the scrolling frame's
+    /// window already clips to the viewport. Adding this offset back to the
+    /// object's rendered position recovers that canvas-space rectangle.
+    canvas_offset: Vector2,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -522,6 +529,7 @@ impl<'a> Builder<'a> {
                 slot: None,
                 parent_render_center: (canvas.min() + canvas.max()) * 0.5,
                 parent_layout_center: (canvas.min() + canvas.max()) * 0.5,
+                canvas_offset: Vector2::ZERO,
             };
             let mut roots = Vec::new();
             for node in self.gui.layers[layer_index].children() {
@@ -696,13 +704,22 @@ impl<'a> Builder<'a> {
         let mut canvas_size = None;
         let mut window_size = None;
         let mut canvas_position = None;
+        let scrolling = matches!(&node.content, Content::Scrolling(_));
+        let clip_offset = if scrolling {
+            Vector2::ZERO
+        } else {
+            placement.canvas_offset
+        };
         let mut child_clip = self.push_clip(
             placement.clip,
             node.clips_descendants.then(|| {
                 rotated_quad(
-                    Rect::new(absolute_position, absolute_position + absolute_size),
-                    layout_center,
-                    render_center,
+                    Rect::new(
+                        absolute_position + clip_offset,
+                        absolute_position + absolute_size + clip_offset,
+                    ),
+                    layout_center + clip_offset,
+                    render_center + clip_offset,
                     absolute_rotation,
                 )
             }),
@@ -849,6 +866,7 @@ impl<'a> Builder<'a> {
                         slot: slot_for_position[position],
                         parent_render_center: render_center,
                         parent_layout_center: layout_center,
+                        canvas_offset: canvas_position.unwrap_or(Vector2::ZERO),
                     };
                     child_indices.push(self.resolve_object(
                         object,
@@ -1412,6 +1430,7 @@ impl<'a> Builder<'a> {
                         )),
                         page: None,
                     }),
+                    canvas_offset: Vector2::ZERO,
                 },
                 true,
             );
@@ -1469,6 +1488,7 @@ impl<'a> Builder<'a> {
                             )),
                             page: None,
                         }),
+                        canvas_offset: Vector2::ZERO,
                     },
                     false,
                 );
@@ -1500,6 +1520,7 @@ impl<'a> Builder<'a> {
                         parent_render_center: group_render_center,
                         parent_layout_center: group_layout_center,
                         slot: None,
+                        canvas_offset: Vector2::ZERO,
                     },
                     false,
                 );
@@ -1533,6 +1554,7 @@ impl<'a> Builder<'a> {
                     parent_render_center: context.render_center,
                     parent_layout_center: context.layout_center,
                     slot: None,
+                    canvas_offset: Vector2::ZERO,
                 },
                 false,
             );

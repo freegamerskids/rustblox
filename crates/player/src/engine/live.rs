@@ -543,6 +543,14 @@ impl PendingJoin {
                 .clone()
                 .or_else(|| boot.character_scripts.clone()),
         );
+        let settings_path =
+            std::path::PathBuf::from("./rbx-data").join(rbx_services::settings::SETTINGS_FILE_NAME);
+        if let Err(error) = engine.set_user_settings_path(settings_path) {
+            eprintln!("warning: user settings: {error}");
+        }
+        for warning in engine.settings_warnings() {
+            eprintln!("warning: user settings: {warning}");
+        }
         let intent = network.borrow().intent_flag();
         engine
             .characters()

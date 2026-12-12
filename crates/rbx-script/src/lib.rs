@@ -44,6 +44,7 @@ mod pathfinding_api;
 mod require;
 mod services;
 mod services_api;
+mod settings;
 mod signal_api;
 mod spatial_api;
 mod style_api;
