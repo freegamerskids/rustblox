@@ -816,6 +816,7 @@ impl Engine {
             // deterministic monospace metrics; TextService must measure with
             // the same provider so script text bounds and labels agree.
             context.set_text_measure(Rc::new(gui::MonospaceFontMetrics::default()));
+            context.set_text_bounds_provider(Rc::new(gui::TextBoundsHost::new(None)));
         }
         Ok(Self {
             context,
@@ -1433,7 +1434,10 @@ impl Engine {
         };
         let fonts = Rc::new(PackageFonts::new(Rc::clone(content)));
         self.gui_font = Some(Rc::clone(&fonts));
-        self.context.set_text_measure(fonts);
+        let measure: Rc<dyn rbx_script::TextMeasure> = fonts.clone();
+        self.context.set_text_measure(measure);
+        self.context
+            .set_text_bounds_provider(Rc::new(gui::TextBoundsHost::new(Some(fonts))));
         true
     }
 

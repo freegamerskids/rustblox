@@ -21,20 +21,21 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
 
 use rbx_dom::{Dom, DomError, Instance};
 use rbx_gui::{
     ApplyStrokeMode, AspectRatioConstraint, AspectType, AutomaticSize, Background, BillboardGui,
     Border, BorderMode, BorderStrokePosition, ClipCommand, Content, Corner, CornerRadii,
     DominantAxis, DrawCommand, FillDirection, FlexItem, FontFace, FontMetrics, Gradient,
-    GradientType, GridLayout, Gui, GuiKind, HorizontalAlignment, ImageProps, ItemLineAlignment,
-    Layer, LayerClass, LineJoinMode, ListLayout, Node, NodeId, ObjectNode, Padding, PageLayout,
-    ResampleMode, ResolvedObject, RotatedRect, Scale, ScaleType, ScreenGui, ScreenInsets,
-    ScrollBarInset, ScrollingDirection, ScrollingProps, SizeConstraint, SortOrder, StartCorner,
-    Stroke, StrokeDraw, StrokeSizingMode, SurfaceGui, SurfaceGuiSizingMode, TableLayout,
-    TableMajorAxis, TextBoxProps, TextDirection, TextProps, TextSizeConstraint, TextStroke,
-    TextTruncate, TextXAlignment, TextYAlignment, TileMode, UIFlexAlignment, UIFlexMode,
-    VerticalAlignment, Viewport, WorldCamera, ZIndexBehavior,
+    GradientType, GridLayout, Gui, GuiKind, HorizontalAlignment, ImageProps, Insets,
+    ItemLineAlignment, Layer, LayerClass, LineJoinMode, ListLayout, Node, NodeId, ObjectNode,
+    Padding, PageLayout, ResampleMode, ResolvedObject, RotatedRect, Scale, ScaleType, ScreenGui,
+    ScreenInsets, ScrollBarInset, ScrollingDirection, ScrollingProps, SizeConstraint, SortOrder,
+    StartCorner, Stroke, StrokeDraw, StrokeSizingMode, SurfaceGui, SurfaceGuiSizingMode,
+    TableLayout, TableMajorAxis, TextBoxProps, TextDirection, TextProps, TextSizeConstraint,
+    TextStroke, TextTruncate, TextXAlignment, TextYAlignment, TileMode, UIFlexAlignment,
+    UIFlexMode, VerticalAlignment, Viewport, WorldCamera, ZIndexBehavior,
 };
 use rbx_input::{
     GuiDelivery, GuiHitTest, GuiNavigationTarget, GuiPointer, GuiTarget, GuiTargetId, InputSink,
@@ -44,6 +45,7 @@ use rbx_math::{CFrame, Color3, NormalId, Rect, Vector2, Vector3};
 use rbx_script::ScriptMetadata;
 use rbx_variant::{EnumValue, FontStyle, Variant};
 
+use super::PackageFonts;
 use super::style::{EffectiveProperties, StyleResolver};
 
 /// The GUI layer roots that exist in a tree.
@@ -702,6 +704,113 @@ impl GuiScene {
         }
         PlayerGuiHitTest::with_inset(layout, targets, inset).with_world_camera(self.world_camera)
     }
+}
+
+/// Computes `TextBounds` on demand for script reads.
+///
+/// The GUI layout still writes `TextBounds` each frame, but a script may create
+/// a label and read the property in the same execution (ExpChat's bubble
+/// sizing label does exactly that). The provider maps the label through the
+/// same `ObjectNode` conversion and `TextLayout` the renderer uses, so the
+/// read matches the next rendered frame.
+#[derive(Debug)]
+pub(crate) struct TextBoundsHost {
+    font: Option<Rc<PackageFonts>>,
+}
+
+impl TextBoundsHost {
+    /// Builds a provider over the installed package fonts, or the
+    /// deterministic monospace fallback.
+    pub(crate) fn new(font: Option<Rc<PackageFonts>>) -> Self {
+        Self { font }
+    }
+}
+
+impl rbx_script::TextBoundsProvider for TextBoundsHost {
+    fn text_bounds(&self, instance: &Instance) -> Option<Vector2> {
+        let fallback = MonospaceFontMetrics::default();
+        let font: &dyn FontMetrics = match &self.font {
+            Some(font) => font.as_ref(),
+            None => &fallback,
+        };
+        instance_text_bounds(instance, font)
+    }
+}
+
+/// Measures one text object's full bounds at its width constraint.
+///
+/// The label is laid out as the only child of a temporary screen layer. Its
+/// `Size` resolves against the real parent's `AbsoluteSize` when that is
+/// known; otherwise against a desktop-sized viewport. Text wrapping uses the
+/// resulting content width, and heights are unbounded, so `TextBounds` covers
+/// every line regardless of the label's current visible height. A wrapped
+/// zero-width label falls back to its `UISizeConstraint.MaxSize.X`, matching
+/// the common "size me to at most this width" idiom.
+pub(crate) fn instance_text_bounds(instance: &Instance, font: &dyn FontMetrics) -> Option<Vector2> {
+    let kind = gui_kind(instance.class_name())?;
+    if !matches!(
+        kind,
+        GuiKind::TextLabel | GuiKind::TextButton | GuiKind::TextBox
+    ) {
+        return None;
+    }
+    let style = StyleResolver::empty();
+    let mut instances = HashMap::new();
+    let mut targets = HashMap::new();
+    let mut node = map_object(
+        instance,
+        kind,
+        0,
+        &SelectionContext::default(),
+        &style,
+        &mut instances,
+        &mut targets,
+    );
+    if let Content::Text(text) = &node.content {
+        // `TextBounds` is the extent of the whole text block: a wrapped label
+        // uses its width constraint, but its current height never drops lines
+        // from the measured bounds. TextScaled still fits the real box.
+        if !text.text_scaled {
+            node.size.y = rbx_math::UDim::new(0.0, 1_000_000.0);
+        }
+        if text.wrapped
+            && node.size.x.offset <= 0
+            && node.size.x.scale <= 0.0
+            && let Some(max_width) = size_constraint_max_width(instance)
+        {
+            node.size.x = rbx_math::UDim::new(0.0, max_width);
+        }
+    }
+    let parent_size = instance
+        .parent()
+        .and_then(|parent| match parent.get_property("AbsoluteSize") {
+            Some(Variant::Vector2(size)) if size.x > 0.0 && size.y > 0.0 => Some(size),
+            _ => None,
+        })
+        .unwrap_or(Vector2::new(1920.0, 1080.0));
+    let mut screen = ScreenGui::new(NodeId(0));
+    screen.children.push(Node::Object(node));
+    let mut gui = Gui::new();
+    gui.layers.push(Layer::Screen(screen));
+    let viewport = Viewport::new(parent_size, Insets::default());
+    let layout = gui.layout(&viewport, font);
+    layout
+        .node(NodeId(instance.referent().get()))
+        .and_then(|resolved| resolved.text.as_ref())
+        .map(|text| text.text_bounds)
+}
+
+/// The horizontal max size of an instance's `UISizeConstraint` child.
+fn size_constraint_max_width(instance: &Instance) -> Option<f32> {
+    instance.children().into_iter().find_map(|child| {
+        if child.class_name() != "UISizeConstraint" {
+            return None;
+        }
+        match child.get_property("MaxSize") {
+            Some(Variant::Vector2(size)) if size.x.is_finite() && size.x > 0.0 => Some(size.x),
+            _ => None,
+        }
+    })
 }
 
 impl super::Engine {

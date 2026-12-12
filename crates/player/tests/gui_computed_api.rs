@@ -274,3 +274,170 @@ fn canvas_group_clips_its_descendants() {
     }
     assert!(saw_child, "the out-of-bounds child still emits its fill");
 }
+
+#[test]
+fn scripts_read_text_bounds_immediately_after_setting_text() {
+    // ExpChat sizes a bubble by creating a sizing label, assigning its text
+    // and reading `TextBounds` in the same execution. The property must be
+    // computed on read, not only when the next GUI layout writes it back.
+    let dom = Dom::new(PlaceClasses::default());
+    let root = dom.root();
+    let starter_gui = root
+        .get_service("StarterGui")
+        .expect("create StarterGui")
+        .expect("StarterGui is a service");
+    let screen = make(&dom, "ScreenGui", &starter_gui, "Sizing");
+    set(&screen, "Enabled", Variant::Bool(false));
+    let label = make(&dom, "TextLabel", &screen, "SizingLabel");
+    set(
+        &label,
+        "Size",
+        Variant::UDim2(UDim2::from_offset(800.0, 10_000.0)),
+    );
+    set(&label, "TextSize", Variant::Float32(16.0));
+    let player_scripts = dom
+        .create_for_load("PlayerScripts")
+        .expect("PlayerScripts is loadable");
+    player_scripts
+        .set_parent(Some(&root))
+        .expect("PlayerScripts is parentable");
+    let script = make(&dom, "LocalScript", &player_scripts, "Client");
+    set(
+        &script,
+        "Source",
+        Variant::ProtectedString(ProtectedString(
+            r#"
+task.wait()
+local label = game:GetService("StarterGui").Sizing.SizingLabel
+label.Text = "hello bubbles"
+label.TextWrapped = true
+label.RichText = true
+local bounds = label.TextBounds
+print("bounds", bounds.X, bounds.Y)
+"#
+            .to_owned(),
+        )),
+    );
+
+    let mut engine = Engine::new(dom, ScriptContextKind::Client).expect("client engine");
+    engine.boot();
+    engine
+        .set_client_size(CLIENT_SIZE)
+        .expect("client size is writable");
+    engine.set_gui_inset(Vector2::ZERO);
+    engine.advance(DT);
+    engine.advance(DT);
+    assert!(engine.errors().is_empty(), "{:?}", engine.errors());
+    let line = engine
+        .take_output()
+        .into_iter()
+        .map(|record| record.text)
+        .find(|line| line.starts_with("bounds "))
+        .expect("bounds line");
+    let values: Vec<f32> = line
+        .split_whitespace()
+        .skip(1)
+        .map(|value| value.parse::<f32>().expect("numeric bounds"))
+        .collect();
+    assert_eq!(values.len(), 2, "{line:?}");
+    assert!(
+        values[0] > 100.0,
+        "immediate TextBounds is too narrow: {line:?}"
+    );
+    assert!(values[1] > 0.0, "immediate TextBounds is empty: {line:?}");
+}
+
+#[test]
+fn text_bounds_uses_the_width_constraint_independently_of_the_box_size() {
+    // A wrapped zero-size label (the sizing-label idiom) measures at its
+    // UISizeConstraint max width; an unwrapped label reports the full text
+    // extent even when its box is narrower.
+    let dom = Dom::new(PlaceClasses::default());
+    let root = dom.root();
+    let starter_gui = root
+        .get_service("StarterGui")
+        .expect("create StarterGui")
+        .expect("StarterGui is a service");
+    let screen = make(&dom, "ScreenGui", &starter_gui, "Sizing");
+    set(&screen, "Enabled", Variant::Bool(false));
+    let wrapped = make(&dom, "TextLabel", &screen, "Wrapped");
+    set(
+        &wrapped,
+        "Size",
+        Variant::UDim2(UDim2::from_offset(0.0, 0.0)),
+    );
+    set(&wrapped, "TextSize", Variant::Float32(16.0));
+    set(&wrapped, "TextWrapped", Variant::Bool(true));
+    let constraint = make(&dom, "UISizeConstraint", &wrapped, "Constraint");
+    set(
+        &constraint,
+        "MaxSize",
+        Variant::Vector2(Vector2::new(200.0, 200.0)),
+    );
+    let unwrapped = make(&dom, "TextLabel", &screen, "Unwrapped");
+    set(
+        &unwrapped,
+        "Size",
+        Variant::UDim2(UDim2::from_offset(10.0, 10.0)),
+    );
+    set(&unwrapped, "TextSize", Variant::Float32(16.0));
+
+    let player_scripts = dom
+        .create_for_load("PlayerScripts")
+        .expect("PlayerScripts is loadable");
+    player_scripts
+        .set_parent(Some(&root))
+        .expect("PlayerScripts is parentable");
+    let script = make(&dom, "LocalScript", &player_scripts, "Client");
+    set(
+        &script,
+        "Source",
+        Variant::ProtectedString(ProtectedString(
+            r#"
+task.wait()
+local sizing = game:GetService("StarterGui").Sizing
+sizing.Wrapped.Text = "hello bubbles"
+sizing.Unwrapped.Text = "hello bubbles"
+print("wrapped", sizing.Wrapped.TextBounds.X, sizing.Wrapped.TextBounds.Y)
+print("unwrapped", sizing.Unwrapped.TextBounds.X, sizing.Unwrapped.TextBounds.Y)
+"#
+            .to_owned(),
+        )),
+    );
+
+    let mut engine = Engine::new(dom, ScriptContextKind::Client).expect("client engine");
+    engine.boot();
+    engine
+        .set_client_size(CLIENT_SIZE)
+        .expect("client size is writable");
+    engine.set_gui_inset(Vector2::ZERO);
+    engine.advance(DT);
+    engine.advance(DT);
+    assert!(engine.errors().is_empty(), "{:?}", engine.errors());
+    let output: Vec<String> = engine
+        .take_output()
+        .into_iter()
+        .map(|record| record.text)
+        .collect();
+    let values = |prefix: &str| -> Vec<f32> {
+        let line = output
+            .iter()
+            .find(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing {prefix}: {output:?}"));
+        line.split_whitespace()
+            .skip(1)
+            .map(|value| value.parse::<f32>().expect("numeric bounds"))
+            .collect()
+    };
+    let wrapped_bounds = values("wrapped ");
+    assert!(
+        wrapped_bounds[0] > 100.0 && wrapped_bounds[0] <= 200.0,
+        "wrapped TextBounds did not use the max width: {wrapped_bounds:?}"
+    );
+    assert!(wrapped_bounds[1] > 0.0);
+    let unwrapped_bounds = values("unwrapped ");
+    assert!(
+        unwrapped_bounds[0] > 100.0,
+        "unwrapped TextBounds was clamped to the box: {unwrapped_bounds:?}"
+    );
+}
