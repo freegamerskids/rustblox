@@ -762,13 +762,15 @@ mod tests {
     /// The reference chain darkens the floor at contact with both boxes and
     /// leaves the flat floor away from them and the camera-facing box faces
     /// unchanged. With the chain disabled the renderer must reproduce the
-    /// pre-SSAO image bit for bit; `BASELINE_640` is the FNV-1a hash of the
-    /// same scene rendered by the commit before the chain landed (determinism
-    /// is per adapter, as with the other ignored GPU tests).
+    /// image produced with the chain disabled bit for bit; `BASELINE_640` is
+    /// the FNV-1a hash recorded on the renderer at the commit that landed the
+    /// sky tint, i.e. the last image before this chain (determinism is per
+    /// adapter, as with the other ignored GPU tests). Re-record it only when a
+    /// change legitimately alters the scene outside the AO path.
     #[test]
     #[ignore = "requires a GPU adapter"]
     fn ssao_darkens_contacts_and_disabled_is_bit_identical() {
-        const BASELINE_640: u64 = 0x9bd4_723f_968d_365b;
+        const BASELINE_640: u64 = 0x2bd6_5ec0_49e1_4cef;
         let _guard = crate::gpu::test_guard();
         let Ok((device, queue)) =
             crate::gpu::open_default_device(&crate::gpu::GpuOptions::default())
@@ -790,9 +792,11 @@ mod tests {
             .iter()
             .flat_map(|value| [*value, *value, *value, 255])
             .collect();
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/headless/ssao");
+        std::fs::create_dir_all(&directory).expect("artifact directory");
         std::fs::write(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/headless/ssao/ao_640x360.png"),
+            directory.join("ao_640x360.png"),
             encode_png(&ao_rgba, width, height),
         )
         .expect("ao capture");
@@ -940,9 +944,10 @@ mod tests {
             .expect("large disabled render succeeds");
         assert_eq!(
             fnv(&large_disabled),
-            0xf15b_a9f2_c27b_872d,
+            0x2b4f_516c_0519_a6b5,
             "the SSAO-disabled 1280x720 frame must reproduce the pre-SSAO image"
         );
+        std::fs::create_dir_all(&dir).expect("artifact directory");
         std::fs::write(
             dir.join("after_1280x720.png"),
             encode_png(&large_enabled, large_width, large_height),

@@ -2583,8 +2583,27 @@ mod tests {
             },
             ..ScenePart::default()
         };
+        // A transparent part draws in the transparent phase, which binds a
+        // scene material group at slot 2 and used to leave the water pipeline
+        // with the wrong group; keep one here so the ordering stays covered.
+        let bubble = ScenePart {
+            id: RenderId(4),
+            path: "Workspace.Bubble".to_owned(),
+            cframe: CFrame::new(0.0, 2.0, 4.0),
+            geometry: Geometry::Primitive {
+                shape: PartShape::Ball,
+                size: Vector3::new(2.0, 2.0, 2.0),
+            },
+            appearance: crate::Appearance {
+                color: Color3::from_rgb(200.0, 230.0, 255.0),
+                material: crate::Material::SmoothPlastic,
+                transparency: 0.5,
+                ..crate::Appearance::default()
+            },
+            ..ScenePart::default()
+        };
         let scene = Scene {
-            parts: vec![wall],
+            parts: vec![wall, bubble],
             terrain: vec![ground, water],
             sky: Some(crate::Sky {
                 faces: std::array::from_fn(|_| Some(sky_face(120, 175, 235))),

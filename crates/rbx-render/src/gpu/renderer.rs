@@ -1256,6 +1256,10 @@ impl GpuRenderer {
             pass.set_bind_group(2, &*draw.texture, &[]);
             set_mesh(&mut pass, draw);
         }
+        // The transparent loop above binds a scene material group at slot 2;
+        // the water pipeline keeps the terrain layout, so restore the terrain
+        // map group before drawing water after transparent geometry.
+        pass.set_bind_group(2, &self.materials.terrain, &[]);
         for draw in terrain.iter().filter(|draw| draw.water) {
             pass.set_pipeline(&self.pipelines.terrain_water);
             pass.set_bind_group(1, &draw.bind_group, &[]);
