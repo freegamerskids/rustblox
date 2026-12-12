@@ -436,9 +436,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | Callbacks | 21 |
 | Events | 11133 |
 | Reflected function/callback members | 44573 |
-| Members with dedicated behaviour | 30124 |
-| Members with the not-implemented placeholder | 14449 |
-| Distinct implemented member names | 2061 |
+| Members with dedicated behaviour | 30137 |
+| Members with the not-implemented placeholder | 14436 |
+| Distinct implemented member names | 2066 |
 
 
 | Class | Properties | Readable | Gated | Refused | Functions | Callbacks | Events | Implemented |
@@ -834,7 +834,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `HttpRbxApiService` | 23 | 8 | 15 | 0 | 48 | 0 | 10 | 34 |
 | `HttpRequest` | 23 | 8 | 15 | 0 | 44 | 0 | 10 | 31 |
 | `HttpService` | 24 | 9 | 15 | 0 | 59 | 0 | 10 | 43 |
-| `Humanoid` | 83 | 46 | 37 | 0 | 88 | 0 | 39 | 49 |
+| `Humanoid` | 83 | 46 | 37 | 0 | 88 | 0 | 39 | 50 |
 | `HumanoidController` | 23 | 8 | 15 | 0 | 47 | 0 | 11 | 29 |
 | `HumanoidDescription` | 68 | 48 | 20 | 0 | 50 | 0 | 12 | 29 |
 | `HumanoidRigDescription` | 134 | 119 | 15 | 0 | 62 | 0 | 10 | 41 |
@@ -1003,7 +1003,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `Path3D` | 23 | 8 | 15 | 0 | 55 | 0 | 11 | 42 |
 | `PathfindingLink` | 27 | 12 | 15 | 0 | 42 | 0 | 10 | 29 |
 | `PathfindingModifier` | 25 | 10 | 15 | 0 | 42 | 0 | 10 | 29 |
-| `PathfindingService` | 24 | 9 | 15 | 0 | 46 | 0 | 10 | 29 |
+| `PathfindingService` | 24 | 9 | 15 | 0 | 46 | 0 | 10 | 31 |
 | `PausedState` | 26 | 8 | 18 | 0 | 42 | 0 | 10 | 29 |
 | `PausedStateBreakpoint` | 27 | 8 | 19 | 0 | 42 | 0 | 10 | 29 |
 | `PausedStateException` | 27 | 8 | 19 | 0 | 42 | 0 | 10 | 29 |
@@ -1025,7 +1025,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `PlatformCloudStorageService` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 32 |
 | `PlatformFriendsService` | 23 | 8 | 15 | 0 | 47 | 0 | 10 | 34 |
 | `PlatformLibraries` | 23 | 8 | 15 | 0 | 42 | 0 | 12 | 29 |
-| `Player` | 98 | 47 | 51 | 0 | 134 | 0 | 51 | 70 |
+| `Player` | 98 | 47 | 51 | 0 | 134 | 0 | 51 | 71 |
 | `PlayerData` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 29 |
 | `PlayerDataService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 29 |
 | `PlayerEmulatorService` | 31 | 8 | 23 | 0 | 45 | 0 | 10 | 32 |
@@ -1409,10 +1409,10 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `WindowProtocolService` | 23 | 8 | 15 | 0 | 58 | 0 | 11 | 45 |
 | `Wire` | 28 | 13 | 15 | 0 | 43 | 0 | 10 | 30 |
 | `WireframeHandleAdornment` | 36 | 20 | 16 | 0 | 47 | 0 | 14 | 29 |
-| `Workspace` | 120 | 40 | 80 | 0 | 119 | 0 | 13 | 68 |
+| `Workspace` | 120 | 40 | 80 | 0 | 119 | 0 | 13 | 71 |
 | `WorkspaceAnnotation` | 36 | 8 | 28 | 0 | 47 | 0 | 12 | 34 |
-| `WorldModel` | 49 | 14 | 35 | 0 | 103 | 0 | 11 | 55 |
-| `WorldRoot` | 48 | 13 | 35 | 0 | 103 | 0 | 11 | 55 |
+| `WorldModel` | 49 | 14 | 35 | 0 | 103 | 0 | 11 | 58 |
+| `WorldRoot` | 48 | 13 | 35 | 0 | 103 | 0 | 11 | 58 |
 | `WrapContentProvider` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 29 |
 | `WrapDeformer` | 36 | 14 | 22 | 0 | 51 | 0 | 11 | 35 |
 | `WrapLayer` | 56 | 28 | 28 | 0 | 48 | 0 | 11 | 35 |
