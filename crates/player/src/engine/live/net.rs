@@ -240,6 +240,11 @@ impl fmt::Debug for LiveNetwork {
 }
 
 impl LiveNetwork {
+    /// Sends an orderly disconnect and closes the session.
+    pub(crate) fn leave(&mut self) {
+        let _ = self.session.disconnect(self.now_ms, None);
+    }
+
     /// Builds the bridge over a joined session and installs its remote decoder.
     pub(crate) fn new(
         mut session: ClientSession,

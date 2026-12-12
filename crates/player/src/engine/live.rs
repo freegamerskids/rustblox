@@ -719,6 +719,15 @@ impl LiveClient {
         self.mtu
     }
 
+    /// Leaves the server cleanly and closes the transport.
+    ///
+    /// The client sends an orderly RakNet disconnect without an application
+    /// reason, exactly as closing the desktop client window does. Calling it
+    /// again or after a remote close is a no-op.
+    pub fn leave(&mut self) {
+        self.network.borrow_mut().leave();
+    }
+
     /// Whether the live transport is still joined and open.
     ///
     /// A window host checks this once per presented frame so a closed

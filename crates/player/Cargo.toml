@@ -35,6 +35,7 @@ rbx-services.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
+arboard.workspace = true
 cpal.workspace = true
 pollster.workspace = true
 ureq.workspace = true

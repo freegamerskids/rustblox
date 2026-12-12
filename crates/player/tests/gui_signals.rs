@@ -223,6 +223,56 @@ print("captured:" .. tostring(box:IsFocused()))
 }
 
 #[test]
+fn a_key_repeat_edits_a_text_box_without_firing_input_began() {
+    let mut engine = client(
+        r#"
+local screen = Instance.new("ScreenGui")
+screen.Parent = game:GetService("StarterGui")
+
+local box = Instance.new("TextBox")
+box.Name = "EditBox"
+box.Size = UDim2.fromOffset(200, 40)
+box.Position = UDim2.fromOffset(0, 0)
+box.Text = "abc"
+box.ClearTextOnFocus = false
+box.Parent = screen
+box:CaptureFocus()
+
+box.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Keyboard then
+        print("key:" .. input.KeyCode.Name)
+    end
+end)
+"#,
+    );
+    assert_eq!(lines(&mut engine), [] as [&str; 0]);
+    engine.push_input(vec![HostEvent::Key {
+        physical: rbx_input::HostKey::Backspace,
+        state: HostButtonState::Down,
+        repeat: false,
+    }]);
+    engine.advance(DT);
+    assert_eq!(lines(&mut engine), ["key:Backspace"]);
+    let text_box = find_descendant_named(&engine, "EditBox").expect("text box");
+    assert_eq!(
+        text_box.get_property("Text"),
+        Some(Variant::String("ab".to_owned()))
+    );
+
+    engine.push_input(vec![HostEvent::Key {
+        physical: rbx_input::HostKey::Backspace,
+        state: HostButtonState::Down,
+        repeat: true,
+    }]);
+    engine.advance(DT);
+    assert_eq!(lines(&mut engine), [] as [&str; 0]);
+    assert_eq!(
+        text_box.get_property("Text"),
+        Some(Variant::String("a".to_owned()))
+    );
+}
+
+#[test]
 fn wheel_over_a_scrolling_frame_changes_canvas_position_and_clamps() {
     let mut engine = client(
         r#"
@@ -341,4 +391,14 @@ fn find_descendant_named(engine: &Engine, name: &str) -> Option<rbx_dom::Instanc
         None
     }
     walk(&engine.data_model(), name)
+}
+
+#[test]
+fn the_host_writes_the_fullscreen_game_setting() {
+    let mut engine = client("");
+    assert_eq!(engine.user_game_setting_bool("Fullscreen"), Some(false));
+    engine
+        .set_user_game_setting("Fullscreen", Variant::Bool(true))
+        .expect("fullscreen write");
+    assert_eq!(engine.user_game_setting_bool("Fullscreen"), Some(true));
 }

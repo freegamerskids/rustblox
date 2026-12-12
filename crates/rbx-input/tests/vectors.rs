@@ -221,6 +221,7 @@ impl GuiHitTest for FakeGui {
             GuiDelivery::ButtonDown { .. }
             | GuiDelivery::ButtonUp { .. }
             | GuiDelivery::TextInput { .. }
+            | GuiDelivery::KeyRepeat { .. }
             | GuiDelivery::SelectionChanged { .. } => {}
             GuiDelivery::TextBoxFocused { .. } => self.log.add("TextBox.Focused"),
             GuiDelivery::TextBoxFocusReleased { enter_pressed, .. } => {

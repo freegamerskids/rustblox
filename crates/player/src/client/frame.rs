@@ -80,6 +80,19 @@ pub struct DrivenFrame {
     pub core_muted: bool,
 }
 
+/// The scheduler state a minimized window still needs.
+///
+/// Simulation, input dispatch and the core UI flags continue while the window
+/// is minimized, but no GUI layout, render snapshot or presentation work is
+/// produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimulatedFrame {
+    /// Whether the core escape menu asked the host to leave.
+    pub core_left: bool,
+    /// Whether the core settings page muted the engine.
+    pub core_muted: bool,
+}
+
 /// Drives one displayed client one frame at a time.
 ///
 /// The driver keeps the render counter and the current logical viewport and
@@ -215,6 +228,31 @@ impl FrameDriver {
         })
     }
 
+    /// Advances the host one scheduler frame without building presented work.
+    ///
+    /// This is the minimized-window path: input is dispatched, scripts and
+    /// physics advance and the core UI leave/mute requests are read, but the
+    /// GUI is not laid out and no render input is built. The caller skips the
+    /// surface; the next visible frame rebuilds everything from the tree.
+    pub fn advance_simulation(
+        &mut self,
+        host: &mut dyn PlayHost,
+        delta: f64,
+        input: Vec<rbx_input::HostEvent>,
+    ) -> Result<SimulatedFrame, PlayError> {
+        host.push_input(input);
+        if !self.host_gui_layout {
+            host.engine_mut().set_host_gui_layout();
+            self.host_gui_layout = true;
+        }
+        host.advance(delta);
+        self.frame_index += 1;
+        Ok(SimulatedFrame {
+            core_left: host.engine().core_gui_leave_requested(),
+            core_muted: host.engine().core_gui_muted(),
+        })
+    }
+
     /// Advances the host one scheduler frame and builds its presented work.
     ///
     /// Input is queued before the advance and dispatched at the client input
@@ -318,7 +356,75 @@ fn sanitize_viewport(viewport: Vector2) -> Vector2 {
 #[cfg(test)]
 mod tests {
     use super::FrameDriver;
+    use crate::client::host::{HostOutput, PlayHost};
+    use crate::client::runner::PlayError;
+    use crate::engine::{Engine, PlaceClasses};
+    use rbx_dom::Dom;
     use rbx_math::Vector2;
+    use rbx_script::ScriptContextKind;
+
+    /// Counts the scheduler work a minimized frame requests.
+    struct SimHost {
+        engine: Engine,
+        advanced: usize,
+        queued: usize,
+    }
+
+    impl PlayHost for SimHost {
+        fn engine(&self) -> &Engine {
+            &self.engine
+        }
+
+        fn engine_mut(&mut self) -> &mut Engine {
+            &mut self.engine
+        }
+
+        fn push_input(&mut self, events: Vec<rbx_input::HostEvent>) {
+            self.queued += events.len();
+        }
+
+        fn set_client_size(&mut self, _size: Vector2) -> Result<(), PlayError> {
+            Ok(())
+        }
+
+        fn set_gui_inset(&mut self, _inset: Vector2) {}
+
+        fn advance(&mut self, _delta: f64) {
+            self.advanced += 1;
+        }
+
+        fn health(&mut self) -> Result<(), PlayError> {
+            Ok(())
+        }
+
+        fn drain_output(&mut self) -> HostOutput {
+            HostOutput::default()
+        }
+    }
+
+    #[test]
+    fn a_minimized_frame_advances_without_building_presented_work() {
+        let dom = Dom::new(PlaceClasses::default());
+        let engine = Engine::new(dom, ScriptContextKind::Client).expect("engine");
+        let mut host = SimHost {
+            engine,
+            advanced: 0,
+            queued: 0,
+        };
+        let mut driver = FrameDriver::new(Vector2::new(640.0, 480.0));
+        let simulated = driver
+            .advance_simulation(
+                &mut host,
+                1.0 / 60.0,
+                vec![rbx_input::HostEvent::WindowFocus { focused: true }],
+            )
+            .expect("simulation");
+        assert_eq!(host.advanced, 1);
+        assert_eq!(host.queued, 1);
+        assert_eq!(driver.frame_index(), 1);
+        assert!(!simulated.core_left);
+        assert!(!simulated.core_muted);
+    }
 
     #[test]
     fn the_frame_driver_keeps_a_usable_viewport() {

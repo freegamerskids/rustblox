@@ -265,6 +265,11 @@ impl GuiTranslator {
                     push_input_signal(&mut signals, &self.shared, action, GuiInputEvent::Changed);
                 }
             }
+            GuiActionKind::KeyRepeat => {
+                if let Some(object) = action.input.as_ref() {
+                    self.edit_text_box(action, object);
+                }
+            }
             GuiActionKind::InputBegan => {
                 if let Some(object) = action.input.as_ref()
                     && object.user_input_type() == UserInputType::Keyboard

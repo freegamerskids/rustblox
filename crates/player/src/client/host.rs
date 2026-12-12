@@ -82,6 +82,15 @@ pub trait PlayHost {
     /// Takes the fresh output, error and network records.
     fn drain_output(&mut self) -> HostOutput;
 
+    /// Leaves the displayed view cleanly before the window exits.
+    ///
+    /// A live client sends its orderly disconnect here; a local session has
+    /// nothing to close. The default is a no-op so embedding hosts built on a
+    /// plain [`Engine`] need no shutdown path.
+    fn shutdown(&mut self) -> Result<(), PlayError> {
+        Ok(())
+    }
+
     /// The package-backed GUI font set, when the host installed one.
     ///
     /// The window overlay uses this object for both layout and glyph
@@ -279,6 +288,11 @@ impl PlayHost for LiveClient {
         }
     }
 
+    fn shutdown(&mut self) -> Result<(), PlayError> {
+        self.leave();
+        Ok(())
+    }
+
     fn drain_output(&mut self) -> HostOutput {
         let mut output = HostOutput::default();
         for record in self.take_output() {
@@ -353,6 +367,28 @@ mod tests {
         assert_eq!(
             camera.get_property("ViewportSize"),
             Some(Variant::Vector2(Vector2::new(800.0, 600.0)))
+        );
+    }
+
+    #[test]
+    fn a_fractional_viewport_is_written_without_rounding() {
+        let mut engine = Engine::new(camera_place(), ScriptContextKind::Client).expect("engine");
+        engine
+            .set_client_size(Vector2::new(1280.8, 721.5))
+            .expect("viewport write");
+        let dom = engine.context().dom();
+        let workspace = dom
+            .root()
+            .find_service("Workspace")
+            .expect("workspace lookup")
+            .expect("workspace service");
+        let Some(Variant::Ref(Some(referent))) = workspace.get_property("CurrentCamera") else {
+            panic!("the current camera disappeared");
+        };
+        let camera = dom.instance(referent).expect("camera");
+        assert_eq!(
+            camera.get_property("ViewportSize"),
+            Some(Variant::Vector2(Vector2::new(1280.8, 721.5)))
         );
     }
 

@@ -222,7 +222,13 @@ impl UserData for PlayerMouseData {
             this.state.borrow_mut().target_filter = filter;
             Ok(())
         });
-        fields.add_field_method_get("Icon", |_, this| Ok(this.state.borrow().icon.clone()));
+        fields.add_field_method_get("Icon", |_, this| {
+            let provider = this.host.borrow().input.clone();
+            if let Some(provider) = provider {
+                return Ok(provider.player_mouse_icon());
+            }
+            Ok(this.state.borrow().icon.clone())
+        });
         fields.add_field_method_set("Icon", |_, this, value: Value| {
             let icon = match value {
                 Value::String(text) => text
@@ -235,7 +241,11 @@ impl UserData for PlayerMouseData {
                     ));
                 }
             };
-            this.state.borrow_mut().icon = icon;
+            this.state.borrow_mut().icon = icon.clone();
+            let provider = this.host.borrow().input.clone();
+            if let Some(provider) = provider {
+                provider.set_player_mouse_icon(&icon);
+            }
             Ok(())
         });
         for name in [

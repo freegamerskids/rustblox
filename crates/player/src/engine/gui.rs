@@ -936,6 +936,8 @@ pub enum GuiActionKind {
     SecondaryActivated,
     /// Composed or IME text for a focused `TextBox`.
     TextInput,
+    /// A keyboard auto-repeat edit for a focused `TextBox`.
+    KeyRepeat,
     /// `TextBox.Focused`.
     TextBoxFocused,
     /// `TextBox.FocusLost`.
@@ -1126,6 +1128,11 @@ pub(crate) fn delivered_action(delivery: &GuiDelivery<'_>) -> DeliveredGuiAction
             action.target = target.id;
             action.kind = GuiActionKind::TextInput;
             action.text = Some((*text).to_owned());
+        }
+        GuiDelivery::KeyRepeat { target, input } => {
+            action.target = target.id;
+            action.kind = GuiActionKind::KeyRepeat;
+            action.input = Some((*input).clone());
         }
         GuiDelivery::TextBoxFocused { target } => {
             action.target = target.id;

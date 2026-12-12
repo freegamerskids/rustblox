@@ -311,6 +311,16 @@ pub enum GuiDelivery<'a> {
         /// The composed text.
         text: &'a str,
     },
+    /// Repeat one keyboard edit in the focused `TextBox`.
+    ///
+    /// The input object is a fresh press used only for its key code; no
+    /// script-visible `InputBegan` is dispatched for an auto-repeat.
+    KeyRepeat {
+        /// The focused text box.
+        target: &'a GuiTarget,
+        /// The key being repeated.
+        input: &'a InputObject,
+    },
     /// Deliver `TextBox.Focused` and update its visual focus state.
     TextBoxFocused {
         /// The text box gaining focus.

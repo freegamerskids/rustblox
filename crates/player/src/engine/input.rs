@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-use rbx_dom::Dom;
+use rbx_dom::{Dom, Instance};
 use rbx_gui::{NodeId, Viewport};
 use rbx_input::{
     ActionCall, ActionHandler, ActionInput, ContextActionResult, DeviceCapabilities, GuiHitTest,
@@ -127,6 +127,91 @@ impl InputShared {
     }
 }
 
+/// The editing state of the focused `TextBox` a window host presents.
+///
+/// Positions are logical screen pixels, the same space GUI layout uses. The
+/// window uses them for the IME candidate anchor and clipboard selection; it
+/// never writes the tree directly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FocusedTextBoxState {
+    /// `TextBox.Text`.
+    pub text: String,
+    /// `TextBox.CursorPosition`, one-based; `-1` when it was never set.
+    pub cursor_position: i32,
+    /// `TextBox.SelectionStart`, one-based; `-1` for no selection.
+    pub selection_start: i32,
+    /// `AbsolutePosition` in logical screen pixels.
+    pub absolute_position: Vector2,
+    /// `AbsoluteSize` in logical screen pixels.
+    pub absolute_size: Vector2,
+    /// `TextBox.MultiLine`.
+    pub multiline: bool,
+}
+
+impl FocusedTextBoxState {
+    /// The selected text, if the box has a non-empty selection.
+    ///
+    /// Both properties are one-based character offsets; values outside the
+    /// text or inside a UTF-8 sequence are clamped to the nearest boundary.
+    pub fn selection_text(&self) -> Option<String> {
+        let text = &self.text;
+        let len = text.len();
+        let cursor = if self.cursor_position <= 0 {
+            len
+        } else {
+            (self.cursor_position as usize - 1).min(len)
+        };
+        if self.selection_start <= 0 {
+            return None;
+        }
+        let start = (self.selection_start as usize - 1).min(len);
+        if start == cursor {
+            return None;
+        }
+        let (mut start, mut end) = (start.min(cursor), start.max(cursor));
+        while start > 0 && !text.is_char_boundary(start) {
+            start -= 1;
+        }
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if start == end {
+            return None;
+        }
+        Some(text[start..end].to_owned())
+    }
+}
+
+/// The window-visible input and cursor state of one client.
+///
+/// It is a plain snapshot so a window backend can apply cursor, lock, IME and
+/// clipboard policy after a frame without borrowing the input service.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowInputState {
+    /// The client window is focused.
+    pub window_focused: bool,
+    /// The configured `MouseBehavior`.
+    pub mouse_behavior: MouseBehavior,
+    /// The lock is in force (focused, not overridden by a modal button).
+    pub mouse_locked: bool,
+    /// The full-window reported pointer position in logical pixels.
+    pub mouse_position: Vector2,
+    /// `MouseIconEnabled`.
+    pub mouse_icon_enabled: bool,
+    /// `UserInputService.MouseIcon`, empty when unset.
+    pub mouse_icon: String,
+    /// `Player:GetMouse().Icon`, empty when unset.
+    pub player_mouse_icon: String,
+    /// `OverrideMouseIconBehavior`: 0 `None`, 1 `ForceShow`, 2 `ForceHide`.
+    pub mouse_icon_override: u32,
+    /// Core UI (top bar, menu, chat) owns the keyboard.
+    pub core_ui_keyboard_focus: bool,
+    /// The focused player `TextBox`, when one exists.
+    pub text_box: Option<FocusedTextBoxState>,
+    /// The top-left GUI inset in logical pixels.
+    pub gui_inset: Vector2,
+}
+
 /// The client input pipeline over the engine's DOM.
 pub(crate) struct InputRuntime {
     shared: Rc<InputShared>,
@@ -141,6 +226,8 @@ pub(crate) struct InputRuntime {
     /// monospace rebuild must then leave it alone on every input batch.
     gui_override: Cell<bool>,
     mouse_icon_enabled: Cell<bool>,
+    /// `Player:GetMouse().Icon`, the script-owned cursor content reference.
+    player_mouse_icon: RefCell<String>,
     touch_screen: Cell<bool>,
     /// The observer installed on the service for synchronous GUI signals.
     observer: Rc<RefCell<super::gui_events::GuiDispatchObserver>>,
@@ -251,6 +338,7 @@ impl InputRuntime {
             gui_inset: Cell::new(Vector2::ZERO),
             gui_override: Cell::new(false),
             mouse_icon_enabled: Cell::new(true),
+            player_mouse_icon: RefCell::new(String::new()),
             touch_screen: Cell::new(false),
             observer,
             direct_focus: RefCell::new(None),
@@ -964,6 +1052,14 @@ impl InputProvider for InputRuntime {
         self.mouse_icon_enabled.set(enabled);
     }
 
+    fn player_mouse_icon(&self) -> String {
+        self.player_mouse_icon.borrow().clone()
+    }
+
+    fn set_player_mouse_icon(&self, icon: &str) {
+        *self.player_mouse_icon.borrow_mut() = icon.to_owned();
+    }
+
     fn mouse_delta_sensitivity(&self) -> f32 {
         self.shared.mirror.borrow().mouse_delta_sensitivity
     }
@@ -1062,6 +1158,82 @@ impl InputProvider for InputRuntime {
 }
 
 impl InputRuntime {
+    /// Snapshots the state a window backend needs for cursor, lock and IME.
+    pub(crate) fn window_state(&self) -> WindowInputState {
+        let dom = Rc::clone(&self.shared.dom);
+        let (
+            window_focused,
+            mouse_behavior,
+            mouse_locked,
+            mouse_position,
+            focused,
+            core_ui_keyboard_focus,
+        ) = {
+            let mut service = self.service.borrow_mut();
+            let core_ui_keyboard_focus = service.core_ui_has_keyboard_focus();
+            (
+                service.is_window_focused(),
+                service.mouse_behavior(),
+                service.is_effectively_locked(),
+                service.get_mouse_location(),
+                service
+                    .get_focused_text_box()
+                    .map(rbx_input::GuiTargetId::get),
+                core_ui_keyboard_focus,
+            )
+        };
+        let (mouse_icon, mouse_icon_override) = user_input_icon_state(&dom);
+        let text_box = focused.and_then(|id| {
+            let instance = dom.instance(Ref::new(id)?)?;
+            (instance.class_name() == "TextBox").then(|| FocusedTextBoxState {
+                text: instance_string(&instance, "Text").unwrap_or_default(),
+                cursor_position: instance_i32(&instance, "CursorPosition").unwrap_or(-1),
+                selection_start: instance_i32(&instance, "SelectionStart").unwrap_or(-1),
+                absolute_position: instance_vector2(&instance, "AbsolutePosition")
+                    .unwrap_or(Vector2::ZERO),
+                absolute_size: instance_vector2(&instance, "AbsoluteSize").unwrap_or(Vector2::ZERO),
+                multiline: bool_property(&instance, "MultiLine").unwrap_or(false),
+            })
+        });
+        WindowInputState {
+            window_focused,
+            mouse_behavior,
+            mouse_locked,
+            mouse_position,
+            mouse_icon_enabled: self.mouse_icon_enabled.get(),
+            mouse_icon,
+            player_mouse_icon: self.player_mouse_icon.borrow().clone(),
+            mouse_icon_override,
+            core_ui_keyboard_focus,
+            text_box,
+            gui_inset: self.gui_inset.get(),
+        }
+    }
+
+    /// The selected text of the focused player `TextBox`, if any.
+    pub(crate) fn text_box_selection(&self) -> Option<String> {
+        let id = self
+            .service
+            .try_borrow()
+            .ok()?
+            .get_focused_text_box()?
+            .get();
+        let dom = self.shared.dom();
+        let instance = dom.instance(Ref::new(id)?)?;
+        if instance.class_name() != "TextBox" {
+            return None;
+        }
+        FocusedTextBoxState {
+            text: instance_string(&instance, "Text")?,
+            cursor_position: instance_i32(&instance, "CursorPosition").unwrap_or(-1),
+            selection_start: instance_i32(&instance, "SelectionStart").unwrap_or(-1),
+            absolute_position: Vector2::ZERO,
+            absolute_size: Vector2::ZERO,
+            multiline: bool_property(&instance, "MultiLine").unwrap_or(false),
+        }
+        .selection_text()
+    }
+
     fn convert_event(&self, event: InputEvent) -> InputEventView {
         match event {
             InputEvent::InputObjectChanged { input, property } => {
@@ -1324,6 +1496,49 @@ impl GuiInteraction for InputRuntime {
     }
 }
 
+/// Reads `UserInputService.MouseIcon` and `OverrideMouseIconBehavior`.
+fn user_input_icon_state(dom: &Dom) -> (String, u32) {
+    let Some(service) = dom.root().get_service("UserInputService").ok().flatten() else {
+        return (String::new(), 0);
+    };
+    let icon = instance_string(&service, "MouseIcon")
+        .filter(|icon| !icon.is_empty())
+        .or_else(|| instance_string(&service, "MouseIconContent"))
+        .unwrap_or_default();
+    let override_behavior = match service.get_property("OverrideMouseIconBehavior") {
+        Some(Variant::Enum(rbx_variant::EnumValue(value))) => value,
+        Some(Variant::Int32(value)) if value >= 0 => value as u32,
+        _ => 0,
+    };
+    (icon, override_behavior)
+}
+
+/// Reads a string-like property from an instance.
+fn instance_string(instance: &Instance, name: &str) -> Option<String> {
+    match instance.get_property(name)? {
+        Variant::String(value) => Some(value),
+        Variant::ContentId(value) => Some(value.0),
+        Variant::Content(rbx_variant::Content::Uri(value)) => Some(value),
+        _ => None,
+    }
+}
+
+/// Reads an integer property from an instance.
+fn instance_i32(instance: &Instance, name: &str) -> Option<i32> {
+    match instance.get_property(name)? {
+        Variant::Int32(value) => Some(value),
+        _ => None,
+    }
+}
+
+/// Reads a `Vector2` property from an instance.
+fn instance_vector2(instance: &Instance, name: &str) -> Option<Vector2> {
+    match instance.get_property(name)? {
+        Variant::Vector2(value) => Some(value),
+        _ => None,
+    }
+}
+
 fn map_property(property: InputObjectProperty) -> InputProperty {
     match property {
         InputObjectProperty::UserInputType => InputProperty::UserInputType,
@@ -1457,7 +1672,8 @@ mod tests {
 
     use rbx_dom::Dom;
     use rbx_input::{
-        GuiDelivery, GuiHitTest, GuiPointer, GuiTarget, HostButtonState, HostEvent, HostMouseButton,
+        GuiDelivery, GuiHitTest, GuiPointer, GuiTarget, GuiTargetId, HostButtonState, HostEvent,
+        HostMouseButton, MouseBehavior,
     };
     use rbx_script::InputProvider;
 
@@ -1482,6 +1698,73 @@ mod tests {
             self.queries.set(self.queries.get() + 1);
             false
         }
+    }
+
+    #[test]
+    fn window_state_reports_the_lock_cursor_sources_and_selection() {
+        let dom = Dom::new(PlaceClasses::default());
+        let service = dom
+            .root()
+            .get_service("UserInputService")
+            .expect("service lookup")
+            .expect("user input service");
+        service
+            .set_property(
+                "MouseIcon",
+                rbx_variant::Variant::ContentId(rbx_variant::ContentId("ui.png".to_owned())),
+            )
+            .expect("mouse icon");
+        service
+            .set_property(
+                "OverrideMouseIconBehavior",
+                rbx_variant::Variant::Enum(rbx_variant::EnumValue(1)),
+            )
+            .expect("override");
+        let text_box = dom.new_instance("TextBox").expect("text box");
+        text_box
+            .set_property(
+                "Text",
+                rbx_variant::Variant::String("hello world".to_owned()),
+            )
+            .expect("text");
+        text_box
+            .set_property("CursorPosition", rbx_variant::Variant::Int32(6))
+            .expect("cursor");
+        text_box
+            .set_property("SelectionStart", rbx_variant::Variant::Int32(1))
+            .expect("selection");
+        let runtime = InputRuntime::new(dom.into(), Rc::new(ReflectionMetadata::default()));
+        runtime.set_client_size(rbx_math::Vector2::new(200.0, 100.0));
+        runtime
+            .service
+            .borrow_mut()
+            .set_mouse_behavior(MouseBehavior::LockCenter);
+        runtime.set_player_mouse_icon("player.png");
+        let state = runtime.window_state();
+        assert!(state.window_focused);
+        assert!(state.mouse_locked);
+        assert_eq!(state.mouse_behavior, MouseBehavior::LockCenter);
+        assert_eq!(state.mouse_position, rbx_math::Vector2::new(100.0, 50.0));
+        assert_eq!(state.mouse_icon, "ui.png");
+        assert_eq!(state.player_mouse_icon, "player.png");
+        assert_eq!(state.mouse_icon_override, 1);
+        assert!(state.text_box.is_none());
+
+        runtime
+            .service
+            .borrow_mut()
+            .capture_text_box_focus(GuiTarget {
+                id: GuiTargetId::new(text_box.referent().get()),
+                is_text_box: true,
+                ..GuiTarget::default()
+            });
+        let state = runtime.window_state();
+        let focused = state.text_box.expect("focused text box");
+        assert_eq!(focused.text, "hello world");
+        assert_eq!(focused.cursor_position, 6);
+        assert_eq!(focused.selection_start, 1);
+        assert_eq!(focused.selection_text().as_deref(), Some("hello"));
+        assert_eq!(runtime.text_box_selection().as_deref(), Some("hello"));
     }
 
     #[test]

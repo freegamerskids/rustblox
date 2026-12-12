@@ -61,7 +61,7 @@ Out of scope:
 | W4 | cpal 0.15 documentation, <https://docs.rs/cpal/0.15.3> | default host and output device, stream configuration, sample formats, output callback and stream errors |
 
 No proprietary source, decompiled output, tracker data or Roblox asset is used.
-The window title is `rustblox`; the host sets no application icon.
+The window title is `rustblox`; the host draws its own application icon at runtime and ships no image asset.
 
 Where this document says **Decision**, the sources do not define the
 behaviour. The decision is the canonical rustblox behaviour.
@@ -149,6 +149,15 @@ One frame is one redraw of the window. The loop follows the client table of
 6. **Counter.** The monotonic render counter increments once per presented
    scheduler frame, including a frame with no camera snapshot.
 
+A minimized window still runs steps 1-3, 5 and 6: scripts, physics, audio and
+input dispatch continue at the configured cap, but the host skips GUI layout,
+render-input construction and presentation until the window is visible again.
+A zero-sized client area, `Window::is_minimized() == Some(true)` or a missing
+window size enters the minimized state; the first non-zero resize leaves it.
+The next visible frame rebuilds the GUI from the tree. Wayland does not report
+minimization to clients, so a Wayland window keeps presenting while its
+compositor discards the frames.
+
 The cap does not alter the delta passed to the scheduler. A frame that starts
 late reports its full lateness, as R1 requires; the cap only decides when the
 next redraw is requested.
@@ -194,12 +203,28 @@ space for later events; the host generates no synthetic move on resize.
   with no `HostKey` variant are dropped. An unidentified physical key is
   dropped.
 - Composed text arrives through winit's `Ime::Commit(text)` and becomes
-  `HostEvent::Text`; it is delivered only to a focused `TextBox`. Pre-edit text
-  and IME enable/disable events are not forwarded. Keyboard events do not
-  synthesize a second `Text` event. The window keeps winit's default
-  IME-disabled state, so a plain `player play` produces no `Commit` events in
-  this revision; a later `TextBox`-focus integration enables IME for its
-  lifetime without changing this translation layer.
+  `HostEvent::Text`; it is delivered only to a focused `TextBox`. Keyboard
+  events do not synthesize a second `Text` event. `Ime::Preedit` updates the
+  window's composition state (so an empty pre-edit clears it and a focus loss
+  discards it); the platform IME draws the pre-edit itself, because the overlay
+  does not render composition text. `Ime::Enabled` and `Ime::Disabled` toggle
+  IME input; `Disabled` also clears the composition.
+- IME is enabled with `Window::set_ime_allowed(true)` only while a player
+  `TextBox` owns keyboard focus and the window is focused and visible. The
+  candidate window is anchored at the bottom-left of the focused box, computed
+  from its `AbsolutePosition`/`AbsoluteSize` in logical pixels and converted to
+  physical window pixels. Focus loss, core UI keyboard focus and a minimized
+  window disable IME and clear the composition. This makes CJK composition and
+  commit work on X11 and Wayland without changing the host-event vocabulary.
+- An operating-system auto-repeat is carried through to `rbx-input` with
+  `repeat = true`. It never creates a second `UserInputService` press, but a
+  focused `TextBox` still repeats the edit (characters, Backspace, Delete and
+  caret movement) through the GUI layer.
+- `F11` and `Alt+Enter` are window commands: on press they toggle borderless
+  fullscreen and are consumed, including their release. They are not delivered
+  to scripts. `Ctrl`/`Meta` + `C`, `V` are forwarded normally and additionally
+  act on the system clipboard while a player `TextBox` owns keyboard focus
+  (section 3.4.3).
 
 #### 3.4.2 Mouse and focus
 
@@ -224,10 +249,80 @@ space for later events; the host generates no synthetic move on resize.
 disagree on a native notch distance; 100 is the fixed host convention, and
 line-based devices never use it.
 
+#### 3.4.3 Mouse cursor and lock
+
+The window presents the cursor the engine reports from `UserInputService` and
+the player mouse:
+
+- `UserInputService.MouseIcon` and `Player:GetMouse().Icon` are content
+  references. A non-empty `Mouse.Icon` wins over `MouseIcon`; an empty pair
+  shows the platform arrow, or the platform I-beam while a `TextBox` owns
+  keyboard focus. `MouseIconEnabled = false` hides the cursor.
+- `OverrideMouseIconBehavior` (core-script only) overrides both: `ForceHide`
+  hides the cursor and `ForceShow` shows it even while locked or disabled.
+- A `rbxasset://textures/Cursors/...` reference is decoded from the active
+  content packages and installed as a custom OS cursor. The package images
+  have no hotspot metadata, so the name decides: arrow and hand images use
+  their top-left pixel and cross, I-beam, camera and zoom images are centred.
+  Until the image resolves, or when the platform cannot install it, an
+  equivalent platform cursor is used (`Arrow*` → default, `IBeam*` → text,
+  `CrossMouseIcon` → crosshair, camera `*Orbit*`/`*Track*` → grab, `*Zoom*` →
+  zoom-in); an unknown reference falls back to the platform arrow.
+- A window that is not focused shows the platform arrow.
+
+When the engine reports an effective mouse lock (`MouseBehavior.LockCenter` or
+`LockCurrentPosition` with no modal override and a focused window), the host:
+
+1. hides the cursor and tries `CursorGrabMode::Confined`, then `Locked`;
+2. warps the OS pointer to the lock anchor: the physical client centre for
+   `LockCenter`, or the engine's reported locked position for
+   `LockCurrentPosition`;
+3. while confined, warps back to the anchor after every frame so relative
+   motion never reaches a window edge. The window tells the input translator
+   to swallow the `CursorMoved` echo of its own warp, so a recentre is not
+   reported as camera motion.
+
+If neither grab mode is supported, the cursor stays hidden and the per-frame
+warp is the fallback. Setting `MouseBehavior.Default`, a `Modal` button
+override, or losing window focus releases the grab immediately, restores the
+cursor at the engine's reported locked position and shows the cursor again.
+Re-focusing re-applies the configured lock on the next frame.
+
+#### 3.4.4 Clipboard
+
+While a player `TextBox` owns keyboard focus and core UI does not, the window
+implements the desktop clipboard shortcuts:
+
+- `Ctrl`/`Meta` + `V` reads the system clipboard, normalises CRLF and lone CR
+  to LF and queues the result as `HostEvent::Text`. It therefore follows the
+  same path as IME commit: the focused `TextBox` inserts it at the caret,
+  replacing an active selection.
+- `Ctrl`/`Meta` + `C` copies the focused player `TextBox` selection (the byte
+  range between `CursorPosition` and `SelectionStart`) to the system
+  clipboard. With no selection nothing is written.
+
+Both keys are also delivered to the input pipeline normally. The clipboard is
+opened lazily with `arboard`; an unavailable or failed clipboard prints one
+`warning: clipboard ...` line and never stops the frame loop. Core UI text
+fields keep their own clipboard handling.
+
 ### 3.5 Window, DPI and resize
 
-- The window title is `rustblox` and the window is resizable. No icon is set.
-  The initial inner size is the `--width`/`--height` logical size.
+- The window title is `rustblox` and the window is resizable. The application
+  icon is a 64 × 64 rustblox mark drawn at runtime as RGBA8 (`brand_icon_rgba`)
+  and installed with `Window::set_window_icon`; no image asset is shipped and
+  no Roblox trade dress is used. The initial inner size is the
+  `--width`/`--height` logical size; the minimum inner size is 320 × 200
+  logical pixels.
+- `F11`, `Alt+Enter` and a write to `UserGameSettings.Fullscreen` switch
+  between the decorated window and borderless fullscreen on the current
+  monitor (`Fullscreen::Borderless(None)`). The client never changes the
+  monitor's video mode. A hotkey toggle writes the setting back through the
+  script lifecycle, so scripts observing the property see the change.
+- The logical viewport keeps fractional pixels: a 1601-pixel-wide window at
+  scale 1.25 is 1280.8 logical pixels. GUI layout, `InputObject` coordinates,
+  `Camera.ViewportSize`, `GuiService` screen queries and `Absolute*` all use
+  that same logical size; the surface and overlay use the physical size.
 - The wgpu surface is configured with the physical inner size and the adapter's
   default format and present mode for that surface.
 - `Resized` reconfigures the surface at the new physical size and recomputes the
@@ -247,8 +342,10 @@ line-based devices never use it.
 - The render snapshot's viewport is the same logical size. The surface and the
   GPU targets use the physical size, so a HiDPI window renders at native
   resolution while scripts see logical pixels.
-- A zero-sized resize (minimised window) is ignored; the host keeps the last
-  configured size and runs no frame until a non-zero size returns.
+- A zero-sized resize (minimised window) is ignored for surface
+  configuration; the host keeps the last configured size, pauses presentation
+  and keeps simulating (section 3.3). A non-zero resize restores the surface,
+  recomputes the viewport and rebuilds the GUI before the next present.
 
 ### 3.6 Rendering hand-off and GUI overlay
 
@@ -455,6 +552,13 @@ audio is a display-side convenience, not a reason to stop a place.
   `Absolute*` sync, hit-tester construction and the system-metric adapter.
 - The input-runtime override is tested by dispatching a real input batch and
   observing that the host's tester (not the monospace rebuild) receives it.
+- Window policy is unit-tested without a display: fractional DPI conversion,
+  the minimum size, the fullscreen/clipboard shortcut table, cursor choice
+  precedence and hotspots, lock plans and anchors, IME composition and
+  commit, pasted-text normalisation and the generated application icon. The
+  cursor and lock state the window applies is a unit test over a headless
+  `Engine` (`window_input_state`), and a key-repeat test dispatches a real
+  input batch through a focused `TextBox`.
 - The audio-output module is unit-tested without a device: ring order, wrap,
   full-ring rejection and sanitisation; the resampler at equal rates, as a 2×
   downsampler, as a 2× upsampler and across block boundaries; and the pacing
@@ -466,6 +570,13 @@ audio is a display-side convenience, not a reason to stop a place.
 - `a_screen_gui_renders_through_the_overlay` is `#[ignore]`d and needs a GPU
   adapter. It renders a red `ScreenGui.Frame` plus a `TextLabel` through
   `render_to_rgba_with_overlay` and checks the composited pixels.
+- The windowed smoke test was run without the owner's desktop inside
+  `gamescope --backend headless --expose-wayland`, with the client launched as
+  gamescope's child. The nested Xwayland path (`DISPLAY=:1`) created a
+  swapchain, presented the frame, asserted the frame count and exited 0; the
+  nested Wayland path (`WAYLAND_DISPLAY=gamescope-0`) also presented but
+  gamescope's WSI teardown aborts the child during shutdown.
+  `docs/spec/client-app.md` section 3.6.3 records the command.
 - `windowed_client_opens_and_presents_one_frame` is `#[ignore]`d. It needs an
   X11 or Wayland display and a GPU adapter. When `cargo test` runs it on Linux,
   it uses the X11/Wayland `any_thread` extension because the test harness runs

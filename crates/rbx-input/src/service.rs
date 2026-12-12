@@ -390,6 +390,25 @@ impl UserInputService {
         self.mouse_behavior
     }
 
+    /// Whether the client window has keyboard focus.
+    pub fn is_window_focused(&self) -> bool {
+        self.window_focused
+    }
+
+    /// Whether core UI (top bar, menu, chat) owns the keyboard.
+    pub fn core_ui_has_keyboard_focus(&mut self) -> bool {
+        self.gui.core_ui_has_keyboard_focus()
+    }
+
+    /// Whether the configured lock is in force right now.
+    ///
+    /// A window backend uses this to grab and hide the OS pointer; it is
+    /// false while the window is unfocused, while a modal button overrides the
+    /// lock and while the behavior is `Default`.
+    pub fn is_effectively_locked(&self) -> bool {
+        self.effective_locked()
+    }
+
     /// Sets `MouseBehavior`. The property value is kept even while a modal
     /// button or an unfocused window makes the effective behaviour `Default`.
     pub fn set_mouse_behavior(&mut self, behavior: MouseBehavior) {
@@ -1014,6 +1033,29 @@ impl UserInputService {
         let Some(code) = KeyCode::from_host_key(physical) else {
             return;
         };
+        if repeat {
+            // An auto-repeat never produces a second `InputBegan`/`InputEnded`
+            // pair, but a focused `TextBox` repeats the edit the key performs.
+            if self.suppressed_keys.contains(&code) {
+                return;
+            }
+            if let Some(target) = self.focused_text_box.clone()
+                && !self.gui.core_ui_has_keyboard_focus()
+            {
+                let input = InputObject::fresh(
+                    UserInputType::Keyboard,
+                    code,
+                    UserInputState::Begin,
+                    Vector3::ZERO,
+                    Vector3::ZERO,
+                );
+                self.deliver_gui(GuiDelivery::KeyRepeat {
+                    target: &target,
+                    input: &input,
+                });
+            }
+            return;
+        }
         match state {
             crate::host::HostButtonState::Down => {
                 if repeat || self.suppressed_keys.contains(&code) {
@@ -2605,4 +2647,93 @@ fn nearest_in_direction<'a>(
         }
     }
     best.map(|(candidate, _, _)| candidate.target.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use rbx_math::Vector2;
+
+    use super::{DeviceCapabilities, GuiDelivery, GuiHitTest, GuiPointer, GuiTarget, GuiTargetId};
+    use crate::{HostButtonState, HostEvent, HostKey, KeyCode, UserInputService};
+
+    /// Records the GUI deliveries the service produces.
+    #[derive(Default)]
+    struct DeliveryLog {
+        repeats: Rc<RefCell<Vec<u32>>>,
+    }
+
+    impl GuiHitTest for DeliveryLog {
+        fn hit_test(&mut self, _pointer: GuiPointer) -> Vec<GuiTarget> {
+            Vec::new()
+        }
+
+        fn deliver(&mut self, delivery: GuiDelivery<'_>) {
+            if let GuiDelivery::KeyRepeat { input, .. } = delivery {
+                self.repeats.borrow_mut().push(input.key_code() as u32);
+            }
+        }
+
+        fn core_ui_has_keyboard_focus(&mut self) -> bool {
+            false
+        }
+    }
+
+    fn focused_text_box(service: &mut UserInputService) -> Rc<RefCell<Vec<u32>>> {
+        let repeats = Rc::new(RefCell::new(Vec::new()));
+        service.set_gui(Box::new(DeliveryLog {
+            repeats: Rc::clone(&repeats),
+        }));
+        service.capture_text_box_focus(GuiTarget {
+            id: GuiTargetId::new(1),
+            is_text_box: true,
+            ..GuiTarget::default()
+        });
+        let _ = service.drain_events();
+        repeats
+    }
+
+    #[test]
+    fn a_key_repeat_edits_a_focused_text_box_without_a_second_input_event() {
+        let mut service = UserInputService::new(DeviceCapabilities::default());
+        service.set_client_size(Vector2::new(200.0, 100.0));
+        let repeats = focused_text_box(&mut service);
+        service
+            .dispatch_batch(
+                0.0,
+                &[HostEvent::Key {
+                    physical: HostKey::KeyA,
+                    state: HostButtonState::Down,
+                    repeat: true,
+                }],
+            )
+            .expect("dispatch");
+        assert_eq!(*repeats.borrow(), vec![KeyCode::A as u32]);
+        assert!(
+            service.drain_events().is_empty(),
+            "an auto-repeat must not create a second UserInputService event"
+        );
+    }
+
+    #[test]
+    fn a_key_repeat_without_a_text_box_is_ignored() {
+        let mut service = UserInputService::new(DeviceCapabilities::default());
+        let repeats = Rc::new(RefCell::new(Vec::new()));
+        service.set_gui(Box::new(DeliveryLog {
+            repeats: Rc::clone(&repeats),
+        }));
+        service
+            .dispatch_batch(
+                0.0,
+                &[HostEvent::Key {
+                    physical: HostKey::KeyA,
+                    state: HostButtonState::Down,
+                    repeat: true,
+                }],
+            )
+            .expect("dispatch");
+        assert!(repeats.borrow().is_empty());
+    }
 }

@@ -247,14 +247,35 @@ The end-to-end example wrapper is `scripts/headless.sh`; it writes
 `target/headless/escape.png`, `players.png` and `chat.png` from scripted
 Escape, Tab and chat input.
 
-#### 3.6.3 Windowed verification with gamescope (not used)
+#### 3.6.3 Windowed verification with gamescope
 
-`gamescope --backend headless` can create a real Vulkan swapchain for the
-windowed player, but it is not part of this harness. Local findings: the
-Xwayland socket it creates was not reachable at `/tmp/.X11-unix` from outside
-the gamescope process, so a separate capture client could not reach the
-display, and the player dumped core when gamescope shut down. The offscreen
-path above avoids both problems and is the supported desktop-free route.
+The windowed player can be exercised without the owner's desktop by running it
+inside a headless gamescope session. The key is to start gamescope with the
+session's display variables removed, and to launch the client as gamescope's
+child so it inherits the nested display:
+
+```
+export XDG_RUNTIME_DIR=$(mktemp -d)
+env -u DISPLAY -u WAYLAND_DISPLAY -u EGL_PLATFORM -u XDG_SESSION_TYPE \
+    gamescope --backend headless --expose-wayland -W 640 -H 480 -- \
+    bash -c '<client command>; echo CHILD_EXIT:$?'
+```
+
+The child receives `DISPLAY=:1` (Xwayland) and `WAYLAND_DISPLAY=gamescope-0`
+(the nested Wayland compositor's socket in `XDG_RUNTIME_DIR`). The Xwayland
+path is verified with the ignored window smoke test
+(`client::runner::tests::windowed_client_opens_and_presents_one_frame`): the
+client created a wgpu swapchain, presented its frame, asserted the frame count
+and exited with status 0. On the nested Wayland path the same client also
+creates a swapchain and presents, but gamescope's Vulkan WSI layer closes the
+display connection while the client is shutting down, and winit 0.30's
+smithay-client-toolkit teardown then aborts the child. That is a gamescope/WIP
+WSI teardown interaction, not a frame-path failure; the X11 run is the
+supported verification. gamescope itself aborts during its own teardown after
+the child exits, so the child's result and status are what matter.
+
+This remains an offscreen-harness addendum: the `--headless` path is still
+the deterministic route for captures.
 
 ## 4. `PlayerModule` surface
 

@@ -420,6 +420,15 @@ pub trait InputProvider {
     fn mouse_icon_enabled(&self) -> bool;
     /// Sets `MouseIconEnabled`; presentation only.
     fn set_mouse_icon_enabled(&self, enabled: bool);
+    /// The current `Player:GetMouse().Icon` content reference.
+    ///
+    /// Empty when no icon was set. A window backend reads this after
+    /// `UserInputService.MouseIcon` when it chooses the OS cursor.
+    fn player_mouse_icon(&self) -> String {
+        String::new()
+    }
+    /// Sets the `Player:GetMouse().Icon` content reference; presentation only.
+    fn set_player_mouse_icon(&self, _icon: &str) {}
     /// The clamped `MouseDeltaSensitivity` property.
     fn mouse_delta_sensitivity(&self) -> f32;
     /// Sets `MouseDeltaSensitivity`, clamped by the provider.

@@ -34,6 +34,9 @@ pub const PIXELS_PER_WHEEL_NOTCH: f32 = 100.0;
 pub struct InputTranslator {
     scale_factor: f64,
     cursor: Option<(f32, f32)>,
+    /// A physical position the window itself warped to, whose `CursorMoved`
+    /// echo must not become relative motion.
+    expected_warp: Option<(f64, f64)>,
 }
 
 impl InputTranslator {
@@ -44,6 +47,7 @@ impl InputTranslator {
         Self {
             scale_factor: sanitize_scale_factor(scale_factor),
             cursor: None,
+            expected_warp: None,
         }
     }
 
@@ -60,6 +64,17 @@ impl InputTranslator {
     pub fn set_scale_factor(&mut self, scale_factor: f64) {
         self.scale_factor = sanitize_scale_factor(scale_factor);
         self.cursor = None;
+        self.expected_warp = None;
+    }
+
+    /// Records a programmatic cursor warp.
+    ///
+    /// The matching `CursorMoved` echo is swallowed so a locked pointer does
+    /// not report the recentre as camera motion.
+    pub fn expect_warp(&mut self, position: PhysicalPosition<f64>) {
+        self.expected_warp = Some((position.x, position.y));
+        let logical = position.to_logical::<f32>(self.scale_factor);
+        self.cursor = Some((logical.x, logical.y));
     }
 
     /// Translates one window event.
@@ -69,7 +84,13 @@ impl InputTranslator {
                 key_event(event.physical_key, event.state, event.repeat)
             }
             WindowEvent::Ime(Ime::Commit(text)) => Some(HostEvent::Text { text: text.clone() }),
-            WindowEvent::CursorMoved { position, .. } => Some(self.cursor_moved(*position)),
+            WindowEvent::CursorMoved { position, .. } => {
+                if self.is_warp_echo(*position) {
+                    None
+                } else {
+                    Some(self.cursor_moved(*position))
+                }
+            }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor = None;
                 None
@@ -94,6 +115,22 @@ impl InputTranslator {
             }
             _ => None,
         }
+    }
+
+    /// Consumes the `CursorMoved` echo of a programmatic warp.
+    ///
+    /// The remembered cursor is updated to the warp target so the next real
+    /// motion measures its delta from the recentred position.
+    fn is_warp_echo(&mut self, position: PhysicalPosition<f64>) -> bool {
+        let Some((x, y)) = self.expected_warp.take() else {
+            return false;
+        };
+        if (position.x - x).abs() > 1.0 || (position.y - y).abs() > 1.0 {
+            return false;
+        }
+        let logical = position.to_logical::<f32>(self.scale_factor);
+        self.cursor = Some((logical.x, logical.y));
+        true
     }
 
     /// Converts a physical cursor position and advances the relative delta.
@@ -592,6 +629,28 @@ mod tests {
                 y: 110.0,
                 dx: 0.0,
                 dy: 0.0,
+            })
+        );
+    }
+
+    #[test]
+    fn a_warp_sets_the_relative_origin_even_without_an_echo() {
+        let mut translator = InputTranslator::new(1.0);
+        translator.translate(&WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(100.0, 100.0),
+        });
+        translator.expect_warp(PhysicalPosition::new(400.0, 300.0));
+        assert_eq!(
+            translator.translate(&WindowEvent::CursorMoved {
+                device_id: DeviceId::dummy(),
+                position: PhysicalPosition::new(405.0, 303.0),
+            }),
+            Some(HostEvent::CursorMove {
+                x: 405.0,
+                y: 303.0,
+                dx: 5.0,
+                dy: 3.0,
             })
         );
     }

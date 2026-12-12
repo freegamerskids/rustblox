@@ -54,6 +54,7 @@ pub use gui::{
 };
 pub(crate) use gui::{GuiSceneCache, GuiScenePhases};
 pub use humanoid::CharacterSystem;
+pub use input::{FocusedTextBoxState, WindowInputState};
 pub use live::{LiveClient, LiveError, PendingJoin};
 pub use metadata::ReflectionMetadata;
 pub use net::{Session, SessionError, SessionErrorRecord, SessionOutput};
@@ -243,6 +244,8 @@ pub enum EngineError {
     CoreGui(rbx_coregui::CoreGuiError),
     /// The default player scripts could not be installed.
     PlayerModule(String),
+    /// The host configuration or a host-owned tree operation is invalid.
+    Config(String),
 }
 
 impl fmt::Display for EngineError {
@@ -262,6 +265,7 @@ impl fmt::Display for EngineError {
             Self::Service(error) => write!(formatter, "service backend error: {error}"),
             Self::CoreGui(error) => write!(formatter, "core UI error: {error}"),
             Self::PlayerModule(message) => write!(formatter, "player module error: {message}"),
+            Self::Config(message) => formatter.write_str(message),
         }
     }
 }
@@ -280,6 +284,7 @@ impl std::error::Error for EngineError {
             Self::Service(error) => Some(error),
             Self::CoreGui(error) => Some(error),
             Self::PlayerModule(_) => None,
+            Self::Config(_) => None,
             Self::UnrecognizedFormat => None,
         }
     }
@@ -1673,6 +1678,69 @@ impl Engine {
         if let Some(input) = &self.input {
             input.set_gui_inset(inset);
         }
+    }
+
+    /// The window-visible cursor, lock, IME and `TextBox` state.
+    ///
+    /// A window backend calls this after a frame and applies the platform
+    /// cursor, pointer grab and IME policy. A server or headless context has
+    /// no input runtime and returns `None`.
+    pub fn window_input_state(&self) -> Option<WindowInputState> {
+        self.input.as_ref().map(|input| input.window_state())
+    }
+
+    /// The selected text of the focused player `TextBox`, if any.
+    ///
+    /// This is the text a window backend copies on the platform clipboard
+    /// shortcut. Core UI text fields have their own selection and are not
+    /// reported here.
+    pub fn text_box_selection(&self) -> Option<String> {
+        self.input
+            .as_ref()
+            .and_then(|input| input.text_box_selection())
+    }
+
+    /// Resolves one content reference to decoded RGBA8 pixels.
+    ///
+    /// A cursor image is requested once and drawn on later frames; `None`
+    /// means it is not available yet or there is no content host.
+    pub fn content_image_rgba(&mut self, asset: &str) -> Option<(u32, u32, Vec<u8>)> {
+        self.content.as_ref()?.borrow_mut().ensure_image_rgba(asset)
+    }
+
+    /// Reads one boolean `UserGameSettings` property.
+    ///
+    /// `None` when the service or property is missing, so a front end can
+    /// tell "off" from "this host has no settings tree".
+    pub fn user_game_setting_bool(&self, name: &str) -> Option<bool> {
+        let dom = self.context.dom();
+        let settings = dom.root().get_service("UserGameSettings").ok().flatten()?;
+        match settings.get_property(name)? {
+            Variant::Bool(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Writes one `UserGameSettings` property from the host.
+    ///
+    /// The write goes through the script lifecycle, so scripts reading the
+    /// property or listening to its change signal observe the new value.
+    pub fn set_user_game_setting(&mut self, name: &str, value: Variant) -> Result<(), EngineError> {
+        let settings = self
+            .context
+            .get_service("UserGameSettings")
+            .map_err(EngineError::Script)?
+            .ok_or_else(|| {
+                EngineError::Config(format!(
+                    "the client has no UserGameSettings service for {name}"
+                ))
+            })?;
+        if settings.get_property(name).as_ref() == Some(&value) {
+            return Ok(());
+        }
+        self.context
+            .set_property(&settings, name, value)
+            .map_err(EngineError::Script)
     }
 
     /// Whether this client's platform reports a touch screen.

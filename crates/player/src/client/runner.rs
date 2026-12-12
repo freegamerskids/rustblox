@@ -26,26 +26,33 @@ use std::fmt;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rbx_dom::DomError;
 use rbx_math::Vector2;
 use rbx_render::RenderSnapshot;
 use rbx_render::gpu::{GpuError, GpuRenderer, OverlayError, configure_surface};
 use rbx_render::text::TextError;
+use rbx_variant::Variant;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::error::{EventLoopError, OsError};
-use winit::event::WindowEvent;
+use winit::event::{Ime, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::keyboard::PhysicalKey;
+use winit::window::{Cursor, CursorGrabMode, CustomCursor, Window, WindowAttributes, WindowId};
 
 use super::audio_out::AudioOutput;
+use super::clipboard::{Clipboard, SystemClipboard};
 use super::frame::FrameDriver;
 use super::host::{PlayHost, SessionClientView};
 use super::input::InputTranslator;
 use super::overlay::{GuiOverlay, ImageAssetResolver, NullImageResolver, StoreImageResolver};
 use super::timing::{FrameCap, FrameClock};
+use super::window::{
+    self, CursorChoice, CursorInput, ImeState, LockTarget, Modifiers, MouseIconOverride,
+    WindowCommand, WindowMode,
+};
 use crate::engine::live::LiveClient;
 use crate::engine::{
     self, ClientPackageConfig, ContentConfig, ContentHost, EngineError, RemoteConfig,
@@ -581,8 +588,10 @@ fn validate_live_options(options: &PlayOptions) -> Result<(), PlayError> {
 
 /// The GPU resources owned by one live window.
 struct WindowState {
-    window: Arc<Window>,
+    /// Dropped before `window`: the surface must release its swapchain while
+    /// the native window is still alive.
     surface: wgpu::Surface<'static>,
+    window: Arc<Window>,
     adapter: wgpu::Adapter,
     config: wgpu::SurfaceConfiguration,
     renderer: GpuRenderer,
@@ -602,6 +611,25 @@ impl fmt::Debug for WindowState {
     }
 }
 
+/// The applied cursor presentation of one window.
+#[derive(Debug, Default)]
+struct CursorRuntime {
+    /// The choice last sent to the window.
+    applied: Option<(CursorChoice, bool)>,
+    /// The last custom cursor source built for a content reference.
+    custom: Option<CustomCursor>,
+    /// The content reference `custom` was built from.
+    custom_asset: Option<String>,
+    /// Whether the custom cursor is currently visible.
+    visible: bool,
+    /// The effective lock currently installed.
+    locked: bool,
+    /// The grab mode the window accepted.
+    grab: Option<CursorGrabMode>,
+    /// The anchor a confined pointer is warped back to.
+    anchor: Option<PhysicalPosition<f64>>,
+}
+
 /// The winit application that owns the host and presents frames.
 struct WindowApp<'a> {
     options: PlayOptions,
@@ -614,6 +642,32 @@ struct WindowApp<'a> {
     image_resolver: Option<Box<dyn ImageAssetResolver>>,
     audio: AudioOutput,
     core_muted: bool,
+    /// The current windowed/borderless-fullscreen mode.
+    mode: WindowMode,
+    /// The event loop saw a zero-sized client area.
+    minimized: bool,
+    /// The modifiers held at the last modifier event.
+    modifiers: Modifiers,
+    /// Keys the window consumed, suppressed on their release.
+    suppressed_keys: Vec<winit::keyboard::KeyCode>,
+    /// The IME allowance and composition of the focused text box.
+    ime: ImeState,
+    /// The physical IME anchor last sent to the window.
+    ime_area: Option<(PhysicalPosition<f64>, PhysicalSize<u32>)>,
+    /// The applied cursor, lock and custom image state.
+    cursor: CursorRuntime,
+    /// The system clipboard behind Ctrl+C and Ctrl+V.
+    clipboard: Box<dyn Clipboard>,
+    /// The last `UserGameSettings.Fullscreen` value applied.
+    fullscreen_setting: Option<bool>,
+    /// A warning about an unsupported cursor grab was already printed.
+    warned_grab: bool,
+    /// A warning about an unsupported cursor warp was already printed.
+    warned_warp: bool,
+    /// A clean shutdown dropped the window and waits one loop turn before
+    /// exiting, so winit can remove its own window state while the display
+    /// connection is alive.
+    exit_pending: bool,
     stdout: &'a mut dyn Write,
     stderr: &'a mut dyn Write,
     error: Option<PlayError>,
@@ -641,30 +695,51 @@ impl<'a> WindowApp<'a> {
             image_resolver,
             audio,
             core_muted: false,
+            mode: WindowMode::Windowed,
+            minimized: false,
+            modifiers: Modifiers::default(),
+            suppressed_keys: Vec::new(),
+            ime: ImeState::default(),
+            ime_area: None,
+            cursor: CursorRuntime::default(),
+            clipboard: Box::new(SystemClipboard::new()),
+            fullscreen_setting: None,
+            warned_grab: false,
+            warned_warp: false,
+            exit_pending: false,
             stdout,
             stderr,
             error: None,
         }
     }
 
-    /// Records the first fatal error and leaves the event loop.
+    /// Records the first fatal error, leaves the server and exits the loop.
     fn fail(&mut self, event_loop: &ActiveEventLoop, error: PlayError) {
         if self.error.is_none() {
             self.error = Some(error);
         }
-        event_loop.exit();
+        self.release_input_presentation();
+        let _ = self.host.shutdown();
+        self.destroy_window();
+        self.exit_pending = true;
+        event_loop.set_control_flow(ControlFlow::Poll);
     }
 
     /// Creates the window and every GPU object attached to it.
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), PlayError> {
         let attributes = WindowAttributes::default()
-            .with_title("rustblox")
-            .with_inner_size(LogicalSize::new(self.options.width, self.options.height));
+            .with_title(window::WINDOW_TITLE)
+            .with_inner_size(winit::dpi::LogicalSize::new(
+                self.options.width,
+                self.options.height,
+            ))
+            .with_min_inner_size(window::min_inner_size());
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
                 .map_err(PlayError::Window)?,
         );
+        window.set_window_icon(window::brand_icon());
         let scale_factor = window.scale_factor();
         let physical = window.inner_size();
         let width = physical.width.max(1);
@@ -711,27 +786,43 @@ impl<'a> WindowApp<'a> {
         }
         self.translator = InputTranslator::new(scale_factor);
         let scale_factor = self.translator.scale_factor();
-        let logical = physical.to_logical::<f32>(scale_factor);
+        let viewport = window::logical_viewport(physical, scale_factor);
         self.state = Some(WindowState {
-            window,
             surface,
+            window,
             adapter,
             config,
             renderer,
             gui,
             scale_factor,
-            viewport: Vector2::new(logical.width.max(1.0), logical.height.max(1.0)),
+            viewport,
         });
+        self.minimized = false;
+        let desired = self.host.engine().user_game_setting_bool("Fullscreen");
+        if let Some(desired) = desired {
+            self.fullscreen_setting = Some(desired);
+            self.apply_mode(if desired {
+                WindowMode::Fullscreen
+            } else {
+                WindowMode::Windowed
+            });
+        }
         self.apply_client_size()?;
-        self.refresh_gui()
+        self.refresh_gui()?;
+        self.apply_window_presentation(event_loop)
     }
 
     /// Reconfigures the surface for a new physical size and refreshes the
     /// client viewport.
     fn resize(&mut self, event_loop: &ActiveEventLoop, size: PhysicalSize<u32>) {
         if size.width == 0 || size.height == 0 {
+            // A minimized or otherwise unaddressable surface keeps the last
+            // configured size. Simulation continues; presentation resumes on
+            // the next non-zero resize.
+            self.minimized = true;
             return;
         }
+        self.minimized = false;
         let Some(state) = self.state.as_mut() else {
             return;
         };
@@ -767,8 +858,7 @@ impl<'a> WindowApp<'a> {
         if physical.width == 0 || physical.height == 0 {
             return Ok(());
         }
-        let logical = physical.to_logical::<f32>(state.scale_factor);
-        let viewport = Vector2::new(logical.width.max(1.0), logical.height.max(1.0));
+        let viewport = window::logical_viewport(physical, state.scale_factor);
         state.viewport = viewport;
         self.driver.set_viewport(self.host.as_mut(), viewport)
     }
@@ -795,6 +885,390 @@ impl<'a> WindowApp<'a> {
         Ok(())
     }
 
+    /// Applies a window presentation mode to the window.
+    fn apply_mode(&mut self, mode: WindowMode) {
+        self.mode = mode;
+        if let Some(state) = self.state.as_ref() {
+            state.window.set_fullscreen(mode.fullscreen());
+        }
+    }
+
+    /// Toggles borderless fullscreen and keeps `UserGameSettings` in sync.
+    fn toggle_fullscreen(&mut self) {
+        let next = self.mode.toggled();
+        self.apply_mode(next);
+        self.fullscreen_setting = Some(next.is_fullscreen());
+        if let Err(error) = self
+            .host
+            .engine_mut()
+            .set_user_game_setting("Fullscreen", Variant::Bool(next.is_fullscreen()))
+        {
+            let _ = writeln!(self.stderr, "warning: fullscreen setting: {error}");
+        }
+    }
+
+    /// Mirrors a script write to `UserGameSettings.Fullscreen` into the window.
+    fn sync_fullscreen_setting(&mut self) {
+        let desired = self.host.engine().user_game_setting_bool("Fullscreen");
+        let Some(desired) = desired else {
+            return;
+        };
+        if self.fullscreen_setting == Some(desired) {
+            return;
+        }
+        self.fullscreen_setting = Some(desired);
+        self.apply_mode(if desired {
+            WindowMode::Fullscreen
+        } else {
+            WindowMode::Windowed
+        });
+    }
+
+    /// Applies cursor, lock, IME and fullscreen policy after a frame.
+    fn apply_window_presentation(&mut self, event_loop: &ActiveEventLoop) -> Result<(), PlayError> {
+        self.sync_fullscreen_setting();
+        self.flush_clipboard_warnings()?;
+        let Some(state) = self.host.engine().window_input_state() else {
+            return Ok(());
+        };
+        let Some(window_state) = self.state.as_ref() else {
+            return Ok(());
+        };
+        let physical = window_state.window.inner_size();
+        let scale = window_state.scale_factor;
+        let window = Arc::clone(&window_state.window);
+
+        if !self.is_visible() {
+            // A minimized window releases the pointer and IME, shows the
+            // platform arrow and re-applies everything on the next visible
+            // frame.
+            if self.ime.set_allowed(false) {
+                window.set_ime_allowed(false);
+            }
+            self.ime_area = None;
+            if self.cursor.grab.is_some() {
+                let _ = window.set_cursor_grab(CursorGrabMode::None);
+            }
+            self.cursor.locked = false;
+            self.cursor.grab = None;
+            self.cursor.anchor = None;
+            self.cursor.applied = None;
+            if !self.cursor.visible {
+                window.set_cursor_visible(true);
+                self.cursor.visible = true;
+            }
+            return Ok(());
+        }
+
+        // IME: allowed only while a player TextBox owns the keyboard and the
+        // window is focused and visible.
+        let text_box_focused = state.text_box.is_some() && !state.core_ui_keyboard_focus;
+        let desired_ime =
+            ImeState::desired_allowed(state.window_focused && !self.minimized, text_box_focused);
+        if self.ime.set_allowed(desired_ime) {
+            window.set_ime_allowed(desired_ime);
+            if !desired_ime {
+                self.ime_area = None;
+            }
+        }
+        if desired_ime {
+            if let Some(text_box) = &state.text_box {
+                let (anchor, size) = window::ime_cursor_anchor(
+                    text_box.absolute_position,
+                    text_box.absolute_size,
+                    scale,
+                    physical,
+                );
+                if self.ime_area != Some((anchor, size)) {
+                    window.set_ime_cursor_area(anchor, size);
+                    self.ime_area = Some((anchor, size));
+                }
+            }
+        } else {
+            self.ime_area = None;
+        }
+
+        // Cursor image and visibility.
+        let choice = window::cursor_choice(&CursorInput {
+            focus: state.window_focused,
+            locked: state.mouse_locked,
+            icon_enabled: state.mouse_icon_enabled,
+            override_behavior: MouseIconOverride::from_value(state.mouse_icon_override),
+            user_input_icon: &state.mouse_icon,
+            player_mouse_icon: &state.player_mouse_icon,
+            text_box_focused,
+        });
+        let mut custom_ready = false;
+        if let CursorChoice::Custom { asset, .. } = &choice {
+            if self.cursor.custom_asset.as_deref() == Some(asset.as_str())
+                && self.cursor.custom.is_some()
+            {
+                custom_ready = true;
+            } else if self.cursor.custom_asset.as_deref() != Some(asset.as_str()) {
+                self.cursor.custom = None;
+                self.cursor.custom_asset = None;
+                let image = self.host.engine_mut().content_image_rgba(asset);
+                match image {
+                    Some((width, height, rgba))
+                        if width > 0
+                            && height > 0
+                            && width <= u32::from(u16::MAX)
+                            && height <= u32::from(u16::MAX) =>
+                    {
+                        let (hotspot_x, hotspot_y) =
+                            window::cursor_hotspot(asset, width as u16, height as u16);
+                        match CustomCursor::from_rgba(
+                            rgba,
+                            width as u16,
+                            height as u16,
+                            hotspot_x,
+                            hotspot_y,
+                        ) {
+                            Ok(source) => {
+                                self.cursor.custom = Some(event_loop.create_custom_cursor(source));
+                                self.cursor.custom_asset = Some(asset.clone());
+                                custom_ready = true;
+                            }
+                            Err(error) => {
+                                self.cursor.custom_asset = Some(asset.clone());
+                                writeln!(
+                                    self.stderr,
+                                    "warning: cursor image {asset} cannot be used: {error}"
+                                )
+                                .map_err(PlayError::Output)?;
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        // A decoded image with unusable dimensions will never
+                        // become a cursor; stop retrying it every frame.
+                        self.cursor.custom_asset = Some(asset.clone());
+                        writeln!(
+                            self.stderr,
+                            "warning: cursor image {asset} has unusable dimensions"
+                        )
+                        .map_err(PlayError::Output)?;
+                    }
+                    None => {}
+                }
+            }
+        }
+        let (cursor, visible) = match &choice {
+            CursorChoice::Hidden => (None, false),
+            CursorChoice::System(icon) => (Some(Cursor::Icon(*icon)), true),
+            CursorChoice::Custom { .. } if custom_ready => {
+                (self.cursor.custom.clone().map(Cursor::Custom), true)
+            }
+            CursorChoice::Custom { fallback, .. } => (Some(Cursor::Icon(*fallback)), true),
+        };
+        let signature = (choice.clone(), custom_ready);
+        if self.cursor.applied.as_ref() != Some(&signature) {
+            if let Some(cursor) = cursor {
+                window.set_cursor(cursor);
+            }
+            self.cursor.applied = Some(signature);
+        }
+        if self.cursor.visible != visible {
+            window.set_cursor_visible(visible);
+            self.cursor.visible = visible;
+        }
+
+        // Pointer lock. A minimized window keeps the engine's configured lock
+        // but installs no OS grab.
+        if !self.minimized {
+            let target = match state.mouse_behavior {
+                rbx_input::MouseBehavior::LockCurrentPosition => {
+                    LockTarget::Current(state.mouse_position)
+                }
+                _ => LockTarget::Center,
+            };
+            if state.mouse_locked != self.cursor.locked {
+                if state.mouse_locked {
+                    self.install_lock(target, state.mouse_position, scale, physical);
+                } else {
+                    let _ = window.set_cursor_grab(CursorGrabMode::None);
+                    self.cursor.grab = None;
+                    self.cursor.anchor = None;
+                    if let Some(anchor) =
+                        window::lock_plan(false, target, state.mouse_position, scale, physical).warp
+                    {
+                        self.warp_cursor(anchor);
+                    }
+                }
+                self.cursor.locked = state.mouse_locked;
+            } else if state.mouse_locked {
+                let anchor = window::lock_anchor(target, scale, physical);
+                let moved = self.cursor.anchor != Some(anchor);
+                if moved {
+                    self.cursor.anchor = Some(anchor);
+                }
+                // A confined pointer is warped back to its anchor so motion
+                // never reaches a window edge; an ungrabbed fallback needs the
+                // same recentring to keep relative motion flowing.
+                if moved
+                    || self.cursor.grab == Some(CursorGrabMode::Confined)
+                    || self.cursor.grab.is_none()
+                {
+                    self.warp_cursor(anchor);
+                }
+            } else if self.cursor.grab.is_some() {
+                let _ = window.set_cursor_grab(CursorGrabMode::None);
+                self.cursor.grab = None;
+                self.cursor.anchor = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Installs the best available pointer grab and warps to the anchor.
+    fn install_lock(
+        &mut self,
+        target: LockTarget,
+        reported: Vector2,
+        scale_factor: f64,
+        physical: PhysicalSize<u32>,
+    ) {
+        let plan = window::lock_plan(true, target, reported, scale_factor, physical);
+        let Some(window) = self.state.as_ref().map(|state| Arc::clone(&state.window)) else {
+            return;
+        };
+        let mut installed = None;
+        for mode in [CursorGrabMode::Confined, CursorGrabMode::Locked] {
+            if window.set_cursor_grab(mode).is_ok() {
+                installed = Some(mode);
+                break;
+            }
+        }
+        if installed.is_none() && !self.warned_grab {
+            self.warned_grab = true;
+            let _ = writeln!(
+                self.stderr,
+                "warning: the window system does not support confining the pointer;                  the mouse is hidden and recentred instead"
+            );
+        }
+        self.cursor.grab = installed;
+        self.cursor.anchor = plan.warp;
+        if let Some(anchor) = plan.warp {
+            self.warp_cursor(anchor);
+        }
+    }
+
+    /// Warps the OS pointer and tells the translator to ignore the echo.
+    fn warp_cursor(&mut self, anchor: PhysicalPosition<f64>) {
+        let Some(window) = self.state.as_ref().map(|state| Arc::clone(&state.window)) else {
+            return;
+        };
+        match window.set_cursor_position(anchor) {
+            Ok(()) => self.translator.expect_warp(anchor),
+            Err(error) => {
+                if !self.warned_warp {
+                    self.warned_warp = true;
+                    let _ = writeln!(
+                        self.stderr,
+                        "warning: could not recenter the mouse: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Releases the pointer grab, the cursor hide and the IME on focus loss.
+    fn release_input_presentation(&mut self) {
+        if let Some(window) = self.state.as_ref().map(|state| Arc::clone(&state.window)) {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            window.set_cursor_visible(true);
+            window.set_ime_allowed(false);
+        }
+        self.cursor.locked = false;
+        self.cursor.grab = None;
+        self.cursor.anchor = None;
+        self.cursor.applied = None;
+        self.cursor.visible = true;
+        self.ime.cancel_composition();
+        self.ime.set_allowed(false);
+        self.ime_area = None;
+    }
+
+    /// Whether a player `TextBox` currently owns keyboard input.
+    fn text_box_has_input_focus(&self) -> bool {
+        self.host
+            .engine()
+            .window_input_state()
+            .is_some_and(|state| state.text_box.is_some() && !state.core_ui_keyboard_focus)
+    }
+
+    /// Copies the focused text box selection to the clipboard.
+    fn copy_selection(&mut self) {
+        if let Some(text) = self.host.engine().text_box_selection() {
+            self.clipboard.set_text(&text);
+        }
+    }
+
+    /// Queues the clipboard text as composed input for the focused text box.
+    fn paste_clipboard(&mut self) {
+        if let Some(text) = self.clipboard.get_text()
+            && let Some(text) = window::normalize_pasted_text(&text)
+        {
+            self.pending.push(rbx_input::HostEvent::Text { text });
+        }
+    }
+
+    /// Writes queued clipboard warnings to standard error.
+    fn flush_clipboard_warnings(&mut self) -> Result<(), PlayError> {
+        while let Some(warning) = self.clipboard.take_warning() {
+            writeln!(self.stderr, "warning: {warning}").map_err(PlayError::Output)?;
+        }
+        Ok(())
+    }
+
+    /// Destroys the window resources while the event loop is still alive.
+    ///
+    /// `WindowState` drops the wgpu surface before the winit window, so the
+    /// swapchain releases the native window it targets. The delayed exit then
+    /// gives winit one loop turn to remove its own window state before the
+    /// platform event loop is torn down.
+    fn destroy_window(&mut self) {
+        self.cursor = CursorRuntime::default();
+        self.state = None;
+    }
+
+    /// Leaves cleanly and stops the event loop.
+    fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
+        self.release_input_presentation();
+        if let Err(error) = self.host.shutdown()
+            && self.error.is_none()
+        {
+            self.error = Some(error);
+        }
+        let _ = self.flush_clipboard_warnings();
+        if let Err(error) = self.drain_output()
+            && self.error.is_none()
+        {
+            self.error = Some(error);
+        }
+        self.destroy_window();
+        self.exit_pending = true;
+        event_loop.set_control_flow(ControlFlow::Poll);
+    }
+
+    /// Whether the window currently presents frames.
+    ///
+    /// A minimized window (a zero-sized client area, or a platform that
+    /// reports minimization) still advances simulation and audio.
+    fn is_visible(&self) -> bool {
+        if self.minimized {
+            return false;
+        }
+        let Some(state) = self.state.as_ref() else {
+            return false;
+        };
+        if state.window.is_minimized() == Some(true) {
+            return false;
+        }
+        let size = state.window.inner_size();
+        size.width > 0 && size.height > 0
+    }
+
     /// Runs one scheduler frame and presents it.
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
         if self.error.is_some() || self.state.is_none() {
@@ -807,6 +1281,56 @@ impl<'a> WindowApp<'a> {
         let delta = self.clock.begin_frame(now);
 
         let pending = std::mem::take(&mut self.pending);
+        if !self.is_visible() {
+            let simulated = match self
+                .driver
+                .advance_simulation(self.host.as_mut(), delta, pending)
+            {
+                Ok(simulated) => simulated,
+                Err(error) => {
+                    self.fail(event_loop, error);
+                    return;
+                }
+            };
+            if let Err(error) = self.host.health() {
+                let _ = self.drain_output();
+                self.fail(event_loop, error);
+                return;
+            }
+            self.core_muted = simulated.core_muted;
+            let muted = self.core_muted;
+            let host = self.host.as_mut();
+            self.audio.pump(|frames| {
+                let mut mix = host.engine_mut().render_audio_stereo(frames);
+                if muted {
+                    mix.fill(0.0);
+                }
+                mix
+            });
+            if let Err(error) = self.flush_audio_warnings() {
+                self.fail(event_loop, error);
+                return;
+            }
+            if let Err(error) = self.apply_window_presentation(event_loop) {
+                self.fail(event_loop, error);
+                return;
+            }
+            if let Err(error) = self.drain_output() {
+                self.fail(event_loop, error);
+                return;
+            }
+            if simulated.core_left {
+                self.shutdown(event_loop);
+                return;
+            }
+            if let Some(limit) = self.options.max_frames
+                && self.driver.frame_index() >= limit
+            {
+                self.shutdown(event_loop);
+            }
+            return;
+        }
+
         let driven = match self.state.as_ref() {
             Some(state) => {
                 let font = state.gui.font();
@@ -838,6 +1362,10 @@ impl<'a> WindowApp<'a> {
             mix
         });
         if let Err(error) = self.flush_audio_warnings() {
+            self.fail(event_loop, error);
+            return;
+        }
+        if let Err(error) = self.apply_window_presentation(event_loop) {
             self.fail(event_loop, error);
             return;
         }
@@ -894,13 +1422,13 @@ impl<'a> WindowApp<'a> {
             return;
         }
         if driven.core_left {
-            event_loop.exit();
+            self.shutdown(event_loop);
             return;
         }
         if let Some(limit) = self.options.max_frames
             && self.driver.frame_index() >= limit
         {
-            event_loop.exit();
+            self.shutdown(event_loop);
         }
     }
 
@@ -952,14 +1480,14 @@ impl ApplicationHandler for WindowApp<'_> {
         window_id: WindowId,
         event: WindowEvent,
     ) {
-        let Some(state) = self.state.as_ref() else {
+        let Some(expected) = self.state.as_ref().map(|state| state.window.id()) else {
             return;
         };
-        if state.window.id() != window_id {
+        if expected != window_id {
             return;
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.shutdown(event_loop),
             WindowEvent::Resized(size) => self.resize(event_loop, size),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.translator.set_scale_factor(scale_factor);
@@ -967,9 +1495,92 @@ impl ApplicationHandler for WindowApp<'_> {
                 if let Some(state) = self.state.as_mut() {
                     state.scale_factor = scale_factor;
                 }
+                // The anchor and cursor choice are in a new pixel space.
+                self.ime_area = None;
+                self.cursor.applied = None;
                 if let Some(size) = self.state.as_ref().map(|state| state.window.inner_size()) {
                     self.resize(event_loop, size);
                 }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = Modifiers::from_winit(modifiers.state());
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let physical = event.physical_key;
+                let state = event.state;
+                let repeat = event.repeat;
+                let mut clipboard_action = None;
+                if let PhysicalKey::Code(code) = physical {
+                    if state == winit::event::ElementState::Pressed {
+                        if let Some(command) = window::window_command(code, self.modifiers) {
+                            match command {
+                                WindowCommand::ToggleFullscreen => {
+                                    if !repeat {
+                                        self.toggle_fullscreen();
+                                    }
+                                    if !self.suppressed_keys.contains(&code) {
+                                        self.suppressed_keys.push(code);
+                                    }
+                                    return;
+                                }
+                                WindowCommand::CopyText
+                                    if !repeat && self.text_box_has_input_focus() =>
+                                {
+                                    clipboard_action = Some(WindowCommand::CopyText);
+                                }
+                                WindowCommand::PasteText
+                                    if !repeat && self.text_box_has_input_focus() =>
+                                {
+                                    clipboard_action = Some(WindowCommand::PasteText);
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if let Some(position) =
+                        self.suppressed_keys.iter().position(|key| *key == code)
+                    {
+                        self.suppressed_keys.remove(position);
+                        return;
+                    }
+                }
+                if let Some(host_event) = super::input::key_event(physical, state, repeat) {
+                    self.pending.push(host_event);
+                }
+                // The shortcut key itself is delivered first, then the text
+                // action, so a TextBox handler sees the same order a hardware
+                // paste produces.
+                match clipboard_action {
+                    Some(WindowCommand::CopyText) => self.copy_selection(),
+                    Some(WindowCommand::PasteText) => self.paste_clipboard(),
+                    _ => {}
+                }
+            }
+            WindowEvent::Ime(ime) => match ime {
+                Ime::Preedit(text, _) => {
+                    self.ime.preedit(&text);
+                }
+                Ime::Commit(text) => {
+                    if let Some(text) = self.ime.commit(&text) {
+                        self.pending.push(rbx_input::HostEvent::Text { text });
+                    }
+                }
+                Ime::Enabled => {}
+                Ime::Disabled => {
+                    self.ime.cancel_composition();
+                    self.ime.set_allowed(false);
+                    self.ime_area = None;
+                }
+            },
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.release_input_presentation();
+                    self.suppressed_keys.clear();
+                } else {
+                    // Re-apply the cursor and lock from the fresh state.
+                    self.cursor.applied = None;
+                }
+                self.pending
+                    .push(rbx_input::HostEvent::WindowFocus { focused });
             }
             WindowEvent::RedrawRequested => self.frame(event_loop),
             other => {
@@ -981,21 +1592,53 @@ impl ApplicationHandler for WindowApp<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(state) = self.state.as_ref() else {
+        if self.exit_pending {
+            event_loop.exit();
+            return;
+        }
+        if self.state.is_none() {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
-        };
-        match self.clock.next_frame_in(Instant::now()) {
+        }
+        let now = Instant::now();
+        if !self.is_visible() {
+            // Presentation is paused, but the scheduler still runs at the
+            // configured rate. An uncapped window simulates at 60 Hz while
+            // minimized instead of spinning the event loop.
+            let wait = self
+                .clock
+                .next_frame_in(now)
+                .unwrap_or(Duration::from_millis(16));
+            if wait.is_zero() {
+                self.frame(event_loop);
+                let next = self
+                    .clock
+                    .next_frame_in(Instant::now())
+                    .unwrap_or(Duration::from_millis(16));
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + next.max(Duration::from_millis(1)),
+                ));
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(now + wait));
+            }
+            return;
+        }
+        let window = self.state.as_ref().map(|state| Arc::clone(&state.window));
+        match self.clock.next_frame_in(now) {
             None => {
-                state.window.request_redraw();
+                if let Some(window) = &window {
+                    window.request_redraw();
+                }
                 event_loop.set_control_flow(ControlFlow::Poll);
             }
             Some(wait) if wait.is_zero() => {
-                state.window.request_redraw();
+                if let Some(window) = &window {
+                    window.request_redraw();
+                }
                 event_loop.set_control_flow(ControlFlow::Poll);
             }
             Some(wait) => {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + wait));
+                event_loop.set_control_flow(ControlFlow::WaitUntil(now + wait));
             }
         }
     }
@@ -1098,6 +1741,10 @@ fn run_host_on(
 fn run_app(event_loop: EventLoop<()>, app: &mut WindowApp<'_>) -> Result<(), PlayError> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let result = event_loop.run_app(app);
+    // The normal exit paths already destroyed the window from inside a
+    // callback. This clears a window left by an unexpected loop return while
+    // `event_loop` is still in scope.
+    app.destroy_window();
     if let Some(error) = app.error.take() {
         return Err(error);
     }

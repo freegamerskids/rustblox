@@ -24,6 +24,7 @@
 //! - the runner module owns the window, the wgpu surface and the event loop.
 
 mod audio_out;
+mod clipboard;
 pub mod frame;
 pub mod headless;
 pub mod host;
@@ -32,8 +33,9 @@ mod input_script;
 pub mod overlay;
 pub(crate) mod runner;
 pub mod timing;
+pub mod window;
 
-pub use frame::{DrivenFrame, FrameDriver, GuiFrameDraws};
+pub use frame::{DrivenFrame, FrameDriver, GuiFrameDraws, SimulatedFrame};
 pub use headless::{
     HeadlessCapture, HeadlessLimit, HeadlessOptions, HeadlessReport, run_join_headless,
     run_play_headless,
