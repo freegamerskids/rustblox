@@ -46,7 +46,13 @@ pub mod source;
 ///
 /// The embedded topbar uses the same value. A place `ScreenGui` that does not
 /// set `IgnoreGuiInset` is pushed down by this many logical pixels from boot.
-pub const DEFAULT_TOPBAR_HEIGHT: f32 = 40.0;
+/// The GUI inset reserved for the top bar before the core UI reports one.
+///
+/// The modern `TopBarApp` pill sits at an 8 px margin and is 50 px tall, so
+/// content placed below the inset must start at 58 px; the legacy 40 px bar
+/// left chat and notifications underneath the pill. Overridden whenever the
+/// core UI reports `GuiService.TopbarInset` itself.
+pub const DEFAULT_TOPBAR_HEIGHT: f32 = 58.0;
 
 /// The file name a directory may use to state its boot order.
 pub const MANIFEST_FILE: &str = "corescripts.manifest";

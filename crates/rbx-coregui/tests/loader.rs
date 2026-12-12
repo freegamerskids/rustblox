@@ -156,8 +156,9 @@ fn the_embedded_set_installs_and_exposes_the_registry() {
         assert!(provider.enabled(kind));
     }
 
-    assert_eq!(provider.topbar_inset().height(), 40.0);
-    assert_eq!(core.gui_inset(), rbx_math::Vector2::new(0.0, 40.0));
+    // The default inset clears the modern top bar pill (8 px margin + 50 px).
+    assert_eq!(provider.topbar_inset().height(), 58.0);
+    assert_eq!(core.gui_inset(), rbx_math::Vector2::new(0.0, 58.0));
     provider.set_topbar_inset(rbx_math::Rect::from_corners(0.0, 0.0, 800.0, 55.0));
     assert_eq!(core.gui_inset(), rbx_math::Vector2::new(0.0, 55.0));
 
