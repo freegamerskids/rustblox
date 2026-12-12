@@ -2531,7 +2531,8 @@ leaves implicit. They do not change the contract above.
   tonemap and `ColorCorrectionEffect` chain, directly into the encoded
   `Rgba8Unorm` display target: `FillColor` and `OutlineColor` are
   display-referred and are written without exposure, fog, bloom or colour
-  grading. The 2D GUI overlay is encoded afterwards.
+  grading. The 2D GUI overlay composites afterwards with authored display
+  colours.
 - **Tonemapping.** The display shader evaluates the reference rational curve
   `x*(2.51x + 0.03)/(x*(2.51x + 0.59) + 0.14)` independently on every channel
   (or Reinhard for `Retro`). It then sRGB-encodes, clamps and applies up to 32
@@ -2574,7 +2575,10 @@ leaves implicit. They do not change the contract above.
   Solid fills, gradient ramps, straight-alpha RGBA images and coverage-atlas
   glyphs share one pipeline selected by per-instance flags; strokes are an
   outer/inner rounded-rect ring in the same shader. Paints are premultiplied
-  and blend with `One` / `OneMinusSrcAlpha`. Per-item rotation is clockwise in
+  and blend with `One` / `OneMinusSrcAlpha`. GUI colours are display-referred
+  sRGB fractions: the encoded `Rgba8Unorm` display target takes them unchanged,
+  while a host sRGB target receives them decoded to linear so the hardware
+  sRGB encode reproduces the authored colour. Per-item rotation is clockwise in
   layer space. Gradient parameters implement the `UIGradient` linear, radial,
   elliptical and conical formulas with clamp, repeat and mirror tiling; the
   colour and transparency keypoints are packed into a storage buffer and

@@ -10,7 +10,7 @@
 
 struct OverlayUniforms {
     target_size: vec2<f32>,
-    encode_srgb: f32,
+    decode_srgb: f32,
     _pad: f32,
 };
 
@@ -275,12 +275,16 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     if (input.clip_index.y > 0u) {
         alpha = alpha * clip_coverage(input.world, input.clip_index.x, input.clip_index.y);
     }
+    // GUI colours are display-referred sRGB fractions. The encoded
+    // `Rgba8Unorm` display target takes them unchanged; an sRGB host target
+    // decodes and re-encodes in hardware, so the shader converts them to
+    // linear before blending.
     var output = color * alpha;
-    if (uniforms.encode_srgb > 0.5) {
+    if (uniforms.decode_srgb > 0.5) {
         output = vec4<f32>(
-            srgb_encode(output.r),
-            srgb_encode(output.g),
-            srgb_encode(output.b),
+            srgb_decode(output.r),
+            srgb_decode(output.g),
+            srgb_decode(output.b),
             output.a,
         );
     }

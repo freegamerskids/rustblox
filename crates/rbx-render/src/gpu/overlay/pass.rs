@@ -65,7 +65,7 @@ pub(crate) const OVERLAY_SHADER: ShaderDef = ShaderDef {
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct OverlayUniforms {
     target_size: [f32; 2],
-    encode_srgb: f32,
+    decode_srgb: f32,
     _pad: f32,
 }
 
@@ -229,7 +229,7 @@ impl OverlayPass {
             label: Some("rbx-render overlay uniforms"),
             contents: bytes_of(&OverlayUniforms {
                 target_size: [1.0, 1.0],
-                encode_srgb: 0.0,
+                decode_srgb: 0.0,
                 _pad: 0.0,
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -635,7 +635,7 @@ impl OverlayPass {
         }
         let uniforms = OverlayUniforms {
             target_size: [viewport.0 as f32, viewport.1 as f32],
-            encode_srgb: if format.has_srgb_suffix() { 0.0 } else { 1.0 },
+            decode_srgb: if format.has_srgb_suffix() { 1.0 } else { 0.0 },
             _pad: 0.0,
         };
         self.queue
