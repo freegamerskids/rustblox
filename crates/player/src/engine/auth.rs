@@ -35,7 +35,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rbx_net::roblox::UdpTransport;
 use rbx_net::roblox::{
     ClientConfig, ClientEvent, ClientInfo, ClientJoinInfo, ClientSession, JoinLimits,
-    JoinRejection, PlaceNonce, RbxTransportJoin, RbxTransportJoinError,
+    JoinRejection, JoinTicketError, PlaceNonce, RbxTransportJoin, RbxTransportJoinError,
+    decrypt_server_fields,
 };
 use rbx_raknet::{Address, DisconnectReason};
 use serde_json::{Map, Value, json};
@@ -320,6 +321,16 @@ impl PlaceTicket {
         &self.join
     }
 
+    /// Opens the join ticket's encrypted server fields with a local scalar.
+    ///
+    /// The key is caller-supplied: the official client's scalar is not part of
+    /// the join response (`docs/spec/join-ticket-encryption.md` §5). The bytes
+    /// are used once and never stored here.
+    pub fn with_join_ticket_key(mut self, scalar: &[u8; 32]) -> Result<Self, TicketError> {
+        self.join.decrypt_server_fields(scalar)?;
+        Ok(self)
+    }
+
     /// The local acquisition time in milliseconds.
     pub fn acquired_at_ms(&self) -> u64 {
         self.acquired_at_ms
@@ -546,6 +557,14 @@ pub struct PlaceJoin {
     ephemeral_early_public_key: Option<String>,
     session_id: Option<Zeroizing<Vec<u8>>>,
     random_seed1: Option<Zeroizing<String>>,
+    /// The decrypted `EncryptedServerFields` JSON, when a caller supplied the
+    /// P-256 scalar and the envelope opened.
+    ///
+    /// The official client merges these values into its join data before the
+    /// `0x90` document is serialized and before `0x8A` reads the session id
+    /// (`docs/spec/join-ticket-encryption.md` §4.6). This value is session
+    /// material: zeroized on drop and redacted from `Debug`.
+    server_fields: Option<Zeroizing<String>>,
 }
 
 impl PlaceJoin {
@@ -651,6 +670,90 @@ impl PlaceJoin {
         self.random_seed1.as_deref().map(String::as_str)
     }
 
+    /// The decrypted server-fields JSON, when one was opened.
+    ///
+    /// This is session material; callers must not log or persist it.
+    pub fn server_fields_json(&self) -> Option<&str> {
+        self.server_fields.as_deref().map(String::as_str)
+    }
+
+    /// Opens the join ticket's `EncryptedServerFields` with a P-256 scalar.
+    ///
+    /// On success the plaintext JSON is retained and its known fields are
+    /// merged into this join: `SessionId`, `UserId`, `APIsecurityToken` and
+    /// the identity/profile values the `0x90` document echoes. The official
+    /// client performs the same merge before serializing `0x90`
+    /// (`docs/spec/join-ticket-encryption.md` §4.6), which is why `0x8A`'s
+    /// session id is the server-supplied value after a successful open.
+    ///
+    /// The scalar is the caller's local key material; its provenance is OPEN
+    /// (spec §5). This method never derives it from the join response and
+    /// never logs it.
+    pub fn decrypt_server_fields(&mut self, scalar: &[u8; 32]) -> Result<(), TicketError> {
+        let ticket_text = self
+            .join_ticket
+            .as_deref()
+            .ok_or(TicketError::MalformedResponse)?;
+        let ticket: Value =
+            serde_json::from_str(ticket_text).map_err(|_| TicketError::MalformedResponse)?;
+        let envelope = ticket
+            .get("EncryptedServerFields")
+            .ok_or(TicketError::MalformedResponse)?;
+        let eph_pub_key = envelope_bytes(envelope, "ephPubKey")?;
+        let nonce = envelope_bytes(envelope, "nonce")?;
+        let ciphertext = envelope_bytes(envelope, "ciphertext")?;
+        let tag = envelope_bytes(envelope, "tag")?;
+        let plaintext = decrypt_server_fields(scalar, &eph_pub_key, &nonce, &ciphertext, &tag)
+            .map_err(TicketError::JoinTicket)?;
+        let value: Value =
+            serde_json::from_slice(&plaintext).map_err(|_| TicketError::MalformedResponse)?;
+        let object = value.as_object().ok_or(TicketError::MalformedResponse)?;
+        self.apply_server_fields(object);
+        let text = std::str::from_utf8(&plaintext)
+            .map_err(|_| TicketError::MalformedResponse)?
+            .to_owned();
+        self.server_fields = Some(Zeroizing::new(text));
+        Ok(())
+    }
+
+    /// Merges the decrypted server fields into the join metadata.
+    ///
+    /// Only the fields this type keeps are copied. The full decrypted object
+    /// stays in [`Self::server_fields_json`] and is merged into the `0x90`
+    /// document by [`Self::join_data_json`].
+    fn apply_server_fields(&mut self, fields: &Map<String, Value>) {
+        if let Some(text) = fields.get("SessionId").and_then(Value::as_str) {
+            self.session_id = Some(Zeroizing::new(text.as_bytes().to_vec()));
+        }
+        if let Some(value) = fields.get("UserId").and_then(Value::as_i64) {
+            self.user_id = Some(value);
+        }
+        if let Some(text) = fields.get("UserName").and_then(Value::as_str) {
+            self.user_name = Some(text.to_owned());
+        }
+        if let Some(text) = fields.get("DisplayName").and_then(Value::as_str) {
+            self.display_name = Some(text.to_owned());
+        }
+        if let Some(text) = fields.get("MembershipType").and_then(Value::as_str) {
+            self.membership_type = Some(text.to_owned());
+        }
+        if let Some(value) = fields.get("AccountAge").and_then(Value::as_i64) {
+            self.account_age = i32::try_from(value).ok();
+        }
+        if let Some(value) = fields.get("CharacterAppearanceId").and_then(Value::as_i64) {
+            self.character_appearance_id = Some(value);
+        }
+        if let Some(value) = fields.get("UniverseId").and_then(Value::as_i64) {
+            self.universe_id = Some(value);
+        }
+        if let Some(value) = fields.get("PlaceVersion").and_then(Value::as_i64) {
+            self.place_version = Some(value);
+        }
+        if let Some(text) = fields.get("APIsecurityToken").and_then(Value::as_str) {
+            self.api_security_token = Some(Zeroizing::new(text.to_owned()));
+        }
+    }
+
     /// Replaces the session id.
     pub fn with_session_id(mut self, session_id: impl Into<Vec<u8>>) -> Self {
         self.session_id = Some(Zeroizing::new(session_id.into()));
@@ -741,6 +844,16 @@ impl PlaceJoin {
         }
         insert_string(&mut map, "RccVersion", self.rcc_version.as_deref());
         insert_i64(&mut map, "PlaceVersion", self.place_version);
+        // The official builder merges the decrypted server fields into the
+        // join data object before serializing it (`0x10583e877`), so
+        // server-supplied values win over the join script's copies.
+        if let Some(text) = self.server_fields.as_deref()
+            && let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(text)
+        {
+            for (key, value) in fields {
+                map.insert(key, value);
+            }
+        }
         if let Some(text) = self.join_ticket.as_deref()
             && let Ok(ticket) = serde_json::from_str::<Value>(text)
         {
@@ -801,6 +914,7 @@ impl fmt::Debug for PlaceJoin {
             .field("rbx_transport", &self.rbx_transport)
             .field("api_security_token", &"<redacted>")
             .field("join_ticket", &"<redacted>")
+            .field("server_fields", &"<redacted>")
             .field("rcc_version", &self.rcc_version)
             .field("place_version", &self.place_version)
             .field("client_public_key_data", &self.client_public_key_data)
@@ -905,6 +1019,8 @@ pub enum TicketError {
     },
     /// A success response was missing required data or was not JSON.
     MalformedResponse,
+    /// The join ticket's `EncryptedServerFields` could not be opened.
+    JoinTicket(JoinTicketError),
     /// The ticket exceeded the 16 KiB cap.
     TicketTooLarge {
         /// The received length.
@@ -959,6 +1075,9 @@ impl fmt::Display for TicketError {
                 write!(formatter, "the endpoint is missing (HTTP {status})")
             }
             Self::MalformedResponse => formatter.write_str("the service response was malformed"),
+            Self::JoinTicket(error) => {
+                write!(formatter, "the join ticket could not be opened: {error}")
+            }
             Self::TicketTooLarge { len } => write!(
                 formatter,
                 "the ticket is {len} bytes; the limit is {PLACE_TICKET_MAX_BYTES}"
@@ -1050,6 +1169,52 @@ impl fmt::Display for CredentialError {
 }
 
 impl std::error::Error for CredentialError {}
+
+/// A failure while loading a caller-supplied join ticket scalar.
+///
+/// The value never contains key bytes; only a path, an I/O kind or a static
+/// reason. The key file is an interop hook for a session whose P-256 scalar
+/// came from outside the join response
+/// (`docs/spec/join-ticket-encryption.md` §5.5).
+#[derive(Debug)]
+pub enum JoinTicketKeyError {
+    /// The key file could not be read.
+    File {
+        /// The file path.
+        path: PathBuf,
+        /// The I/O error kind.
+        kind: io::ErrorKind,
+    },
+    /// The key file exceeded the 4 KiB cap.
+    FileTooLarge {
+        /// The file path.
+        path: PathBuf,
+        /// The configured cap.
+        limit: usize,
+    },
+    /// The file was neither 32-byte base64 nor 64 hex digits.
+    Invalid,
+}
+
+impl fmt::Display for JoinTicketKeyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File { path, kind } => {
+                write!(formatter, "could not read {} ({kind:?})", path.display())
+            }
+            Self::FileTooLarge { path, limit } => write!(
+                formatter,
+                "{} is larger than the {limit} byte join ticket key limit",
+                path.display()
+            ),
+            Self::Invalid => formatter.write_str(
+                "the join ticket key file must hold 32 bytes as base64 or 64 hex digits",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for JoinTicketKeyError {}
 
 // ---------------------------------------------------------------------------
 // HTTP value types
@@ -2354,6 +2519,7 @@ fn place_ticket_from_script(
             .map(|text| percent_decode(&text)),
         session_id,
         random_seed1,
+        server_fields: None,
     };
     Ok((ticket, join))
 }
@@ -2449,6 +2615,20 @@ fn early_key_from_document(text: &str) -> Option<[u8; 32]> {
         return decode_base64(value).and_then(|bytes| bytes.try_into().ok());
     }
     None
+}
+
+/// Reads one non-empty base64 field of `EncryptedServerFields`.
+///
+/// The official extractor requires every one of the four fields to be a
+/// non-empty string (`0x10583b7dc`); a missing or empty field is a parse
+/// error, not a decrypt attempt.
+fn envelope_bytes(envelope: &Value, key: &str) -> Result<Vec<u8>, TicketError> {
+    let text = envelope
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .ok_or(TicketError::MalformedResponse)?;
+    decode_base64(text).ok_or(TicketError::MalformedResponse)
 }
 
 /// Decodes standard base64 (RFC 4648 alphabet, optional `=` padding).
@@ -2775,6 +2955,78 @@ pub fn load_credential_with(
     let result = parse_credential_bytes(bytes.as_bytes());
     bytes.zeroize();
     result
+}
+
+/// Loads a caller-supplied 32-byte P-256 scalar for `EncryptedServerFields`.
+///
+/// The file holds either standard base64 or 64 hex digits. Only the decoded
+/// scalar is kept; the file buffer is zeroized before returning and the
+/// scalar is zeroized on drop. This is the interop seam for a session whose
+/// key material came from outside the join response; the player never derives
+/// the scalar from the ticket and never writes it to disk.
+pub fn load_join_ticket_key(path: &Path) -> Result<Zeroizing<[u8; 32]>, JoinTicketKeyError> {
+    const LIMIT: usize = 4096;
+    let file = File::open(path).map_err(|error| JoinTicketKeyError::File {
+        path: path.to_path_buf(),
+        kind: error.kind(),
+    })?;
+    let mut bytes = Vec::new();
+    if let Err(error) = file.take(LIMIT as u64 + 1).read_to_end(&mut bytes) {
+        zeroize_bytes(&mut bytes);
+        return Err(JoinTicketKeyError::File {
+            path: path.to_path_buf(),
+            kind: error.kind(),
+        });
+    }
+    if bytes.len() > LIMIT {
+        zeroize_bytes(&mut bytes);
+        return Err(JoinTicketKeyError::FileTooLarge {
+            path: path.to_path_buf(),
+            limit: LIMIT,
+        });
+    }
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let text = &bytes[start..end];
+    let decoded = if text.len() == 64 && text.iter().all(u8::is_ascii_hexdigit) {
+        decode_hex(text)
+    } else {
+        std::str::from_utf8(text).ok().and_then(decode_base64)
+    };
+    zeroize_bytes(&mut bytes);
+    let decoded = Zeroizing::new(decoded.ok_or(JoinTicketKeyError::Invalid)?);
+    if decoded.len() != 32 {
+        return Err(JoinTicketKeyError::Invalid);
+    }
+    let mut scalar = Zeroizing::new([0u8; 32]);
+    scalar.copy_from_slice(&decoded);
+    Ok(scalar)
+}
+
+/// Decodes an even-length hex string.
+fn decode_hex(text: &[u8]) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let nibble = |byte: u8| -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    };
+    text.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| Some(nibble(pair[0])? << 4 | nibble(pair[1])?))
+        .collect()
 }
 
 fn read_credential_file(path: &Path) -> Result<Vec<u8>, CredentialError> {
@@ -3105,9 +3357,12 @@ fn client_config_from_ticket(ticket: &PlaceTicket) -> Result<ClientConfig, LiveJ
         // A 6-byte varint probes whether the edge validates the nonce value
         // or only its framing.
         Some("6") => Some(PlaceNonce { value: 1_i64 << 40 }),
-        _ => Some(PlaceNonce {
+        // A deterministic diagnostic value; the official writer never sends
+        // the place id (`0x1057c773f` uses a fresh random word).
+        Some("place") => Some(PlaceNonce {
             value: join.place_id,
         }),
+        _ => Some(PlaceNonce::fresh().ok_or(LiveJoinError::MissingMetadata("0x92 nonce entropy"))?),
     };
     let mut config = ClientConfig {
         ticket: ticket.as_bytes().to_vec(),
@@ -3830,5 +4085,65 @@ mod tests {
         assert!(JobId::new("").is_err());
         assert!(JobId::new("bad id").is_err());
         assert!(JobId::new("line\nbreak").is_err());
+    }
+
+    /// The synthetic envelope from `docs/spec/join-ticket-encryption.md` §9.1.
+    fn synthetic_join_ticket() -> Value {
+        json!({
+            "SerializedClientFields": "e30=",
+            "EncryptedServerFields": {
+                "ephPubKey": "Tv7YmbD26cOPu7BA21GTVYCVffCkgSVaKweIr8zuPnkaU5klUWNBoo9ALGXw8kt2c7m5cYvYuVAHqG5y9tUaoA==",
+                "nonce": "AAECAwQFBgcICQoL",
+                "ciphertext": "ja1Dm3FYIf6204aeGnocDqMrM6eiq5Tex4gLziktsUIlU1pbCuBZ3w5kdC3Ai5IQLHBMgGEsxVxnC9EGrqWhAojvu2Pmg2pgM0MTCjAoBD3ois80ow0QTQnQyy52ZnA5fq7DTqTJMx0oOlA=",
+                "tag": "XrbQWxk7RogXjATOq6/+Qg=="
+            }
+        })
+    }
+
+    fn synthetic_scalar() -> [u8; 32] {
+        [
+            0x6a, 0x3f, 0x19, 0xf2, 0xc1, 0xd8, 0x4b, 0x7e, 0x5a, 0x09, 0xc3, 0xd2, 0xe1, 0xf4,
+            0x0b, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xff, 0xee, 0xdd, 0xcc, 0xbb,
+            0xaa, 0x99, 0x88, 0x77,
+        ]
+    }
+
+    #[test]
+    fn a_supplied_scalar_opens_and_merges_the_server_fields() {
+        let mut join = PlaceJoin {
+            place_id: 123,
+            join_ticket: Some(Zeroizing::new(synthetic_join_ticket().to_string())),
+            ..PlaceJoin::default()
+        };
+        join.decrypt_server_fields(&synthetic_scalar())
+            .expect("the synthetic envelope opens");
+        assert_eq!(join.session_id(), Some(b"synthetic-session".as_slice()));
+        assert_eq!(join.user_id, Some(1234));
+        assert_eq!(join.api_security_token(), Some("synthetic-token"));
+        let document: Value =
+            serde_json::from_slice(&join.join_data_json()).expect("join data JSON");
+        assert_eq!(document["SessionId"], "synthetic-session");
+        assert_eq!(document["UserId"], 1234);
+        assert_eq!(document["APIsecurityToken"], "synthetic-token");
+        assert_eq!(document["Timestamp"], 1_700_000_000);
+        let debug = format!("{join:?}");
+        assert!(!debug.contains("synthetic-session"));
+    }
+
+    #[test]
+    fn a_wrong_scalar_does_not_merge_the_server_fields() {
+        let mut join = PlaceJoin {
+            place_id: 123,
+            join_ticket: Some(Zeroizing::new(synthetic_join_ticket().to_string())),
+            ..PlaceJoin::default()
+        };
+        let mut scalar = synthetic_scalar();
+        scalar[0] ^= 1;
+        assert_eq!(
+            join.decrypt_server_fields(&scalar),
+            Err(TicketError::JoinTicket(JoinTicketError::Authentication))
+        );
+        assert_eq!(join.session_id(), None);
+        assert!(join.server_fields_json().is_none());
     }
 }

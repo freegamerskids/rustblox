@@ -1875,7 +1875,21 @@ fn probe_attempt(
             Ok(events) => {
                 if trace_enabled() {
                     for event in &events {
-                        eprintln!("rtcio-trace {label} event={}", client_event_kind(event));
+                        match event {
+                            ClientEvent::Rejected {
+                                rejection,
+                                kick_message,
+                            } => eprintln!(
+                                "rtcio-trace {label} event=Rejected code={} reason={rejection:?} kick={:?}",
+                                rejection.reason_code(),
+                                kick_message
+                                    .as_deref()
+                                    .map(|text| { text.chars().take(120).collect::<String>() })
+                            ),
+                            _ => {
+                                eprintln!("rtcio-trace {label} event={}", client_event_kind(event))
+                            }
+                        }
                     }
                 }
                 if session.app_packets_received() > 0 || session.is_joined() {

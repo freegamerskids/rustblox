@@ -110,6 +110,10 @@ Auth-ticket and join options:
   --place <ID>       Target place id (required for auth-ticket and join)
   --credential-file <FILE>
                      Read the .ROBLOSECURITY value from FILE (default: RUSTBLOX_ROBLOX_COOKIE)
+  --join-ticket-key-file <FILE>
+                     Open EncryptedServerFields with a caller-supplied 32-byte
+                     P-256 scalar (base64 or hex); the official scalar's source
+                     is OPEN and this hook is for interop with supplied material
   --job <ID>         Join a specific server job
   --teleport         Mark the join as a teleport
   --transport <MODE> auto, raknet or rtcio (default auto: RbxTransport, the
@@ -252,6 +256,10 @@ fn main() -> ExitCode {
             let _ = writeln!(stderr, "error: {error}");
             ExitCode::from(1)
         }
+        Err(CliError::JoinTicketKey(error)) => {
+            let _ = writeln!(stderr, "error: {error}");
+            ExitCode::from(1)
+        }
         Err(CliError::Auth(error)) => {
             let _ = writeln!(stderr, "error: {error}");
             ExitCode::from(1)
@@ -290,6 +298,8 @@ enum CliError {
     Play(PlayError),
     /// The caller-supplied credential could not be loaded.
     Credential(auth::CredentialError),
+    /// The caller-supplied join ticket scalar could not be loaded.
+    JoinTicketKey(auth::JoinTicketKeyError),
     /// Ticket acquisition failed.
     Auth(auth::TicketError),
     /// The live client join or run failed.
@@ -332,6 +342,7 @@ enum Invocation {
 struct TicketOptions {
     place_id: i64,
     credential_file: Option<PathBuf>,
+    join_ticket_key: Option<PathBuf>,
     job_id: Option<JobId>,
     teleport: bool,
     frames: u64,
@@ -593,6 +604,26 @@ fn write_rtcio_probe(
     Ok(())
 }
 
+/// Loads a caller-supplied join ticket scalar and opens the envelope.
+///
+/// The scalar is never logged or stored beyond this call. A successful open
+/// prints only that fact; the decrypted fields stay inside the ticket.
+fn apply_join_ticket_key(
+    ticket: auth::PlaceTicket,
+    key_file: Option<&Path>,
+    stdout: &mut impl Write,
+) -> Result<auth::PlaceTicket, CliError> {
+    let Some(path) = key_file else {
+        return Ok(ticket);
+    };
+    let scalar = auth::load_join_ticket_key(path).map_err(CliError::JoinTicketKey)?;
+    let ticket = ticket
+        .with_join_ticket_key(&scalar)
+        .map_err(CliError::Auth)?;
+    writeln!(stdout, "join ticket: EncryptedServerFields opened").map_err(CliError::Output)?;
+    Ok(ticket)
+}
+
 /// Acquires one ticket, joins the live place and runs its client replica.
 fn execute_join(
     options: TicketOptions,
@@ -606,6 +637,7 @@ fn execute_join(
     let ticket = provider
         .place_ticket(&credential, &options.target())
         .map_err(CliError::Auth)?;
+    let ticket = apply_join_ticket_key(ticket, options.join_ticket_key.as_deref(), stdout)?;
     if options.transport == TransportChoice::Rtcio {
         return execute_rtcio_probe(&ticket, stdout, stderr);
     }
@@ -670,6 +702,7 @@ fn execute_join_headless(
     let ticket = provider
         .place_ticket(&credential, &options.ticket.target())
         .map_err(CliError::Auth)?;
+    let ticket = apply_join_ticket_key(ticket, options.ticket.join_ticket_key.as_deref(), stdout)?;
     if options.ticket.transport == TransportChoice::Rtcio {
         return execute_rtcio_probe(&ticket, stdout, stderr);
     }
@@ -1226,6 +1259,7 @@ fn execute_play_join(
     let ticket = provider
         .place_ticket(&credential, &options.ticket.target())
         .map_err(CliError::Auth)?;
+    let ticket = apply_join_ticket_key(ticket, options.ticket.join_ticket_key.as_deref(), stdout)?;
     let content = live_content_host(
         options.play.content_dir.clone(),
         options.play.fetch_assets,
@@ -1389,6 +1423,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut services = ServiceOptions::default();
     let mut place_id = None;
     let mut credential_file = None;
+    let mut join_ticket_key = None;
     let mut job_id = None;
     let mut teleport = false;
     let mut transport = None;
@@ -1420,6 +1455,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                             name,
                             "place"
                                 | "credential-file"
+                                | "join-ticket-key-file"
                                 | "job"
                                 | "teleport"
                                 | "transport"
@@ -1469,6 +1505,14 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                     "credential-file" => {
                         credential_file =
                             Some(path_option(&mut args, inline, "--credential-file")?);
+                    }
+                    "join-ticket-key-file" => {
+                        if !matches!(command, Command::Join | Command::Play) {
+                            return Err("--join-ticket-key-file requires `join` or `play --join`"
+                                .to_owned());
+                        }
+                        join_ticket_key =
+                            Some(path_option(&mut args, inline, "--join-ticket-key-file")?);
                     }
                     "job" => {
                         let value = option_value(&mut args, inline, "--job")?;
@@ -2008,6 +2052,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
         let ticket = TicketOptions {
             place_id: join_place,
             credential_file,
+            join_ticket_key,
             job_id,
             teleport,
             frames: frames.unwrap_or(DEFAULT_FRAMES),
@@ -2081,6 +2126,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
         let options = TicketOptions {
             place_id,
             credential_file,
+            join_ticket_key,
             job_id,
             teleport,
             frames: frames.unwrap_or(DEFAULT_FRAMES),
@@ -2213,6 +2259,12 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     }
     if job_id.is_some() || teleport {
         return Err("--job and --teleport require `auth-ticket`, `join` or `--join`".to_owned());
+    }
+    if join_ticket_key.is_some()
+        && !matches!(command, Command::Join)
+        && !(command == Command::Play && join_place.is_some())
+    {
+        return Err("--join-ticket-key-file requires `join` or `play --join`".to_owned());
     }
     let corescripts_origin = corescripts_origin.unwrap_or_default();
     if command == Command::Play && headless {
