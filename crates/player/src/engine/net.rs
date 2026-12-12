@@ -459,8 +459,6 @@ impl Session {
         let service: Rc<RefCell<dyn NetworkService>> = server_network.clone();
         server.context_mut().set_network_service(service);
         server.boot_profiled(phases.as_deref_mut().map(|phases| &mut phases.server_boot));
-        server.advance(dt);
-        server_dom.drain_events();
 
         // Phase three: deliver each client's snapshot from the booted server.
         for index in 0..joins.len() {
@@ -3062,6 +3060,7 @@ fn chat_from_args(args: &WireArgs) -> Option<ChatMessageData> {
     };
     let channel = match value(0) {
         Some(WireValue::Instance(reference)) => *reference,
+        Some(WireValue::Nil) => chat_reference(),
         _ => return None,
     };
     Some(ChatMessageData {

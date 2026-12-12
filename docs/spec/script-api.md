@@ -430,9 +430,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | Callbacks | 21 |
 | Events | 11133 |
 | Reflected function/callback members | 44573 |
-| Members with dedicated behaviour | 30110 |
-| Members with the not-implemented placeholder | 14463 |
-| Distinct implemented member names | 2049 |
+| Members with dedicated behaviour | 30124 |
+| Members with the not-implemented placeholder | 14449 |
+| Distinct implemented member names | 2061 |
 
 
 | Class | Properties | Readable | Gated | Refused | Functions | Callbacks | Events | Implemented |
@@ -605,7 +605,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `CharacterMesh` | 30 | 15 | 15 | 0 | 42 | 0 | 10 | 29 |
 | `Chat` | 27 | 10 | 17 | 0 | 55 | 0 | 20 | 33 |
 | `ChatInputBarConfiguration` | 42 | 24 | 18 | 0 | 42 | 0 | 10 | 29 |
-| `ChatWindowConfiguration` | 40 | 23 | 17 | 0 | 43 | 0 | 10 | 29 |
+| `ChatWindowConfiguration` | 40 | 23 | 17 | 0 | 43 | 0 | 10 | 30 |
 | `ChatWindowMessageProperties` | 32 | 17 | 15 | 0 | 42 | 0 | 10 | 29 |
 | `ChorusSoundEffect` | 28 | 13 | 15 | 0 | 42 | 0 | 10 | 29 |
 | `ClickDetector` | 26 | 11 | 15 | 0 | 42 | 0 | 16 | 29 |
@@ -828,7 +828,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `HttpRbxApiService` | 23 | 8 | 15 | 0 | 48 | 0 | 10 | 34 |
 | `HttpRequest` | 23 | 8 | 15 | 0 | 44 | 0 | 10 | 31 |
 | `HttpService` | 24 | 9 | 15 | 0 | 59 | 0 | 10 | 43 |
-| `Humanoid` | 83 | 46 | 37 | 0 | 88 | 0 | 39 | 47 |
+| `Humanoid` | 83 | 46 | 37 | 0 | 88 | 0 | 39 | 49 |
 | `HumanoidController` | 23 | 8 | 15 | 0 | 47 | 0 | 11 | 29 |
 | `HumanoidDescription` | 68 | 48 | 20 | 0 | 50 | 0 | 12 | 29 |
 | `HumanoidRigDescription` | 134 | 119 | 15 | 0 | 62 | 0 | 10 | 41 |
@@ -1284,13 +1284,13 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `TextBox` | 124 | 82 | 42 | 0 | 53 | 0 | 32 | 37 |
 | `TextBoxService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 29 |
 | `TextButton` | 120 | 81 | 39 | 0 | 49 | 0 | 37 | 33 |
-| `TextChannel` | 26 | 10 | 16 | 0 | 49 | 2 | 11 | 32 |
+| `TextChannel` | 26 | 10 | 16 | 0 | 49 | 2 | 11 | 36 |
 | `TextChannelWindow` | 84 | 53 | 31 | 0 | 48 | 0 | 29 | 32 |
 | `TextChatCommand` | 29 | 14 | 15 | 0 | 42 | 0 | 11 | 29 |
 | `TextChatConfigurations` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 29 |
 | `TextChatMessage` | 48 | 19 | 29 | 0 | 42 | 0 | 10 | 29 |
 | `TextChatMessageProperties` | 26 | 11 | 15 | 0 | 42 | 0 | 10 | 29 |
-| `TextChatService` | 32 | 12 | 20 | 0 | 66 | 3 | 40 | 48 |
+| `TextChatService` | 32 | 12 | 20 | 0 | 66 | 3 | 40 | 53 |
 | `TextDocument` | 24 | 9 | 15 | 0 | 43 | 0 | 10 | 29 |
 | `TextFilterResult` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 29 |
 | `TextFilterTranslatedResult` | 25 | 10 | 15 | 0 | 44 | 0 | 10 | 29 |
@@ -1306,7 +1306,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `ThreadState` | 27 | 8 | 19 | 0 | 43 | 0 | 10 | 30 |
 | `TimerService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 29 |
 | `ToastNotificationService` | 23 | 8 | 15 | 0 | 44 | 0 | 10 | 31 |
-| `Tool` | 53 | 25 | 28 | 0 | 67 | 0 | 15 | 37 |
+| `Tool` | 53 | 25 | 28 | 0 | 67 | 0 | 15 | 39 |
 | `Torque` | 31 | 16 | 15 | 0 | 44 | 0 | 10 | 29 |
 | `TorsionSpringConstraint` | 39 | 24 | 15 | 0 | 44 | 0 | 10 | 29 |
 | `TotalCountTimeIntervalItem` | 24 | 8 | 16 | 0 | 44 | 0 | 10 | 31 |
