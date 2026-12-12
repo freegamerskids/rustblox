@@ -45,6 +45,12 @@ use zeroize::{Zeroize, Zeroizing, zeroize_bytes};
 /// The environment variable that carries a session credential.
 pub const CREDENTIAL_ENV: &str = "RUSTBLOX_ROBLOX_COOKIE";
 
+/// The client build word reported in the `0x90` document.
+///
+/// This is the pinned client version; `RccVersion` in the join script is the
+/// server build and is reported separately.
+pub const CLIENT_VERSION: &str = "0.750.0.7502041";
+
 /// The largest accepted place ticket, in bytes.
 pub const PLACE_TICKET_MAX_BYTES: usize = 16 * 1024;
 
@@ -498,6 +504,14 @@ pub struct PlaceJoin {
     rbx_transport: Option<Result<RbxTransportJoin, RbxTransportJoinError>>,
     /// The `APIsecurityToken` session JWT the client echoes in `0x90`.
     api_security_token: Option<Zeroizing<String>>,
+    /// The Game Join response's top-level `joinTicket` object, as compact
+    /// JSON. It is session material: zeroized on drop and redacted in
+    /// `Debug`, and it is echoed in the `0x90` document's `__joinTicket`.
+    join_ticket: Option<Zeroizing<String>>,
+    /// The RCC build string (`RccVersion`), public metadata.
+    pub rcc_version: Option<String>,
+    /// The place version (`PlaceVersion`), public metadata.
+    pub place_version: Option<i64>,
     /// The client public-key document (`ClientPublicKeyData`).
     client_public_key_data: Option<String>,
     /// The server ephemeral public key (`EphemeralEarlyPubKey`).
@@ -623,12 +637,34 @@ impl PlaceJoin {
 
     /// The client-claim JSON document for `0x90`.
     ///
-    /// Only fields the join response supplied are included. The ticket, the
-    /// cookie, CSRF tokens, the client assertion and the security key are
-    /// never present.
+    /// Only fields the join response supplied are included. The opaque
+    /// `__joinTicket` object is session material: it is carried only in this
+    /// document (over the TLS-protected transport) and is zeroized with the
+    /// join metadata. The cookie, CSRF tokens, the client assertion and the
+    /// security key are never present.
     pub fn join_data_json(&self) -> Vec<u8> {
         let mut map = Map::new();
         map.insert("placeId".to_owned(), json!(self.place_id));
+        // The `0x90` document uses the PascalCase names recovered from the
+        // client image; the lower-case `placeId` is kept for the legacy
+        // join-data readers.
+        map.insert("PlaceId".to_owned(), json!(self.place_id));
+        map.insert("ClientVersion".to_owned(), json!(CLIENT_VERSION));
+        map.insert("Platform".to_owned(), json!("Windows"));
+        map.insert("ProductName".to_owned(), json!("Client"));
+        let join_data = {
+            let mut query = format!("placeId={}", self.place_id);
+            if let Some(job_id) = self.job_id.as_deref() {
+                query.push_str("&gameId=");
+                query.push_str(job_id);
+            }
+            if let Some(user_id) = self.user_id {
+                query.push_str("&userId=");
+                query.push_str(&user_id.to_string());
+            }
+            query
+        };
+        map.insert("joinData".to_owned(), Value::String(join_data));
         insert_string(&mut map, "GameId", self.job_id.as_deref());
         insert_i64(&mut map, "UserId", self.user_id);
         insert_string(&mut map, "UserName", self.user_name.as_deref());
@@ -654,6 +690,11 @@ impl PlaceJoin {
         insert_string(&mut map, "APIsecurityToken", self.api_security_token());
         insert_string(
             &mut map,
+            "JoinTicketAPIsecurityToken",
+            self.api_security_token(),
+        );
+        insert_string(
+            &mut map,
             "ClientPublicKeyData",
             self.client_public_key_data.as_deref(),
         );
@@ -662,6 +703,13 @@ impl PlaceJoin {
             "EphemeralEarlyPubKey",
             self.ephemeral_early_public_key.as_deref(),
         );
+        insert_string(&mut map, "RccVersion", self.rcc_version.as_deref());
+        insert_i64(&mut map, "PlaceVersion", self.place_version);
+        if let Some(text) = self.join_ticket.as_deref()
+            && let Ok(ticket) = serde_json::from_str::<Value>(text)
+        {
+            map.insert("__joinTicket".to_owned(), ticket);
+        }
         let mut value = Value::Object(map);
         let result = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
         scrub_json(&mut value);
@@ -716,6 +764,9 @@ impl fmt::Debug for PlaceJoin {
             .field("netstack_config", &"<redacted>")
             .field("rbx_transport", &self.rbx_transport)
             .field("api_security_token", &"<redacted>")
+            .field("join_ticket", &"<redacted>")
+            .field("rcc_version", &self.rcc_version)
+            .field("place_version", &self.place_version)
             .field("client_public_key_data", &self.client_public_key_data)
             .field(
                 "ephemeral_early_public_key",
@@ -2118,17 +2169,26 @@ impl<H: TicketHttp, C: TicketClock> TicketProvider for LiveTicketProvider<H, C> 
                 .and_then(Value::as_i64)
                 .and_then(|position| i32::try_from(position).ok());
             let (ticket, join) = match value.get("joinScript") {
-                Some(script) if !script.is_null() => {
-                    place_ticket_from_script(script, target, top_level_job, queue_position)?
-                }
+                Some(script) if !script.is_null() => place_ticket_from_script(
+                    script,
+                    value.get("joinTicket"),
+                    target,
+                    top_level_job,
+                    queue_position,
+                )?,
                 _ => {
                     let Some(url) = value.get("joinScriptUrl").and_then(Value::as_str) else {
                         return Err(TicketError::MalformedResponse);
                     };
                     let url = url.to_owned();
                     let mut script = self.fetch_join_script(&url, credential)?;
-                    let result =
-                        place_ticket_from_script(&script, target, top_level_job, queue_position);
+                    let result = place_ticket_from_script(
+                        &script,
+                        script.get("joinTicket"),
+                        target,
+                        top_level_job,
+                        queue_position,
+                    );
                     scrub_json(&mut script);
                     result?
                 }
@@ -2169,6 +2229,7 @@ fn place_refused(status: i32, value: &Value) -> TicketError {
 
 fn place_ticket_from_script(
     script: &Value,
+    join_ticket: Option<&Value>,
     target: &PlaceTarget,
     top_level_job: Option<&str>,
     queue_position: Option<i32>,
@@ -2242,6 +2303,16 @@ fn place_ticket_from_script(
             Err(error) => Some(Err(error)),
         },
         api_security_token: json_string(script, "APIsecurityToken").map(Zeroizing::new),
+        join_ticket: join_ticket
+            .filter(|ticket| !ticket.is_null())
+            .map(|ticket| {
+                let mut value = ticket.clone();
+                let text = serde_json::to_string(&value).unwrap_or_default();
+                scrub_json(&mut value);
+                Zeroizing::new(text)
+            }),
+        rcc_version: json_string(script, "RccVersion"),
+        place_version: json_i64(script, "PlaceVersion"),
         client_public_key_data: json_string(script, "ClientPublicKeyData"),
         ephemeral_early_public_key: json_string(script, "EphemeralEarlyPubKey")
             .map(|text| percent_decode(&text)),
@@ -3509,7 +3580,7 @@ mod tests {
     fn a_join_script_builds_the_rupp_transport_fields() {
         let script = netstack_join_script();
         let (_, join) =
-            place_ticket_from_script(&script, &PlaceTarget::matchmaking(123), None, None)
+            place_ticket_from_script(&script, None, &PlaceTarget::matchmaking(123), None, None)
                 .expect("join script");
         let rtcio = join
             .rbx_transport()
@@ -3531,6 +3602,45 @@ mod tests {
     }
 
     #[test]
+    fn the_join_ticket_reaches_the_client_info_document() {
+        let script = json!({
+            "ClientTicket": "1700000000;RkFLRQ==;VkVDVE9S;VElDS0VU;17",
+            "PlaceId": 123i64,
+            "UserId": 1i64,
+            "RccVersion": "0.750.0.7502040",
+            "PlaceVersion": 1838i64
+        });
+        let join_ticket = json!({
+            "SerializedClientFields": "SYNTHETIC-CLIENT-FIELDS",
+            "EncryptedServerFields": {
+                "ephPubKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+                "nonce": "AAECAwQFBgcICQoLDA0ODw==",
+                "ciphertext": "AAECAwQFBgcICQoLDA0ODw==",
+                "tag": "AAECAwQFBgcICQoLDA0ODw=="
+            }
+        });
+        let (_, join) = place_ticket_from_script(
+            &script,
+            Some(&join_ticket),
+            &PlaceTarget::matchmaking(123),
+            None,
+            None,
+        )
+        .expect("join script");
+        let document: Value =
+            serde_json::from_slice(&join.join_data_json()).expect("join document");
+        assert_eq!(
+            document["__joinTicket"]["SerializedClientFields"],
+            "SYNTHETIC-CLIENT-FIELDS"
+        );
+        assert_eq!(document["RccVersion"], "0.750.0.7502040");
+        assert_eq!(document["PlaceVersion"], 1838);
+        let debug = format!("{join:?}");
+        assert!(!debug.contains("SYNTHETIC-CLIENT-FIELDS"));
+        assert!(!debug.contains("__joinTicket"));
+    }
+
+    #[test]
     fn a_join_script_without_netstack_fields_is_not_rtcio() {
         let script = json!({
             "ClientTicket": "1700000000;RkFLRQ==;VkVDVE9S;VElDS0VU;17",
@@ -3540,7 +3650,7 @@ mod tests {
             "ServerPort": 52256
         });
         let (_, join) =
-            place_ticket_from_script(&script, &PlaceTarget::matchmaking(123), None, None)
+            place_ticket_from_script(&script, None, &PlaceTarget::matchmaking(123), None, None)
                 .expect("join script");
         assert!(join.rbx_transport().expect("parsed").is_none());
     }
