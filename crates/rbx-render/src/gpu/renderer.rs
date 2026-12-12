@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bytemuck::bytes_of;
 use wgpu::util::DeviceExt;
 
-use rbx_math::CFrame;
+use rbx_math::{CFrame, Vector3};
 
 use crate::RenderId;
 use crate::decal::{face_basis, face_corners, face_normal_direction};
@@ -821,7 +821,12 @@ impl GpuRenderer {
     fn prepare_decal(&mut self, item: &DrawItem, decal: &DecalDraw) -> Option<PreparedDecal> {
         let texture_data = decal.texture.clone()?;
         let size = item.geometry.size();
-        let corners = face_corners(decal.face, size);
+        let face_size = Vector3::new(
+            size.x * decal.face_scale.x,
+            size.y * decal.face_scale.y,
+            size.z,
+        );
+        let corners = face_corners(decal.face, face_size);
         let normal = face_normal_direction(decal.face);
         let offset = normal * (0.001 + decal.depth_bias);
         let positions: Vec<_> = corners.iter().map(|corner| *corner + offset).collect();
@@ -830,7 +835,7 @@ impl GpuRenderer {
         // The face corner order is not uniformly counter-clockwise around the
         // outward normal: the six face bases alternate handedness. Winding the
         // quad outward keeps the decal's front face lit by its own normal.
-        let basis = face_basis(decal.face, size);
+        let basis = face_basis(decal.face, face_size);
         let outward = basis.u_axis.cross(basis.v_axis).dot(normal) >= 0.0;
         let indices = if outward {
             vec![0, 1, 2, 0, 2, 3]

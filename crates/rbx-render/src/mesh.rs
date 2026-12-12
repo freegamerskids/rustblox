@@ -34,15 +34,29 @@ const ROUNDED_BOX_SEGMENTS: usize = 8;
 
 /// The head mesh's rounding profile, as a fraction of the unit box's size.
 ///
-/// The built-in head is a rounded block, not a sphere: measured from the
-/// pinned client's `content/avatar/heads/head.mesh`, its front face is flat
-/// over 42% of the width and 69% of the height, and its vertical edges round
-/// more heavily than its top and bottom edges. These radii reproduce that
-/// silhouette (`docs/spec/rendering.md` 3.6.2).
-const HEAD_ROUNDING: Vector3 = Vector3::new(0.2883, 0.1533, 0.2883);
+/// Derived from the pinned client's `content/avatar/heads/head.mesh` (runtime
+/// content, not vendored). Its bounds are 1.19785 × 1.20242 × 1.19785 and its
+/// front silhouette is full width at 25%, 50% and 75% of the height: the
+/// widest rings at |y| = 0.30061 reach |x| = |z| = 0.59892, the full half
+/// extent. Above that the rings are |y| = 0.41564, 0.51317, 0.57833 and
+/// 0.60121 with radial extents 0.57613, 0.51121, 0.41406 and 0.29946. Fitting
+/// a quarter ellipse to those four rings gives radial radius 0.29946 and
+/// vertical radius 0.30061 around the centre (0.29946, 0.30061), i.e. exactly
+/// 25% of the box width and height (residual < 0.5%); the flat top is half the
+/// width. A corner radius of 0.25 on all three axes therefore reproduces the
+/// client mesh's silhouette at 25/50/75% height, its 50%-wide flat top and its
+/// 0.25 silhouette corner radius (`docs/spec/rendering.md` 3.6.2).
+const HEAD_ROUNDING: Vector3 = Vector3::new(0.25, 0.25, 0.25);
 
 /// The deprecated torso mesh's rounding profile, as a fraction of the unit box.
-const TORSO_ROUNDING: Vector3 = Vector3::new(0.15, 0.05, 0.15);
+///
+/// Derived from the pinned client's `content/avatar/meshes/torso.mesh`
+/// (runtime content, not vendored). The mesh is a 2 × 2 × 1 bevelled block:
+/// its front face spans x/y ±0.935 at z = ±0.5, and the bevel reaches the
+/// body edge x/y ±1.0 at z = ±0.435. The 0.065 inset is 0.065/2 = 0.0325 of
+/// the normalised box width and height and 0.065/1 = 0.065 of its depth, so
+/// the normalised radii are (0.0325, 0.0325, 0.065).
+const TORSO_ROUNDING: Vector3 = Vector3::new(0.0325, 0.0325, 0.065);
 
 /// The six primitive part shapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1408,8 +1422,8 @@ fn capsule_ring(
 #[cfg(test)]
 mod tests {
     use super::{
-        Bounds, HEAD_ROUNDING, MeshData, PartShape, SpecialMeshShape, primitive_mesh,
-        rounded_box_mesh, special_mesh_unit,
+        Bounds, HEAD_ROUNDING, MeshData, PartShape, SpecialMeshShape, TORSO_ROUNDING,
+        primitive_mesh, rounded_box_mesh, special_mesh_unit,
     };
     use rbx_math::Vector3;
 
@@ -1596,21 +1610,100 @@ mod tests {
         assert!((max_x - (0.5 - HEAD_ROUNDING.x)).abs() < 1e-5);
         assert!((max_y - (0.5 - HEAD_ROUNDING.y)).abs() < 1e-5);
         // The flat sides span most of the height, so the head is a rounded
-        // block rather than an ellipsoid; the front face is tall enough for
-        // the face decal.
+        // block rather than an ellipsoid. The client head.mesh measures the
+        // flat front over 50% of the width and height, so the centre half of
+        // each axis is planar (`docs/spec/rendering.md` 3.6.2).
         let side_y = head
             .positions
             .iter()
             .filter(|point| (point.x.abs() - 0.5).abs() < 1e-6)
             .fold(0.0_f32, |max, point| max.max(point.y.abs()));
         assert!((side_y - (0.5 - HEAD_ROUNDING.y)).abs() < 1e-5);
-        assert!((max_y * 2.0) > 0.6);
+        assert!((max_x * 2.0 - 0.5).abs() < 1e-5);
+        assert!((max_y * 2.0 - 0.5).abs() < 1e-5);
         // Every cube corner is rounded away.
         assert!(head.positions.iter().all(|point| {
             !(point.x.abs() > 0.49 && point.y.abs() > 0.49 && point.z.abs() > 0.49)
         }));
         assert!(head.triangle_count() > 300);
         check_outward_winding("Head", &head);
+    }
+
+    /// The front-view half width of `mesh` at `height`, as a fraction of the
+    /// mesh's bounding box height.
+    fn silhouette_half_width(mesh: &MeshData, height: f32) -> f32 {
+        let y = mesh.bounds.min.y + height * mesh.bounds.size().y;
+        let mut widest = 0.0_f32;
+        for triangle in 0..mesh.triangle_count() {
+            let base = triangle * 3;
+            let points = [0, 1, 2].map(|slot| mesh.positions[mesh.indices[base + slot] as usize]);
+            for edge in 0..3 {
+                let a = points[edge];
+                let b = points[(edge + 1) % 3];
+                if (a.y - b.y).abs() < 1e-9 {
+                    continue;
+                }
+                let t = (y - a.y) / (b.y - a.y);
+                if (0.0..=1.0).contains(&t) {
+                    widest = widest.max((a.x + t * (b.x - a.x)).abs());
+                }
+            }
+        }
+        widest
+    }
+
+    #[test]
+    fn head_silhouette_matches_the_client_mesh() {
+        // Measured on the pinned client's `content/avatar/heads/head.mesh`
+        // (runtime content, not vendored): the front silhouette is full width
+        // at 25/50/75% of the height, the top edge is flat over half the width
+        // and the corner arc is a quarter ellipse with a 0.25 radius of the
+        // box size on both axes. The same measurement is recorded in
+        // `docs/spec/rendering.md` 3.6.2.
+        let head = rounded_box_mesh(Vector3::ONE, HEAD_ROUNDING);
+        for height in [0.25_f32, 0.5, 0.75] {
+            let ratio = silhouette_half_width(&head, height) / 0.5;
+            assert!(
+                (ratio - 1.0).abs() <= 0.02,
+                "silhouette at {height} height is {ratio} of the client mesh"
+            );
+        }
+        // The corner radius is the inset from the full half width to the flat
+        // top: the client mesh's top half width is 0.29946/0.59892 = 0.5 of
+        // the full half width, exactly a 0.25 radius of the box width.
+        let top = silhouette_half_width(&head, 1.0);
+        let radius = 0.5 - top;
+        assert!(
+            (radius - 0.25).abs() <= 0.25 * 0.02,
+            "corner radius {radius} is not the client mesh's 0.25"
+        );
+        // The quarter ellipse has to pass through the client mesh's measured
+        // rings at 85% and 95% of the height within 2%.
+        for height in [0.85_f32, 0.95] {
+            let y = -0.5 + height;
+            let dy = (y - (0.5 - HEAD_ROUNDING.y)) / HEAD_ROUNDING.y;
+            let expected =
+                0.5 - HEAD_ROUNDING.x + HEAD_ROUNDING.x * (1.0 - dy * dy).max(0.0).sqrt();
+            let measured = silhouette_half_width(&head, height);
+            assert!(
+                (measured - expected).abs() <= 0.02 * expected,
+                "silhouette at {height} height is {measured}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn torso_bevel_matches_the_deprecated_mesh() {
+        // `content/avatar/meshes/torso.mesh`: the front face spans 0.935 of a
+        // 1.0 half extent and the bevel insets 0.065, i.e. 0.0325 of the
+        // normalised width/height and 0.065 of its depth.
+        let torso = rounded_box_mesh(Vector3::ONE, TORSO_ROUNDING);
+        for height in [0.25_f32, 0.5, 0.75] {
+            let ratio = silhouette_half_width(&torso, height) / 0.5;
+            assert!((ratio - 1.0).abs() <= 0.02, "torso silhouette at {height}");
+        }
+        let bevel = 0.5 - silhouette_half_width(&torso, 1.0);
+        assert!((bevel - 0.0325).abs() < 1e-4, "torso bevel {bevel}");
     }
 
     #[test]

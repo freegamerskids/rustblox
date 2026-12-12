@@ -200,9 +200,48 @@ pub fn decal_sample_uv(
     Vector2::new(uv.x.clamp(0.0, 1.0), uv.y.clamp(0.0, 1.0))
 }
 
+/// The opaque eye-and-mouth bounds of the classic `rbxasset://textures/face.png`
+/// decal in its 128 × 128 image, as UV corners.
+///
+/// The image's alpha is non-zero over pixels x 42..87 and y 27..100, so the
+/// content occupies 0.359375 of the image width and 0.578125 of its height.
+pub const DEFAULT_FACE_CONTENT: [Vector2; 2] = [
+    Vector2::new(0.328125, 0.2109375),
+    Vector2::new(0.6875, 0.7890625),
+];
+
+/// The drawn scale of a classic head's face decal, as a fraction of the head
+/// face's width and height.
+///
+/// The pinned client's user-156 thumbnail measures the eye-and-mouth bbox at
+/// 38 × 72 px on a 115 px-wide head, i.e. 0.3304 × 0.6261 of the head width.
+/// The default face texture's content covers 0.359375 × 0.578125 of its
+/// image, so drawing the decal quad at 0.3304 / 0.359375 = 0.9195 of the head
+/// width and 0.6261 / 0.578125 = 1.0832 of its height puts the visible face
+/// on the same fraction of the head as the reference (`docs/spec/rendering.md`
+/// 3.7.1). The quad stays centred on the front face; the transparent margins
+/// of the texture keep the drawn content inside the head silhouette.
+pub const HEAD_FACE_SCALE: Vector2 = Vector2::new(0.9195, 1.0832);
+
 /// The four corner UVs of a decal quad in the [`face_corners`] order.
 pub fn decal_corner_uvs(face: NormalId, size: Vector3, params: DecalUv) -> [Vector2; 4] {
-    face_corners(face, size).map(|corner| decal_uv(face, size, corner, params))
+    decal_corner_uvs_scaled(face, size, Vector2::ONE, params)
+}
+
+/// The four corner UVs of a decal quad drawn over `face_scale` of a face.
+///
+/// `face_scale` shrinks the quad about the face centre: `(1, 1)` is the whole
+/// face and `(0.5, 0.5)` is the centred half-width, half-height rectangle. The
+/// UV transform is applied over that smaller rectangle, so a default
+/// [`DecalUv`] still samples the whole image across the drawn quad.
+pub fn decal_corner_uvs_scaled(
+    face: NormalId,
+    size: Vector3,
+    face_scale: Vector2,
+    params: DecalUv,
+) -> [Vector2; 4] {
+    let scaled = Vector3::new(size.x * face_scale.x, size.y * face_scale.y, size.z);
+    face_corners(face, scaled).map(|corner| decal_uv(face, scaled, corner, params))
 }
 
 fn studs_per_tile(value: f32) -> f64 {
@@ -261,8 +300,8 @@ pub fn texture_uv(
 #[cfg(test)]
 mod tests {
     use super::{
-        DecalUv, TextureUv, decal_sample_uv, decal_uv, face_basis, face_corners, texture_st,
-        texture_uv,
+        DEFAULT_FACE_CONTENT, DecalUv, HEAD_FACE_SCALE, TextureUv, decal_corner_uvs_scaled,
+        decal_sample_uv, decal_uv, face_basis, face_corners, texture_st, texture_uv,
     };
     use rbx_math::{NormalId, Vector2, Vector3};
 
@@ -284,6 +323,45 @@ mod tests {
                 Vector3::new(4.0, -3.0, -1.0),
             ]
         );
+    }
+
+    #[test]
+    fn head_face_uv_rect_matches_the_reference_face_fraction() {
+        // The classic head's face decal is drawn over the head-facing scale
+        // and samples the whole face image: the computed UV rect is the unit
+        // square at the scaled quad's corners.
+        let uvs = decal_corner_uvs_scaled(
+            NormalId::Front,
+            Vector3::new(1.25, 1.25, 1.25),
+            HEAD_FACE_SCALE,
+            DecalUv::default(),
+        );
+        assert_eq!(
+            uvs,
+            [
+                Vector2::new(0.0, 0.0),
+                Vector2::new(1.0, 0.0),
+                Vector2::new(1.0, 1.0),
+                Vector2::new(0.0, 1.0),
+            ]
+        );
+        // The default face texture's opaque content therefore lands on
+        // 0.3305 × 0.6262 of the head width, against the pinned client's
+        // user-156 thumbnail measurement of 0.3304 × 0.6261 (38 × 72 px on a
+        // 115 px head): within 5%.
+        let content = DEFAULT_FACE_CONTENT[1] - DEFAULT_FACE_CONTENT[0];
+        let drawn = Vector2::new(content.x * HEAD_FACE_SCALE.x, content.y * HEAD_FACE_SCALE.y);
+        let reference = Vector2::new(0.3304, 0.6261);
+        assert!(
+            (drawn.x - reference.x).abs() <= 0.05 * reference.x,
+            "{drawn:?}"
+        );
+        assert!(
+            (drawn.y - reference.y).abs() <= 0.05 * reference.y,
+            "{drawn:?}"
+        );
+        // The eye-and-mouth content stays inside the front face rectangle.
+        assert!(drawn.x <= 1.0 && drawn.y <= 1.0);
     }
 
     #[test]

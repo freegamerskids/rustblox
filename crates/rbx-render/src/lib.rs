@@ -40,9 +40,9 @@ pub use camera::{
     ProjectedPoint, Projection, ProjectionType, Viewport,
 };
 pub use decal::{
-    DecalUv, FaceBasis, TextureUv, decal_corner_uvs, decal_sample_uv, decal_uv, face_basis,
-    face_coordinates, face_corners, face_normal_direction, texture_st, texture_uv,
-    texture_uv_wrapped,
+    DEFAULT_FACE_CONTENT, DecalUv, FaceBasis, HEAD_FACE_SCALE, TextureUv, decal_corner_uvs,
+    decal_corner_uvs_scaled, decal_sample_uv, decal_uv, face_basis, face_coordinates, face_corners,
+    face_normal_direction, texture_st, texture_uv, texture_uv_wrapped,
 };
 pub use effects::{EffectDraw, EffectLayers, EffectVertex};
 pub use lighting::{

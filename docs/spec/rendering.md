@@ -697,8 +697,8 @@ studs, then scaled as follows:
 | `Sphere` (3) | The part's `Size` | `Size * Scale`, component-wise; ellipsoid |
 | `Cylinder` (4) | The part's `Size` | Axis along local X. Length is `Size.X * Scale.X`. The circular cross-section diameter is `min(Size.Y * Scale.Y, Size.Z * Scale.Z)`, so the mesh stays circular [S11] |
 | `FileMesh` (5) | The uploaded mesh's bounding box | `bounds * Scale`, component-wise; the parent's `Size` does not scale it [S11] |
-| `Head` (0) | A canonical rounded block normalised to a 1×1×1 box. The front face is flat over 42% of the width and 69% of the height; the vertical edges are rounded by 0.288 of the box size and the top and bottom edges by 0.153 | `Scale` only, component-wise; the parent's `Size` does not scale a `SpecialMesh` [S11][S12]. The classic R6 and R15 rigs both use this mesh with `Scale = 1.25`, so the drawn head is 1.25 studs on every axis while the head part stays 2×1×1 for collision. The silhouette is measured from the pinned client's default head mesh (`content/avatar/heads/head.mesh`, runtime content, not vendored) |
-| `Torso` (1) | A canonical block with bevelled vertical edges normalised to a 1×1×1 box | `Scale` only, component-wise [S11][S12]; deprecated |
+| `Head` (0) | A canonical rounded block normalised to a 1×1×1 box. Its front silhouette is full width at 25%, 50% and 75% of the height, its top edge is flat over 50% of the width, and every edge is rounded by 0.25 of the box size. The front face is flat over the centre 50% of the width and height | `Scale` only, component-wise; the parent's `Size` does not scale a `SpecialMesh` [S11][S12]. The classic R6 and R15 rigs both use this mesh with `Scale = 1.25`, so the drawn head is 1.25 studs on every axis while the head part stays 2×1×1 for collision. The profile is measured from the pinned client's default head mesh (`content/avatar/heads/head.mesh`, runtime content, not vendored) |
+| `Torso` (1) | A canonical bevelled block normalised to a 1×1×1 box: the front face spans the centre 0.935 of a 2×2×1 mesh, and the 0.065 bevel is 0.0325 of the normalised width and height and 0.065 of its depth | `Scale` only, component-wise [S11][S12]; deprecated. Measured from `content/avatar/meshes/torso.mesh` (runtime content, not vendored) |
 | `Prism` (7), `Pyramid` (8), `ParallelRamp` (9), `RightAngleRamp` (10), `CornerWedge` (11) | Deprecated enum values [T1] | **rustblox choice:** generated unit-box meshes for `Prism` (a ridge prism), `Pyramid` (a square pyramid) and `ParallelRamp` (a sheared block), and the matching §3.5.2 primitive for `RightAngleRamp` (`Wedge`) and `CornerWedge`, each scaled by `Size * Scale`; if `MeshId` is non-empty and the mesh loads, use the file mesh instead |
 
 The public reference states that the mesh of a `SpecialMesh` does not scale
@@ -709,13 +709,31 @@ the head part's collision `Size` is; the classic 2×1×1 head part exists for
 collision, the neck joint and the hat attachment, not for the drawn head.
 
 **Measured head silhouette.** The pinned client's
-`content/avatar/heads/head.mesh` (runtime content, not vendored) projects a
-rounded-square front silhouette whose width is 1.0 of the mesh's box at 25%,
-50% and 75% of its height; its top edge is flat over 50% of the width and its
-silhouette corner radius is 0.25. The generated `Head` replacement has the
-same width at 25/50/75% (it is a rounded block); its silhouette corner radius
-is 0.288 horizontally and 0.153 vertically, so the horizontal radius is
-15.3% larger than the client mesh's, below the 20% threshold for reducing it.
+`content/avatar/heads/head.mesh` (runtime content, not vendored) is a
+1.19785 × 1.20242 × 1.19785 mesh. Its front projection is full width at 25%,
+50% and 75% of the height: the widest ring at |y| = 0.30061 reaches the full
+extent |x| = |z| = 0.59892. Above that the rings are |y| = 0.41564, 0.51317,
+0.57833 and 0.60121 with radial extents 0.57613, 0.51121, 0.41406 and
+0.29946. A quarter ellipse fitted to those four rings has a radial radius of
+0.29946 = 0.25 of the box width and a vertical radius of 0.30061 = 0.25 of
+the box height (residual below 0.5%), and the flat top is half the width.
+The generated `Head` replacement therefore uses the radii
+`(0.25, 0.25, 0.25)`; `rbx-render`'s
+`mesh::tests::head_silhouette_matches_the_client_mesh` asserts that its
+silhouette width at 25/50/75% height and its 85%/95% corner rings match the
+client mesh within 2% and that its fitted corner radius is 0.25. A previous
+replacement used 0.288 horizontally and 0.153 vertically, which reproduced
+only the width samples and made the head read as more rounded than the
+client; the direct silhouette fit replaces that approximation.
+
+**Measured torso bevel.** The deprecated `Torso` mesh
+(`content/avatar/meshes/torso.mesh`, runtime content, not vendored) is a
+2 × 2 × 1 block whose front face spans x/y ±0.935 at z = ±0.5 and whose
+bevel reaches the body edge x/y ±1.0 at z = ±0.435. Normalised to the unit
+box, the 0.065 inset is 0.0325 of the width and height and 0.065 of the
+depth, so `TORSO_ROUNDING` is `(0.0325, 0.0325, 0.065)`; the generated
+`Torso` silhouette is full width at 25/50/75% height with the same bevel.
+
 The head is drawn at 1.25 studs on every axis: `crates/player/tests/avatar_scene.rs`
 asserts the R6 head's world-space AABB x width is 1.25 (not the 2-stud part
 and not 1.5625) and that an orthographic head/torso render measures
@@ -794,6 +812,21 @@ visible image clockwise in the face plane [S15]. `UVScale` compresses or
 stretches the image; `UVOffset` translates it [S15]. **rustblox choice:**
 `Decal` sampling clamps outside `[0, 1]`; `Texture` repeats. `SurfaceAppearance`
 and `MeshPart` textures use the mesh UVs and repeat wrapping.
+
+**Classic head faces.** A `Decal` or `Texture` on a part whose
+`SpecialMesh` has `MeshType = Head` (0) is always drawn on the front face,
+whatever its `Face` property says: the head mesh has one face region and the
+client forces head overlays onto it. The overlay quad is centred on the face
+and spans `HEAD_FACE_SCALE = (0.9195, 1.0832)` of the parent face's width and
+height; the whole image is sampled across that quad (`UVScale` and
+`UVOffset` still apply over it). The pinned client's user-156 thumbnail shows
+the default face texture's opaque eye-and-mouth bounds (0.359375 × 0.578125
+of the 128 × 128 image) at 38 × 72 px on a 115 px-wide head, i.e. 0.3304 ×
+0.6261 of the head width; the drawn quad reproduces those fractions within
+5% (`crates/rbx-render/src/decal.rs`, `HEAD_FACE_SCALE` and
+`head_face_uv_rect_matches_the_reference_face_fraction`). A dynamic-head
+`FileMesh` keeps the ordinary face placement; this rule is for the classic
+generated `Head` mesh only.
 
 For a `MeshPart`, a `Decal` or `Texture` is projected from the face plane onto
 the mesh along the face normal, using the same `(u, v)` coordinates. Mesh UVs

@@ -12,7 +12,7 @@ use rbx_math::{CFrame, Color3, NormalId, Vector2, Vector3};
 
 use crate::RenderId;
 use crate::camera::{Camera, Projection, Viewport};
-use crate::decal::{DecalUv, TextureUv, decal_uv, face_corners, texture_st};
+use crate::decal::{DecalUv, TextureUv, decal_corner_uvs_scaled, face_corners, texture_st};
 use crate::lighting::{Lighting, LightingSnapshot};
 use crate::local_light::LocalLight;
 use crate::material::Material;
@@ -457,6 +457,9 @@ pub struct DecalPlacement {
     pub face: NormalId,
     /// Decal stretch or texture repeat placement.
     pub placement: OverlayPlacement,
+    /// The drawn sub-rectangle of the parent face, as a fraction of its width
+    /// and height about the face centre. `(1, 1)` is the whole face.
+    pub face_scale: Vector2,
     /// Multiplicative albedo tint.
     pub color: Color3,
     /// The overlay's own transparency in `[0, 1]`.
@@ -486,6 +489,7 @@ impl Default for DecalPlacement {
             creation_order: 0,
             face: NormalId::Front,
             placement: OverlayPlacement::default(),
+            face_scale: Vector2::ONE,
             color: Color3::new(1.0, 1.0, 1.0),
             transparency: 0.0,
             local_transparency_modifier: 0.0,
@@ -511,10 +515,20 @@ impl DecalPlacement {
 
     /// The four face-corner sampling coordinates for this overlay.
     pub fn corner_uvs(&self, part_size: Vector3) -> [Vector2; 4] {
-        face_corners(self.face, part_size).map(|corner| match self.placement {
-            OverlayPlacement::Decal(params) => decal_uv(self.face, part_size, corner, params),
-            OverlayPlacement::Texture(params) => texture_st(self.face, part_size, corner, params),
-        })
+        match self.placement {
+            OverlayPlacement::Decal(params) => {
+                decal_corner_uvs_scaled(self.face, part_size, self.face_scale, params)
+            }
+            OverlayPlacement::Texture(params) => {
+                let size = Vector3::new(
+                    part_size.x * self.face_scale.x,
+                    part_size.y * self.face_scale.y,
+                    part_size.z,
+                );
+                face_corners(self.face, size)
+                    .map(|corner| texture_st(self.face, size, corner, params))
+            }
+        }
     }
 }
 
@@ -775,6 +789,9 @@ pub struct DecalDraw {
     pub creation_order: u64,
     /// Parent face.
     pub face: NormalId,
+    /// The drawn sub-rectangle of the parent face, as a fraction of its width
+    /// and height about the face centre.
+    pub face_scale: Vector2,
     /// Placement parameters.
     pub placement: OverlayPlacement,
     /// Albedo tint.
@@ -915,6 +932,7 @@ impl FrameInput {
                         path: decal.path.clone(),
                         creation_order: decal.creation_order,
                         face: decal.face,
+                        face_scale: decal.face_scale,
                         placement: decal.placement,
                         color: decal.color,
                         z_index: decal.z_index,
