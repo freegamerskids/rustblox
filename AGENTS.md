@@ -110,7 +110,8 @@ translations of them; our shaders stay our own code, with the reference shader n
 | `rbx-physics` | mass, assemblies, queries, simulation (plain ids, dom-independent) | math |
 | `rbx-render` | rendering | dom, math |
 | `rbx-raknet` | RakNet transport: offline handshake, datagrams, reliability, ordering, splits, MTU (no sockets) | nothing internal |
-| `rbx-net` | replication over Roblox's wire protocol | raknet, dom, variant, reflection, formats, math |
+| `rbx-rtcio` | RbxTransport transport: RUPP envelope, QUIC/TLS client with certificate pinning, RtcIo channels and control (owns its socket thread) | nothing internal |
+| `rbx-net` | replication over Roblox's wire protocol | raknet, rtcio, dom, variant, reflection, formats, math |
 | `rbx-audio` | sound engine (plain ids, dom-independent) | math |
 | `rbx-input` | input pipeline (plain structs, dom-independent) | math |
 | `rbx-gui` | 2D GUI layout, paint order, hit testing (plain nodes, dom-independent) | math |

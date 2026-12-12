@@ -54,6 +54,9 @@ png = "0.18"
 pollster = "0.4"
 postcard = { version = "1", features = ["use-std"] }
 quick-xml = "0.42"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync"] }
 rustybuzz = "0.20"
 ruzstd = "0.9"
 serde = { version = "1", features = ["derive"] }
