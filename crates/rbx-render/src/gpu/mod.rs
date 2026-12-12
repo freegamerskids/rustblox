@@ -1419,6 +1419,606 @@ mod tests {
         );
     }
 
+    /// Vertical stripes: one texel per stripe means the magnified stripes are
+    /// smooth ramps, and the ball spans several of them.
+    fn striped_floor_texture() -> Arc<crate::TextureData> {
+        let mut rgba = Vec::with_capacity(128 * 128 * 4);
+        for _y in 0..128 {
+            for x in 0..128 {
+                let value = if x % 2 == 0 { 235 } else { 55 };
+                rgba.extend_from_slice(&[value, value, value, 255]);
+            }
+        }
+        Arc::new(crate::TextureData::new(128, 128, rgba).expect("stripe floor texture"))
+    }
+
+    fn floor_part(texture: Option<Arc<crate::TextureData>>) -> ScenePart {
+        ScenePart {
+            id: RenderId(1),
+            path: "Workspace.Floor".to_owned(),
+            cframe: CFrame::new(0.0, -0.5, 0.0),
+            geometry: Geometry::Primitive {
+                shape: PartShape::Block,
+                size: Vector3::new(60.0, 1.0, 60.0),
+            },
+            texture,
+            appearance: crate::Appearance {
+                material: crate::Material::SmoothPlastic,
+                color: Color3::new(1.0, 1.0, 1.0),
+                ..crate::Appearance::default()
+            },
+            ..ScenePart::default()
+        }
+    }
+
+    fn ball_part(material: crate::Material, color: Color3, transparency: f32) -> ScenePart {
+        ScenePart {
+            id: RenderId(2),
+            path: "Workspace.Ball".to_owned(),
+            cframe: CFrame::new(0.0, 3.0, 0.0),
+            geometry: Geometry::Primitive {
+                shape: PartShape::Ball,
+                size: Vector3::new(6.0, 6.0, 6.0),
+            },
+            appearance: crate::Appearance {
+                material,
+                color,
+                transparency,
+                ..crate::Appearance::default()
+            },
+            ..ScenePart::default()
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; writes target/headless/glass/refraction-after.png"]
+    fn glass_refracts_the_floor_within_its_silhouette() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored glass refraction test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 256_usize;
+        let height = 256_usize;
+        // The ball sits three studs above the floor; the camera looks past it
+        // at the floor so every ball pixel has floor behind it.
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 12.0, 6.0), Vector3::new(0.0, 3.0, 0.0)),
+            ..Camera::with_viewport(Vector2::new(256.0, 256.0))
+        };
+        // No sun shadow map: the ball's shadow would darken the very floor the
+        // glass transmits, and this test measures the stripe displacement.
+        let lighting = Lighting {
+            technology: Technology::ShadowMap,
+            global_shadows: false,
+            ..Lighting::default()
+        };
+        let floor_texture = striped_floor_texture();
+        let render = |renderer: &mut GpuRenderer, parts: Vec<ScenePart>, delta: f32| {
+            let input = FrameInput {
+                camera: Some(camera),
+                scene: Scene {
+                    parts,
+                    ..Scene::default()
+                },
+                lighting,
+                quality: QualityLevel(21),
+                frame_delta: delta,
+                ..FrameInput::default()
+            };
+            let snapshot = input.build().expect("camera present");
+            renderer
+                .render_to_rgba(&snapshot, 256, 256)
+                .expect("glass refraction render succeeds")
+        };
+        let floor = render(
+            &mut renderer,
+            vec![floor_part(Some(Arc::clone(&floor_texture)))],
+            0.0,
+        );
+        // An unlit black ball of the same size gives the silhouette mask: Neon
+        // with a black colour emits nothing and has no specular highlight.
+        let mask = render(
+            &mut renderer,
+            vec![
+                floor_part(Some(Arc::clone(&floor_texture))),
+                ball_part(crate::Material::Neon, Color3::new(0.0, 0.0, 0.0), 0.0),
+            ],
+            0.0,
+        );
+        let glass = render(
+            &mut renderer,
+            vec![
+                floor_part(Some(Arc::clone(&floor_texture))),
+                // A neutral tint keeps the transmitted floor neutral, so a
+                // sky sample would be the only blue-dominant pixel.
+                ball_part(crate::Material::Glass, Color3::new(1.0, 1.0, 1.0), 0.5),
+            ],
+            0.0,
+        );
+        let captures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/headless/glass");
+        std::fs::create_dir_all(&captures).expect("glass capture directory");
+        let path = captures.join("refraction-after.png");
+        std::fs::write(&path, encode_png(&glass, width as u32, height as u32))
+            .expect("glass capture written");
+        println!("wrote {}", path.display());
+        // An opaque block half way between the camera and the ball: the glass
+        // pass must not paint over it, which is what the manual depth test in
+        // the shader is for.
+        let occluder = ScenePart {
+            id: RenderId(3),
+            path: "Workspace.Occluder".to_owned(),
+            cframe: CFrame::new(-0.75, 5.75, 5.25),
+            geometry: Geometry::Primitive {
+                shape: PartShape::Block,
+                size: Vector3::new(1.5, 1.5, 1.5),
+            },
+            appearance: crate::Appearance {
+                material: crate::Material::Neon,
+                color: Color3::from_rgb(255.0, 0.0, 0.0),
+                ..crate::Appearance::default()
+            },
+            ..ScenePart::default()
+        };
+        let occluded_floor = render(
+            &mut renderer,
+            vec![
+                floor_part(Some(Arc::clone(&floor_texture))),
+                occluder.clone(),
+            ],
+            0.0,
+        );
+        let occluded_glass = render(
+            &mut renderer,
+            vec![
+                floor_part(Some(Arc::clone(&floor_texture))),
+                occluder,
+                ball_part(crate::Material::Glass, Color3::new(1.0, 1.0, 1.0), 0.5),
+            ],
+            0.0,
+        );
+        let mut occluder_pixels = 0;
+        let mut covered = 0;
+        for index in 0..width * height {
+            let reference = &occluded_floor[index * 4..index * 4 + 4];
+            if reference[0] < 200 || reference[1] > 60 {
+                continue;
+            }
+            occluder_pixels += 1;
+            let rendered = &occluded_glass[index * 4..index * 4 + 4];
+            if rendered[0].abs_diff(reference[0]) > 2
+                || rendered[1].abs_diff(reference[1]) > 2
+                || rendered[2].abs_diff(reference[2]) > 2
+            {
+                covered += 1;
+            }
+        }
+        assert!(
+            occluder_pixels > 100,
+            "the occluder covers too few pixels: {occluder_pixels}"
+        );
+        assert_eq!(
+            covered, 0,
+            "the glass pass painted {covered} of {occluder_pixels} occluder pixels"
+        );
+        let masked: Vec<bool> = (0..width * height)
+            .map(|index| {
+                let pixel = &mask[index * 4..index * 4 + 4];
+                pixel[0] < 24 && pixel[1] < 24 && pixel[2] < 24
+            })
+            .collect();
+        let silhouette_count = masked.iter().filter(|inside| **inside).count();
+        assert!(
+            silhouette_count > 2_000,
+            "the glass ball covers too few pixels: {silhouette_count}"
+        );
+        // Erode by two pixels: the outermost glass ring reflects the sky at
+        // grazing incidence, which is the Fresnel term doing its job.
+        let solid: Vec<bool> = (0..width * height)
+            .map(|index| {
+                let x = index % width;
+                let y = index / width;
+                if x < 2 || y < 2 || x + 2 >= width || y + 2 >= height {
+                    return false;
+                }
+                (-2_i64..=2).all(|dy| {
+                    (-2_i64..=2).all(|dx| {
+                        let sample = (index as i64 + dy * width as i64 + dx) as usize;
+                        masked[sample]
+                    })
+                })
+            })
+            .collect();
+        let solid_count = solid.iter().filter(|inside| **inside).count();
+        assert!(
+            solid_count > 1_000,
+            "the eroded silhouette is too small: {solid_count}"
+        );
+        // The stripes must read through the glass: the silhouette's luminance
+        // has to span a real range, with pixels near both ends.
+        let luminance_at = |index: usize| -> f32 {
+            let pixel = &glass[index * 4..index * 4 + 4];
+            0.2126 * f32::from(pixel[0]) / 255.0
+                + 0.7152 * f32::from(pixel[1]) / 255.0
+                + 0.0722 * f32::from(pixel[2]) / 255.0
+        };
+        let mut darkest = 1.0_f32;
+        let mut brightest = 0.0_f32;
+        for (index, inside) in solid.iter().enumerate() {
+            if !inside {
+                continue;
+            }
+            let luminance = luminance_at(index);
+            darkest = darkest.min(luminance);
+            brightest = brightest.max(luminance);
+        }
+        let span = brightest - darkest;
+        assert!(
+            span > 0.08,
+            "the glass ball shows no stripe contrast: {darkest}..{brightest}"
+        );
+        let mut dark = 0;
+        let mut light = 0;
+        let mut sky_bleed = 0;
+        let mut bluest = 0_i16;
+        for (index, inside) in solid.iter().enumerate() {
+            if !inside {
+                continue;
+            }
+            let luminance = luminance_at(index);
+            if luminance < darkest + span * 0.2 {
+                dark += 1;
+            }
+            if luminance > brightest - span * 0.2 {
+                light += 1;
+            }
+            let pixel = &glass[index * 4..index * 4 + 4];
+            // The sky above the floor's horizon is blue-dominant and bright;
+            // counting it keeps a refraction that drags the sky across the
+            // silhouette from passing as "the floor reads through".
+            let blueness = i16::from(pixel[2]) - i16::from(pixel[0]);
+            bluest = bluest.max(blueness);
+            if blueness > 30 && luminance > 0.5 {
+                sky_bleed += 1;
+            }
+        }
+        assert!(
+            sky_bleed * 20 <= solid_count,
+            "the refraction pulled sky into the silhouette at {sky_bleed} of {solid_count} pixels (bluest {bluest})"
+        );
+        assert!(
+            dark > 100,
+            "the glass ball hides the floor stripes: {dark} dark pixels"
+        );
+        assert!(
+            light > 100,
+            "the glass ball hides the floor stripes: {light} light pixels"
+        );
+        // The glass must not touch a pixel outside its own silhouette. The
+        // mask threshold drops the antialiased rim, so the ring within four
+        // pixels of it is not counted either.
+        let mut spill = 0;
+        for y in 4..height - 4 {
+            for x in 4..width - 4 {
+                let index = y * width + x;
+                let mut near_mask = false;
+                for dy in -4_i64..=4 {
+                    for dx in -4_i64..=4 {
+                        let sample = (index as i64 + dy * width as i64 + dx) as usize;
+                        near_mask |= masked[sample];
+                    }
+                }
+                if near_mask {
+                    continue;
+                }
+                let reference = &floor[index * 4..index * 4 + 4];
+                let rendered = &glass[index * 4..index * 4 + 4];
+                if (0..3).any(|channel| reference[channel].abs_diff(rendered[channel]) > 2) {
+                    spill += 1;
+                }
+            }
+        }
+        assert_eq!(
+            spill, 0,
+            "the glass pass changed {spill} pixels outside the ball"
+        );
+        // Displacement: compare each mask row's stripe profile with the
+        // unrefracted floor profile behind it. Refraction moves the stripes,
+        // so the normalised profiles decorrelate.
+        let mut displaced_rows = 0;
+        let mut compared_rows = 0;
+        let mut correlations: Vec<f32> = Vec::new();
+        for y in 0..height {
+            let columns: Vec<usize> = (0..width).filter(|x| masked[y * width + x]).collect();
+            let (Some(first), Some(last)) = (columns.first(), columns.last()) else {
+                continue;
+            };
+            if last.saturating_sub(*first) < 40 {
+                continue;
+            }
+            let start = first + 8;
+            let end = last - 8;
+            let profile = |pixels: &[u8], x: usize| -> f32 {
+                let index = (y * width + x) * 4;
+                0.2126 * f32::from(pixels[index]) / 255.0
+                    + 0.7152 * f32::from(pixels[index + 1]) / 255.0
+                    + 0.0722 * f32::from(pixels[index + 2]) / 255.0
+            };
+            // Normalise both rows to zero mean and unit deviation. A glass
+            // that only tinted the floor would keep the normalised profile;
+            // refraction moves it.
+            let normalised = |pixels: &[u8]| -> Vec<f32> {
+                let values: Vec<f32> = (start..end).map(|x| profile(pixels, x)).collect();
+                let mean = values.iter().sum::<f32>() / values.len() as f32;
+                let deviation = (values
+                    .iter()
+                    .map(|value| (value - mean) * (value - mean))
+                    .sum::<f32>()
+                    / values.len() as f32)
+                    .sqrt();
+                values
+                    .iter()
+                    .map(|value| (value - mean) / deviation.max(1.0e-5))
+                    .collect()
+            };
+            let glass_profile = normalised(&glass);
+            let floor_profile = normalised(&floor);
+            let correlation = glass_profile
+                .iter()
+                .zip(&floor_profile)
+                .map(|(left, right)| left * right)
+                .sum::<f32>()
+                / glass_profile.len() as f32;
+            compared_rows += 1;
+            correlations.push(correlation);
+            if correlation < 0.8 {
+                displaced_rows += 1;
+            }
+        }
+        assert!(
+            compared_rows > 20,
+            "too few rows cross the ball: {compared_rows}"
+        );
+        let mean_correlation = correlations.iter().sum::<f32>() / correlations.len().max(1) as f32;
+        correlations.sort_by(|left, right| left.total_cmp(right));
+        let median = correlations[correlations.len() / 2];
+        assert!(
+            displaced_rows * 3 >= compared_rows,
+            "the stripes through the glass are not displaced: {displaced_rows} of {compared_rows} rows decorrelate"
+        );
+        assert!(
+            mean_correlation < 0.75 && median < 0.9,
+            "the glass shows the undisplaced floor: mean correlation {mean_correlation}, median {median}"
+        );
+        println!(
+            "glass refraction: {silhouette_count} silhouette pixels, {solid_count} solid, {dark} dark, {light} light, {sky_bleed} sky-ish (bluest {bluest}), {displaced_rows}/{compared_rows} rows decorrelate (mean {mean_correlation}, median {median})"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; writes target/headless/glass/forcefield-*.png"]
+    fn force_field_pattern_animates() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored force-field test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 256_usize;
+        let height = 256_usize;
+        // Close to the ball so the shell covers enough hexagons to measure.
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 0.0, 9.0), Vector3::new(0.0, 3.0, 0.0)),
+            ..Camera::with_viewport(Vector2::new(256.0, 256.0))
+        };
+        let lighting = Lighting {
+            technology: Technology::Future,
+            ..Lighting::default()
+        };
+        let shell = || {
+            vec![ball_part(
+                crate::Material::ForceField,
+                Color3::from_rgb(40.0, 200.0, 255.0),
+                0.0,
+            )]
+        };
+        let render = |renderer: &mut GpuRenderer, parts: Vec<ScenePart>, delta: f32| {
+            let input = FrameInput {
+                camera: Some(camera),
+                scene: Scene {
+                    parts,
+                    ..Scene::default()
+                },
+                lighting,
+                quality: QualityLevel(21),
+                frame_delta: delta,
+                ..FrameInput::default()
+            };
+            let snapshot = input.build().expect("camera present");
+            renderer
+                .render_to_rgba(&snapshot, 256, 256)
+                .expect("force-field render succeeds")
+        };
+        // A ball-free frame is the sky reference; the shell is every pixel the
+        // ball changes.
+        let sky = render(&mut renderer, Vec::new(), 0.0);
+        let first = render(&mut renderer, shell(), 0.0);
+        // Two frames half a second apart must move the highlight band.
+        let second = render(&mut renderer, shell(), 0.5);
+        let captures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/headless/glass");
+        std::fs::create_dir_all(&captures).expect("glass capture directory");
+        for (name, pixels) in [("forcefield-0.png", &first), ("forcefield-1.png", &second)] {
+            let path = captures.join(name);
+            std::fs::write(&path, encode_png(pixels, width as u32, height as u32))
+                .expect("force-field capture written");
+            println!("wrote {}", path.display());
+        }
+        let mut shell_pixels = 0;
+        let mut sum = 0.0_f64;
+        let mut sum_squared = 0.0_f64;
+        let mut animated = 0;
+        for y in 0..height {
+            for x in 0..width {
+                let index = (y * width + x) * 4;
+                let changed_from_sky =
+                    (0..3).any(|channel| first[index + channel].abs_diff(sky[index + channel]) > 2);
+                let changed = (0..3)
+                    .any(|channel| first[index + channel].abs_diff(second[index + channel]) > 2);
+                if changed {
+                    animated += 1;
+                }
+                if changed_from_sky {
+                    shell_pixels += 1;
+                    let luminance = pixel_luminance(&first, width, x, y);
+                    sum += f64::from(luminance);
+                    sum_squared += f64::from(luminance) * f64::from(luminance);
+                }
+            }
+        }
+        assert!(
+            shell_pixels > 1_000,
+            "the force field covers too few pixels: {shell_pixels}"
+        );
+        let mean = sum / f64::from(shell_pixels);
+        let variance = sum_squared / f64::from(shell_pixels) - mean * mean;
+        assert!(
+            variance > 1.0e-4,
+            "the force field is a flat wash instead of a hex pattern (variance {variance})"
+        );
+        assert!(
+            animated * 20 >= shell_pixels,
+            "the force-field highlight band did not animate: {animated} of {shell_pixels} pixels changed"
+        );
+        println!(
+            "force field: {shell_pixels} shell pixels, luminance variance {variance}, {animated} animated pixels"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; writes target/headless/glass/detiling-after.png"]
+    fn detiling_breaks_the_material_tile_repeat() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored detiling test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 250_usize;
+        let height = 250_usize;
+        // Straight-down orthographic view: 100 studs over 250 px, so a
+        // four-stud material tile is exactly ten pixels on screen.
+        let mut camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 50.0, 0.0), Vector3::ZERO),
+            ..Camera::with_viewport(Vector2::new(250.0, 250.0))
+        };
+        camera.projection_type = crate::ProjectionType::Orthographic;
+        camera.orthographic_size = 100.0;
+        camera.orthographic_mode = crate::OrthographicMode::Vertical;
+        let mut checker = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                let light = (x / 2 + y / 2) % 2 == 0;
+                let value = if light { 255 } else { 0 };
+                checker.extend_from_slice(&[value, value, value, 255]);
+            }
+        }
+        let color = Arc::new(crate::TextureData::new(4, 4, checker).expect("checker colour map"));
+        // A MaterialVariant tiles the part's colour map with `StudsPerTile`
+        // through the world-space planar projection.
+        let maps = crate::MaterialMaps {
+            studs_per_tile: 4.0,
+            ..crate::MaterialMaps::default()
+        };
+        let floor = ScenePart {
+            id: RenderId(1),
+            path: "Workspace.Tiled".to_owned(),
+            cframe: CFrame::new(0.0, -0.5, 0.0),
+            geometry: Geometry::Primitive {
+                shape: PartShape::Block,
+                size: Vector3::new(100.0, 1.0, 100.0),
+            },
+            texture: Some(color),
+            appearance: crate::Appearance {
+                material: crate::Material::SmoothPlastic,
+                color: Color3::new(1.0, 1.0, 1.0),
+                ..crate::Appearance::default()
+            },
+            material_maps: Some(maps),
+            ..ScenePart::default()
+        };
+        let input = FrameInput {
+            camera: Some(camera),
+            scene: Scene {
+                parts: vec![floor],
+                ..Scene::default()
+            },
+            lighting: Lighting {
+                technology: Technology::ShadowMap,
+                ..Lighting::default()
+            },
+            quality: QualityLevel(21),
+            ..FrameInput::default()
+        };
+        let snapshot = input.build().expect("camera present");
+        let pixels = renderer
+            .render_to_rgba(&snapshot, 250, 250)
+            .expect("detiled render succeeds");
+        let luminance = |x: usize, y: usize| pixel_luminance(&pixels, width, x, y);
+        let mut dark = 0;
+        let mut light = 0;
+        let mut darkest = 1.0_f32;
+        let mut brightest = 0.0_f32;
+        for y in 0..height {
+            for x in 0..width {
+                let value = luminance(x, y);
+                darkest = darkest.min(value);
+                brightest = brightest.max(value);
+                if value < 0.25 {
+                    dark += 1;
+                }
+                if value > 0.45 {
+                    light += 1;
+                }
+            }
+        }
+        println!("detiling contrast: {darkest} .. {brightest}, {dark} dark, {light} light");
+        let captures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/headless/glass");
+        std::fs::create_dir_all(&captures).expect("glass capture directory");
+        let path = captures.join("detiling-after.png");
+        std::fs::write(&path, encode_png(&pixels, width as u32, height as u32))
+            .expect("detiling capture written");
+        println!("wrote {}", path.display());
+        assert!(
+            dark > 1_000 && light > 1_000,
+            "the checker colour map is missing: {dark} dark, {light} light"
+        );
+        // Ten pixels is exactly one four-stud tile. Without detiling the two
+        // samples land on the same texel and agree to the byte.
+        let period = 10;
+        let mut mismatched = 0;
+        let mut total = 0;
+        for y in 4..height - 4 {
+            for x in 4..width - period - 4 {
+                let left = luminance(x, y);
+                let shifted = luminance(x + period, y);
+                total += 1;
+                if (left - shifted).abs() > 0.1 {
+                    mismatched += 1;
+                }
+            }
+        }
+        let fraction = mismatched as f32 / total as f32;
+        assert!(
+            fraction > 0.3,
+            "the material tile still repeats every {period} px: only {fraction} of pixels differ"
+        );
+        println!("detiling: {fraction} of pixels differ from the tile-period neighbour");
+    }
+
     #[test]
     #[ignore = "requires a GPU adapter; writes the demo screenshot to the temp directory"]
     fn gpu_screenshots_demo_neon_and_highlight() {

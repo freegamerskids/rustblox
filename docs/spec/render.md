@@ -30,13 +30,13 @@ file maps it to the reference and lists the remaining gaps.
 | Reference shader family | Our pass | Status | Differences |
 |:--|:--|:--|:--|
 | `DefaultUnifiedPlasticFS`/`VS`, `DefaultUnifiedTiledFS`/`VS`, `DefaultUnifiedDetiledFS`, `DefaultUnifiedFlatOpaqueFS`, `DefaultUnifiedFlatPBROpaqueFS`, `DefaultUnifiedFlatTransparentFS`, `DefaultUnifiedFlatPBRTransparentFS` | `shaders/scene.wgsl` mesh pass (opaque and transparent draws) | Matched model | The reference computes the legacy light sum per vertex (`DefaultUnifiedPlasticVS`) and resumes PBR per fragment in the tiled variants; rustblox is per fragment throughout. Ambient cube, 3D lightmap/light-grid and prefiltered env cube are replaced by the snapshot's ambient colours and the procedural sky. The reference stores its lit output with a sqrt-encoded HDR convention; we render linear HDR targets and skip that output encode/decode round trip. |
-| `DefaultUnifiedGridFS`, `DefaultUnifiedWangFS`, `DefaultUnifiedWangFallbackFS`, `DefaultUnifiedTiledDitheredFS`, `DefaultUnifiedDetiledDitheredFS`, `DefaultUnifiedTiledHideAllRepFS`, `DefaultUnifiedTiledHideDiffuseRepFS`, `DefaultUnifiedTiledEmissiveHideDiffuseRepFS`, `DefaultMaterialVariantDitheredDepthFS` | `shaders/scene.wgsl` material path, `MaterialTextures` atlases | Partial | rustblox samples the documented material maps with a single planar world-space projection per face and has no Wang-tile detiling, dithered LOD or procedural tiling permutation. The lighting model is shared with the unified shaders. |
+| `DefaultUnifiedGridFS`, `DefaultUnifiedWangFS`, `DefaultUnifiedWangFallbackFS`, `DefaultUnifiedTiledDitheredFS`, `DefaultUnifiedDetiledDitheredFS`, `DefaultUnifiedTiledHideAllRepFS`, `DefaultUnifiedTiledHideDiffuseRepFS`, `DefaultUnifiedTiledEmissiveHideDiffuseRepFS`, `DefaultMaterialVariantDitheredDepthFS` | `shaders/scene.wgsl` material path, `MaterialTextures` atlases | Partial | rustblox samples the documented material maps with a single planar world-space projection per face and detiles them with the reference's eight-level cell blend (§2.18). Wang-tile detiling, dithered LOD, the far-tiling cross-fade and the procedural tiling permutations are not modelled. The lighting model is shared with the unified shaders. |
 | `DefaultModelLodFS`/`VS`, `DefaultUnifiedModelLodFS`/`VS`, `ModelLodDepthFS`/`VS`, `DefaultDepthFS`/`VS_`, `DefaultUnifiedModelLodVS`, `DefaultSurfaceAppearanceDitheredDepth*` | scene pass meshes, `shaders/shadow.wgsl` | Partial | rustblox draws each part's own mesh; there is no LOD selection or separate depth prepass, and the shadow pass uses the same geometry as the visible pass. |
-| `DefaultUnifiedDetiledFS`, `DetileTransparentShadowFS_`, `ImageProcessAlphaFS` | decals in `scene.wgsl` | Partial | Decals sample their albedo through the scene shader; there is no detiling, alpha/decal post pass or transparent-shadow detiling. |
+| `DefaultUnifiedDetiledFS`, `DetileTransparentShadowFS_`, `ImageProcessAlphaFS` | decals in `scene.wgsl` | Partial | Decals sample their albedo through the scene shader. A `Texture` overlay whose `StudsPerTileU/V` make its face UVs tile detiles like the reference's detiled family (§2.18); a stretched `Decal` keeps its authored UVs. There is no alpha/decal post pass or transparent-shadow detiling. |
 | `DefaultUnifiedSurfaceAppearanceFS`/`VS`, `DefaultUnifiedSurfaceAppearanceEditableImageFS` | `shaders/scene.wgsl` `SurfaceAppearance` path | Matched model | Same map roles; no editable-image or resample-mode permutation. |
 | `DefaultUnifiedNeonFS`/`VS`, `DefaultUnifiedNeonInGuiFS`, `DefaultUnifiedNeonFFlagRenderMobileNeonHighlightFixFS` | `shaders/scene.wgsl` unlit emission path | Matched model | The reference blends the fog/environment colour by distance; we blend to `FogColor` by the same visibility and keep the emission unlit. The mobile highlight-fix permutation is not modelled. |
-| `DefaultUnifiedGlassFS`, `DefaultUnifiedGlassTintFS`, `DefaultUnifiedGlassTransparentFS`, `DefaultUnifiedForcefieldFS` | `shaders/scene.wgsl` transparent and additive paths | Partial | Glass refraction and tint layers and the animated ForceField pattern are not implemented; both draw as blended surfaces. |
 | `DefaultShadowFS`, `DefaultNewShadowFS_`, `DefaultShadowGeomVS_`, `DefaultShadowGeomWithUvOffsetVS_`, `ShadowEvsmClearFS`, `ShadowEvsmRemapFS`, `ShadowEvsmHBlurDFS_*`, `ShadowEvsmVBlurLFS_*`, `ShadowEvsmCopyFS`, `ShadowEvsmPassThrough*VS`, `ShadowBlurFS`, `ShadowBlurMark*` | `shaders/shadow.wgsl`, `shaders/shadow_transmit.wgsl`, `shaders/local_shadow_blur.wgsl`, `gpu/local_shadow.rs`, EVSM sampling in `scene.wgsl` and `terrain.wgsl` | Matched model | The reference stores and blurs four EVSM moments in an atlas; the sun keeps our in-shader 12-tap positive moments and the local lights use a dedicated two-pass `Rg16Float` moment pair. Transparent casters keep their separate sun transmittance target. Local shadow maps cover the nearest two shadow-casting point/spot lights. |
+| `DefaultUnifiedGlassFS`, `DefaultUnifiedGlassTintFS`, `DefaultUnifiedGlassTransparentFS`, `DefaultUnifiedForcefieldFS` | `shaders/glass.wgsl` refraction pass, `shaders/forcefield.wgsl` additive shell | Partial | Glass refracts a copy of the resolved scene with depth-rejection probes, tint and absorption, and ForceField draws an animated hexagon pattern (§2.18). The reference reads a G-buffer instead of a resolved copy and lets the offset through when nothing is behind the surface; its hexagons and band come from the material texture, which rustblox generates. |
 | `SmoothClusterFSUnified`/`VSUnified`, `SmoothClusterFS_TextureArrays`, `SmoothClusterShadowFS_` | `shaders/terrain.wgsl` solid terrain | Partial | Each terrain vertex carries its dominant material; the shader projects the material's top/side/bottom maps by the surface normal and multiplies the palette colour. No 3D lightmap, texture arrays or Wang detiling. The lighting, shadow and fog model match. |
 | `GrassVSUnified`, `GrassFSUnified`, `GrassHQVSWindDepth`, `GrassVSDepth`, `GrassShadowVS_`, `GrassShadowPS_` | `grass.rs`, `shaders/grass.wgsl`, `shaders/grass_shadow.wgsl` | Partial | Blades are generated over the existing solid terrain mesh in a bounded radius, sway with the reference wind model and cast into the sun and local shadow maps. No per-cluster grass streaming, occlusion-cull test or frame-rate density scaling. See section 2.15. |
 | `SmoothWaterFSUnified`/`VSUnified`, `SmoothWaterFSClippedUnifiedFlow` | `shaders/terrain.wgsl` water path | Partial | Water samples two scrolling copies of the official water normal map, combines them with the analytic wave normal, and reflects the real skybox through the reference Fresnel response. Refraction and the flow-map permutation are still absent. |
@@ -469,7 +469,9 @@ non-flat patterns and one-tile override; the ignored
 `gpu_screenshots_material_terrain_and_water` checks textured grass, brick and a
 reflecting water surface and writes `target/headless/materials/terrain-after.png`.
 
-Differs by: the reference's Wang tiling, detiling and dithered LOD. The
+Differs by: the reference's Wang tiling, dithered LOD and far-tiling
+cross-fade; detiling is implemented with the reference's eight-level cell
+blend (section 2.18). The
 official texture-pack set covers 35 of the 45 part materials; the remaining
 materials (SmoothPlastic, Neon, ForceField, Air, Water and the newest
 decorative families) keep the generated tile until their pack ids are pinned.
@@ -798,6 +800,115 @@ Differs by: no packed geometry/normal map, so the grazing-angle mask is
 replaced by the pair-mean test; alpha-tested parts are excluded from the
 depth prepass and cast no SSAO; `occ` (the voxel sky-occlusion split) remains
 `0`.
+### 2.18 Glass refraction, ForceField and detiling — `DefaultUnifiedGlassFS`, `DefaultUnifiedForcefieldFS`, `DefaultUnifiedDetiledFS`
+
+**Glass** (`shaders/glass.wgsl`) draws in a second pass after the scene pass.
+The resolved scene colour is copied aside, the scene depth is bound as a
+texture, and the pass runs with no depth attachment, so the shader does the
+depth test itself (window-space `z` against the sampled depth) and discards
+occluded fragments. The copy plus the glass fragments are the pass's whole
+cost, and both are skipped when no glass draw survives culling.
+
+With `P` the surface point, `N` the geometric normal, `V` the unit vector to
+the camera and `opacity = 1 - Transparency`, the reference's construction is:
+
+```text
+tintWeight = clamp(2 * opacity, 0, 1)                       (DefaultUnifiedGlassTintFS)
+iorFactor  = mix(0.66, 1, (1 - opacity)^2)
+chord      = clamp(3 * iorFactor / max(dot(V, N), 0.25), 0, 6)   studs
+P1         = P - V * chord - N * 3 * (1 - iorFactor)
+delta      = project(P1) - project(P)                        (UV offset)
+gate       = 0 when nothing was drawn behind the surface, otherwise
+             clamp(min(backgroundDistance(P +- 0.008 UV)) - |camera - P|, 0, 1)
+sample     = sceneUV + clamp(delta * gate, length <= 0.12)
+```
+
+`3 * iorFactor / dot(eye, N)` is the reference's chord: the eye length cancels
+out of `eye * 3 * ior / dot(eye, N)`, so the path is a fixed three studs that
+lengthens at grazing incidence. We evaluate the same quantity with `dot(V, N)`,
+cap the chord where the reference lets it grow without bound, and cap the
+screen displacement. The two probes at `+-0.008 UV` stand in for the
+reference's `RefractionBias` depth probes: the offset only applies when the
+background sits behind the surface, so the ball cannot drag in an occluder, and
+a displaced sample that lands in front of the glass falls back to the
+undisplaced position. **With nothing drawn behind the surface the gate is
+zero**: a glass shell against the sky shows the sky undisplaced, where the
+reference lets the full offset through.
+
+The transmitted radiance is
+
+```text
+background = scene[sample] (un-exposed)
+tint       = mix(vec3(1), glassColour, tintWeight)
+thickness  = chord / 3 - 1                                  (0 head-on)
+absorb     = exp(-(1 - glassColour) * 0.35 * thickness)
+radiance   = background * tint * absorb
+           + environment(reflect(-V, N)) * F(V, N) * tintWeight
+           then fog, then exposure
+```
+
+`F` is Schlick with `F0 = 0.04`; the reference instead adds a squared
+`(1 - dot(N, V))` reflection scaled by `0.8`. Glass writes alpha 1: the
+transmitted scene already sits in its colour, so the surface replaces the
+pixel rather than blending over the same background twice. The separate tint
+layer of `DefaultUnifiedGlassTintFS` is folded into the pass.
+
+**ForceField** (`shaders/forcefield.wgsl`, additive pipeline) generates its
+own pointy-top hexagon grid of one-stud circumradius from the planar world UV;
+the cell's axial coordinates are hashed for a per-cell value. The reference's
+composition is kept:
+
+```text
+band     = 1 - clamp(|fract((uv.x + uv.y) * 0.2) - fract(t / 2.5)| * 8, 0, 1)
+pattern  = max(band, smoothstep(0.82, 1, hexEdge), 0.35 + 0.25 * cellHash)
+rim      = max(1 - clamp(|dot(N, V)| * 2, 0, 1), pattern)
+coverage = opacity * (max(mix(pattern, 1, rim) * rim, 0.05) + 0.6 * pattern)
+colour   = (Color * map.rgb)^2 * mix(0.7, 1.15, cellHash) * coverage
+```
+
+`t` is the frame's visual clock (`water_params.w`, the same clock the water
+waves read), which is what `GlobalForceFieldTime` drives in the reference. The
+reference's band coordinate and hexagons come from the material's diffuse map
+and its band sharpness is 13; rustblox has no committed ForceField texture, so
+the pattern is generated, the band sweeps a smooth diagonal phase at sharpness
+8 (it always crosses the shell), and the per-cell hash tints the colour — the
+"hex-influenced colour" of the reference. The added `0.6 * pattern` term keeps
+the hexagons readable across a sphere; the reference's shell is mostly its
+Fresnel rim with a `0.05` floor.
+
+**Detiling** (`scene.wgsl`) applies to every world-space tiled material layer —
+the built-in atlas, `MaterialVariant` maps and tiled `Texture` overlays — and
+follows `DefaultUnifiedDetiledFS`/`DefaultUnifiedDetiledDitheredFS`:
+
+```text
+noise = valueNoise(uv * 0.25) * 8;  n = floor(noise)
+uv'   = uv + mix(sin((3, 7) * n), sin((3, 7) * (n + 1)), fract(noise))
+```
+
+The reference reads that noise from its `NoiseMapTexture`; rustblox hashes its
+own bilinear value-noise lattice (`hash21` of `common.wgsl`) with the same
+eight levels and the same cross-fade weight. One detiled UV feeds the colour,
+normal, ORM and emissive samples, so the maps stay aligned. A `Texture` overlay
+whose `StudsPerTileU/V` make its face UVs exceed one tile carries a flag in
+`texture_params.w` and detiles through the same function (the reference draws
+those overlays with the detiled family); a stretched `Decal` keeps its authored
+UVs.
+
+Differences: the reference's per-draw `RefractionBias`/`FadeDistance` globals
+become shader constants; `DefaultUnifiedGlassTransparentFS`'s blended variant
+is not a separate path (glass always replaces); Wang-tile detiling, dithered
+LOD and the `farTilingDiffuse`/`farDiffuseCutoff` cross-fade are not modelled;
+terrain material sampling in `terrain.wgsl` is unchanged.
+
+Evidence: the ignored GPU tests
+`glass_refracts_the_floor_within_its_silhouette` (a glass ball over a striped
+floor: 96 of 97 scanline rows decorrelate from the unrefracted floor, nothing
+outside the silhouette changes, an opaque block in front keeps every pixel),
+`force_field_pattern_animates` (a sphere over two clock frames: 11 % of the
+shell changes, hexagon variance well above a flat wash) and
+`detiling_breaks_the_material_tile_repeat` (a `MaterialVariant`-tiled checker
+under an orthographic camera: 65 % of pixels differ from their one-tile
+neighbour). Captures land in `target/headless/glass/`.
 
 ### 2.18 Volumetric clouds — the `Clouds*` family
 
@@ -1099,6 +1210,14 @@ directly rather than the grid.
 | Light-grid indirect gain | 0.5 | `LightGridSettings::local_light_bounce` |
 | Froxel partition | 16×16 tiles × 16 radial slices, 0.1..512 studs | `light_grid.rs` |
 | Splat budget | 1 000 000 cell visits, nearest light first | `light_grid.rs` |
+| Glass refraction chord | `3 studs * mix(0.66, 1, (1 - opacity)^2) / cos` | `glass.wgsl` |
+| Glass tint weight | `clamp(2 * opacity, 0, 1)` | `glass.wgsl` |
+| Glass depth probes | `+-0.008 UV` (reference `RefractionBias`) | `glass.wgsl` |
+| Glass absorption | `0.35` per stud of excess chord | `glass.wgsl` |
+| Glass reflection | Schlick, `F0 = 0.04` | `glass.wgsl` |
+| ForceField hexagons | pointy-top, 1-stud circumradius | `forcefield.wgsl` |
+| ForceField sweep | 2.5 s, band sharpness 8 over a `0.2`-tile phase | `forcefield.wgsl` |
+| Detiling | 8 levels, noise scale `0.25`, offsets `sin((3, 7) * n)` | `scene.wgsl` |
 
 ## 4. Before/after evidence
 

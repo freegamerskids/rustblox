@@ -100,6 +100,8 @@ pub(crate) struct PassLayouts {
     pub ssao_occlusion: BindGroupLayout,
     pub ssao_blur: BindGroupLayout,
     pub ssao_composite: BindGroupLayout,
+    /// The glass pass's scene colour and depth source.
+    pub glass_source: BindGroupLayout,
 }
 
 impl PassLayouts {
@@ -119,6 +121,10 @@ impl PassLayouts {
             device,
             shaders::shader("local_shadow_blur"),
         ));
+        let glass_source = shaders::create_bind_group_layouts(device, shaders::shader("glass"))
+            .into_iter()
+            .nth(3)
+            .expect("glass shader has a scene source group");
         let shadow = only_layout(shaders::create_bind_group_layouts(
             device,
             shaders::shader("shadow"),
@@ -217,6 +223,7 @@ impl PassLayouts {
             ssao_occlusion,
             ssao_blur,
             ssao_composite,
+            glass_source,
         }
     }
 }
@@ -384,8 +391,13 @@ pub(crate) struct ScenePipelines {
     pub opaque_double: RenderPipeline,
     pub transparent: RenderPipeline,
     pub transparent_double: RenderPipeline,
-    pub additive: RenderPipeline,
-    pub additive_double: RenderPipeline,
+    /// Glass reads the resolved scene, so it has no depth attachment of its
+    /// own and does its depth test against the scene depth texture.
+    pub glass: RenderPipeline,
+    pub glass_double: RenderPipeline,
+    /// ForceField draws its own hexagon pattern.
+    pub forcefield: RenderPipeline,
+    pub forcefield_double: RenderPipeline,
 }
 
 /// Every pipeline the backend owns.
@@ -534,6 +546,34 @@ fn mesh_pipeline(
     )
 }
 
+/// A mesh pipeline with no depth attachment: the pass it draws in reads the
+/// scene depth as a texture instead.
+fn mesh_pipeline_no_depth(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &PipelineLayout,
+    vertex: &ShaderModule,
+    fragment: &ShaderModule,
+    blend: Option<BlendState>,
+    cull: Option<wgpu::Face>,
+) -> RenderPipeline {
+    let buffers = [Some(vertex_layout())];
+    create_pipeline(
+        device,
+        PipelineRequest {
+            label,
+            layout,
+            vertex,
+            fragment: Some(fragment),
+            buffers: &buffers,
+            depth: None,
+            blend,
+            format: HDR_FORMAT,
+            cull,
+        },
+    )
+}
+
 fn fullscreen_pipeline(
     device: &wgpu::Device,
     label: &str,
@@ -577,6 +617,8 @@ impl Pipelines {
         let effects_module = shaders::create_module(device, shaders::shader("effects"));
         let grass_module = shaders::create_module(device, shaders::shader("grass"));
         let grass_shadow_module = shaders::create_module(device, shaders::shader("grass_shadow"));
+        let glass_module = shaders::create_module(device, shaders::shader("glass"));
+        let forcefield_module = shaders::create_module(device, shaders::shader("forcefield"));
         let shadow_transmit_module =
             shaders::create_module(device, shaders::shader("shadow_transmit"));
         let local_shadow_blur_module =
@@ -594,6 +636,16 @@ impl Pipelines {
                 layouts.frame.clone(),
                 layouts.draw.clone(),
                 layouts.scene_texture.clone(),
+            ],
+        );
+        let glass_layout = pipeline_layout(
+            device,
+            "rbx-render glass",
+            &[
+                layouts.frame.clone(),
+                layouts.draw.clone(),
+                layouts.scene_texture.clone(),
+                layouts.glass_source.clone(),
             ],
         );
         let shadow_layout = pipeline_layout(
@@ -717,22 +769,40 @@ impl Pipelines {
                 false,
                 None,
             ),
-            additive: mesh_pipeline(
+            glass: mesh_pipeline_no_depth(
                 device,
-                "rbx-render additive single",
+                "rbx-render glass single",
+                &glass_layout,
+                &glass_module,
+                &glass_module,
+                Some(premultiplied_blend()),
+                Some(wgpu::Face::Back),
+            ),
+            glass_double: mesh_pipeline_no_depth(
+                device,
+                "rbx-render glass double",
+                &glass_layout,
+                &glass_module,
+                &glass_module,
+                Some(premultiplied_blend()),
+                None,
+            ),
+            forcefield: mesh_pipeline(
+                device,
+                "rbx-render forcefield single",
                 &scene_layout,
                 &scene_module,
-                &scene_module,
+                &forcefield_module,
                 Some(additive_blend()),
                 false,
                 Some(wgpu::Face::Back),
             ),
-            additive_double: mesh_pipeline(
+            forcefield_double: mesh_pipeline(
                 device,
-                "rbx-render additive double",
+                "rbx-render forcefield double",
                 &scene_layout,
                 &scene_module,
-                &scene_module,
+                &forcefield_module,
                 Some(additive_blend()),
                 false,
                 None,

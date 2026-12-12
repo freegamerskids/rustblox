@@ -131,6 +131,106 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     return output;
 }
 
+// Detiling for world-space tiled material maps.
+//
+// Behavioural model from the reference's `DefaultUnifiedDetiledFS` and
+// `DefaultUnifiedDetiledDitheredFS` (docs/spec/render.md section 1): the
+// tiled UV is displaced by a per-cell pseudo-random offset and the two
+// nearest cell levels are cross-faded,
+//
+//   noise = noiseMap(uv * noiseScale) * 8;  n = floor(noise)
+//   uv    = mix(uv + sin(vec2(3, 7) * n), uv + sin(vec2(3, 7) * (n + 1)),
+//               fract(noise))
+//
+// which breaks the repeat without a second texture set. rustblox has no
+// committed noise map, so the cell field is hashed value noise with the same
+// eight levels and cross-fade weight, and the +-1-tile offsets are the
+// reference's own sine construction.
+const DETILE_LEVELS: f32 = 8.0;
+const DETILE_NOISE_SCALE: f32 = 0.25;
+
+/// Smooth value noise over a 1/noiseScale-stud lattice.
+fn detile_noise(uv: vec2<f32>) -> f32 {
+    let p = uv * DETILE_NOISE_SCALE;
+    let cell = floor(p);
+    let fraction = fract(p);
+    let eased = fraction * fraction * (3.0 - 2.0 * fraction);
+    let a = hash21(cell);
+    let b = hash21(cell + vec2<f32>(1.0, 0.0));
+    let c = hash21(cell + vec2<f32>(0.0, 1.0));
+    let d = hash21(cell + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, eased.x), mix(c, d, eased.x), eased.y);
+}
+
+/// The detiled form of a tiled UV in tile units.
+fn detile_uv(uv: vec2<f32>) -> vec2<f32> {
+    let noise = detile_noise(uv) * DETILE_LEVELS;
+    let level = floor(noise);
+    let weight = fract(noise);
+    let near = sin(vec2<f32>(3.0, 7.0) * level);
+    let far = sin(vec2<f32>(3.0, 7.0) * (level + 1.0));
+    return uv + mix(near, far, vec2<f32>(weight));
+}
+
+/// The world-space planar normal of a material tile, rebuilt from a tangent
+/// normal sample. Same reconstruction as `planar_atlas_normal`.
+fn planar_normal_from_sample(sample: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    let absolute = abs(normal);
+    if absolute.y >= absolute.x && absolute.y >= absolute.z {
+        return normalize(vec3<f32>(sample.x, sample.z * sign(normal.y), sample.y));
+    }
+    if absolute.x >= absolute.z {
+        return normalize(vec3<f32>(sample.z * sign(normal.x), sample.y, sample.x));
+    }
+    return normalize(vec3<f32>(sample.x, sample.y, sample.z * sign(normal.z)));
+}
+
+fn detiled_albedo_atlas(
+    atlas: texture_2d_array<f32>,
+    atlas_sampler: sampler,
+    layer: f32,
+    world: vec3<f32>,
+    normal: vec3<f32>,
+    studs: f32,
+) -> vec3<f32> {
+    return sample_atlas(atlas, atlas_sampler, layer, detile_uv(planar_uv(world, normal, studs))).rgb;
+}
+
+fn detiled_albedo_plain(
+    image: texture_2d<f32>,
+    image_sampler: sampler,
+    world: vec3<f32>,
+    normal: vec3<f32>,
+    studs: f32,
+) -> vec3<f32> {
+    let uv = fract(detile_uv(planar_uv(world, normal, studs)));
+    return textureSampleLevel(image, image_sampler, uv, 0.0).rgb;
+}
+
+fn detiled_normal_atlas(
+    atlas: texture_2d_array<f32>,
+    atlas_sampler: sampler,
+    layer: f32,
+    world: vec3<f32>,
+    normal: vec3<f32>,
+    studs: f32,
+) -> vec3<f32> {
+    let uv = detile_uv(planar_uv(world, normal, studs));
+    return planar_normal_from_sample(sample_atlas(atlas, atlas_sampler, layer, uv).rgb * 2.0 - 1.0, normal);
+}
+
+fn detiled_normal_plain(
+    image: texture_2d<f32>,
+    image_sampler: sampler,
+    world: vec3<f32>,
+    normal: vec3<f32>,
+    studs: f32,
+) -> vec3<f32> {
+    let uv = fract(detile_uv(planar_uv(world, normal, studs)));
+    let sample = textureSampleLevel(image, image_sampler, uv, 0.0).rgb * 2.0 - 1.0;
+    return planar_normal_from_sample(sample, normal);
+}
+
 fn falloff(mode: u32, range: f32, distance: f32) -> f32 {
     let r = clamp(range, 0.0, 120.0);
     if r <= 0.0 {
@@ -454,7 +554,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
             tangent * tangent_sample.x + bitangent * tangent_sample.y + n * tangent_sample.z
         );
     } else if has_variant && (map_mask & 1u) != 0u {
-        n = planar_plain_normal(
+        n = detiled_normal_plain(
             normal_texture,
             surface_sampler,
             input.world_position,
@@ -462,7 +562,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
             material_scale,
         );
     } else if has_atlas && (map_mask & 1u) != 0u {
-        n = planar_atlas_normal(
+        n = detiled_normal_atlas(
             material_normal,
             material_sampler,
             atlas_layer,
@@ -473,9 +573,14 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
     }
     let v = normalize(frame.camera_position.xyz - input.world_position);
     var sampled: vec4<f32>;
+    // A decal whose texture tiles on its face (`Texture.StudsPerTileU/V`)
+    // reaches this branch with UVs in tile units; it detiles like the
+    // reference's decal path does. Part textures stretch once across the face
+    // and are sampled as authored.
+    let detile_surface = draw.texture_params.w >= 0.5;
     if has_atlas {
         sampled = vec4<f32>(
-            sample_planar_atlas(
+            detiled_albedo_atlas(
                 material_diffuse,
                 material_sampler,
                 atlas_layer,
@@ -487,7 +592,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         );
     } else if has_variant {
         sampled = vec4<f32>(
-            sample_planar_plain(
+            detiled_albedo_plain(
                 albedo_texture,
                 albedo_sampler,
                 input.world_position,
@@ -496,6 +601,8 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
             ),
             1.0,
         );
+    } else if detile_surface {
+        sampled = textureSample(albedo_texture, albedo_sampler, fract(detile_uv(input.uv)));
     } else {
         sampled = textureSample(albedo_texture, albedo_sampler, input.uv);
     }
@@ -530,14 +637,14 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         // [0.089, 1] so a black texel is not a perfect mirror.
         roughness = 0.089 + 0.911 * textureSample(roughness_texture, surface_sampler, input.uv).g;
     } else if has_variant && (map_mask & 2u) != 0u {
-        let uv = fract(planar_uv(input.world_position, base_normal, material_scale));
+        let uv = fract(detile_uv(planar_uv(input.world_position, base_normal, material_scale)));
         roughness = 0.089
             + 0.911 * textureSampleLevel(roughness_texture, surface_sampler, uv, 0.0).g;
     }
     if has_surface && (map_mask & 4u) != 0u {
         metalness = textureSample(metalness_texture, surface_sampler, input.uv).b;
     } else if has_variant && (map_mask & 4u) != 0u {
-        let uv = fract(planar_uv(input.world_position, base_normal, material_scale));
+        let uv = fract(detile_uv(planar_uv(input.world_position, base_normal, material_scale)));
         metalness = textureSampleLevel(metalness_texture, surface_sampler, uv, 0.0).b;
     }
     var specular_balance = 1.0;
@@ -546,7 +653,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
             material_specular,
             material_sampler,
             atlas_layer,
-            planar_uv(input.world_position, base_normal, material_scale),
+            detile_uv(planar_uv(input.world_position, base_normal, material_scale)),
         );
         specular_balance = mix(0.5, 1.5, orm.r);
         // The ORM atlas stores roughness in green and metalness in blue with
@@ -562,7 +669,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         let mask = textureSample(emissive_texture, surface_sampler, input.uv).r;
         emission = emission + draw.emissive.rgb * mask * draw.emissive.w;
     } else if has_variant && (map_mask & 8u) != 0u {
-        let uv = fract(planar_uv(input.world_position, base_normal, material_scale));
+        let uv = fract(detile_uv(planar_uv(input.world_position, base_normal, material_scale)));
         let mask = textureSampleLevel(emissive_texture, surface_sampler, uv, 0.0).r;
         emission = emission + draw.emissive.rgb * mask * draw.emissive.w;
     }

@@ -56,7 +56,10 @@ struct PreparedDraw {
     texture: Arc<wgpu::BindGroup>,
     _uniform: wgpu::Buffer,
     double_sided: bool,
-    additive: bool,
+    /// ForceField: drawn with the hexagon additive pipeline.
+    forcefield: bool,
+    /// Glass: drawn in the refraction pass after the rest of the scene.
+    glass: bool,
     casts: bool,
     /// Whether the surface's `SurfaceAppearance` alpha-test can discard
     /// fragments. The SSAO depth prepass has no texture bindings, so those
@@ -659,6 +662,31 @@ impl GpuRenderer {
                 cloud_composite: cloud_composite.as_ref(),
             },
         );
+        if transparent.iter().any(|draw| draw.glass) {
+            // Glass reads the resolved scene: copy the colour aside and hand
+            // it, plus the scene depth, to the refraction pass.
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &targets.scene.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &targets.a.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: targets.width,
+                    height: targets.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let source = self.glass_source_bind_group(&targets.a.view, &targets.depth.view);
+            self.encode_glass(&mut encoder, targets, &source, &transparent);
+        }
         if let Some(effect_uniforms) = &effect_uniforms {
             self.encode_effects(&mut encoder, targets, effect_uniforms, &effects);
         }
@@ -1066,7 +1094,8 @@ impl GpuRenderer {
                 resource: buffer.as_entire_binding(),
             }],
         });
-        let additive = item.appearance.material == crate::material::Material::ForceField;
+        let forcefield = item.appearance.material == crate::material::Material::ForceField;
+        let glass = item.appearance.material == crate::material::Material::Glass;
         let mut decals = Vec::new();
         for decal in &item.decals {
             if let Some(prepared) = self.prepare_decal(item, decal) {
@@ -1080,7 +1109,8 @@ impl GpuRenderer {
             texture,
             _uniform: buffer,
             double_sided: item.appearance.double_sided,
-            additive,
+            forcefield,
+            glass,
             casts: item.appearance.casts_shadow() && item.effective_transparency < 1.0,
             alpha_tested: item.surface.as_ref().is_some_and(|surface| {
                 surface.alpha_mode == crate::scene::SurfaceAlphaMode::Transparency
@@ -1160,7 +1190,10 @@ impl GpuRenderer {
             None,
             None,
         );
-        let uniforms = uniforms::draw_uniforms(&fake);
+        let mut uniforms = uniforms::draw_uniforms(&fake);
+        // A tiled `Texture` overlay samples tile units on its face and detiles
+        // like the reference's decal path; `texture_params.w` carries that.
+        uniforms.texture_params[3] = 1.0;
         let buffer = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1184,7 +1217,8 @@ impl GpuRenderer {
                 texture,
                 _uniform: buffer,
                 double_sided: true,
-                additive: false,
+                forcefield: false,
+                glass: false,
                 casts: false,
                 alpha_tested: false,
                 decals: Vec::new(),
@@ -1509,7 +1543,9 @@ impl GpuRenderer {
             pass.set_bind_group(1, &grass.bind_group, &[]);
             set_grass_mesh(&mut pass, grass);
         }
-        for draw in transparent {
+        // Glass is deferred to its own pass, which reads a copy of everything
+        // drawn above; see `encode_glass`.
+        for draw in transparent.iter().filter(|draw| !draw.glass) {
             pass.set_pipeline(pipeline_for(&self.pipelines.scene, draw, true));
             pass.set_bind_group(1, &draw.bind_group, &[]);
             pass.set_bind_group(2, &*draw.texture, &[]);
@@ -1523,6 +1559,85 @@ impl GpuRenderer {
             pass.set_pipeline(&self.pipelines.terrain_water);
             pass.set_bind_group(1, &draw.bind_group, &[]);
             set_terrain_mesh(&mut pass, draw);
+        }
+    }
+
+    /// The scene colour and depth the glass pass samples.
+    fn glass_source_bind_group(
+        &self,
+        color: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rbx-render glass source"),
+            layout: &self.layouts.glass_source,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(color),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.samplers.color),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.samplers.depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(self.sky.cube_view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&self.samplers.color),
+                },
+            ],
+        })
+    }
+
+    /// Draws the glass surfaces that read the resolved scene.
+    ///
+    /// The scene colour is copied into `targets.a` and the scene depth is
+    /// bound as a texture, so the pass has no depth attachment: the shader
+    /// performs the depth test and the refraction's depth rejection itself.
+    /// Glass writes an opaque replacement colour, so blending order inside
+    /// the pass only decides which glass layer ends up on top.
+    fn encode_glass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &Targets,
+        source: &wgpu::BindGroup,
+        glass: &[PreparedDraw],
+    ) {
+        if !glass.iter().any(|draw| draw.glass) {
+            return;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("rbx-render glass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &targets.scene.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        pass.set_bind_group(0, &self.frame_bind_group, &[]);
+        pass.set_bind_group(3, source, &[]);
+        for draw in glass.iter().filter(|draw| draw.glass) {
+            pass.set_pipeline(pipeline_for(&self.pipelines.scene, draw, true));
+            pass.set_bind_group(1, &draw.bind_group, &[]);
+            pass.set_bind_group(2, &*draw.texture, &[]);
+            set_mesh(&mut pass, draw);
         }
     }
 
@@ -2110,10 +2225,17 @@ fn pipeline_for<'a>(
     draw: &PreparedDraw,
     transparent: bool,
 ) -> &'a wgpu::RenderPipeline {
+    if draw.glass {
+        return if draw.double_sided {
+            &scene.glass_double
+        } else {
+            &scene.glass
+        };
+    }
     if transparent {
-        match (draw.additive, draw.double_sided) {
-            (true, true) => &scene.additive_double,
-            (true, false) => &scene.additive,
+        match (draw.forcefield, draw.double_sided) {
+            (true, true) => &scene.forcefield_double,
+            (true, false) => &scene.forcefield,
             (false, true) => &scene.transparent_double,
             (false, false) => &scene.transparent,
         }

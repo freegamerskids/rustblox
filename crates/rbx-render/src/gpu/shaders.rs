@@ -118,6 +118,31 @@ const SCENE_BINDINGS: &[BindingSpec] = &[
     binding(0, 18, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
 ];
 
+const GLASS_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
+    binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
+    binding(2, 0, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(2, 1, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+    binding(3, 0, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(3, 1, BindingKind::DepthTexture, ShaderStages::FRAGMENT),
+    binding(3, 2, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+    binding(
+        3,
+        3,
+        BindingKind::NonFilteringSampler,
+        ShaderStages::FRAGMENT,
+    ),
+    binding(3, 4, BindingKind::CubeTexture, ShaderStages::FRAGMENT),
+    binding(3, 5, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+];
+
+const FORCEFIELD_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
+    binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
+    binding(2, 0, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(2, 1, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+];
+
 const TERRAIN_BINDINGS: &[BindingSpec] = &[
     binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
     binding(0, 1, BindingKind::StorageRead, ShaderStages::FRAGMENT),
@@ -363,6 +388,16 @@ pub(crate) const SHADERS: &[ShaderDef] = &[
         name: "scene",
         body: include_str!("../../shaders/scene.wgsl"),
         bindings: SCENE_BINDINGS,
+    },
+    ShaderDef {
+        name: "glass",
+        body: include_str!("../../shaders/glass.wgsl"),
+        bindings: GLASS_BINDINGS,
+    },
+    ShaderDef {
+        name: "forcefield",
+        body: include_str!("../../shaders/forcefield.wgsl"),
+        bindings: FORCEFIELD_BINDINGS,
     },
     ShaderDef {
         name: "terrain",

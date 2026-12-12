@@ -110,6 +110,11 @@ impl SkyTextures {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+
+    /// The environment cubemap view, for passes outside the frame group.
+    pub fn cube_view(&self) -> &wgpu::TextureView {
+        &self.cube
+    }
 }
 
 fn placeholder_cube(device: &wgpu::Device) -> wgpu::TextureView {

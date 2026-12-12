@@ -103,10 +103,22 @@ impl Targets {
                 (height >> (level + 1)).max(1),
             )
         };
+        let hdr_with = |label: &str, extra: wgpu::TextureUsages| {
+            create_texture(
+                device,
+                label,
+                width,
+                height,
+                super::pipelines::HDR_FORMAT,
+                hdr_usage | extra,
+            )
+        };
         Self {
             width,
             height,
-            scene: hdr("rbx-render scene"),
+            // The glass pass reads the resolved scene, so the scene target is
+            // copyable and the first post scratch target receives the copy.
+            scene: hdr_with("rbx-render scene", wgpu::TextureUsages::COPY_SRC),
             clouds: create_texture(
                 device,
                 "rbx-render cloud layer",
@@ -123,7 +135,7 @@ impl Targets {
                 super::pipelines::DEPTH_FORMAT,
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             ),
-            a: hdr("rbx-render post a"),
+            a: hdr_with("rbx-render post a", wgpu::TextureUsages::COPY_DST),
             b: hdr("rbx-render post b"),
             bloom_mips: std::array::from_fn(|level| {
                 let (level_width, level_height) = mip_size(level);
