@@ -24,7 +24,7 @@ use crate::world::{
 };
 
 /// The `WorldRoot` query and collision-group functions.
-const WORLD_METHODS: [&str; 29] = [
+const WORLD_METHODS: [&str; 27] = [
     "Raycast",
     "Blockcast",
     "Spherecast",
@@ -37,11 +37,9 @@ const WORLD_METHODS: [&str; 29] = [
     "FindPartOnRay",
     "FindPartOnRayWithIgnoreList",
     "FindPartOnRayWithWhitelist",
-    "findPartOnRay",
     "FindPartsInRegion3",
     "FindPartsInRegion3WithIgnoreList",
     "FindPartsInRegion3WithWhiteList",
-    "findPartsInRegion3",
     "IsRegion3Empty",
     "IsRegion3EmptyWithIgnoreList",
     "ArePartsTouchingOthers",
@@ -324,8 +322,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
             legacy_ray_value(lua, &host, ray, result)
         },
     )?;
-    functions.push(("FindPartOnRay", find_part_on_ray.clone()));
-    functions.push(("findPartOnRay", find_part_on_ray));
+    functions.push(("FindPartOnRay", find_part_on_ray));
     functions.push((
         "FindPartOnRayWithIgnoreList",
         lua.create_function(
@@ -408,8 +405,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
             parts_value(lua, &host, parts)
         },
     )?;
-    functions.push(("FindPartsInRegion3", find_parts_in_region3.clone()));
-    functions.push(("findPartsInRegion3", find_parts_in_region3));
+    functions.push(("FindPartsInRegion3", find_parts_in_region3));
     functions.push(
         (
             "FindPartsInRegion3WithIgnoreList",

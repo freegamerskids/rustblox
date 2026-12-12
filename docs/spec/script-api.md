@@ -455,9 +455,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | Callbacks | 21 |
 | Events | 11133 |
 | Reflected function/callback members | 44573 |
-| Members with dedicated behaviour | 42888 |
-| Members with the not-implemented placeholder | 1685 |
-| Distinct implemented member names | 2465 |
+| Members with dedicated behaviour | 43167 |
+| Members with the not-implemented placeholder | 1406 |
+| Distinct implemented member names | 2512 |
 
 
 | Class | Properties | Readable | Gated | Refused | Functions | Callbacks | Events | Implemented |
@@ -468,7 +468,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `Accoutrement` | 29 | 13 | 16 | 0 | 42 | 0 | 10 | 42 |
 | `AchievementService` | 23 | 8 | 15 | 0 | 46 | 0 | 10 | 46 |
 | `ActivityHistoryEventService` | 23 | 8 | 15 | 0 | 42 | 0 | 11 | 42 |
-| `Actor` | 41 | 13 | 28 | 0 | 68 | 0 | 10 | 54 |
+| `Actor` | 41 | 13 | 28 | 0 | 68 | 0 | 10 | 65 |
 | `AdGui` | 53 | 31 | 22 | 0 | 47 | 1 | 14 | 45 |
 | `AdPlacement` | 30 | 15 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `AdPortal` | 26 | 9 | 17 | 0 | 42 | 0 | 10 | 42 |
@@ -570,13 +570,13 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `BackendServerScriptService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `BackendServerStorage` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Backpack` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `BackpackItem` | 43 | 15 | 28 | 0 | 65 | 0 | 10 | 54 |
+| `BackpackItem` | 43 | 15 | 28 | 0 | 65 | 0 | 10 | 65 |
 | `BadgeService` | 23 | 8 | 15 | 0 | 51 | 0 | 12 | 44 |
 | `BallSocketConstraint` | 39 | 22 | 17 | 0 | 44 | 0 | 10 | 42 |
 | `BanHistoryPages` | 24 | 9 | 15 | 0 | 44 | 0 | 10 | 42 |
 | `BaseCoreGuiConfiguration` | 24 | 9 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `BaseImportData` | 26 | 11 | 15 | 0 | 45 | 0 | 12 | 45 |
-| `BasePart` | 103 | 77 | 26 | 0 | 77 | 0 | 16 | 62 |
+| `BasePart` | 103 | 77 | 26 | 0 | 77 | 0 | 16 | 67 |
 | `BasePlayerGui` | 23 | 8 | 15 | 0 | 44 | 0 | 10 | 43 |
 | `BaseRemoteEvent` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `BaseScript` | 34 | 12 | 22 | 0 | 42 | 0 | 10 | 42 |
@@ -678,7 +678,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `CoreScript` | 34 | 12 | 22 | 0 | 42 | 0 | 10 | 42 |
 | `CoreScriptDebuggingManagerHelper` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `CoreScriptSyncService` | 23 | 8 | 15 | 0 | 43 | 0 | 10 | 43 |
-| `CornerWedgePart` | 103 | 77 | 26 | 0 | 77 | 0 | 16 | 62 |
+| `CornerWedgePart` | 103 | 77 | 26 | 0 | 77 | 0 | 16 | 67 |
 | `CreationDBService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `CreatorStoreService` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 45 |
 | `CrossDMCommandService` | 23 | 8 | 15 | 0 | 45 | 0 | 12 | 45 |
@@ -783,8 +783,8 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `FilePickerService` | 23 | 8 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `FileSyncReplicationService` | 23 | 8 | 15 | 0 | 42 | 0 | 12 | 42 |
 | `Fire` | 31 | 16 | 15 | 0 | 43 | 0 | 10 | 43 |
-| `Flag` | 54 | 26 | 28 | 0 | 67 | 0 | 15 | 54 |
-| `FlagStand` | 108 | 81 | 27 | 0 | 77 | 0 | 17 | 62 |
+| `Flag` | 54 | 26 | 28 | 0 | 67 | 0 | 15 | 65 |
+| `FlagStand` | 108 | 81 | 27 | 0 | 77 | 0 | 17 | 67 |
 | `FlagStandService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `FlangeSoundEffect` | 28 | 13 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `FloatCurve` | 25 | 9 | 16 | 0 | 49 | 0 | 10 | 42 |
@@ -795,7 +795,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `FollowRotationBoneBehavior` | 26 | 11 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `FollowTwistBoneBehavior` | 30 | 15 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `ForceField` | 24 | 9 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `FormFactorPart` | 106 | 79 | 27 | 0 | 77 | 0 | 16 | 62 |
+| `FormFactorPart` | 106 | 79 | 27 | 0 | 77 | 0 | 16 | 67 |
 | `Frame` | 80 | 50 | 30 | 0 | 48 | 0 | 29 | 45 |
 | `FriendPages` | 24 | 9 | 15 | 0 | 44 | 0 | 10 | 42 |
 | `FriendService` | 23 | 8 | 15 | 0 | 43 | 0 | 14 | 43 |
@@ -849,7 +849,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `Hint` | 24 | 9 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Hole` | 27 | 12 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Hopper` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `HopperBin` | 47 | 17 | 30 | 0 | 67 | 0 | 13 | 56 |
+| `HopperBin` | 47 | 17 | 30 | 0 | 67 | 0 | 13 | 67 |
 | `HttpRbxApiService` | 23 | 8 | 15 | 0 | 48 | 0 | 10 | 47 |
 | `HttpRequest` | 23 | 8 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `HttpService` | 24 | 9 | 15 | 0 | 59 | 0 | 10 | 56 |
@@ -887,7 +887,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `InternalMessagingServiceVerifier` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `InternalSyncItem` | 27 | 8 | 19 | 0 | 42 | 0 | 10 | 42 |
 | `InternalSyncService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `IntersectOperation` | 135 | 85 | 50 | 0 | 78 | 0 | 16 | 62 |
+| `IntersectOperation` | 135 | 85 | 50 | 0 | 78 | 0 | 16 | 67 |
 | `InventoryPages` | 24 | 9 | 15 | 0 | 44 | 0 | 10 | 42 |
 | `JointImportData` | 26 | 11 | 15 | 0 | 45 | 0 | 12 | 45 |
 | `JointInstance` | 30 | 15 | 15 | 0 | 42 | 0 | 10 | 42 |
@@ -952,7 +952,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `MemoryStoreSortedMap` | 23 | 8 | 15 | 0 | 48 | 0 | 10 | 48 |
 | `MeshContentProvider` | 23 | 8 | 15 | 0 | 43 | 0 | 10 | 43 |
 | `MeshImportData` | 47 | 32 | 15 | 0 | 45 | 0 | 12 | 45 |
-| `MeshPart` | 132 | 90 | 42 | 0 | 79 | 0 | 16 | 62 |
+| `MeshPart` | 132 | 90 | 42 | 0 | 79 | 0 | 16 | 67 |
 | `Message` | 24 | 9 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `MessageBusConnection` | 23 | 8 | 15 | 0 | 43 | 0 | 10 | 43 |
 | `MessageBusService` | 23 | 8 | 15 | 0 | 55 | 0 | 10 | 55 |
@@ -961,7 +961,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `MetaBreakpointContext` | 24 | 8 | 16 | 0 | 42 | 0 | 10 | 42 |
 | `MetaBreakpointManager` | 23 | 8 | 15 | 0 | 45 | 0 | 14 | 45 |
 | `MicroProfilerService` | 24 | 8 | 16 | 0 | 46 | 0 | 11 | 43 |
-| `Model` | 41 | 13 | 28 | 0 | 65 | 0 | 10 | 54 |
+| `Model` | 41 | 13 | 28 | 0 | 65 | 0 | 10 | 65 |
 | `ModelInfoService` | 23 | 8 | 15 | 0 | 43 | 0 | 10 | 43 |
 | `ModerationService` | 23 | 8 | 15 | 0 | 48 | 0 | 11 | 42 |
 | `ModuleScript` | 34 | 9 | 24 | 1 | 42 | 0 | 10 | 42 |
@@ -976,7 +976,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `NavigationLink` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `NavigationModifier` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `NavigationService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `NegateOperation` | 136 | 85 | 51 | 0 | 78 | 0 | 16 | 62 |
+| `NegateOperation` | 136 | 85 | 51 | 0 | 78 | 0 | 16 | 67 |
 | `NetworkClient` | 23 | 8 | 15 | 0 | 44 | 0 | 12 | 44 |
 | `NetworkMarker` | 23 | 8 | 15 | 0 | 42 | 0 | 11 | 42 |
 | `NetworkPeer` | 23 | 8 | 15 | 0 | 44 | 0 | 10 | 44 |
@@ -1007,9 +1007,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `Pages` | 24 | 9 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `Pants` | 30 | 11 | 19 | 0 | 42 | 0 | 10 | 42 |
 | `ParabolaAdornment` | 33 | 13 | 20 | 0 | 43 | 0 | 10 | 43 |
-| `Part` | 107 | 80 | 27 | 0 | 77 | 0 | 16 | 62 |
+| `Part` | 107 | 80 | 27 | 0 | 77 | 0 | 16 | 67 |
 | `PartAdornment` | 28 | 13 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `PartOperation` | 135 | 85 | 50 | 0 | 78 | 0 | 16 | 62 |
+| `PartOperation` | 135 | 85 | 50 | 0 | 78 | 0 | 16 | 67 |
 | `PartOperationAsset` | 25 | 8 | 17 | 0 | 42 | 0 | 10 | 42 |
 | `ParticipantHandle` | 2 | 2 | 0 | 0 | 10 | 0 | 1 | 3 |
 | `ParticleEmitter` | 81 | 66 | 15 | 0 | 45 | 0 | 12 | 45 |
@@ -1040,7 +1040,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `PlacesService` | 23 | 8 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `Plane` | 29 | 14 | 15 | 0 | 44 | 0 | 10 | 42 |
 | `PlaneConstraint` | 29 | 14 | 15 | 0 | 44 | 0 | 10 | 42 |
-| `Platform` | 107 | 80 | 27 | 0 | 77 | 0 | 18 | 62 |
+| `Platform` | 107 | 80 | 27 | 0 | 77 | 0 | 18 | 67 |
 | `PlatformCloudStorageService` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 45 |
 | `PlatformFriendsService` | 23 | 8 | 15 | 0 | 47 | 0 | 10 | 47 |
 | `PlatformLibraries` | 23 | 8 | 15 | 0 | 42 | 0 | 12 | 42 |
@@ -1082,7 +1082,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `Preloaded` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `PrismaticConstraint` | 44 | 29 | 15 | 0 | 44 | 0 | 10 | 42 |
 | `ProceduralBehaviorSchedulerService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `ProceduralModel` | 45 | 16 | 29 | 0 | 67 | 0 | 10 | 54 |
+| `ProceduralModel` | 45 | 16 | 29 | 0 | 67 | 0 | 10 | 65 |
 | `ProcessInstancePhysicsService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `ProjectService` | 24 | 8 | 16 | 0 | 54 | 0 | 21 | 54 |
 | `ProximityPrompt` | 39 | 24 | 15 | 0 | 44 | 0 | 22 | 42 |
@@ -1173,7 +1173,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `ScriptScannerService` | 23 | 8 | 15 | 0 | 42 | 0 | 14 | 42 |
 | `ScriptService` | 23 | 8 | 15 | 0 | 43 | 0 | 10 | 43 |
 | `ScrollingFrame` | 106 | 69 | 37 | 0 | 53 | 0 | 29 | 48 |
-| `Seat` | 109 | 82 | 27 | 0 | 78 | 0 | 18 | 62 |
+| `Seat` | 109 | 82 | 27 | 0 | 78 | 0 | 18 | 67 |
 | `Selection` | 29 | 9 | 20 | 0 | 48 | 0 | 12 | 48 |
 | `SelectionBox` | 33 | 17 | 16 | 0 | 42 | 0 | 10 | 42 |
 | `SelectionHighlightManager` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
@@ -1196,7 +1196,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `Shirt` | 30 | 11 | 19 | 0 | 42 | 0 | 10 | 42 |
 | `ShirtGraphic` | 26 | 11 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `SkateboardController` | 25 | 10 | 15 | 0 | 47 | 0 | 12 | 44 |
-| `SkateboardPlatform` | 113 | 85 | 28 | 0 | 78 | 0 | 23 | 62 |
+| `SkateboardPlatform` | 113 | 85 | 28 | 0 | 78 | 0 | 23 | 67 |
 | `Skin` | 24 | 9 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Sky` | 44 | 29 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `SlidingBallConstraint` | 44 | 29 | 15 | 0 | 44 | 0 | 10 | 42 |
@@ -1217,7 +1217,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `SoundService` | 40 | 22 | 18 | 0 | 69 | 0 | 20 | 67 |
 | `SoundShimService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Sparkles` | 28 | 13 | 15 | 0 | 43 | 0 | 10 | 43 |
-| `SpawnLocation` | 112 | 85 | 27 | 0 | 77 | 0 | 16 | 62 |
+| `SpawnLocation` | 112 | 85 | 27 | 0 | 77 | 0 | 16 | 67 |
 | `SpawnerService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `SpecialMesh` | 31 | 16 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `SphereHandleAdornment` | 37 | 21 | 16 | 0 | 42 | 0 | 14 | 42 |
@@ -1239,7 +1239,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `StateMachineTransitionDefinition` | 27 | 12 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Stats` | 47 | 32 | 15 | 0 | 53 | 0 | 10 | 53 |
 | `StatsItem` | 24 | 8 | 16 | 0 | 44 | 0 | 10 | 44 |
-| `Status` | 41 | 13 | 28 | 0 | 65 | 0 | 10 | 54 |
+| `Status` | 41 | 13 | 28 | 0 | 65 | 0 | 10 | 65 |
 | `StopWatchReporter` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 45 |
 | `StringValue` | 24 | 9 | 15 | 0 | 42 | 0 | 11 | 42 |
 | `Studio` | 234 | 9 | 225 | 0 | 43 | 0 | 11 | 43 |
@@ -1291,7 +1291,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `TeleportService` | 24 | 9 | 15 | 0 | 68 | 0 | 18 | 61 |
 | `TemporaryCageMeshProvider` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `TemporaryScriptService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `Terrain` | 124 | 86 | 38 | 0 | 135 | 0 | 17 | 105 |
+| `Terrain` | 124 | 86 | 38 | 0 | 135 | 0 | 17 | 125 |
 | `TerrainDetail` | 39 | 13 | 26 | 0 | 42 | 0 | 10 | 42 |
 | `TerrainIterateOperation` | 2 | 2 | 0 | 0 | 4 | 0 | 2 | 3 |
 | `TerrainModifyOperation` | 2 | 2 | 0 | 0 | 4 | 0 | 2 | 3 |
@@ -1331,7 +1331,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `ThreadState` | 27 | 8 | 19 | 0 | 43 | 0 | 10 | 43 |
 | `TimerService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `ToastNotificationService` | 23 | 8 | 15 | 0 | 44 | 0 | 10 | 44 |
-| `Tool` | 53 | 25 | 28 | 0 | 67 | 0 | 15 | 56 |
+| `Tool` | 53 | 25 | 28 | 0 | 67 | 0 | 15 | 67 |
 | `Torque` | 31 | 16 | 15 | 0 | 44 | 0 | 10 | 42 |
 | `TorsionSpringConstraint` | 39 | 24 | 15 | 0 | 44 | 0 | 10 | 42 |
 | `TotalCountTimeIntervalItem` | 24 | 8 | 16 | 0 | 44 | 0 | 10 | 44 |
@@ -1344,8 +1344,8 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `Trail` | 41 | 26 | 15 | 0 | 43 | 0 | 11 | 43 |
 | `Translator` | 24 | 9 | 15 | 0 | 45 | 0 | 10 | 43 |
 | `TremoloSoundEffect` | 28 | 13 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `TriangleMeshPart` | 117 | 81 | 36 | 0 | 77 | 0 | 16 | 62 |
-| `TrussPart` | 104 | 78 | 26 | 0 | 77 | 0 | 16 | 62 |
+| `TriangleMeshPart` | 117 | 81 | 36 | 0 | 77 | 0 | 16 | 67 |
+| `TrussPart` | 104 | 78 | 26 | 0 | 77 | 0 | 16 | 67 |
 | `TutorialService` | 23 | 8 | 15 | 0 | 49 | 0 | 10 | 49 |
 | `Tween` | 26 | 11 | 15 | 0 | 45 | 0 | 11 | 42 |
 | `TweenBase` | 24 | 9 | 15 | 0 | 45 | 0 | 11 | 42 |
@@ -1374,7 +1374,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `UIStroke` | 33 | 18 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `UITableLayout` | 32 | 17 | 15 | 0 | 44 | 0 | 10 | 42 |
 | `UITextSizeConstraint` | 25 | 10 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `UnionOperation` | 135 | 85 | 50 | 0 | 78 | 0 | 16 | 62 |
+| `UnionOperation` | 135 | 85 | 50 | 0 | 78 | 0 | 16 | 67 |
 | `UniqueIdLookupService` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 44 |
 | `UniversalConstraint` | 33 | 18 | 15 | 0 | 44 | 0 | 10 | 42 |
 | `UnreliableRemoteEvent` | 23 | 8 | 15 | 0 | 45 | 0 | 13 | 45 |
@@ -1392,7 +1392,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `Vector3Value` | 24 | 9 | 15 | 0 | 42 | 0 | 11 | 42 |
 | `VectorForce` | 32 | 17 | 15 | 0 | 44 | 0 | 10 | 42 |
 | `VehicleController` | 23 | 8 | 15 | 0 | 47 | 0 | 11 | 44 |
-| `VehicleSeat` | 114 | 88 | 26 | 0 | 78 | 0 | 18 | 62 |
+| `VehicleSeat` | 114 | 88 | 26 | 0 | 78 | 0 | 18 | 67 |
 | `VelocityMotor` | 34 | 19 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `VersionControlService` | 25 | 8 | 17 | 0 | 42 | 0 | 20 | 42 |
 | `VideoCapture` | 10 | 8 | 2 | 0 | 3 | 0 | 1 | 3 |
@@ -1422,16 +1422,16 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `WebSocketService` | 23 | 8 | 15 | 0 | 43 | 0 | 10 | 42 |
 | `WebStreamClient` | 3 | 3 | 0 | 0 | 5 | 0 | 5 | 3 |
 | `WebViewService` | 23 | 8 | 15 | 0 | 47 | 0 | 12 | 47 |
-| `WedgePart` | 106 | 79 | 27 | 0 | 77 | 0 | 16 | 62 |
+| `WedgePart` | 106 | 79 | 27 | 0 | 77 | 0 | 16 | 67 |
 | `Weld` | 31 | 15 | 16 | 0 | 42 | 0 | 10 | 42 |
 | `WeldConstraint` | 32 | 12 | 20 | 0 | 42 | 0 | 10 | 42 |
 | `WindowProtocolService` | 23 | 8 | 15 | 0 | 58 | 0 | 11 | 58 |
 | `Wire` | 28 | 13 | 15 | 0 | 43 | 0 | 10 | 43 |
 | `WireframeHandleAdornment` | 36 | 20 | 16 | 0 | 47 | 0 | 14 | 42 |
-| `Workspace` | 120 | 40 | 80 | 0 | 119 | 0 | 13 | 90 |
+| `Workspace` | 120 | 40 | 80 | 0 | 119 | 0 | 13 | 119 |
 | `WorkspaceAnnotation` | 36 | 8 | 28 | 0 | 47 | 0 | 12 | 47 |
-| `WorldModel` | 49 | 14 | 35 | 0 | 103 | 0 | 11 | 77 |
-| `WorldRoot` | 48 | 13 | 35 | 0 | 103 | 0 | 11 | 77 |
+| `WorldModel` | 49 | 14 | 35 | 0 | 103 | 0 | 11 | 103 |
+| `WorldRoot` | 48 | 13 | 35 | 0 | 103 | 0 | 11 | 103 |
 | `WrapContentProvider` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `WrapDeformer` | 36 | 14 | 22 | 0 | 51 | 0 | 11 | 48 |
 | `WrapLayer` | 56 | 28 | 28 | 0 | 48 | 0 | 11 | 48 |

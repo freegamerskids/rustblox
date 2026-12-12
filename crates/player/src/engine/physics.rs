@@ -35,7 +35,7 @@ use rbx_physics::{
     ActuatorType, AlignMode, AlignOrientation, AlignPosition, AlignType, AngularVelocity,
     AttachmentId, BallSocket, CollisionFidelity, ConstraintDesc, ConstraintId, ConstraintKind,
     ForceLimitMode, Hinge, JointDesc, JointId, JointKind, LinearVelocity as PhysicsLinearVelocity,
-    Mat3, Material, NoCollisionId, OverlapParams as PhysicsOverlapParams, PartCollision, PartId,
+    Material, NoCollisionId, OverlapParams as PhysicsOverlapParams, PartCollision, PartId,
     PartKind, PartShape, PhysicalProperties as PhysicsProperties, Prismatic, QueryError,
     QueryFilter as PhysicsQueryFilter, RaycastParams as PhysicsRaycastParams, RelativeTo, Rod,
     Rope, Spring, TerrainQueryParams as PhysicsTerrainQueryParams, Torque as PhysicsTorque,
@@ -2074,24 +2074,6 @@ fn joint_kind(metadata: &Rc<dyn ScriptMetadata>, class: &str) -> Option<JointKin
     None
 }
 
-/// `tau = I * alpha + omega x (I * omega)` in the assembly's world frame.
-fn angular_acceleration_to_torque(
-    inertia: Mat3,
-    acceleration: Vector3,
-    velocity: Vector3,
-) -> Vector3 {
-    inertia.mul_vector(acceleration) + velocity.cross(inertia.mul_vector(velocity))
-}
-
-/// `alpha = I^-1 * (tau - omega x (I * omega))` in the assembly's world frame.
-fn torque_to_angular_acceleration(inertia: Mat3, torque: Vector3, velocity: Vector3) -> Vector3 {
-    let gyroscopic = velocity.cross(inertia.mul_vector(velocity));
-    inertia
-        .inverse()
-        .map(|inverse| inverse.mul_vector(torque - gyroscopic))
-        .unwrap_or(Vector3::ZERO)
-}
-
 /// Maps a collision-group registry failure onto the script-visible error.
 fn collision_group_error(error: rbx_physics::CollisionGroupError) -> WorldQueryError {
     WorldQueryError::InvalidArgument(error.to_string())
@@ -2451,121 +2433,6 @@ impl WorldQueries for PhysicsWorldProvider {
         self.world
             .collision_groups_set_collidable(first, second, collidable)
             .map_err(collision_group_error)
-    }
-
-    fn can_collide_with(&mut self, first: Ref, second: Ref) -> bool {
-        self.sync();
-        let (Some(first), Some(second)) = (self.part_id(first), self.part_id(second)) else {
-            return false;
-        };
-        self.world.can_collide_with(first, second)
-    }
-
-    fn joints_of(&mut self, part: Ref) -> Result<Vec<Ref>, WorldQueryError> {
-        self.sync();
-        let Some(id) = self.part_id(part) else {
-            return Ok(Vec::new());
-        };
-        self.world.refresh_assemblies();
-        let mut found: Vec<Ref> = self
-            .joints
-            .iter()
-            .filter_map(|(referent, mirrored)| {
-                let joint = self.world.joint(mirrored.id)?;
-                (joint.enabled() && joint.active() && joint.other(id).is_some())
-                    .then_some(*referent)
-            })
-            .collect();
-        let constraint_parts: Vec<(Ref, Option<PartId>, Option<PartId>)> = self
-            .constraints
-            .iter()
-            .map(|(referent, constraint)| {
-                let resolve = |attachment: Option<AttachmentId>| {
-                    attachment.and_then(|attachment| {
-                        self.attachments
-                            .values()
-                            .find(|mirrored| mirrored.id == attachment)
-                            .map(|mirrored| mirrored.part)
-                    })
-                };
-                (
-                    *referent,
-                    resolve(constraint.desc.attachment0),
-                    resolve(constraint.desc.attachment1),
-                )
-            })
-            .collect();
-        for (referent, first, second) in constraint_parts {
-            if first == Some(id) || second == Some(id) {
-                found.push(referent);
-            }
-        }
-        Ok(found)
-    }
-
-    fn no_collision_constraints_of(&mut self, part: Ref) -> Result<Vec<Ref>, WorldQueryError> {
-        self.sync();
-        let Some(id) = self.part_id(part) else {
-            return Ok(Vec::new());
-        };
-        let found: Vec<Ref> = self
-            .no_collisions
-            .iter()
-            .filter(|(_, mirrored)| mirrored.part0 == id || mirrored.part1 == id)
-            .filter(|(_, mirrored)| {
-                self.world
-                    .no_collision(mirrored.id)
-                    .is_some_and(|constraint| constraint.enabled())
-            })
-            .map(|(referent, _)| *referent)
-            .collect();
-        Ok(found)
-    }
-
-    fn is_grounded(&mut self, part: Ref) -> bool {
-        self.sync();
-        let Some(id) = self.part_id(part) else {
-            return false;
-        };
-        self.assembly_anchored(id)
-    }
-
-    fn angular_acceleration_to_torque(
-        &mut self,
-        part: Ref,
-        ang_acceleration: Vector3,
-        ang_velocity: Vector3,
-    ) -> Option<Vector3> {
-        self.sync();
-        let id = self.part_id(part)?;
-        if self.assembly_anchored(id) {
-            return None;
-        }
-        let inertia = self.world.assembly_inertia(id)?;
-        Some(angular_acceleration_to_torque(
-            inertia,
-            ang_acceleration,
-            ang_velocity,
-        ))
-    }
-
-    fn torque_to_angular_acceleration(
-        &mut self,
-        part: Ref,
-        torque: Vector3,
-        ang_velocity: Vector3,
-    ) -> Option<Vector3> {
-        self.sync();
-        let id = self.part_id(part)?;
-        if self.assembly_anchored(id) {
-            return None;
-        }
-        let inertia = self.world.assembly_inertia(id)?;
-        Some(torque_to_angular_acceleration(
-            inertia,
-            torque,
-            ang_velocity,
-        ))
     }
 
     fn apply_impulse(

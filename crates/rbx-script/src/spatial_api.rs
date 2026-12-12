@@ -37,7 +37,7 @@ use crate::world_api;
 const PV_METHODS: [&str; 2] = ["GetPivot", "PivotTo"];
 
 /// The `Model`-only members.
-const MODEL_METHODS: [&str; 21] = [
+const MODEL_METHODS: [&str; 17] = [
     "AddPersistentPlayer",
     "BreakJoints",
     "GetBoundingBox",
@@ -55,42 +55,24 @@ const MODEL_METHODS: [&str; 21] = [
     "SetIdentityOrientation",
     "SetPrimaryPartCFrame",
     "TranslateBy",
-    "breakJoints",
-    "makeJoints",
-    "move",
-    "moveTo",
 ];
 
 /// The `BasePart`-only members answered here.
-const BASE_METHODS: [&str; 28] = [
-    "AngularAccelerationToTorque",
-    "BindToCollisionSummaries",
+const BASE_METHODS: [&str; 14] = [
     "BreakJoints",
-    "CanCollideWith",
     "CanSetNetworkOwnership",
-    "GetClosestPointOnSurface",
     "GetConnectedParts",
-    "GetJoints",
     "GetNetworkOwner",
     "GetNetworkOwnershipAuto",
-    "GetNoCollisionConstraints",
-    "GetRenderCFrame",
     "GetRootPart",
     "GetTouchingParts",
     "GetVelocityAtPosition",
     "IntersectAsync",
-    "IsGrounded",
     "MakeJoints",
-    "Resize",
     "SetNetworkOwner",
     "SetNetworkOwnershipAuto",
     "SubtractAsync",
-    "TorqueToAngularAcceleration",
     "UnionAsync",
-    "breakJoints",
-    "getMass",
-    "makeJoints",
-    "resize",
 ];
 
 /// The `Workspace`-only joint members.
@@ -328,8 +310,9 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
 
     // Deprecated `Model` transform aliases. The public documentation keeps
     // them for compatibility: `GetModelCFrame` reads the model pivot,
-    // `GetModelSize` the bounding-box size, `move`/`moveTo` are `MoveTo`
-    // variants, and the two orientation setters are documented no-ops.
+    // `GetModelSize` the bounding-box size, and the two orientation setters
+    // are documented no-ops. The lowercase `move`/`moveTo` spellings resolve
+    // to `MoveTo` through the metadata's alias index.
     methods.insert(
         "GetModelCFrame",
         lua.create_function(|lua, this: AnyUserData| {
@@ -382,25 +365,6 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
             Ok(())
         })?,
     );
-    methods.insert(
-        "move",
-        lua.create_function(|_, (this, position): (AnyUserData, Value)| {
-            let (instance, host) = instance_self(&this)?;
-            require_model(&host, &instance, "move")?;
-            let position = world_api::vector(&position, "move")?;
-            move_model_to(&host, &instance, position)
-        })?,
-    );
-    methods.insert(
-        "moveTo",
-        lua.create_function(|_, (this, position): (AnyUserData, Value)| {
-            let (instance, host) = instance_self(&this)?;
-            require_model(&host, &instance, "moveTo")?;
-            let position = world_api::vector(&position, "moveTo")?;
-            move_model_to(&host, &instance, position)
-        })?,
-    );
-
     methods.insert(
         "GetPersistentPlayers",
         lua.create_function(|lua, this: AnyUserData| {
@@ -467,25 +431,22 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         })?,
     );
 
-    // Deprecated surface-joint and part members.
-    for name in ["MakeJoints", "makeJoints"] {
-        methods.insert(
-            name,
-            lua.create_function(|lua, this: AnyUserData| {
-                let (instance, host) = instance_self(&this)?;
-                make_joints(lua, &host, &instance, JointCreationMode::All)
-            })?,
-        );
-    }
-    for name in ["BreakJoints", "breakJoints"] {
-        methods.insert(
-            name,
-            lua.create_function(|lua, this: AnyUserData| {
-                let (instance, host) = instance_self(&this)?;
-                break_joints(lua, &host, &instance)
-            })?,
-        );
-    }
+    // Deprecated surface-joint members. The lowercase spellings resolve to
+    // these canonical names through the metadata's alias index.
+    methods.insert(
+        "MakeJoints",
+        lua.create_function(|lua, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            make_joints(lua, &host, &instance, JointCreationMode::All)
+        })?,
+    );
+    methods.insert(
+        "BreakJoints",
+        lua.create_function(|lua, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            break_joints(lua, &host, &instance)
+        })?,
+    );
     methods.insert(
         "JoinToOutsiders",
         lua.create_function(
@@ -511,173 +472,6 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         })?,
     );
 
-    methods.insert(
-        "getMass",
-        lua.create_function(|_, this: AnyUserData| {
-            let (instance, host) = instance_self(&this)?;
-            require_base_part(&host, &instance, "getMass")?;
-            let provider = require_provider(&host)?;
-            provider
-                .borrow_mut()
-                .part_mass(instance.referent())
-                .ok_or_else(|| {
-                    mlua::Error::from(ScriptError::WorldQuery(WorldQueryError::InvalidArgument(
-                        format!("{} is not in the physics world", instance.get_full_name()),
-                    )))
-                })
-        })?,
-    );
-    methods.insert(
-        "GetRenderCFrame",
-        lua.create_function(|lua, this: AnyUserData| {
-            let (instance, host) = instance_self(&this)?;
-            require_base_part(&host, &instance, "GetRenderCFrame")?;
-            datatypes::create_userdata(lua, part_cframe(&host, &instance))
-        })?,
-    );
-    for name in ["Resize", "resize"] {
-        methods.insert(
-            name,
-            lua.create_function(
-                move |_, (this, normal, delta): (AnyUserData, Value, Value)| {
-                    let (instance, host) = instance_self(&this)?;
-                    require_base_part(&host, &instance, name)?;
-                    let normal = enum_argument(&host, &normal, "NormalId", name)?;
-                    let delta = number_argument(&delta, name)?;
-                    resize_part(&host, &instance, normal, delta)
-                },
-            )?,
-        );
-    }
-    methods.insert(
-        "GetClosestPointOnSurface",
-        lua.create_function(|lua, (this, position): (AnyUserData, Value)| {
-            let (instance, host) = instance_self(&this)?;
-            require_base_part(&host, &instance, "GetClosestPointOnSurface")?;
-            let position = world_api::vector(&position, "GetClosestPointOnSurface")?;
-            let closest = closest_point_on_surface(&host, &instance, position);
-            datatypes::create_userdata(lua, closest)
-        })?,
-    );
-    methods.insert(
-        "CanCollideWith",
-        lua.create_function(|_, (this, other): (AnyUserData, Value)| {
-            let (instance, host) = instance_self(&this)?;
-            require_base_part(&host, &instance, "CanCollideWith")?;
-            let other_referent = world_api::instance_ref(&other, "CanCollideWith")?;
-            let other_instance = host.borrow().instance(other_referent).ok_or_else(|| {
-                mlua::Error::RuntimeError("CanCollideWith expects a BasePart".to_owned())
-            })?;
-            require_base_part(&host, &other_instance, "CanCollideWith")?;
-            let provider = require_provider(&host)?;
-            Ok(provider
-                .borrow_mut()
-                .can_collide_with(instance.referent(), other_referent))
-        })?,
-    );
-    methods.insert(
-        "GetJoints",
-        lua.create_function(|lua, this: AnyUserData| {
-            let (instance, host) = instance_self(&this)?;
-            require_base_part(&host, &instance, "GetJoints")?;
-            let provider = require_provider(&host)?;
-            let joints = provider
-                .borrow_mut()
-                .joints_of(instance.referent())
-                .map_err(world_error)?;
-            world_api::parts_value(lua, &host, joints)
-        })?,
-    );
-    methods.insert(
-        "GetNoCollisionConstraints",
-        lua.create_function(|lua, this: AnyUserData| {
-            let (instance, host) = instance_self(&this)?;
-            require_base_part(&host, &instance, "GetNoCollisionConstraints")?;
-            let provider = require_provider(&host)?;
-            let constraints = provider
-                .borrow_mut()
-                .no_collision_constraints_of(instance.referent())
-                .map_err(world_error)?;
-            world_api::parts_value(lua, &host, constraints)
-        })?,
-    );
-    methods.insert(
-        "IsGrounded",
-        lua.create_function(|_, this: AnyUserData| {
-            let (instance, host) = instance_self(&this)?;
-            require_base_part(&host, &instance, "IsGrounded")?;
-            let provider = require_provider(&host)?;
-            Ok(provider.borrow_mut().is_grounded(instance.referent()))
-        })?,
-    );
-    methods.insert(
-        "AngularAccelerationToTorque",
-        lua.create_function(
-            |lua, (this, acceleration, velocity): (AnyUserData, Value, Option<Value>)| {
-                let (instance, host) = instance_self(&this)?;
-                require_base_part(&host, &instance, "AngularAccelerationToTorque")?;
-                let acceleration = world_api::vector(&acceleration, "AngularAccelerationToTorque")?;
-                let velocity = match velocity {
-                    None | Some(Value::Nil) => Vector3::ZERO,
-                    Some(velocity) => world_api::vector(&velocity, "AngularAccelerationToTorque")?,
-                };
-                let provider = require_provider(&host)?;
-                let torque = provider.borrow_mut().angular_acceleration_to_torque(
-                    instance.referent(),
-                    acceleration,
-                    velocity,
-                );
-                let value =
-                    torque.unwrap_or(Vector3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY));
-                datatypes::create_userdata(lua, value)
-            },
-        )?,
-    );
-    methods.insert(
-        "TorqueToAngularAcceleration",
-        lua.create_function(
-            |lua, (this, torque, velocity): (AnyUserData, Value, Option<Value>)| {
-                let (instance, host) = instance_self(&this)?;
-                require_base_part(&host, &instance, "TorqueToAngularAcceleration")?;
-                let torque = world_api::vector(&torque, "TorqueToAngularAcceleration")?;
-                let velocity = match velocity {
-                    None | Some(Value::Nil) => Vector3::ZERO,
-                    Some(velocity) => world_api::vector(&velocity, "TorqueToAngularAcceleration")?,
-                };
-                let provider = require_provider(&host)?;
-                let acceleration = provider
-                    .borrow_mut()
-                    .torque_to_angular_acceleration(instance.referent(), torque, velocity)
-                    .unwrap_or(Vector3::ZERO);
-                datatypes::create_userdata(lua, acceleration)
-            },
-        )?,
-    );
-    methods.insert(
-        "BindToCollisionSummaries",
-        lua.create_function(|_, (this, callback): (AnyUserData, Value)| -> mlua::Result<()> {
-            let (instance, host) = instance_self(&this)?;
-            require_base_part(&host, &instance, "BindToCollisionSummaries")?;
-            if !matches!(callback, Value::Function(_)) {
-                return Err(mlua::Error::RuntimeError(
-                    "BindToCollisionSummaries expects a function".to_owned(),
-                ));
-            }
-            if !in_workspace(&host, &instance) {
-                return Err(mlua::Error::RuntimeError(
-                    "BindToCollisionSummaries requires the part to be a descendant of Workspace"
-                        .to_owned(),
-                ));
-            }
-            // The solver exposes touch transitions only, not the per-frame
-            // contact patches this callback describes (`docs/spec/physics.md`
-            // 3.12 records the gap).
-            Err(mlua::Error::RuntimeError(
-                "BindToCollisionSummaries is not supported: this engine does not produce contact summaries"
-                    .to_owned(),
-            ))
-        })?,
-    );
     for name in ["UnionAsync", "SubtractAsync", "IntersectAsync"] {
         methods.insert(
             name,
@@ -1418,18 +1212,6 @@ fn world_root_of(host: &Rc<RefCell<HostState>>, instance: &Instance) -> Option<I
     None
 }
 
-/// Whether `instance` descends from a `Workspace`.
-fn in_workspace(_host: &Rc<RefCell<HostState>>, instance: &Instance) -> bool {
-    let mut current = Some(instance.clone());
-    while let Some(node) = current {
-        if node.class_name() == "Workspace" {
-            return true;
-        }
-        current = node.parent();
-    }
-    false
-}
-
 /// Whether a class is a `JointInstance` or a `WeldConstraint`.
 fn is_joint_instance(host: &Rc<RefCell<HostState>>, instance: &Instance) -> bool {
     let metadata = host.borrow().metadata.clone();
@@ -1800,42 +1582,6 @@ fn enum_value_of(value: &Value) -> Option<u32> {
     }
 }
 
-/// A validated enumeration argument.
-fn enum_argument(
-    host: &Rc<RefCell<HostState>>,
-    value: &Value,
-    enumeration: &str,
-    member: &str,
-) -> mlua::Result<u32> {
-    let number = match value {
-        Value::UserData(userdata) if userdata.is::<crate::enum_api::EnumItemData>() => {
-            let item = userdata.borrow::<crate::enum_api::EnumItemData>()?;
-            if item.enum_name != enumeration {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "{member} expects an Enum.{enumeration}, got Enum.{}",
-                    item.enum_name
-                )));
-            }
-            item.value
-        }
-        other => enum_value_of(other).ok_or_else(|| {
-            mlua::Error::RuntimeError(format!("{member} expects an Enum.{enumeration}"))
-        })?,
-    };
-    let known = host
-        .borrow()
-        .metadata
-        .enum_items(enumeration)
-        .is_some_and(|items| items.iter().any(|(_, item)| *item == number));
-    if known {
-        Ok(number)
-    } else {
-        Err(mlua::Error::RuntimeError(format!(
-            "{member} received an unknown {enumeration} value {number}"
-        )))
-    }
-}
-
 /// The validated `Enum.JointCreationMode` argument; `All` is the default.
 fn joint_creation_mode(value: Option<&Value>) -> mlua::Result<JointCreationMode> {
     let Some(value) = value else {
@@ -1855,12 +1601,6 @@ fn joint_creation_mode(value: Option<&Value>) -> mlua::Result<JointCreationMode>
             "JoinToOutsiders expects an Enum.JointCreationMode".to_owned(),
         )),
     }
-}
-
-/// A numeric argument.
-fn number_argument(value: &Value, member: &str) -> mlua::Result<f32> {
-    datatypes::number(value)
-        .map_err(|error| mlua::Error::RuntimeError(format!("{member} expects a number: {error}")))
 }
 
 /// An array of instances as a typed argument.
@@ -1885,119 +1625,4 @@ fn instances_argument(
         instances.push(instance);
     }
     Ok(instances)
-}
-
-/// `BasePart:Resize(normalId, deltaAmount)`: grow or shrink one face.
-fn resize_part(
-    host: &Rc<RefCell<HostState>>,
-    part: &Instance,
-    normal: u32,
-    delta: f32,
-) -> mlua::Result<bool> {
-    let (axis, sign) = match normal {
-        0 => (0_usize, 1.0_f32),
-        1 => (1, 1.0),
-        2 => (2, 1.0),
-        3 => (0, -1.0),
-        4 => (1, -1.0),
-        5 => (2, -1.0),
-        other => {
-            return Err(mlua::Error::RuntimeError(format!(
-                "Resize received an unknown NormalId value {other}"
-            )));
-        }
-    };
-    if !delta.is_finite() {
-        return Ok(false);
-    }
-    let cframe = part_cframe(host, part);
-    let size = part_size(host, part);
-    let mut components = [size.x, size.y, size.z];
-    let grown = components[axis] + delta;
-    if !grown.is_finite() || grown <= 0.0 {
-        return Ok(false);
-    }
-    components[axis] = grown;
-    let local_axis = match axis {
-        0 => Vector3::new(1.0, 0.0, 0.0),
-        1 => Vector3::new(0.0, 1.0, 0.0),
-        _ => Vector3::new(0.0, 0.0, 1.0),
-    };
-    let normal_direction = cframe.vector_to_world_space(local_axis * sign);
-    let moved = CFrame::from_position(cframe.position() + normal_direction * (delta * 0.5))
-        * cframe.rotation();
-    set_part_size(
-        part,
-        Vector3::new(components[0], components[1], components[2]),
-    )?;
-    set_part_cframe(part, moved)?;
-    Ok(true)
-}
-
-/// `BasePart:GetClosestPointOnSurface(position)`.
-///
-/// The tight shape is the part's `Shape`: a ball is a sphere, a cylinder is
-/// capped, and every other shape is treated as its oriented box, matching the
-/// collision model. A position inside the shape is returned unchanged.
-fn closest_point_on_surface(
-    host: &Rc<RefCell<HostState>>,
-    part: &Instance,
-    position: Vector3,
-) -> Vector3 {
-    let cframe = part_cframe(host, part);
-    let size = part_size(host, part);
-    let local = cframe.point_to_object_space(position);
-    let half = size * 0.5;
-    let shape = match property(host, part, "Shape") {
-        Some(Variant::Enum(value)) => value.0,
-        _ => 1,
-    };
-    let clamped = match shape {
-        0 => {
-            // Ball: the tight sphere uses the smallest half-axis.
-            let radius = half.x.abs().min(half.y.abs()).min(half.z.abs());
-            let magnitude = local.magnitude();
-            if magnitude <= radius || magnitude <= f32::EPSILON {
-                return position;
-            }
-            local * (radius / magnitude)
-        }
-        2 => {
-            // Cylinder: radius on X/Z, height on Y.
-            let radius = half.x.abs().min(half.z.abs());
-            let radial = Vector3::new(local.x, 0.0, local.z);
-            let radial_length = radial.magnitude();
-            let inside = radial_length <= radius && local.y.abs() <= half.y.abs();
-            if inside {
-                return position;
-            }
-            let radial = if radial_length > radius && radial_length > f32::EPSILON {
-                radial * (radius / radial_length)
-            } else {
-                radial
-            };
-            let y = if local.y > half.y {
-                half.y
-            } else if local.y < -half.y {
-                -half.y
-            } else {
-                local.y
-            };
-            Vector3::new(radial.x, y, radial.z)
-        }
-        _ => {
-            let inside = local.x.abs() <= half.x.abs()
-                && local.y.abs() <= half.y.abs()
-                && local.z.abs() <= half.z.abs();
-            if inside {
-                return position;
-            }
-            Vector3::new(
-                local.x.clamp(-half.x.abs(), half.x.abs()),
-                local.y.clamp(-half.y.abs(), half.y.abs()),
-                local.z.clamp(-half.z.abs(), half.z.abs()),
-            )
-        }
-    };
-    cframe.point_to_world_space(clamped)
 }

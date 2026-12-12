@@ -470,46 +470,6 @@ pub trait WorldQueries {
         collidable: bool,
     ) -> Result<(), WorldQueryError>;
 
-    /// `BasePart:CanCollideWith(part)`.
-    ///
-    /// The collision predicate of `docs/spec/physics.md` 3.7.1 without the
-    /// geometry step. `false` when either part is outside the world.
-    fn can_collide_with(&mut self, first: Ref, second: Ref) -> bool;
-
-    /// `BasePart:GetJoints()`: the active joints and constraints connected to
-    /// `part`.
-    fn joints_of(&mut self, part: Ref) -> Result<Vec<Ref>, WorldQueryError>;
-
-    /// `BasePart:GetNoCollisionConstraints()`: the enabled constraints that
-    /// name `part`.
-    fn no_collision_constraints_of(&mut self, part: Ref) -> Result<Vec<Ref>, WorldQueryError>;
-
-    /// `BasePart:IsGrounded()`: whether `part`'s assembly holds it in place,
-    /// meaning the assembly contains an anchored part.
-    fn is_grounded(&mut self, part: Ref) -> bool;
-
-    /// `BasePart:AngularAccelerationToTorque(angAcceleration, angVelocity)`.
-    ///
-    /// `None` when the part is outside the world or its assembly is anchored;
-    /// both cases read as an infinite vector.
-    fn angular_acceleration_to_torque(
-        &mut self,
-        part: Ref,
-        ang_acceleration: Vector3,
-        ang_velocity: Vector3,
-    ) -> Option<Vector3>;
-
-    /// `BasePart:TorqueToAngularAcceleration(torque, angVelocity)`.
-    ///
-    /// `None` when the part is outside the world or its assembly is anchored;
-    /// both cases read as the zero vector.
-    fn torque_to_angular_acceleration(
-        &mut self,
-        part: Ref,
-        torque: Vector3,
-        ang_velocity: Vector3,
-    ) -> Option<Vector3>;
-
     /// `BasePart:ApplyImpulse(impulse)`: adds an impulse at the assembly's
     /// centre of mass.
     fn apply_impulse(

@@ -96,7 +96,7 @@ rendition, `last_updated` 2026-12-10.
 | S26 | Roblox Creator Hub, `WorldRoot` legacy members: <https://create.roblox.com/docs/reference/engine/classes/WorldRoot#FindPartsInRegion3>, `#FindPartsInRegion3WithIgnoreList`, `#FindPartsInRegion3WithWhiteList`, `#IsRegion3Empty`, `#IsRegion3EmptyWithIgnoreList`, `#FindPartOnRay`, `#FindPartOnRayWithIgnoreList`, `#FindPartOnRayWithWhitelist`, `#BulkMoveTo` | Region3 query defaults, ignore/whitelist rules, the ray tuple and its miss values, `BulkMoveTo` signature and default event mode |
 | S27 | Roblox Creator Hub, `BulkMoveMode` enum: <https://create.roblox.com/docs/reference/engine/enums/BulkMoveMode> | `FireAllEvents` and `FireCFrameChanged` meanings |
 | S28 | Roblox Creator Hub, `WorldRoot` collision-group members: <https://create.roblox.com/docs/reference/engine/classes/WorldRoot#RegisterCollisionGroup>, `#UnregisterCollisionGroup`, `#RenameCollisionGroup`, `#GetRegisteredCollisionGroups`, `#IsCollisionGroupRegistered`, `#GetMaxCollisionGroups`, `#CollisionGroupsAreCollidable`, `#CollisionGroupSetCollidable`; *Collisions*: <https://create.roblox.com/docs/workspace/collisions> | Registry errors, the 32-group maximum, the unregistered-collides rule and the server-only restriction |
-| S29 | Roblox Creator Hub, `Model` class legacy members: <https://create.roblox.com/docs/reference/engine/classes/Model>; `BasePart` legacy members: <https://create.roblox.com/docs/reference/engine/classes/BasePart> | `GetModelCFrame`, `GetModelSize`, `GetPrimaryPartCFrame`, `SetPrimaryPartCFrame`, the documented no-op orientation setters, `move`/`moveTo`, persistent players, surface-joint rules, `CanCollideWith`, `GetJoints`, `GetNoCollisionConstraints`, `IsGrounded`, the inertia conversions, `Resize`, `GetRenderCFrame`, `GetClosestPointOnSurface` |
+| S29 | Roblox Creator Hub, `Model` class legacy members: <https://create.roblox.com/docs/reference/engine/classes/Model>; `BasePart` surface-joint members: <https://create.roblox.com/docs/reference/engine/classes/BasePart> | `GetModelCFrame`, `GetModelSize`, `GetPrimaryPartCFrame`, `SetPrimaryPartCFrame`, the documented no-op orientation setters, `move`/`moveTo`, persistent players, surface-joint rules, the surface-joint rules |
 
 CC BY 4.0 applies to the prose and tables of the Creator Documentation
 (<https://creativecommons.org/licenses/by/4.0/>). The material table in
@@ -1379,16 +1379,6 @@ for compatibility [S1][S26][S29]. Their behaviour here:
 
 | Member | Behaviour |
 |:-------|:----------|
-| `BasePart:CanCollideWith(part)` | The 3.7.1 predicate without the geometry step; a non-`BasePart` argument is an error. |
-| `BasePart:GetJoints()` | The active rigid joints and attachment-driven constraints whose endpoints include the part, in id order. |
-| `BasePart:GetNoCollisionConstraints()` | The enabled `NoCollisionConstraint` instances that name the part. |
-| `BasePart:IsGrounded()` | `true` when the part's assembly contains an anchored part (the documented "connected to something that holds it"). |
-| `BasePart:AngularAccelerationToTorque(a, w?)` | `I·α + ω × (I·ω)` with the assembly's world inertia. A part outside the world or in an anchored assembly reads as an infinite vector. |
-| `BasePart:TorqueToAngularAcceleration(τ, w?)` | `I⁻¹·(τ − ω × (I·ω))`; the same two failure cases read as the zero vector. |
-| `BasePart:Resize(normalId, delta)` / `resize` | Grow or shrink one face; the opposite face stays fixed. `false` when the resulting size is not positive. |
-| `BasePart:GetRenderCFrame()` | The part's `CFrame` (interpolation now applies to `CFrame` directly). |
-| `BasePart:GetClosestPointOnSurface(p)` | A ball uses the inscribed sphere, a cylinder uses the capped cylinder, other shapes use the oriented box; a point inside the shape is returned unchanged. |
-| `BasePart:getMass()` | `BasePart:GetMass()`. |
 | `Model:GetModelCFrame()` | The model pivot of 3.2. The page gives no current algorithm (**Decision**). |
 | `Model:GetModelSize()` | The bounding-box size (`GetExtentsSize`). |
 | `Model:GetPrimaryPartCFrame()` / `SetPrimaryPartCFrame(cframe)` | The primary part's `CFrame`; both error when the model has no `PrimaryPart`, and the setter keeps every other part's offset and orientation. |
@@ -1417,12 +1407,10 @@ world poses. An existing joint between a pair is not duplicated. `BreakJoints`
 destroys the `JointInstance`/`WeldConstraint` instances connected to the
 operation's parts.
 
-Two documented members are capability gaps in this revision: the solver
-exposes touch transitions but not the per-frame contact patches
-`BasePart:BindToCollisionSummaries` describes, and no CSG kernel exists for
-`UnionAsync`/`SubtractAsync`/`IntersectAsync`. Both answer with a dedicated
-typed error after their documented preconditions are checked; they are
-recorded as open question 35.
+The CSG members `UnionAsync`/`SubtractAsync`/`IntersectAsync` are a capability
+gap in this revision: no CSG kernel exists. They answer with a dedicated typed
+error after their documented preconditions are checked; they are recorded as
+open question 35.
 
 ## 4. Test vectors
 
@@ -1870,12 +1858,11 @@ missing corner `(2,2)` is not a mesh vertex and is not part of the hull.
     single matrix shared by the workspace and every `WorldModel`, because only
     the workspace has a simulated world. The original keeps a separate matrix
     per world; a `WorldModel` implementation must split it.
-35. **Collision summaries and CSG.** `BasePart:BindToCollisionSummaries` and
-    `UnionAsync`/`SubtractAsync`/`IntersectAsync` are declared but have no
-    implementation: the solver does not expose per-frame contact patches, and
-    there is no CSG kernel. Their documented preconditions are checked and the
-    call raises a dedicated typed error. Implementing either requires a new
-    physics/geometry subsystem, not a script-layer change.
+35. **CSG.** `UnionAsync`/`SubtractAsync`/`IntersectAsync` are declared but
+    have no implementation: there is no CSG kernel. Their documented
+    preconditions are checked and the call raises a dedicated typed error.
+    Implementing them requires a new geometry subsystem, not a script-layer
+    change.
 
 ## 6. Non-goals and compatibility notes
 

@@ -9,6 +9,8 @@
 //! - `GetPartBoundsInBox` and the legacy Region3 queries return the
 //!   overlapping parts in a stable order;
 //! - `BulkMoveTo` moves a part array with CFrame accuracy;
+//! - the deprecated `Model` transform members and the surface-joint members
+//!   answer their documented values;
 //! - `WriteVoxels`/`ReadVoxels` round-trip exactly, `FillBall` raises
 //!   occupancy, and the legacy cell and material-slot members answer their
 //!   documented tuples.
@@ -53,7 +55,6 @@ workspace:CollisionGroupSetCollidable("Ghost", "Default", false)
 print("groupscollide", workspace:CollisionGroupsAreCollidable("Ghost", "Default") == false)
 wall.CollisionGroup = "Ghost"
 print("groupshidden", workspace:Raycast(Vector3.new(0, 0, 0), Vector3.new(0, 0, 20)) == nil)
-print("groupspair", workspace.Wall:CanCollideWith(workspace.Anchor) == false)
 workspace:CollisionGroupSetCollidable("Ghost", "Default", true)
 print("groupsvisible", workspace:Raycast(Vector3.new(0, 0, 0), Vector3.new(0, 0, 20)).Instance == wall)
 workspace:UnregisterCollisionGroup("Ghost")
@@ -114,34 +115,9 @@ for _, child in ipairs(joiner:GetDescendants()) do
 end
 print("breakjoints", remaining == 0)
 
--- Deprecated Instance aliases and QueryDescendants.
-local folder = workspace.LegacyFolder
-print("legacy", #folder:children() == 1, #folder:getChildren() == 1,
-    folder:findFirstChild("Only") ~= nil, folder:isA("Folder"),
-    folder:isDescendantOf(workspace))
-local copy = folder:clone()
-print("clone", copy ~= nil, copy.Parent == nil, copy:FindFirstChild("Only") ~= nil)
-print("disabled", pcall(function() return folder:FindFirstDescendant("Only") end) == false)
-print("actor", folder:GetActor() == nil)
-
-local query = workspace.QueryRoot
-query.Part:AddTag("Tagged")
-query.Part:SetAttribute("Variety", "Fuji")
-print("query", #query:QueryDescendants("Model") == 1, #query:QueryDescendants(".Tagged") == 1,
-    #query:QueryDescendants("#ByQuery") == 1, #query:QueryDescendants("[$Variety = Fuji]") == 1)
-print("querycombo", #query:QueryDescendants("Model > Part") == 2,
-    #query:QueryDescendants("Model >> Part") == 2,
-    #query:QueryDescendants("Model:has(Part)") == 1,
-    #query:QueryDescendants("Part:not(#ByQuery)") == 3)
-local enum_ok, enum_error = pcall(function() return query:QueryDescendants("[Shape = 1]") end)
-print("queryenum", enum_ok == false,
-    string.find(tostring(enum_error), "not supported for comparison", 1, true) ~= nil)
-print("queryinvalid", pcall(function() return query:QueryDescendants("Part/") end) == false)
-print("modified", workspace.Folder:IsPropertyModified("Name") == false,
-    query.Part:IsPropertyModified("Anchored") == true)
 "##;
 
-const WORLD_EXPECTED: [&str; 40] = [
+const WORLD_EXPECTED: [&str; 30] = [
     "ray true true true true true",
     "rayexclude true",
     "rayinclude true",
@@ -151,7 +127,6 @@ const WORLD_EXPECTED: [&str; 40] = [
     "groupsregistered true true",
     "groupscollide true",
     "groupshidden true",
-    "groupspair true",
     "groupsvisible true",
     "groupsunregistered true",
     "bounds 2 true true",
@@ -173,15 +148,6 @@ const WORLD_EXPECTED: [&str; 40] = [
     "persistent true",
     "makejoints true",
     "breakjoints true",
-    "legacy true true true true true",
-    "clone true true true",
-    "disabled true",
-    "actor true",
-    "query true true true true",
-    "querycombo true true true true",
-    "queryenum true true",
-    "queryinvalid true",
-    "modified true true",
 ];
 
 const TERRAIN_SOURCE: &str = r##"
@@ -327,37 +293,6 @@ fn build_world_place() -> Dom {
     let upper = make_part(&dom, &joiner, "B", (4.0, 4.0, 4.0), (500.0, 4.0, 0.0));
     set(&upper, "Anchored", Variant::Bool(true));
     set(&upper, "BottomSurface", Variant::Enum(EnumValue(4)));
-
-    let folder = dom
-        .new_instance_with_parent("Folder", Some(&workspace))
-        .expect("create Folder");
-    folder.set_name("LegacyFolder").expect("name LegacyFolder");
-    let only = dom
-        .new_instance_with_parent("Folder", Some(&folder))
-        .expect("create Folder");
-    only.set_name("Only").expect("name Only");
-
-    // A newly created instance keeps every declared default, so its `Name`
-    // is not a modified property.
-    dom.new_instance_with_parent("Folder", Some(&workspace))
-        .expect("create default Folder");
-
-    let query = dom
-        .new_instance_with_parent("Folder", Some(&workspace))
-        .expect("create Folder");
-    query.set_name("QueryRoot").expect("name QueryRoot");
-    let model = dom
-        .new_instance_with_parent("Model", Some(&query))
-        .expect("create Model");
-    model.set_name("M").expect("name M");
-    for name in ["InsideA", "InsideB"] {
-        let part = make_part(&dom, &model, name, (2.0, 2.0, 2.0), (600.0, 0.0, 0.0));
-        set(&part, "Anchored", Variant::Bool(true));
-    }
-    let tagged = make_part(&dom, &query, "Part", (2.0, 2.0, 2.0), (610.0, 0.0, 0.0));
-    set(&tagged, "Anchored", Variant::Bool(true));
-    let by_query = make_part(&dom, &query, "ByQuery", (2.0, 2.0, 2.0), (620.0, 0.0, 0.0));
-    set(&by_query, "Anchored", Variant::Bool(true));
 
     make_script(&dom, &service, "WorldProbe", WORLD_SOURCE);
     dom
