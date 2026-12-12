@@ -764,13 +764,14 @@ mod tests {
     /// unchanged. With the chain disabled the renderer must reproduce the
     /// image produced with the chain disabled bit for bit; `BASELINE_640` is
     /// the FNV-1a hash recorded on the renderer at the commit that landed the
-    /// sky tint, i.e. the last image before this chain (determinism is per
-    /// adapter, as with the other ignored GPU tests). Re-record it only when a
-    /// change legitimately alters the scene outside the AO path.
+    /// material detiling of `docs/spec/render.md` section 2.19, i.e. the last
+    /// image before this chain (determinism is per adapter, as with the other
+    /// ignored GPU tests). Re-record it only when a change legitimately alters
+    /// the scene outside the AO path.
     #[test]
     #[ignore = "requires a GPU adapter"]
     fn ssao_darkens_contacts_and_disabled_is_bit_identical() {
-        const BASELINE_640: u64 = 0x2bd6_5ec0_49e1_4cef;
+        const BASELINE_640: u64 = 0x2455_cbe1_9425_ad74;
         let _guard = crate::gpu::test_guard();
         let Ok((device, queue)) =
             crate::gpu::open_default_device(&crate::gpu::GpuOptions::default())
@@ -944,7 +945,7 @@ mod tests {
             .expect("large disabled render succeeds");
         assert_eq!(
             fnv(&large_disabled),
-            0x2b4f_516c_0519_a6b5,
+            0x4fff_498b_2f9c_8907,
             "the SSAO-disabled 1280x720 frame must reproduce the pre-SSAO image"
         );
         std::fs::create_dir_all(&dir).expect("artifact directory");
