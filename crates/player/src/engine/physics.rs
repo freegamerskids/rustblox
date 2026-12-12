@@ -42,7 +42,7 @@ use rbx_physics::{
     VectorForce, VelocityConstraintMode, World,
 };
 use rbx_script::{
-    AssemblyVelocity, EventArg, NetworkOwnershipCheck, OverlapQuery, PhysicsStep,
+    AssemblyVelocity, CollisionSummary, EventArg, NetworkOwnershipCheck, OverlapQuery, PhysicsStep,
     PhysicsStepOutput, PhysicsWrite, QueryFilter, RaycastQuery, ScriptMetadata, SignalEmission,
     SignalTarget, TouchKind, TouchTransition, WorldQueries, WorldQueryError, WorldRaycastResult,
 };
@@ -2036,6 +2036,40 @@ impl PhysicsWorldProvider {
     }
 }
 
+/// Estimates the area of a contact patch: the polygon of its points projected
+/// onto the plane through the patch, triangulated as a fan. A patch of fewer
+/// than three points has no area.
+fn patch_area(points: &[rbx_physics::ContactPoint], normal: Vector3) -> f32 {
+    if points.len() < 3 {
+        return 0.0;
+    }
+    // Two tangents spanning the contact plane.
+    let reference = if normal.y.abs() < 0.9 {
+        Vector3::Y_AXIS
+    } else {
+        Vector3::X_AXIS
+    };
+    let tangent = normal.cross(reference).unit();
+    let bitangent = normal.cross(tangent);
+    let projected: Vec<(f32, f32)> = points
+        .iter()
+        .map(|point| {
+            (
+                point.position.dot(tangent),
+                point.position.dot(bitangent),
+            )
+        })
+        .collect();
+    let mut area = 0.0;
+    for index in 1..projected.len() - 1 {
+        let (x0, y0) = projected[0];
+        let (x1, y1) = projected[index];
+        let (x2, y2) = projected[index + 1];
+        area += ((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)).abs() * 0.5;
+    }
+    area
+}
+
 /// Whether `instance` is `root` or descends from it.
 fn descendant_or_self(instance: &Instance, root: Ref) -> bool {
     let mut current = Some(instance.clone());
@@ -2479,6 +2513,120 @@ impl WorldQueries for PhysicsWorldProvider {
                 "ApplyAngularImpulse requires a BasePart that is in the workspace".to_owned(),
             )
         })
+    }
+
+    fn assembly_inertia(&mut self, part: Ref) -> Option<[[f32; 3]; 3]> {
+        self.sync();
+        let id = self.part_id(part)?;
+        let inertia = self.world.assembly_inertia(id)?;
+        let mut rows = [[0.0; 3]; 3];
+        for (row, values) in rows.iter_mut().enumerate() {
+            for (column, value) in values.iter_mut().enumerate() {
+                *value = inertia.at(row, column);
+            }
+        }
+        Some(rows)
+    }
+
+    fn assembly_anchored(&mut self, part: Ref) -> Option<bool> {
+        self.sync();
+        let id = self.part_id(part)?;
+        Some(PhysicsWorldProvider::assembly_anchored(self, id))
+    }
+
+    fn closest_point_on_surface(&mut self, part: Ref, position: Vector3) -> Option<Vector3> {
+        self.sync();
+        let id = self.part_id(part)?;
+        let shape = self.world.part(id)?.collision_shape();
+        if shape.contains_point_strict(position) {
+            return Some(position);
+        }
+        Some(shape.closest_surface_point(position))
+    }
+
+    fn can_collide_with(&mut self, first: Ref, second: Ref) -> Result<bool, WorldQueryError> {
+        self.sync();
+        let (Some(first), Some(second)) = (self.part_id(first), self.part_id(second)) else {
+            return Ok(false);
+        };
+        Ok(self.world.can_collide_with(first, second))
+    }
+
+    fn collision_summaries(&mut self, part: Ref, time: f64) -> Vec<CollisionSummary> {
+        self.sync();
+        let Some(id) = self.part_id(part) else {
+            return Vec::new();
+        };
+        let Some((can_collide, first_shape)) = self
+            .world
+            .part(id)
+            .map(|mirrored| (mirrored.can_collide(), mirrored.collision_shape()))
+        else {
+            return Vec::new();
+        };
+        if !can_collide {
+            return Vec::new();
+        }
+        let params = PhysicsOverlapParams {
+            filter: PhysicsQueryFilter {
+                respect_can_collide: true,
+                ..PhysicsQueryFilter::default()
+            },
+            max_parts: 0,
+            tolerance: rbx_physics::CONTACT_TOLERANCE,
+        };
+        let Ok(candidates) = self.world.parts_in_part(id, &params) else {
+            return Vec::new();
+        };
+        let members = self.assembly_members(id);
+        let mut summaries = Vec::new();
+        for other in candidates {
+            if other == id || members.contains(&other) {
+                continue;
+            }
+            let Some(other_part) = self.world.part(other) else {
+                continue;
+            };
+            if !other_part.can_collide() {
+                continue;
+            }
+            let second_shape = other_part.collision_shape();
+            let Some(manifold) =
+                rbx_physics::contact_manifold(&first_shape, &second_shape, rbx_physics::CONTACT_TOLERANCE)
+            else {
+                continue;
+            };
+            let points = manifold.points();
+            if points.is_empty() {
+                continue;
+            }
+            let mut centre = Vector3::ZERO;
+            for point in points {
+                centre += point.position;
+            }
+            centre /= points.len() as f32;
+            let relative = self
+                .world
+                .velocity_at_position(other, centre)
+                .unwrap_or(Vector3::ZERO)
+                - self
+                    .world
+                    .velocity_at_position(id, centre)
+                    .unwrap_or(Vector3::ZERO);
+            summaries.push(CollisionSummary {
+                time,
+                part0: part,
+                part1: match self.by_id.get(&other) {
+                    Some(referent) => *referent,
+                    None => continue,
+                },
+                point: centre,
+                normal: manifold.normal,
+                relative_velocity: relative,
+                area: patch_area(points, manifold.normal),
+            });
+        }
+        summaries
     }
 }
 

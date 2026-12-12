@@ -281,6 +281,30 @@ pub trait PhysicsStep {
     fn step(&mut self, sim_delta: f64, output: &mut PhysicsStepOutput);
 }
 
+/// One contact patch reported to a `BasePart:BindToCollisionSummaries()`
+/// subscription.
+///
+/// The provider builds one summary per contact patch of one physics substep,
+/// with the normal oriented outward from `part0` (the subscribed part) and the
+/// relative velocity of `part1` at the patch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CollisionSummary {
+    /// Simulation time of the substep that produced the patch, in seconds.
+    pub time: f64,
+    /// The subscribed part.
+    pub part0: Ref,
+    /// The other part of the pair.
+    pub part1: Ref,
+    /// Contact point in world space, averaged across the patch.
+    pub point: Vector3,
+    /// Unit contact normal, outward from `part0`.
+    pub normal: Vector3,
+    /// Velocity of `part1` relative to `part0` at the contact point.
+    pub relative_velocity: Vector3,
+    /// Estimated patch area in square studs; zero for edge and corner patches.
+    pub area: f32,
+}
+
 /// The answer of `BasePart:CanSetNetworkOwnership()`.
 ///
 /// Roblox returns `true`, or `false` followed by a human-readable reason.
@@ -494,4 +518,30 @@ pub trait WorldQueries {
         part: Ref,
         impulse: Vector3,
     ) -> Result<AssemblyVelocity, WorldQueryError>;
+
+    /// `BasePart:AngularAccelerationToTorque()` and
+    /// `TorqueToAngularAcceleration()`: the assembly's world-space inertia
+    /// tensor, row-major. `None` when `part` is not in the provider's world.
+    fn assembly_inertia(&mut self, part: Ref) -> Option<[[f32; 3]; 3]>;
+
+    /// Whether the assembly containing `part` has an anchored part. `None`
+    /// when `part` is not in the provider's world.
+    fn assembly_anchored(&mut self, part: Ref) -> Option<bool>;
+
+    /// `BasePart:GetClosestPointOnSurface()`: the point of the part's exact
+    /// collision shape closest to `position`, or `position` itself when it is
+    /// inside the shape. `None` when the provider does not know the part.
+    fn closest_point_on_surface(&mut self, part: Ref, position: Vector3) -> Option<Vector3>;
+
+    /// `BasePart:CanCollideWith()`: whether the two parts may produce a
+    /// collision response under `CanCollide`, collision groups and enabled
+    /// no-collision constraints.
+    fn can_collide_with(&mut self, first: Ref, second: Ref) -> Result<bool, WorldQueryError>;
+
+    /// `BasePart:BindToCollisionSummaries()`: the contact patches of `part`
+    /// for the latest simulation step, in deterministic pair order.
+    ///
+    /// A part outside the provider's world, a part with `CanCollide` false or
+    /// a part with no contacts reports nothing.
+    fn collision_summaries(&mut self, part: Ref, time: f64) -> Vec<CollisionSummary>;
 }

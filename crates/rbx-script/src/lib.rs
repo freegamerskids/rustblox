@@ -130,7 +130,7 @@ pub use terrain::{
 pub use text::{MeasuredText, TextBoundsProvider, TextMeasure};
 pub use web_api::{WebApi, WebRequest, WebResponse};
 pub use world::{
-    AssemblyVelocity, EventArg, NetworkOwnershipCheck, OverlapQuery, PhysicsStep,
+    AssemblyVelocity, CollisionSummary, EventArg, NetworkOwnershipCheck, OverlapQuery, PhysicsStep,
     PhysicsStepOutput, PhysicsWrite, QueryFilter, RaycastQuery, SignalEmission, SignalTarget,
     TouchKind, TouchTransition, WorldQueries, WorldQueryError, WorldRaycastResult,
 };
