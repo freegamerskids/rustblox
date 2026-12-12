@@ -596,6 +596,10 @@ pub(crate) fn build_play_session_profiled(
             if let Err(error) = client.set_user_settings_path(settings_path.clone()) {
                 eprintln!("warning: user settings: {error}");
             }
+            let place_settings_path = settings_path.with_file_name("PlaceSettings.json");
+            if let Err(error) = client.set_place_settings_path(place_settings_path) {
+                eprintln!("warning: place settings: {error}");
+            }
         },
         boot.as_deref_mut().map(|boot| &mut boot.session_detail),
     )?;
@@ -724,6 +728,10 @@ pub fn run_play_with_image_resolver(
             client.set_avatar_host(host);
             if let Err(error) = client.set_user_settings_path(settings_path.clone()) {
                 eprintln!("warning: user settings: {error}");
+            }
+            let place_settings_path = settings_path.with_file_name("PlaceSettings.json");
+            if let Err(error) = client.set_place_settings_path(place_settings_path) {
+                eprintln!("warning: place settings: {error}");
             }
         },
     )?;

@@ -682,6 +682,10 @@ pub struct Engine {
     user_settings: Rc<RefCell<rbx_services::settings::SettingsStore>>,
     /// Problems reading the settings document at startup.
     settings_warnings: Vec<String>,
+    /// The persisted per-place settings behind `PlaceSettings`.
+    place_settings: Rc<RefCell<rbx_services::place_settings::PlaceSettingsStore>>,
+    /// Problems reading the place settings document at startup.
+    place_settings_warnings: Vec<String>,
     input: Option<Rc<input::InputRuntime>>,
     characters: Rc<RefCell<CharacterSystem>>,
     physics: Rc<RefCell<PhysicsWorldProvider>>,
@@ -793,6 +797,7 @@ impl Engine {
         }
         let mut context = ScriptContext::new(kind, dom, Rc::clone(&metadata))?;
         let context_user_settings = context.user_settings_store();
+        let context_place_settings = context.place_settings_store();
         if kind == ScriptContextKind::Client {
             let dom = context.dom();
             context.set_styled_value_provider(style::StyledHost::new(&dom));
@@ -884,6 +889,8 @@ impl Engine {
             context,
             user_settings: context_user_settings,
             settings_warnings: Vec::new(),
+            place_settings: context_place_settings,
+            place_settings_warnings: Vec::new(),
             content,
             context_content,
             audio,
@@ -958,6 +965,53 @@ impl Engine {
         let load = rbx_services::settings::SettingsStore::load(path);
         self.settings_warnings = load.warnings;
         self.set_user_settings_store(Rc::new(RefCell::new(load.store)))
+    }
+
+    /// The persisted place settings shared with script code.
+    pub fn place_settings(&self) -> Rc<RefCell<rbx_services::place_settings::PlaceSettingsStore>> {
+        Rc::clone(&self.place_settings)
+    }
+
+    /// Replaces the place settings store.
+    pub fn set_place_settings_store(
+        &mut self,
+        store: Rc<RefCell<rbx_services::place_settings::PlaceSettingsStore>>,
+    ) {
+        self.place_settings = Rc::clone(&store);
+        self.context.set_place_settings_store(store);
+    }
+
+    /// Loads the place settings document and installs it before boot.
+    ///
+    /// The document holds one section per place, keyed by the `PlaceId` the
+    /// place file carries (`local` for an unsaved or local place), so opening
+    /// two places never mixes their settings. A missing document is a first
+    /// run; a malformed one produces warnings and empty values.
+    pub fn set_place_settings_path(
+        &mut self,
+        path: std::path::PathBuf,
+    ) -> Result<(), EngineError> {
+        let place_id = match self.context.dom().root().get_property("PlaceId") {
+            Some(rbx_variant::Variant::Int64(value)) if value > 0 => value,
+            Some(rbx_variant::Variant::Int32(value)) if value > 0 => i64::from(value),
+            Some(rbx_variant::Variant::Float64(value)) if value > 0.0 => value as i64,
+            Some(rbx_variant::Variant::Float32(value)) if value > 0.0 => f64::from(value) as i64,
+            _ => 0,
+        };
+        let place_key = if place_id > 0 {
+            format!("place-{place_id}")
+        } else {
+            "local".to_owned()
+        };
+        let load = rbx_services::place_settings::PlaceSettingsStore::load(path, place_key);
+        self.place_settings_warnings = load.warnings;
+        self.set_place_settings_store(Rc::new(RefCell::new(load.store)));
+        Ok(())
+    }
+
+    /// Recoverable problems reading the place settings document at startup.
+    pub fn place_settings_warnings(&self) -> &[String] {
+        &self.place_settings_warnings
     }
 
     /// Recoverable problems reading the settings document at startup.

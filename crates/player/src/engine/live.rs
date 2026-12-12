@@ -589,11 +589,18 @@ impl PendingJoin {
         );
         let settings_path =
             std::path::PathBuf::from("./rbx-data").join(rbx_services::settings::SETTINGS_FILE_NAME);
+        let place_settings_path = settings_path.with_file_name("PlaceSettings.json");
         if let Err(error) = engine.set_user_settings_path(settings_path) {
             eprintln!("warning: user settings: {error}");
         }
+        if let Err(error) = engine.set_place_settings_path(place_settings_path) {
+            eprintln!("warning: place settings: {error}");
+        }
         for warning in engine.settings_warnings() {
             eprintln!("warning: user settings: {warning}");
+        }
+        for warning in engine.place_settings_warnings() {
+            eprintln!("warning: place settings: {warning}");
         }
         let intent = network.borrow().intent_flag();
         engine
