@@ -245,6 +245,8 @@ pub(crate) struct HostFunctions {
     pub(crate) spatial_methods: HashMap<&'static str, Function>,
     /// `BasePart`, `MeshPart`, `PartOperation` and seat members.
     pub(crate) part_methods: HashMap<&'static str, Function>,
+    /// `Constraint`, `Attachment`, `Bone` and `IKControl` members.
+    pub(crate) constraint_methods: HashMap<&'static str, Function>,
     pub(crate) anim_methods: HashMap<&'static str, Function>,
     pub(crate) net_methods: HashMap<&'static str, Function>,
     /// Text-chat and tool members, keyed by the member name.
@@ -399,6 +401,8 @@ pub(crate) struct HostState {
     /// Per-instance state of the content classes this host owns (rig
     /// descriptions, feature-search parameters, camera roll, ...).
     pub(crate) content_state: crate::content_state::ContentStates,
+    /// The attachment and inverse-kinematics host state.
+    pub(crate) constraints: crate::constraint_api::ConstraintState,
     /// Remote-function callbacks assigned on the server.
     pub(crate) on_server_invoke: HashMap<Ref, Function>,
     /// Remote-function callbacks assigned on the client.
@@ -641,6 +645,7 @@ impl HostState {
             activation_bindings: Vec::new(),
             chat_callbacks: HashMap::new(),
             content_state: crate::content_state::ContentStates::default(),
+            constraints: crate::constraint_api::ConstraintState::default(),
             on_server_invoke: HashMap::new(),
             on_client_invoke: HashMap::new(),
             remote_calls: HashMap::new(),

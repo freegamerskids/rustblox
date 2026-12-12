@@ -163,6 +163,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     crate::world_api::install(lua, host)?;
     crate::spatial_api::install(lua, host)?;
     crate::part_api::install(lua, host)?;
+    crate::constraint_api::install(lua, host)?;
     crate::terrain_api::install(lua, host)?;
     crate::anim_api::install(lua, host)?;
     crate::character_api::install(lua, host)?;

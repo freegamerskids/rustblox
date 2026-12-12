@@ -111,6 +111,11 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     if let Some(value) = special_property(lua, this, key)? {
         return Ok(value);
     }
+    if let Some(function) =
+        crate::constraint_api::member_function(&this.host, this.instance.class_name(), key)
+    {
+        return Ok(Value::Function(function));
+    }
     if let Some(function) = crate::net::member_function(&this.host, &this.instance, key) {
         return Ok(Value::Function(function));
     }
@@ -317,6 +322,11 @@ fn special_property(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<O
     let instance = &this.instance;
     let host = &this.host;
     let class = instance.class_name();
+    if let Some(value) =
+        crate::constraint_api::property(lua, host, instance, key).map_err(mlua::Error::from)?
+    {
+        return Ok(Some(value));
+    }
     if crate::api::is_transform_alias(key) {
         let metadata = host.borrow().metadata.clone();
         if let Some(value) = crate::api::transform_property(metadata.as_ref(), instance, key) {
@@ -630,6 +640,9 @@ pub(crate) fn write_property(
     }
     if from_script {
         check_member_security(host, class, name, MemberAccess::Write)?;
+    }
+    if crate::constraint_api::write_property(lua, host, instance, name, &value, from_script)? {
+        return Ok(());
     }
     if class == "Player" && name == "PlayerGui" {
         return Err(ScriptError::ReadOnlyProperty(name.to_owned()));

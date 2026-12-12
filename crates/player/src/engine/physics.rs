@@ -42,9 +42,10 @@ use rbx_physics::{
     VectorForce, VelocityConstraintMode, World,
 };
 use rbx_script::{
-    AssemblyVelocity, CollisionSummary, EventArg, NetworkOwnershipCheck, OverlapQuery, PhysicsStep,
-    PhysicsStepOutput, PhysicsWrite, QueryFilter, RaycastQuery, ScriptMetadata, SignalEmission,
-    SignalTarget, TouchKind, TouchTransition, WorldQueries, WorldQueryError, WorldRaycastResult,
+    AssemblyVelocity, CollisionSummary, ConstraintBody, EventArg, IkChain, IkGoal, IkKind, IkPose,
+    NetworkOwnershipCheck, OverlapQuery, PhysicsStep, PhysicsStepOutput, PhysicsWrite, QueryFilter,
+    RaycastQuery, ScriptMetadata, SignalEmission, SignalTarget, TouchKind, TouchTransition,
+    WorldQueries, WorldQueryError, WorldRaycastResult,
 };
 use rbx_variant::{Content, Ref, Variant};
 
@@ -61,6 +62,9 @@ pub struct PhysicsWorldProvider {
     joints: BTreeMap<Ref, MirroredJoint>,
     attachments: BTreeMap<Ref, MirroredAttachment>,
     constraints: BTreeMap<Ref, MirroredConstraint>,
+    /// The `IKControl` instances under the mirrored tree, in ascending `Ref`
+    /// order.
+    ik_controls: Vec<Ref>,
     no_collisions: BTreeMap<Ref, MirroredNoCollision>,
     /// Explicit network-owner assignments per part. An entry exists only
     /// after `SetNetworkOwner`; every part of the assembly receives one.
@@ -230,6 +234,7 @@ struct Collected {
     attachments: Vec<Instance>,
     constraints: Vec<Instance>,
     no_collisions: Vec<Instance>,
+    ik_controls: Vec<Instance>,
 }
 
 impl PhysicsWorldProvider {
@@ -244,6 +249,7 @@ impl PhysicsWorldProvider {
             joints: BTreeMap::new(),
             attachments: BTreeMap::new(),
             constraints: BTreeMap::new(),
+            ik_controls: Vec::new(),
             no_collisions: BTreeMap::new(),
             network_owners: BTreeMap::new(),
             network_auto: BTreeMap::new(),
@@ -493,6 +499,13 @@ impl PhysicsWorldProvider {
             self.sync_workspace(&workspace);
         }
 
+        self.ik_controls = collected
+            .ik_controls
+            .iter()
+            .map(Instance::referent)
+            .collect();
+        self.ik_controls.sort_unstable();
+        self.ik_controls.dedup();
         let mut states: Vec<(Ref, Instance, PartState)> = Vec::with_capacity(collected.parts.len());
         for instance in collected.parts {
             let state = self.part_state(&instance);
@@ -1019,6 +1032,9 @@ impl PhysicsWorldProvider {
             }
             if self.is_a(class, "NoCollisionConstraint") {
                 collected.no_collisions.push(child.clone());
+            }
+            if class == "IKControl" {
+                collected.ik_controls.push(child.clone());
             }
             self.collect(&child, collected);
         }
@@ -1858,6 +1874,119 @@ impl PhysicsWorldProvider {
         class == base || self.metadata.inherits(class, base)
     }
 
+    /// Whether `class` is one of the nodes an inverse-kinematics chain can
+    /// pass through.
+    fn ik_is_node(&self, class: &str) -> bool {
+        self.is_a(class, "BasePart") || self.is_a(class, "Attachment") || class == "Motor6D"
+    }
+
+    /// The node a chain node hangs from.
+    ///
+    /// A part follows the rigid joint that names it as `Part1`, which is how an
+    /// R15-style rig links its sibling parts; without one it follows a part
+    /// ancestor in the tree. A joint hangs from its `Part0`. An attachment or
+    /// bone hangs from the nearest ancestor that is itself a chain node.
+    fn ik_node_parent(&self, instance: &Instance) -> Option<Instance> {
+        let class = instance.class_name();
+        if self.is_a(class, "BasePart") {
+            let parent = self.part_parent(instance.referent())?;
+            return self.dom.instance(parent);
+        }
+        if class == "Motor6D"
+            && let Some(referent) = self.referent_property(instance, "Part0")
+            && let Some(part) = self.dom.instance(referent)
+        {
+            return Some(part);
+        }
+        self.nearest_node_ancestor(instance)
+    }
+
+    /// The nearest ancestor instance that is a chain node.
+    fn nearest_node_ancestor(&self, instance: &Instance) -> Option<Instance> {
+        let mut current = instance.parent();
+        let mut depth = 0;
+        while let Some(candidate) = current {
+            if self.ik_is_node(candidate.class_name()) {
+                return Some(candidate);
+            }
+            current = candidate.parent();
+            depth += 1;
+            if depth >= 64 {
+                break;
+            }
+        }
+        None
+    }
+
+    /// The part a mirrored part hangs from.
+    fn part_parent(&self, part: Ref) -> Option<Ref> {
+        let id = self.parts.get(&part)?.id;
+        let mut best: Option<(Ref, Ref)> = None;
+        for (referent, joint) in &self.joints {
+            if !joint.signature.enabled
+                || joint.signature.part1 != id
+                || joint.signature.part0 == id
+            {
+                continue;
+            }
+            let Some(parent) = self.by_id.get(&joint.signature.part0).copied() else {
+                continue;
+            };
+            match best {
+                Some((current, _)) if *referent >= current => {}
+                _ => best = Some((*referent, parent)),
+            }
+        }
+        if let Some((_, parent)) = best {
+            return Some(parent);
+        }
+        let instance = self.parts.get(&part)?.instance.clone();
+        let mut current = instance.parent();
+        let mut depth = 0;
+        while let Some(candidate) = current {
+            if self.is_a(candidate.class_name(), "BasePart") {
+                return Some(candidate.referent());
+            }
+            current = candidate.parent();
+            depth += 1;
+            if depth >= 64 {
+                break;
+            }
+        }
+        None
+    }
+
+    /// The world frame of one chain node.
+    fn node_world_frame(&self, instance: &Instance, depth: u32) -> Option<CFrame> {
+        if depth >= 64 {
+            return None;
+        }
+        let class = instance.class_name();
+        if self.is_a(class, "BasePart") {
+            return Some(self.cframe_property(instance, "CFrame"));
+        }
+        if class == "Motor6D" {
+            let part0 = self
+                .referent_property(instance, "Part0")
+                .and_then(|referent| self.dom.instance(referent))
+                .or_else(|| self.nearest_node_ancestor(instance))?;
+            let frame = self.cframe_property(instance, "C0");
+            return Some(self.node_world_frame(&part0, depth + 1)? * frame);
+        }
+        if self.is_a(class, "Bone") {
+            let parent = self.nearest_node_ancestor(instance)?;
+            let local = self.cframe_property(instance, "CFrame")
+                * self.cframe_property(instance, "Transform");
+            return Some(self.node_world_frame(&parent, depth + 1)? * local);
+        }
+        if self.is_a(class, "Attachment") {
+            let parent = self.nearest_node_ancestor(instance)?;
+            let local = self.cframe_property(instance, "CFrame");
+            return Some(self.node_world_frame(&parent, depth + 1)? * local);
+        }
+        None
+    }
+
     fn physics_filter(&self, filter: &QueryFilter) -> PhysicsQueryFilter {
         PhysicsQueryFilter {
             include: filter
@@ -2624,6 +2753,116 @@ impl WorldQueries for PhysicsWorldProvider {
             });
         }
         summaries
+    }
+
+    fn constraint_force(&mut self, constraint: Ref, body: ConstraintBody) -> Vector3 {
+        self.sync();
+        let Some(mirrored) = self.constraints.get(&constraint) else {
+            return Vector3::ZERO;
+        };
+        let second = matches!(body, ConstraintBody::Attachment1);
+        self.world
+            .constraint_impulse(mirrored.id)
+            .map_or(Vector3::ZERO, |impulse| impulse.force(second))
+    }
+
+    fn constraint_torque(&mut self, constraint: Ref, body: ConstraintBody) -> Vector3 {
+        self.sync();
+        let Some(mirrored) = self.constraints.get(&constraint) else {
+            return Vector3::ZERO;
+        };
+        let second = matches!(body, ConstraintBody::Attachment1);
+        self.world
+            .constraint_impulse(mirrored.id)
+            .map_or(Vector3::ZERO, |impulse| impulse.torque(second))
+    }
+
+    fn world_frame(&mut self, instance: Ref) -> Option<CFrame> {
+        self.sync();
+        let instance = self.dom.instance(instance)?;
+        self.node_world_frame(&instance, 0)
+    }
+
+    fn ik_chain(&mut self, control: Ref) -> Option<IkChain> {
+        self.sync();
+        let control = self.dom.instance(control)?;
+        if !self.is_a(control.class_name(), "IKControl") {
+            return None;
+        }
+        let root = self
+            .referent_property(&control, "ChainRoot")
+            .and_then(|referent| self.dom.instance(referent))?;
+        let end = self
+            .referent_property(&control, "EndEffector")
+            .and_then(|referent| self.dom.instance(referent))?;
+        if !self.ik_is_node(root.class_name()) || !self.ik_is_node(end.class_name()) {
+            return None;
+        }
+        // A part or joint end effector is its own chain node. An attachment
+        // or bone hangs from the node that owns it.
+        let mut current =
+            if self.is_a(end.class_name(), "BasePart") || end.class_name() == "Motor6D" {
+                end.clone()
+            } else {
+                self.ik_node_parent(&end)?
+            };
+        let mut path = Vec::new();
+        let mut depth = 0;
+        loop {
+            path.push(current.clone());
+            if current.referent() == root.referent() {
+                break;
+            }
+            current = self.ik_node_parent(&current)?;
+            depth += 1;
+            if depth > 64 {
+                return None;
+            }
+        }
+        path.reverse();
+        let nodes = path
+            .iter()
+            .map(|node| self.node_world_frame(node, 0))
+            .collect::<Option<Vec<_>>>()?;
+        let effector_world = self.node_world_frame(&end, 0)?;
+        let effector = nodes.last()?.inverse() * effector_world;
+        let parent = path
+            .first()
+            .and_then(|root| self.ik_node_parent(root))
+            .and_then(|parent| self.node_world_frame(&parent, 0))
+            .unwrap_or(CFrame::IDENTITY);
+        Some(IkChain {
+            parent,
+            nodes,
+            effector,
+        })
+    }
+
+    fn solve_ik(&mut self, chain: &IkChain, goal: &IkGoal) -> IkPose {
+        let kind = match goal.kind {
+            IkKind::Transform => rbx_physics::IkKind::Transform,
+            IkKind::Position => rbx_physics::IkKind::Position,
+            IkKind::Rotation => rbx_physics::IkKind::Rotation,
+            IkKind::LookAt => rbx_physics::IkKind::LookAt,
+        };
+        let solution = rbx_physics::solve_ik(&rbx_physics::IkRequest {
+            nodes: &chain.nodes,
+            effector: chain.effector,
+            target: goal.target,
+            kind,
+            pole: goal.pole,
+            weight: goal.weight,
+        });
+        IkPose {
+            nodes: solution.nodes,
+            iterations: solution.iterations,
+            error: solution.error,
+        }
+    }
+
+    fn ik_controls(&mut self) -> Vec<Ref> {
+        self.sync();
+        self.ik_controls.clone()
     }
 }
 

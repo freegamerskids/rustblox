@@ -162,6 +162,11 @@ pub(crate) fn run_frame(
     )?;
     timed(
         &mut profile,
+        |phases| &mut phases.animations,
+        || crate::constraint_api::advance_ik(host),
+    )?;
+    timed(
+        &mut profile,
         |phases| &mut phases.physics,
         || run_physics(lua, host, sim_delta),
     )?;
