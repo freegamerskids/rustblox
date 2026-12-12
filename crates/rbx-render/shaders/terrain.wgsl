@@ -65,9 +65,9 @@ struct DrawUniforms {
 @group(0) @binding(5) var shadow_transmittance_sampler: sampler;
 @group(0) @binding(6) var env_cube: texture_cube<f32>;
 @group(0) @binding(7) var sky_sampler: sampler;
-@group(0) @binding(10) var material_diffuse: texture_2d<f32>;
-@group(0) @binding(11) var material_normal: texture_2d<f32>;
-@group(0) @binding(12) var material_specular: texture_2d<f32>;
+@group(0) @binding(10) var material_diffuse: texture_2d_array<f32>;
+@group(0) @binding(11) var material_normal: texture_2d_array<f32>;
+@group(0) @binding(12) var material_specular: texture_2d_array<f32>;
 @group(0) @binding(13) var material_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: DrawUniforms;
 
@@ -245,6 +245,10 @@ fn water_surface_normal(position: vec3<f32>, layer: f32) -> vec3<f32> {
 @fragment
 fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     var n = normalize(select(input.world_normal, -input.world_normal, !front_facing));
+    // Planar projection uses the geometric normal. Using the normal-mapped
+    // normal makes the projection axis flip per texel on noisy maps, which
+    // reads as horizontal bands on a terrain slope.
+    let base_normal = n;
     let water = draw.flags.x != 0u;
     let material_scale = max(draw.texture_params.y, 0.05);
     if water {
@@ -255,7 +259,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
             material_sampler,
             input.material,
             input.world_position,
-            n,
+            base_normal,
             material_scale,
         );
     }
@@ -263,26 +267,25 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
     // Terrain palette colours are gamma-2 encoded like part colours.
     var albedo = input.color * input.color;
     var specular_balance = 1.0;
+    var metalness = draw.material.y;
     if !water {
         let diffuse = sample_planar_atlas(
             material_diffuse,
             material_sampler,
             input.material,
             input.world_position,
-            n,
+            base_normal,
             material_scale,
         );
         albedo = albedo * diffuse * diffuse;
-        specular_balance = mix(
-            0.5,
-            1.5,
-            sample_atlas(
-                material_specular,
-                material_sampler,
-                input.material,
-                planar_uv(input.world_position, n, material_scale),
-            ).r,
+        let orm = sample_atlas(
+            material_specular,
+            material_sampler,
+            input.material,
+            planar_uv(input.world_position, base_normal, material_scale),
         );
+        specular_balance = mix(0.5, 1.5, orm.r);
+        metalness = clamp(orm.b, 0.0, 1.0);
     }
     var diffuse_energy = vec3<f32>(0.0);
     let sun_shadow = shadow_factor(input.world_position, n);
@@ -301,8 +304,8 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         let direction = normalize(input.world_position - light.position.xyz + vec3<f32>(0.0, 0.0, 1.0e-6));
         diffuse_energy = diffuse_energy + light.color.rgb * radiance * max(dot(n, direction), 0.0);
     }
-    let diffuse = albedo * (1.0 - draw.material.y) * diffuse_energy;
-    var shaded = diffuse + albedo * (1.0 - draw.material.y) * ambient_irradiance(n);
+    let diffuse = albedo * (1.0 - metalness) * diffuse_energy;
+    var shaded = diffuse + albedo * (1.0 - metalness) * ambient_irradiance(n);
     if water {
         // The reference water Fresnel: strong reflection at grazing angles,
         // about 0.3 looking straight down, scaled by WaterReflectance.

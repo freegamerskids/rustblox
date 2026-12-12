@@ -261,7 +261,6 @@ fn procedural_sky(
 // 8x8 grid; the shader insets its sample by half a texel so linear filtering
 // never bleeds across tiles.
 const MATERIAL_ATLAS_TILE_SIZE: f32 = 128.0;
-const MATERIAL_ATLAS_GRID: f32 = 8.0;
 
 /// The two world axes sampled by the dominant normal axis. Material maps use
 /// this single planar projection: it keeps the material path to one sample
@@ -280,23 +279,25 @@ fn planar_uv(world: vec3<f32>, normal: vec3<f32>, studs: f32) -> vec2<f32> {
 }
 
 fn sample_atlas(
-    atlas: texture_2d<f32>,
+    atlas: texture_2d_array<f32>,
     atlas_sampler: sampler,
     layer: f32,
     uv: vec2<f32>,
 ) -> vec4<f32> {
-    let tile = vec2<f32>(
-        f32(u32(max(layer, 0.0)) % 8u),
-        f32(u32(max(layer, 0.0)) / 8u),
-    );
+    // Every material is its own array layer, so mips never blend into a
+    // neighbouring material the way a packed 2D atlas does.
     let inset = 0.5 / MATERIAL_ATLAS_TILE_SIZE;
     let inner = fract(uv) * (1.0 - 2.0 * inset) + inset;
-    let atlas_uv = (tile + inner) / MATERIAL_ATLAS_GRID;
-    return textureSampleLevel(atlas, atlas_sampler, atlas_uv, 0.0);
+    // Use the gradient of the *unwrapped* tile coordinate (continuous across
+    // the fract seam) so the sampler picks the mip.
+    let ddx = dpdx(uv) * (1.0 - 2.0 * inset);
+    let ddy = dpdy(uv) * (1.0 - 2.0 * inset);
+    let index = u32(clamp(floor(layer + 0.5), 0.0, 63.0));
+    return textureSampleGrad(atlas, atlas_sampler, inner, index, ddx, ddy);
 }
 
 fn sample_planar_atlas(
-    atlas: texture_2d<f32>,
+    atlas: texture_2d_array<f32>,
     atlas_sampler: sampler,
     layer: f32,
     world: vec3<f32>,
@@ -318,7 +319,7 @@ fn sample_planar_plain(
 }
 
 fn planar_atlas_normal(
-    atlas: texture_2d<f32>,
+    atlas: texture_2d_array<f32>,
     atlas_sampler: sampler,
     layer: f32,
     world: vec3<f32>,

@@ -140,12 +140,12 @@ impl GpuRenderer {
         let world_gui = WorldGuiPass::new(&device);
         let mut textures = TextureCache::default();
         let sky = SkyTextures::new(&device, &queue, &mut textures);
-        let white = textures.placeholder(&device, &queue, false);
+        let material_white = textures.material_placeholder(&device, &queue, false);
         let materials = MaterialImages {
             key: 0,
-            diffuse: Arc::clone(&white),
-            normal: Arc::clone(&white),
-            specular: white,
+            diffuse: Arc::clone(&material_white),
+            normal: Arc::clone(&material_white),
+            specular: material_white,
         };
         let frame_bind_group = create_frame_bind_group(
             &device,
@@ -571,15 +571,24 @@ impl GpuRenderer {
         });
         let key = Arc::as_ptr(&materials) as usize;
         if self.materials.key != key {
-            let diffuse =
-                self.textures
-                    .get(&self.device, &self.queue, Some(materials.diffuse()), false);
-            let normal =
-                self.textures
-                    .get(&self.device, &self.queue, Some(materials.normal()), false);
-            let specular =
-                self.textures
-                    .get(&self.device, &self.queue, Some(materials.specular()), false);
+            let diffuse = self.textures.material_array(
+                &self.device,
+                &self.queue,
+                Some(materials.diffuse()),
+                false,
+            );
+            let normal = self.textures.material_array(
+                &self.device,
+                &self.queue,
+                Some(materials.normal()),
+                false,
+            );
+            let specular = self.textures.material_array(
+                &self.device,
+                &self.queue,
+                Some(materials.specular()),
+                false,
+            );
             self.materials = MaterialImages {
                 key,
                 diffuse,

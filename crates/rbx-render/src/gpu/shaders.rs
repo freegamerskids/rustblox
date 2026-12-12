@@ -22,6 +22,8 @@ pub(crate) enum BindingKind {
     StorageRead,
     /// A sampled float 2D texture.
     Texture,
+    /// A sampled float 2D texture array.
+    TextureArray,
     /// A sampled float cubemap.
     CubeTexture,
     /// A depth texture.
@@ -86,9 +88,9 @@ const SCENE_BINDINGS: &[BindingSpec] = &[
     binding(0, 7, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
     binding(0, 8, BindingKind::Texture, ShaderStages::FRAGMENT),
     binding(0, 9, BindingKind::Texture, ShaderStages::FRAGMENT),
-    binding(0, 10, BindingKind::Texture, ShaderStages::FRAGMENT),
-    binding(0, 11, BindingKind::Texture, ShaderStages::FRAGMENT),
-    binding(0, 12, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 10, BindingKind::TextureArray, ShaderStages::FRAGMENT),
+    binding(0, 11, BindingKind::TextureArray, ShaderStages::FRAGMENT),
+    binding(0, 12, BindingKind::TextureArray, ShaderStages::FRAGMENT),
     binding(0, 13, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
     binding(2, 0, BindingKind::Texture, ShaderStages::FRAGMENT),
@@ -114,9 +116,9 @@ const TERRAIN_BINDINGS: &[BindingSpec] = &[
     binding(0, 5, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
     binding(0, 6, BindingKind::CubeTexture, ShaderStages::FRAGMENT),
     binding(0, 7, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
-    binding(0, 10, BindingKind::Texture, ShaderStages::FRAGMENT),
-    binding(0, 11, BindingKind::Texture, ShaderStages::FRAGMENT),
-    binding(0, 12, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 10, BindingKind::TextureArray, ShaderStages::FRAGMENT),
+    binding(0, 11, BindingKind::TextureArray, ShaderStages::FRAGMENT),
+    binding(0, 12, BindingKind::TextureArray, ShaderStages::FRAGMENT),
     binding(0, 13, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
 ];
@@ -346,6 +348,11 @@ fn binding_type(kind: BindingKind) -> wgpu::BindingType {
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         },
+        BindingKind::TextureArray => wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
         BindingKind::CubeTexture => wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: true },
             view_dimension: wgpu::TextureViewDimension::Cube,
@@ -457,7 +464,9 @@ mod tests {
         match kind {
             BindingKind::Uniform => StructuralKind::Uniform,
             BindingKind::StorageRead => StructuralKind::StorageRead,
-            BindingKind::Texture | BindingKind::CubeTexture => StructuralKind::Texture,
+            BindingKind::Texture | BindingKind::TextureArray | BindingKind::CubeTexture => {
+                StructuralKind::Texture
+            }
             BindingKind::DepthTexture => StructuralKind::DepthTexture,
             BindingKind::FilteringSampler | BindingKind::NonFilteringSampler => {
                 StructuralKind::Sampler

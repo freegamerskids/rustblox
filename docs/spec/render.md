@@ -289,17 +289,34 @@ fallback's exact colours remain rustblox choices.
 ### 2.12 Material maps and `MaterialVariant`
 
 Every material owns one 128×128 tile in three atlases (`material_texture.rs`):
-diffuse, tangent-space normal and specular mask. `Material::atlas_index`
-selects the tile. The host loads the official maps from
-`PlatformContent/pc/textures/<family>/{diffuse,normal,specular}.dds` at
-runtime and replaces the generated tile; a missing map keeps the deterministic
-generated pattern, so a stock install is still textured and no asset bytes are
-committed. `MaterialService` `<Material>Name` overrides and a part's
-`MaterialVariant` select a `MaterialVariant` whose `BaseMaterial` matches; its
-`ColorMap`, `NormalMap`, `RoughnessMap`, `MetalnessMap`, `EmissiveMask`,
-`EmissiveTint`, `EmissiveStrength` and `StudsPerTile` replace the generated
-tile for that part. `Texture`/`Decal` children keep their own face UVs and are
-drawn after the base surface.
+diffuse, tangent-space normal and ORM (`R` specular tint, `G` roughness, `B`
+metalness). `Material::atlas_index` selects the tile. The host builds the
+512×512 atlases as before; the GPU uploads each as a 64-layer 128×128
+`texture_2d_array` with per-layer mip chains, so mips cannot blend into a
+neighbouring material (a packed 2D atlas bands on terrain at distance). The
+shader samples the layer with the gradient of the unwrapped planar UV; a
+1×1×64 white array is the pre-first-atlas stand-in. Three sources fill a tile,
+in order:
+
+1. A deterministic generated pattern, so a stock install is always textured.
+2. Official `PlatformContent/pc/textures/<family>/{diffuse,normal,specular}.dds`
+   maps from the user's content directory or the unpacked client packages.
+3. Official asset-delivery `TexturePack` maps. The pinned client's
+   `PartMaterialInfos2022` table references texture-pack assets; the binary
+   strings and their `texturepack_version 2` XML payloads identify the
+   colour/normal/roughness/metalness image ids. The public
+   `MaximumADHD/Roblox-Materials` snapshot pairs the packs with material names
+   for the classic 2022 set, and the pinned client's newer re-uploads were
+   matched image-for-image. `player` requests those image assets through its
+   content provider on first use and replaces each role as it loads; the
+   git-ignored asset cache holds the bytes, so nothing is committed.
+
+`MaterialService` `<Material>Name` overrides and a part's `MaterialVariant`
+select a `MaterialVariant` whose `BaseMaterial` matches; its `ColorMap`,
+`NormalMap`, `RoughnessMap`, `MetalnessMap`, `EmissiveMask`, `EmissiveTint`,
+`EmissiveStrength` and `StudsPerTile` replace the generated tile for that part.
+`Texture`/`Decal` children keep their own face UVs and are drawn after the
+base surface.
 
 Surface maps use a planar projection chosen by the dominant world normal:
 
@@ -309,18 +326,27 @@ albedo = (Color * map.rgb)^2
 ```
 
 The normal map's decoded `(x, y, z)` is rotated into world space by the same
-projection basis. The specular mask scales the sun/moon and environment
-specular response by `mix(0.5, 1.5, mask.r)`. Gamma-2 decoding is manual for
-all colour maps; the GPU texture formats are UNORM.
+projection basis. The ORM tile scales the sun/moon and environment specular response by
+`mix(0.5, 1.5, mask.r)`, replaces the material roughness with
+`clamp(0.089 + 0.911 * mask.g, 0.02, 1)` and the metalness with `mask.b`.
+Gamma-2 decoding is manual for all colour maps; the GPU texture formats are
+UNORM. The official roughness and metalness images are folded into the ORM
+channels when they load; a missing role keeps the material baseline encoded in
+the generated tile.
 
 Evidence: `material_texture` tests check determinism, per-material coverage,
 non-flat patterns and one-tile override; the ignored
 `gpu_screenshots_material_terrain_and_water` checks textured grass, brick and a
 reflecting water surface and writes `target/headless/materials/terrain-after.png`.
 
-Differs by: the reference's Wang tiling, detiling and dithered LOD; the 2022
-generated material atlas is approximated by the generated patterns when the
-classic official maps are absent.
+Differs by: the reference's Wang tiling, detiling and dithered LOD. The
+official texture-pack set covers 35 of the 45 part materials; the remaining
+materials (SmoothPlastic, Neon, ForceField, Air, Water and the newest
+decorative families) keep the generated tile until their pack ids are pinned.
+Terrain top faces sample the part material layer for their material index (the
+documented Current Terrain grass top id is the same map); the documented
+side/bottom terrain maps and the reference's height-blended top/side
+projection are not loaded yet.
 
 ### 2.13 Terrain materials and water normals — `SmoothClusterFSUnified`, `SmoothWaterFSUnified`
 
@@ -355,7 +381,7 @@ blades, wind or screen-space water refraction.
 | Authored colour decode | `albedo = colour^2` (gamma-2 encoded) | `scene.wgsl`, `terrain.wgsl`, `effects.wgsl` |
 | EVSM moment exponent | `8.0` | `common.wgsl` |
 | Water Fresnel | `0.78 - 2.5*|n_dot_v| + 0.3`, scaled by reflectance | `terrain.wgsl` |
-| Material atlas | 128-pixel tiles, 8×8 grid, half-texel inset | `material_texture.rs`, `common.wgsl` |
+| Material atlas | 128-pixel tiles, 8×8 grid, half-texel inset; ORM channels | `material_texture.rs`, `common.wgsl` |
 | Star sheet density | 45000 cells; threshold `1 - StarCount/45000` | `common.wgsl` |
 | Sky face order | `+X, -X, +Y, -Y, +Z, -Z` | `gpu/sky.rs`, `scene.rs` `SkyFace` |
 | Default sky faces | `rbxasset://textures/sky/sky512_{rt,lf,up,dn,ft,bk}.tex` | reflection defaults, loaded at runtime |
@@ -411,10 +437,8 @@ session/network slice, not with the renderer.
 6. **SSAO.** The reference has an SSAO chain; we hard-code `occ = 0`.
 7. **Glass, ForceField, decals and terrain detail.** Refraction, the
    ForceField pattern, detiling, terrain texture arrays and grass/wind remain
-   our approximations. Official material maps are used where the content
-   packages ship them; otherwise the generated atlas tile stands in for the
-   2022 generated material pack, which is not shipped in this client's
-   packages.
+   our approximations. Official texture-pack maps load for 35 part materials;
+   the rest keep the generated tile.
 8. **Colour-map encoding.** We now assume colour maps are gamma-2 encoded,
    as the reference's decode implies. A place that ships linear colour maps
    would look darker than authored; the reference has the same assumption.
@@ -426,8 +450,7 @@ session/network slice, not with the renderer.
    scene-depth test for non-`AlwaysOnTop` quads. The reference's world-UI pass
    has no separate named shader family we can match; its exact depth bias and
    lightmap sampling are open questions there.
-11. **Session terrain replication.** The in-process play session's initial
-    snapshot omits the `Terrain` blobs, so `player play` captures show no
-    terrain even though the engine's terrain tests and the GPU tests do. The
-    renderer is ready; the session/network slice needs to replicate the
-    terrain properties.
+11. **Session terrain replication.** The in-process join snapshot now carries
+    `Terrain.SmoothGrid`, `PhysicsGrid` and `MaterialColors` directly because
+    they are `NotReplicated` and the session has no specialised terrain
+    channel yet. Live terrain edits after the join still need a channel.

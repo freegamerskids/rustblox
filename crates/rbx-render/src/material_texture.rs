@@ -8,9 +8,10 @@
 //! install still renders textured surfaces without shipping any asset bytes.
 //!
 //! One atlas holds every material's diffuse map, one its tangent-space normal
-//! map and one its specular mask. The GPU samples the atlas tile selected by
-//! [`crate::material::Material::atlas_index`]; the tile size and grid are
-//! fixed constants shared with the WGSL shaders.
+//! map and one its ORM mask (`R` specular tint, `G` roughness, `B` metalness).
+//! The GPU splits each atlas into one 128×128 layer per material so mip levels
+//! stay inside a material; the tile size and grid are fixed constants shared
+//! with the WGSL shaders.
 
 use std::sync::Arc;
 
@@ -87,7 +88,10 @@ impl MaterialTextures {
                         + x) as usize];
                     let down =
                         height[(((y + 1) % MATERIAL_TILE_SIZE) * MATERIAL_TILE_SIZE + x) as usize];
-                    let strength = recipe.normal_strength * MATERIAL_TILE_SIZE as f32 * 0.5;
+                    // Height differences are in tile UV units; scaling by the
+                    // tile size here would turn every fine grain into a
+                    // near-horizontal normal. Keep the slope modest.
+                    let strength = recipe.normal_strength * 2.0;
                     let nx = (left - right) * strength;
                     let ny = (up - down) * strength;
                     let length = (nx * nx + ny * ny + 1.0).sqrt();
@@ -98,8 +102,17 @@ impl MaterialTextures {
                     let spec =
                         (recipe.specular + recipe.specular_contrast * (h - 0.5)).clamp(0.0, 1.0);
                     let spec = (spec * 255.0).round() as u8;
-                    specular[destination..destination + 4]
-                        .copy_from_slice(&[spec, spec, spec, 255]);
+                    // The shader applies the reference roughness-map remap
+                    // (`0.089 + 0.911 * g`) to every ORM tile, so encode the
+                    // inverse for the material baseline.
+                    let properties = material.properties();
+                    let roughness = ((properties.roughness - 0.089) / 0.911).clamp(0.0, 1.0);
+                    specular[destination..destination + 4].copy_from_slice(&[
+                        spec,
+                        (roughness * 255.0).round() as u8,
+                        (properties.metalness * 255.0).round() as u8,
+                        255,
+                    ]);
                 }
             }
         }
@@ -117,12 +130,15 @@ impl MaterialTextures {
     /// Images are resampled to the tile size; `None` keeps the generated
     /// fallback for that role. The matrices are stored row-major in the
     /// atlas, so callers can pass the decoded `.dds` maps unchanged.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_tile(
         &mut self,
         material: Material,
         diffuse: Option<&TextureData>,
         normal: Option<&TextureData>,
         specular: Option<&TextureData>,
+        roughness: Option<&TextureData>,
+        metalness: Option<&TextureData>,
     ) {
         let origin = tile_origin(material.atlas_index());
         if let Some(diffuse) = diffuse {
@@ -137,6 +153,29 @@ impl MaterialTextures {
             let pixels = resample(specular, MATERIAL_TILE_SIZE, MATERIAL_TILE_SIZE);
             self.blit(2, origin, &pixels);
         }
+        if roughness.is_some() || metalness.is_some() {
+            let mut orm = self.tile(2, origin);
+            if let Some(roughness) = roughness {
+                blend_channel(&mut orm, roughness, 1);
+            }
+            if let Some(metalness) = metalness {
+                blend_channel(&mut orm, metalness, 2);
+            }
+            self.blit(2, origin, &orm);
+        }
+    }
+
+    /// A copy of one role's tile pixels.
+    fn tile(&self, role: usize, origin: (u32, u32)) -> Vec<u8> {
+        let atlas = self.image(role);
+        let stride = MATERIAL_TILE_SIZE as usize * 4;
+        let mut tile = vec![0u8; stride * MATERIAL_TILE_SIZE as usize];
+        for row in 0..MATERIAL_TILE_SIZE as usize {
+            let source = ((origin.1 as usize + row) * atlas.width as usize + origin.0 as usize) * 4;
+            tile[row * stride..(row + 1) * stride]
+                .copy_from_slice(&atlas.rgba[source..source + stride]);
+        }
+        tile
     }
 
     fn blit(&mut self, role: usize, origin: (u32, u32), pixels: &[u8]) {
@@ -239,6 +278,14 @@ fn resample(data: &TextureData, width: u32, height: u32) -> Vec<u8> {
         }
     }
     output
+}
+
+/// Writes one resampled map's red channel into an ORM tile channel.
+fn blend_channel(tile: &mut [u8], map: &TextureData, channel: usize) {
+    let pixels = resample(map, MATERIAL_TILE_SIZE, MATERIAL_TILE_SIZE);
+    for index in 0..(MATERIAL_TILE_SIZE * MATERIAL_TILE_SIZE) as usize {
+        tile[index * 4 + channel] = pixels[index * 4];
+    }
 }
 
 /// One material's generated appearance.
@@ -609,11 +656,12 @@ fn brick(_m: Material, u: f32, v: f32) -> f32 {
 }
 
 fn grass(_m: Material, u: f32, v: f32) -> f32 {
+    // Dense isotropic blades: an anisotropic stripe pattern here reads as
+    // horizontal bands once minified on a terrain slope.
     let blades = noise(u, v, 64, 31);
     let fine = noise(u, v, 96, 37);
-    let vertical = 0.5 + 0.5 * (v * 96.0 + blades * 6.0).sin();
-    let tuft = 0.55 + 0.45 * blades;
-    (0.55 + 0.35 * tuft * vertical * (0.7 + 0.3 * fine)).clamp(0.0, 1.0)
+    let clump = fbm(u, v, 16, 3, 91);
+    (0.5 + 0.28 * (clump - 0.5) + 0.22 * (blades - 0.5) + 0.12 * (fine - 0.5)).clamp(0.0, 1.0)
 }
 
 fn leafy_grass(m: Material, u: f32, v: f32) -> f32 {
@@ -957,7 +1005,7 @@ mod tests {
         let mut textures = MaterialTextures::procedural();
         let before = textures.diffuse().rgba.clone();
         let replacement = TextureData::new(2, 2, [7, 7, 7, 255].repeat(4)).expect("image");
-        textures.set_tile(Material::Brick, Some(&replacement), None, None);
+        textures.set_tile(Material::Brick, Some(&replacement), None, None, None, None);
         let index = Material::Brick.atlas_index();
         let (origin_x, origin_y) = tile_origin(index);
         let offset = ((origin_y * textures.diffuse().width + origin_x) * 4) as usize;

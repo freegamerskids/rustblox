@@ -66,9 +66,9 @@ struct DrawUniforms {
 @group(0) @binding(7) var sky_sampler: sampler;
 @group(0) @binding(8) var sun_texture: texture_2d<f32>;
 @group(0) @binding(9) var moon_texture: texture_2d<f32>;
-@group(0) @binding(10) var material_diffuse: texture_2d<f32>;
-@group(0) @binding(11) var material_normal: texture_2d<f32>;
-@group(0) @binding(12) var material_specular: texture_2d<f32>;
+@group(0) @binding(10) var material_diffuse: texture_2d_array<f32>;
+@group(0) @binding(11) var material_normal: texture_2d_array<f32>;
+@group(0) @binding(12) var material_specular: texture_2d_array<f32>;
 @group(0) @binding(13) var material_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: DrawUniforms;
 @group(2) @binding(0) var albedo_texture: texture_2d<f32>;
@@ -310,6 +310,9 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
     let material_scale = max(draw.texture_params.y, 0.05);
     let face = select(-1.0, 1.0, front_facing);
     var n = normalize(input.world_normal) * face;
+    // Planar projection must use the geometric normal; normal-map detail must
+    // not choose the projection axis per texel.
+    let base_normal = n;
     if has_surface && (map_mask & 1u) != 0u {
         let tangent_sample = textureSample(normal_texture, surface_sampler, input.uv).rgb * 2.0 - 1.0;
         var tangent = input.world_tangent - n * dot(n, input.world_tangent);
@@ -330,7 +333,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
             normal_texture,
             surface_sampler,
             input.world_position,
-            n,
+            base_normal,
             material_scale,
         );
     } else if has_atlas && (map_mask & 1u) != 0u {
@@ -352,7 +355,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
                 material_sampler,
                 atlas_layer,
                 input.world_position,
-                n,
+                base_normal,
                 material_scale,
             ),
             1.0,
@@ -363,7 +366,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
                 albedo_texture,
                 albedo_sampler,
                 input.world_position,
-                n,
+                base_normal,
                 material_scale,
             ),
             1.0,
@@ -402,28 +405,29 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         // [0.089, 1] so a black texel is not a perfect mirror.
         roughness = 0.089 + 0.911 * textureSample(roughness_texture, surface_sampler, input.uv).g;
     } else if has_variant && (map_mask & 2u) != 0u {
-        let uv = fract(planar_uv(input.world_position, n, material_scale));
+        let uv = fract(planar_uv(input.world_position, base_normal, material_scale));
         roughness = 0.089
             + 0.911 * textureSampleLevel(roughness_texture, surface_sampler, uv, 0.0).g;
     }
     if has_surface && (map_mask & 4u) != 0u {
         metalness = textureSample(metalness_texture, surface_sampler, input.uv).b;
     } else if has_variant && (map_mask & 4u) != 0u {
-        let uv = fract(planar_uv(input.world_position, n, material_scale));
+        let uv = fract(planar_uv(input.world_position, base_normal, material_scale));
         metalness = textureSampleLevel(metalness_texture, surface_sampler, uv, 0.0).b;
     }
     var specular_balance = 1.0;
     if has_atlas {
-        specular_balance = mix(
-            0.5,
-            1.5,
-            sample_atlas(
-                material_specular,
-                material_sampler,
-                atlas_layer,
-                planar_uv(input.world_position, n, material_scale),
-            ).r,
+        let orm = sample_atlas(
+            material_specular,
+            material_sampler,
+            atlas_layer,
+            planar_uv(input.world_position, base_normal, material_scale),
         );
+        specular_balance = mix(0.5, 1.5, orm.r);
+        // The ORM atlas stores roughness in green and metalness in blue with
+        // the same reference roughness remap used by SurfaceAppearance.
+        roughness = clamp(0.089 + 0.911 * orm.g, 0.02, 1.0);
+        metalness = clamp(orm.b, 0.0, 1.0);
     }
     roughness = clamp(roughness, 0.02, 1.0);
     metalness = clamp(metalness, 0.0, 1.0);
@@ -433,7 +437,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         let mask = textureSample(emissive_texture, surface_sampler, input.uv).r;
         emission = emission + draw.emissive.rgb * mask * draw.emissive.w;
     } else if has_variant && (map_mask & 8u) != 0u {
-        let uv = fract(planar_uv(input.world_position, n, material_scale));
+        let uv = fract(planar_uv(input.world_position, base_normal, material_scale));
         let mask = textureSampleLevel(emissive_texture, surface_sampler, uv, 0.0).r;
         emission = emission + draw.emissive.rgb * mask * draw.emissive.w;
     }
