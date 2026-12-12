@@ -54,6 +54,8 @@ pub enum SecurityError {
     ChallengeFailed,
     /// The spawn attestation step is not implemented for the server's mode.
     AttestationUnsupported(&'static str),
+    /// The operating system's random source failed.
+    Entropy,
     /// A security step this configuration requires is unavailable.
     Unsupported(&'static str),
 }
@@ -95,6 +97,9 @@ impl fmt::Display for SecurityError {
             Self::ChallengeFailed => formatter.write_str("the join challenge was not accepted"),
             Self::AttestationUnsupported(mode) => {
                 write!(formatter, "spawn attestation is not supported for {mode}")
+            }
+            Self::Entropy => {
+                formatter.write_str("the operating system random source is unavailable")
             }
             Self::Unsupported(step) => write!(formatter, "{step} is not supported"),
         }

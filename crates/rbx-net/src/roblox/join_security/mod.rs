@@ -11,9 +11,12 @@
 //!
 //! - [`seal`] and [`challenge`] are the session-level seams for the sealed
 //!   `0x8A` body and the `0x9B` answer.
-//! - [`ocr2`] is transport plumbing the sealing scheme plugs into: it parses
-//!   the plaintext OCR2 fields, hands them to an [`Ocr2Protector`], and rewrites
-//!   the datagram before RUPP framing. It holds no cipher.
+//! - [`session_crypto`] owns the X25519 keypair, the handshake box sealing and
+//!   the steady datagram cipher.
+//! - [`secure_transport`] applies that cipher at the transport boundary: it
+//!   replaces `rbx-raknet`'s plaintext OCR2, opens the sealed Reply 2 and seals
+//!   every datagram afterwards.
+//! - [`ocr2`] parses the plaintext OCR2 fields `rbx-raknet` produces.
 //! - [`secret`] owns key bytes: wiped on drop, redacted in `Debug`, compared in
 //!   constant time.
 //! - [`error`] types every failure without carrying secrets.
@@ -30,14 +33,22 @@
 //!   session with none of them configured behaves exactly as the plaintext
 //!   rustblox profile.
 
+pub mod aead;
 pub mod challenge;
 pub mod error;
+pub mod keys;
 pub mod ocr2;
 pub mod seal;
 pub mod secret;
+pub mod secure_transport;
+pub mod session_crypto;
 
+pub use aead::{NONCE_LEN, TAG_LEN};
 pub use challenge::ChallengeSolver;
 pub use error::SecurityError;
-pub use ocr2::{Ocr2Fields, Ocr2Protector, Ocr2TailTransport};
+pub use keys::{Key32, KeyPair};
+pub use ocr2::Ocr2Fields;
 pub use seal::TicketSealer;
 pub use secret::SecretBytes;
+pub use secure_transport::SecureTransport;
+pub use session_crypto::{LiveSessionCrypto, Reply2Open};

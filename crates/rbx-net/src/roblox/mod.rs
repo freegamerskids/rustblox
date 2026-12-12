@@ -54,7 +54,7 @@ pub use join::{
     StringCache, WireType,
 };
 pub use join_security::{
-    ChallengeSolver, Ocr2Fields, Ocr2Protector, Ocr2TailTransport, SecretBytes, SecurityError,
+    ChallengeSolver, LiveSessionCrypto, Ocr2Fields, SecretBytes, SecureTransport, SecurityError,
     TicketSealer,
 };
 pub use messages::{
