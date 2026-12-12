@@ -82,7 +82,11 @@ Implication for our live join: preauth is **not** the first thing to change.
 Our current empty record matches the 0.750 client. A server that requires a
 token will answer the OCR2 with either silence or a RakNet rejection; a
 server that does not require one accepts the empty form. §8 gives the
-one-packet experiment that separates the two.
+one-packet experiment that separates the two. If the edge does require a
+token and neither the join data nor a user-supplied KeyRing provides the
+`PreAuthKey` values, RakNet is blocked by key material rather than by our
+code; the decision then is to echo a supplied pair if one exists, or to take
+the other transport (`join-security.md` §6) — see §7.
 
 ---
 
@@ -665,6 +669,26 @@ Claim-by-claim evidence:
       to success in our own code.
 - [ ] Reproduce vectors V1 and V2 exactly before sending anything to a live
       edge; V3 checks the two-record walk.
+- [ ] Establish where the `PreAuthKey` version values come from **before**
+      committing to this chain. They are Roblox-issued KeyRing material: a
+      join-supplied KeyRing document (`ClientPublicKeyData`), a local KeyRing
+      config the user supplies, or nothing. If no legitimate source provides
+      them, an independent client **cannot mint a valid chain**, and that is
+      a key-material limitation, not an implementation gap. Do not extract
+      keys from the binary, a running client, or its memory; the clean-room
+      policy forbids it and no proof of possession is possible without the
+      issuer's value.
+- [ ] If the peer enforces preauth (the gate is on) and no legitimate key
+      source exists, the only interoperable RakNet behaviour is to echo a
+      pair supplied by the join data. If none is supplied either, RakNet is
+      blocked by key material and the fallback is the other transport
+      (`join-security.md` §6). Record this decision explicitly; do not fake a
+      token or send a verdict string.
+
+The provenance rule is the practical limit of this spec: the *algorithm* is
+fully implementable from §2–§3, but minting additionally requires the
+issuer's KeyRing values. The document deliberately records no key material;
+the vectors in §3 are synthetic.
 
 ---
 
