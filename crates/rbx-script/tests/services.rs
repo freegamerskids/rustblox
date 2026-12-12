@@ -105,6 +105,28 @@ print(game:GetService("Players"):GetUserId())
 }
 
 #[test]
+fn the_level_one_session_carries_the_local_user_id() {
+    let mut context = new_context(ScriptContextKind::Client);
+    context.set_local_user_id(Some(42));
+    let core_gui = service(&mut context, "CoreGui");
+    let script = make_script(
+        &mut context,
+        &core_gui,
+        "SessionUser",
+        "LocalScript",
+        r#"
+local sessions = game:GetService("SessionService")
+print(sessions:SessionExists("L1"), sessions:GetMetadata("L1", "UserId"))
+print(sessions:GetMetadata("L1", "Metadata.User.UserId"))
+"#,
+    );
+    context.mark_core_script(&script);
+    context.boot();
+    assert_eq!(context.printed_lines(), vec!["true 42", "42"]);
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+}
+
+#[test]
 fn mem_storage_reads_a_missing_item_as_an_empty_string() {
     let mut context = new_context(ScriptContextKind::Client);
     let core_gui = service(&mut context, "CoreGui");

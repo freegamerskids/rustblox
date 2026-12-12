@@ -5014,8 +5014,12 @@ fn session_methods(lua: &Lua) -> mlua::Result<Vec<(String, Function)>> {
                 .or_else(|| {
                     // The native client stores the user id under the nested
                     // `Metadata.User.UserId` path; the app reads that path.
-                    if key == "Metadata.User.UserId" || key.ends_with(".UserId") {
-                        metadata.get("userId").or_else(|| metadata.get("userid"))
+                    if key == "UserId" || key == "Metadata.User.UserId" || key.ends_with(".UserId")
+                    {
+                        metadata
+                            .get("userId")
+                            .or_else(|| metadata.get("userid"))
+                            .or_else(|| metadata.get("UserId"))
                     } else {
                         None
                     }

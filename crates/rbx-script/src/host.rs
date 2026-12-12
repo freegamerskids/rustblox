@@ -492,6 +492,7 @@ impl HostState {
             let mut metadata = std::collections::HashMap::new();
             metadata.insert("userId".to_owned(), user_id.to_string());
             metadata.insert("userid".to_owned(), user_id.to_string());
+            metadata.insert("UserId".to_owned(), user_id.to_string());
             metadata.insert("level".to_owned(), "1".to_owned());
             metadata.insert("tagName".to_owned(), "L1".to_owned());
             metadata.insert("SessionType".to_owned(), "L1".to_owned());
