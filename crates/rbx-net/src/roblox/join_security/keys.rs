@@ -108,6 +108,14 @@ impl KeyPair {
     /// The session epoch hashes the opposite transcript:
     /// `DH ‖ peer_public ‖ our_public` (`docs/spec/join-security.md` §1.2,
     /// `derive1`). The halves keep their direction roles.
+    ///
+    /// A receiving peer that runs the four-key profile derives its handshake
+    /// pair with this epoch too, and that KDF assigns the digest halves to the
+    /// two outputs in the opposite order to [`KeyPair::derive`]: the peer's
+    /// open key is the same `digest[32..64]` this call returns as `K_b`
+    /// (`docs/spec/join-security.md` §2.4 step 5). The two profiles therefore
+    /// interoperate byte for byte when the peer key is the join's ephemeral
+    /// key; the half that seals is still the client-to-server one.
     pub fn derive_session(&self, peer_public: &[u8; 32]) -> Result<(Key32, Key32), SecurityError> {
         self.derive_with(peer_public, true)
     }

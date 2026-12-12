@@ -539,9 +539,12 @@ box, take plaintext bytes `0..32`. The reader tolerates a longer header only if
 This is how the handshake key epoch (join-script key) is separated from the
 session epoch (reply key).
 
-### 2.4 Server validation (N1 MED; S1 §8.9.4 LOW for codes)
+### 2.4 Server validation (N1 HIGH, re-read 2026-12-12; S1 §8.9.4 LOW for codes)
 
-The server-side parser (N1 0x102bbb24e) checks, in this order:
+The server-side parser (N1 0x102bbb24e) checks, in this order. The order below
+is the *observable* one: every step that rejects returns without sending a
+datagram, which is why the edge is silent for all of them. The step numbering
+that matters for an implementer is the sequence, not the code layout.
 
 1. The received datagram (padding included) must be at least 107 bytes, and
    `aad_len + box_len + 0x1C` must not exceed it
@@ -558,26 +561,62 @@ The server-side parser (N1 0x102bbb24e) checks, in this order:
    checks for a live recent connection and logs `mac was previously used but
    did not create active rss` otherwise. Those strings are internal verdict
    labels, never values carried on the wire.
-4. `kex_version` non-zero must match the server's configured version
-   (`0x102bbb9c2`: compares a bool derived from the field with
-   `[server+0x8c0]`), else
-   `RbxOpenRequest2 key exchange version incorrect for connecting to %s server`.
-5. A connection with the same `connection_id` must not already exist
-   (`RbxOpenRequest2 already connected` / `recently connected`).
-6. The box decrypts/verifies with the handshake key; on failure
-   `RbxOpenRequest2 decrypt failed for %s`.
-7. The MTU in the box is sane (`RbxOpenRequest2 invalide mtu %d`), free peer
-   slots exist, and the desired encryption is set.
-
-The response to a good OCR2 is Reply 2; a bad one is silence or a RakNet
-rejection. This matches the live observation in S1 §5.6a.1: a plaintext OCR2
-is dropped with no Reply 2.
+4. **Key-exchange gate (bool, not an exact version).** The parser computes
+   `kex_nonzero = (kex_version != 0)` and compares it with the connection's
+   gate byte at `conn+0x8c0`; a mismatch rejects with
+   `RbxOpenRequest2 key exchange version incorrect for connecting to %s server`
+   (N1 0x102bbb9c2-0x102bbb9d7). Only the zero/non-zero distinction is
+   tested: `kex_version` 1..255 are indistinguishable at this check, so a
+   "wrong version id" can only be a wrong *category*, never a wrong id.
+5. **Key setup for a fresh connection (N1 HIGH, corrected).** The peer does
+   not use the two-key client derivation. It allocates a `RakPeerCrypto`,
+   then builds four 32-byte keys from its KeyRing
+   (0x102ba22b6): `RakNetEarlyPublicKey` and `RakNetEarlySecretKey` at
+   version `kex_version`, plus `RakNetEphemeralEarlyPublicKey` and
+   `RakNetEphemeralEarlySecretKey` at the hardcoded version **1**. With
+   `kex_version = 0` it uses four built-in 32-byte constants instead
+   (`0x106706dd2`..`0x106706e52`). It then installs four-key mode and derives
+   two pairs with the session KDF against the *client public key from the
+   header* (0x102ba1cf4/0x102ba1ed2): pair 1 from the static ring keys into
+   `SC+0xC0/+0xE0`, pair 2 from the ephemeral ring keys into
+   `SC+0x100/+0x120`. **The handshake box is opened with `SC+0x100`**
+   (0x102be1d02's four-key branch), i.e. with the *ephemeral* pair's
+   `digest[32..64]`, while the two-key client seals with its own
+   `digest[32..64]`. The two derivations agree because the session KDF
+   assigns its 64-byte digest to the destination halves in the opposite order
+   to the handshake KDF (0x1018ede48's loop writes `arg1 = digest[0..32]`
+   where 0x1018edcff writes `arg0 = digest[0..32]`). Consequence: the client's
+   peer key must be the public half of the pair the receiver opens with — the
+   **ephemeral** ring key (deployment value published as the join's
+   `EphemeralEarlyPubKey`) — not the document's `RakNetEarlyPublicKey`.
+   This corrects the earlier reading that the join key is the peer key in
+   general; see §8.4 for the live matrix.
+6. The box decrypts/verifies with that key; on failure
+   `RbxOpenRequest2 decrypt failed for %s` and the attempt returns silently
+   (N1 0x102bbbcea).
+7. The box plaintext is read as `caps u64BE ‖ connection_id u64BE ‖ mtu u16BE
+   ‖ format u8 ‖ box_version u8 ‖ addr_complement u32BE ‖ addr_word u16BE`,
+   then the optional alternate block and the preauth echo (N1 reads the
+   caps word at 0x102bbbaf6, the connection id at 0x102bbbb6c, the MTU at
+   0x102bbbb7f, the format byte at 0x102bbbb92; N1 0x102bc6c57 /
+   0x102bb7940 read 64 bits, 0x102bc2068 16 bits).
+8. `mtu > 0x23f` (575) else `RbxOpenRequest2 invalide mtu %d`; the capability
+   word is intersected with the peer's own word and logged as
+   `NegotiatedCapabilityBit` / `RakNetCapabilityBitNegotiated`
+   (0x102bbbda1, 0x102bbbe4f); the connection-id object is used to look up an
+   existing connection (0x102bb744e) and a fresh one is created only then.
+   Rejections `0x12` (already connected) and `0x14` (no free incoming
+   connections) are *sent* from this point (0x102bbc0aa, 0x102bc53d6), so
+   their absence proves the attempt never reached here.
+9. A good OCR2 is answered with Reply 2. A bad one is silence: the live edge
+   never sent a RakNet-level rejection for a failed size, aad, preauth, gate
+   or decrypt check (live matrix, §8.4).
 
 ### 2.5 Which key each message uses (summary)
 
 | Message | Cipher | Key | Nonce/counter source |
 |---------|--------|-----|----------------------|
-| OCR2 box (C→S) | ChaCha20-Poly1305 | `K_b` of `X25519(client_priv, join_server_key)` | handshake counter (`RPC+0x08`) |
+| OCR2 box (C→S) | ChaCha20-Poly1305 | `K_b` of `X25519(client_priv, join_server_key)`; the peer opens with the ephemeral ring pair's `digest[32..64]`, which equals this for `join_server_key == EphemeralEarlyPubKey` (§2.4 step 5) | handshake counter (`RPC+0x08`) |
 | Reply 2 box (S→C) | ChaCha20-Poly1305 | `K_a` of the same shared secret | server's handshake counter |
 | Steady C→S | ChaCha or AES-GCM | `K_b` of `SHA-512(DH2 ‖ reply_key ‖ client_pub)` (`+0x40`) | steady counter (`SC+0x10`) |
 | Steady S→C | ChaCha or AES-GCM | `K_a` of the same (`+0x60`) | peer's steady counter |
@@ -941,6 +980,7 @@ the fallback that still needs the owner-supplied `PreAuthKey`.
 | Live transport probe (S1 §5.6a.1, prior work) | Reply 1 reached; plaintext OCR2 dropped; QUIC Retry only |
 | Full live join with our client | blocked at OCR2; no 0x9B or spawn traffic observed |
 | OCR2 variant matrix (§8.2, 2026-12-12) | 13 variants, all silent after Reply 1 |
+| OCR2 falsification matrix v2 (§8.4, 2026-12-12) | 47 rows in one process plus 8 `--key` rows: controls, plaintext profile, preauth ladder (Failover reaches the box), kex category, built-in keys, both peer keys and both digest halves, post-open variables; all silent except a second OCR1, which is answered |
 | Game Join request-shape matrix (§8.3, 2026-12-12) | 22 shapes, seven places and the instance endpoint: identical dual-transport join, no request-controlled transport or gate field |
 | Legacy place launcher (§8.3, 2026-12-12) | HTTP 404 on `www.roblox.com` and `gamejoin.roblox.com`; route retired |
 | Official client transport flag (§8.3, 2026-12-12) | selected RbxTransport because `UseRbxTransportClient` is on; the join still carries the RakNet coordinates |
@@ -978,23 +1018,26 @@ Each item names the owner-facing decision and the cheapest measurement.
    globals (0x107ae5fa0, 0x107ae6000), not from the join script; find their
    producer or copy the values the engine derives. This is the second-largest
    unknown after the challenge.
-4. **The preauth record (HIGH for the gate, key-blocked).**
+4. **The preauth record (HIGH for the verdicts; not the live blocker).**
    `preauth-tokens.md` gives the record layout, the 33/32/50-byte token chain,
    the KeyRing `PreAuthKey` lookup, the HMAC-SHA-512 construction and the
    validator's four verdicts. The verifier wrapper (0x102bc69d4) returns
-   `Pass` **only** when the per-connection gate is not 1; when it is 1, an
-   absent record (length 0, not 32/33/50) returns `Fail`, and `Fail` is
-   silent. The gate is the same byte the parser compares with
-   `(kex_version != 0)` (0x102bbb9ce), and the live join advertises `send=5`
-   with a nonzero key document, so a live RCC reached this way enforces the
-   chain. The matrix in §8.2 rules out the alternatives we can control
-   (endpoint, key source, kex 0 with the four built-in keys, MTU/padding,
-   caps, connection id, RUPP framing, header/box versions). The remaining
-   requirement is the issuer's `PreAuthKey` KeyRing material; the probe
-   harness mints the 33/32 form once `--preauth-key <tag>=<hex>` is supplied.
-   Do not send a verdict string, and do not extract the key from the client:
-   a user-supplied KeyRing config is the sanctioned source (`preauth-tokens.md`
-   §7).
+   `Pass` immediately when the per-connection gate byte is not 1; with the
+   gate on, only a record whose length is not 32/33/50 returns `Fail`, and
+   `Fail` returns before decryption. An *absent* record (length 0) is exactly
+   that case, but a **well-formed 33/50-byte record with a wrong token returns
+   `Failover`, and the `Preauth-Failover` handler falls through into the same
+   continuation as `Preauth-Pass`** (N1 0x102bbb675-0x102bbb6b0). So a
+   mismatching chain is not the same as the absent form: it reaches the kex
+   gate and the box open. §8.4 used exactly that to open the box for the first
+   time; every such row is still silent, which moves the remaining rejection
+   to the peer's four-key key setup (§2.4 step 5) and the box decrypt. The
+   gate is the same byte the parser compares with `(kex_version != 0)`
+   (0x102bbb9ce), and the kex-0 rows (built-in constants) are silent, so this
+   edge's gate is 1. A `--preauth-key` KeyRing is no longer the *only* way to
+   probe the box; it is the way to test a *valid* chain. Do not send a verdict
+   string, and do not extract the key from the client: a user-supplied KeyRing
+   config is the sanctioned source (`preauth-tokens.md` §7).
 5. **`addr_complement` / `addr_word` in the OCR2 box (MED).** They are the
    register value `~LE32(ipv4 octets)` and the native u16 of the port, each
    byte-reversed by the writer, i.e. wire bytes `LE32(~LE32(a.b.c.d))` and the
@@ -1076,7 +1119,10 @@ from our socket.
 
 The decisive static input is the preauth gate: with the gate on (the value
 the join's `send=5` implies), an absent record returns `Fail` before the box
-is even opened, and `Fail` produces silence. The official client observed on
+is even opened, and `Fail` produces silence. §8.4 supersedes this paragraph's
+conclusion: a well-formed *mismatching* chain returns `Failover`, which does
+reach the box, so the absent form is the only reason this matrix could not
+see the box stage. The official client observed on
 this host (Sober, client 2.748, same RCC build) selected RbxTransport/QUIC
 (`Transport selection: useRbxTransportEnabled=true`) and never opened a RakNet
 OCR2, so it provides no counter-example; the 0.745 capture used RakNet with a
@@ -1173,6 +1219,103 @@ changes either, and no `PreAuthKey` is ever supplied. A live rerun of
 `join_probe --variant baseline-ephemeral` on a fresh join again received
 Reply 1 (`rupp4/1243`) and no datagram after OCR2. The harness for this
 matrix is `crates/player/examples/join_matrix.rs`.
+
+### 8.4 Falsification matrix v2 (2026-12-12)
+
+Harness: `cargo run -p player --example join_probe -- --matrix --place
+920587237 --credential-file <.roblosecurity>`. Every row fetches a **fresh**
+Game Join, sends OCR1 with the RUPP opt-in byte, records Reply 1, then sends
+one datagram in the OCR2 phase and drains the socket for 3 s. The table below
+summarizes four runs (rows added as the ladder narrowed; the final sweep is
+47 rows in one process, 46 silent and one positive control). The eight
+built-in-key rows were run separately with `--key <64-hex>`. Every row got
+Reply 1 (`rupp4/1243`, `use_security = 0`, server GUID stable within a run and
+changing across runs) and **no datagram after the OCR2-phase datagram** except
+the control row marked below. No value in this table is session material.
+
+| Group | Rows (one variable each) | OCR2-phase datagram | Reply |
+|:--|:--|:--|:--|
+| Controls | `matrix-baseline` (sealed, absent record, document key, kex 5) | 1129 B inner | none |
+| Controls | `ocr1-repeat` (a **second OCR1** instead of an OCR2) | 1172 B inner | **Reply 1 again** — same RUPP framing, same GUID |
+| Controls | `ocr1-badver-4`, `ocr1-badver-6` (OCR1 with an unsupported protocol version) | 1172 B inner | none; the edge does **not** send `0x19` |
+| Controls | `garbage-datagram` (160 random bytes, id `0x42`) | 160 B | none |
+| Plaintext profile | `plaintext-current` (`0x78` + magic + address + mtu + guid + u32 + u64) | 46 B | none |
+| Plaintext profile | `plaintext-current-padded` (same, padded to 1129) | 1129 B | none |
+| Plaintext profile | `plaintext-legacy` (id `0x07`), `plaintext-current-bare` (no RUPP) | 46 B | none |
+| Preauth ladder | `chain-tag{0,1,2,3,4,5,6,7,8,0x11,0x12,0x13}`: well-formed 33-byte chain, random token | 1129 B | none |
+| Preauth ladder | `chain50-tag12-13` (two-record 50-byte chain), `chain-legacy32` | 1129 B | none |
+| Preauth ladder | `chain-tag12-{kex0,kex1,pad40}`, `chain-tag5-kex1`, `chain-tag12-kex1` | 1129–1160 B | none |
+| Preauth ladder | `echo745-tag12`, `echo745-tag5` (the 0.745 two-record echo), `box-noecho` | 1129 B | none |
+| Gate category | `kex{1,2,3,4}-absent` (sealed, absent record) | 1129 B | none |
+| Built-in key path | `kex0-builtin-{kb,ka}` × the four built-in constants (8 rows, `--key`) | 1129 B | none |
+| Peer key | `chain-eph-tag12`, `-ka`, `-tag5` (`EphemeralEarlyPubKey` + a Failover chain) | 1129 B | none |
+| Peer key | `chain-tag12-{dockey,dockey-ka,docfirst,ka}` (`ClientPublicKeyData` v5) | 1129 B | none |
+| Post-open | `chain-eph-{inner,mtu,capsbase}` (endpoint words, Reply-1 MTU, base caps) | 1129–1160 B | none |
+| Minted | `chain-minted` without `--preauth-key` (degrades to absent) | 1129 B | none |
+
+Evidence about the join's key fields (public values only, recorded as
+`SHA-256[:8]` of the 32-byte key):
+
+| Field | Stability | Value |
+|:--|:--|:--|
+| `EphemeralEarlyPubKey` | stable across joins inside a run, **rotates between runs** | e.g. `2f7b5f5a`, earlier `9603b2ce`, `f3a1212f`… |
+| `ClientPublicKeyData.RakNetEarlyPublicKey` v5 | stable across joins and runs | `7a2bc4ba` |
+| Equal? | no | the two fields are distinct 32-byte keys |
+
+The companion test added to the same harness prints these (`--keys`) so a
+future rotation is visible instead of being mistaken for a per-join value.
+
+**What the matrix establishes.**
+
+1. The edge is reachable and answers offline messages *after* the OCR2 phase:
+   a second OCR1 gets a second Reply 1 on the same socket and token
+   (`ocr1-repeat`). Silence after an OCR2 is therefore a property of the OCR2
+   handler, not of the socket, the relay mapping or the token.
+2. The edge does not implement stock RakNet rejections. An unsupported OCR1
+   protocol version produces no `0x19`; the offline handler answers only the
+   exact message it knows. This removes "a RakNet rejection would have told
+   us" as an option: every pre-decrypt rejection (size, `aad_len`, preauth,
+   kex gate, decrypt) is silent by design (§2.4).
+3. The sealed profile is the only OCR2 shape with a handler in 0.750; the
+   plaintext layout has none, and neither `0x78` nor the legacy `0x07` is
+   answered in plaintext form.
+4. The preauth *verdict* is not the blocker for a well-formed record: the
+   gate-on path returns `Pass` or `Failover` for a 33/50-byte record, and both
+   continue into the kex check and the box open (§2.4 step 3, and the
+   `Preauth-Failover` handler falls through to the same continuation as
+   `Preauth-Pass`). Only an absent or malformed-length record returns `Fail`,
+   which returns before decryption. The matrix rows with a 33-byte chain are
+   therefore the first rows that ever reached the box.
+5. The kex gate is a *category* test (`kex != 0` vs `conn+0x8c0`), so the
+   `kex = 1..4` rows are not distinct experiments at that check; and on this
+   edge the gate must be 1, because the kex-0 rows (which need no KeyRing and
+   use the built-in constants) are silent while the gate-off path would have
+   accepted one of the four constants.
+6. All four key materials the join exposes (the ephemeral key including its
+   rotation, the document's static key, and the four built-in constants) fail
+   in both digest halves with a Failover chain and with the post-open
+   variables varied. Since the wire layout and AEAD inputs are pinned by the
+   parser (§2.4 steps 7-8) and the KDF transcript agrees byte for byte with
+   the two-key client derivation (§2.4 step 5), the remaining rejection is the
+   peer's four-key key setup: either its KeyRing has no usable
+   `RakNetEphemeralEarlyPublicKey`/`SecretKey` v1 pair, or the pair does not
+   match the join's published ephemeral key.
+
+**What would move this forward (in order of cost).**
+
+1. A KeyRing configuration with the four applications (the sanctioned
+   user-supplied source, `preauth-tokens.md` §7). Then `join_probe --matrix
+   --preauth-key <tag>=<hex> --pepper <hex>` tests the chain and the box
+   together: a Reply 2 proves the chain was the only remaining gate; silence
+   with a *valid* chain moves suspicion to the ephemeral pair.
+2. A capture of a genuine 0.750 RakNet OCR2 (client → edge) for one join:
+   with the join's ephemeral key known, recompute the seal and compare the
+   ciphertext, nonce and tag. That is the only way to distinguish "our seal"
+   from "the peer's key setup" without server logs; no such capture exists on
+   this host because the official client selected RbxTransport (§8.3).
+3. A server-side log line for one attempt (`RbxOpenRequest2 decrypt failed`
+   vs `key exchange version incorrect` vs silence) settles it immediately;
+   we have no access to it.
 
 ## 9. Implementation hand-off checklist
 

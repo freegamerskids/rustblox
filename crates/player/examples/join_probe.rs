@@ -71,6 +71,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut key_override = None;
     let mut only = None;
     let mut preauth = None;
+    let mut matrix = false;
+    let mut keys = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -97,12 +99,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 PREAUTH_PEPPER.with(|cell| *cell.borrow_mut() = pepper);
             }
+            "--keys" => keys = true,
+            "--matrix" => matrix = true,
             "--hex" => dump_hex = true,
             "--help" | "-h" => {
                 println!(
                     "usage: join_probe --place <ID> --credential-file <FILE> \
                      [--variant <NAME>] [--key <64-hex>] \
-                     [--preauth-key <tag>=<64-hex>] [--pepper <hex>] [--hex]"
+                     [--preauth-key <tag>=<64-hex>] [--pepper <hex>] \
+                     [--matrix] [--hex]"
                 );
                 return Ok(());
             }
@@ -119,12 +124,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let credential = SessionCredential::new(cookie)?;
     let target = PlaceTarget::matchmaking(place);
     let mut provider = LiveTicketProvider::new(UreqTicketHttp::new(), SystemTicketClock);
+    if keys {
+        return inspect_keys(&mut provider, &credential, &target);
+    }
 
     println!(
-        "{:<26} {:<16} {:<9} {:>5} {:>6} replies",
+        "{:<30} {:<16} {:<7} {:>5} {:>6} replies",
         "variant", "reply1", "rx#", "mtu", "pad"
     );
-    for variant in VARIANTS {
+    let sweep = if matrix { MATRIX } else { VARIANTS };
+    if matrix {
+        dump_hex = true;
+    }
+    for variant in sweep {
         if only.as_deref().is_some_and(|name| name != variant.name) {
             continue;
         }
@@ -166,6 +178,10 @@ const VARIANTS: &[Variant] = &[
         rupp: RuppMode::Full,
         header_version: 3,
         box_version: 4,
+        body: BodyMode::Sealed,
+        record: RecordMode::Absent,
+        echo: EchoMode::Paired,
+        half: SealHalf::ClientToServer,
     },
     Variant {
         name: "document-key",
@@ -230,6 +246,296 @@ const VARIANTS: &[Variant] = &[
     },
 ];
 
+/// The falsification sweep `--matrix` runs: reachability controls, the
+/// plaintext profile, and the preauth-verdict ladder of
+/// `docs/spec/preauth-tokens.md` §2.4. One variable per row against the sealed
+/// absent-record baseline, which is included as the in-process control.
+const MATRIX: &[Variant] = &[
+    Variant {
+        name: "matrix-baseline",
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "plaintext-current",
+        body: BodyMode::PlainCurrent,
+        pad: PadSource::None,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "plaintext-current-padded",
+        body: BodyMode::PlainCurrent,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "plaintext-legacy",
+        body: BodyMode::PlainLegacy,
+        pad: PadSource::None,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "plaintext-current-bare",
+        body: BodyMode::PlainCurrent,
+        pad: PadSource::None,
+        rupp: RuppMode::Bare,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "garbage-datagram",
+        body: BodyMode::Garbage,
+        pad: PadSource::None,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "ocr1-repeat",
+        body: BodyMode::Ocr1Again,
+        pad: PadSource::None,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "ocr1-badver-4",
+        body: BodyMode::Ocr1BadVersion(4),
+        pad: PadSource::None,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "ocr1-badver-6",
+        body: BodyMode::Ocr1BadVersion(6),
+        pad: PadSource::None,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag1",
+        record: RecordMode::Mismatch { tag: 1 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag2",
+        record: RecordMode::Mismatch { tag: 2 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag3",
+        record: RecordMode::Mismatch { tag: 3 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag4",
+        record: RecordMode::Mismatch { tag: 4 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag5",
+        record: RecordMode::Mismatch { tag: 5 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag6",
+        record: RecordMode::Mismatch { tag: 6 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag12",
+        record: RecordMode::Mismatch { tag: 0x12 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain50-tag12-13",
+        record: RecordMode::Mismatch50 {
+            tag0: 0x12,
+            tag1: 0x13,
+        },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-legacy32",
+        record: RecordMode::Legacy32,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag12-kex0",
+        kex: 0,
+        record: RecordMode::Mismatch { tag: 0x12 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag12-pad40",
+        pad: PadSource::Minus40,
+        record: RecordMode::Mismatch { tag: 0x12 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag0",
+        record: RecordMode::Mismatch { tag: 0 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag7",
+        record: RecordMode::Mismatch { tag: 7 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag8",
+        record: RecordMode::Mismatch { tag: 8 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag17",
+        record: RecordMode::Mismatch { tag: 0x11 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag19",
+        record: RecordMode::Mismatch { tag: 0x13 },
+        ..Variant::baseline()
+    },
+    // The kex field's own ladder: an exact-version compare would accept the
+    // server's configured id, which the join's `send` only hints at.
+    Variant {
+        name: "kex1-absent",
+        kex: 1,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "kex2-absent",
+        kex: 2,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "kex3-absent",
+        kex: 3,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "kex4-absent",
+        kex: 4,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag5-kex1",
+        kex: 1,
+        record: RecordMode::Mismatch { tag: 5 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag12-kex1",
+        kex: 1,
+        record: RecordMode::Mismatch { tag: 0x12 },
+        ..Variant::baseline()
+    },
+    // The box-echo layout fork: the 0.745 shape echoes both records.
+    Variant {
+        name: "echo745-tag12",
+        record: RecordMode::Mismatch { tag: 0x12 },
+        echo: EchoMode::Both,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "echo745-tag5",
+        record: RecordMode::Mismatch { tag: 5 },
+        echo: EchoMode::Both,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "box-noecho",
+        echo: EchoMode::None,
+        ..Variant::baseline()
+    },
+    // The kex-0 ladder: `kex = 0` selects the four built-in constants, which
+    // is the only path that needs no KeyRing material. Run with `--key`.
+    Variant {
+        name: "kex0-builtin-kb",
+        kex: 0,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "kex0-builtin-ka",
+        kex: 0,
+        half: SealHalf::ServerToClient,
+        ..Variant::baseline()
+    },
+    // The peer-key ladder with a `Failover` chain, so the box is opened: the
+    // join's `EphemeralEarlyPubKey` is the deployment's
+    // `RakNetEphemeralEarlyPublicKey` v1, the pair the four-key peer opens
+    // with; the document's `RakNetEarlyPublicKey` v5 is the static pair.
+    Variant {
+        name: "chain-eph-tag12",
+        key: KeySource::Ephemeral,
+        record: RecordMode::Mismatch { tag: 0x12 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-eph-tag12-ka",
+        key: KeySource::Ephemeral,
+        record: RecordMode::Mismatch { tag: 0x12 },
+        half: SealHalf::ServerToClient,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-eph-tag5",
+        key: KeySource::Ephemeral,
+        record: RecordMode::Mismatch { tag: 5 },
+        ..Variant::baseline()
+    },
+    // The post-open variables, in case the box opens and a later check drops
+    // the attempt: the box's endpoint words, the MTU cap and the capability
+    // word are only consumed after a successful open.
+    Variant {
+        name: "chain-eph-inner",
+        key: KeySource::Ephemeral,
+        addr: AddrSource::Inner,
+        record: RecordMode::Mismatch { tag: 0x12 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-eph-mtu",
+        key: KeySource::Ephemeral,
+        mtu: MtuSource::Reply,
+        record: RecordMode::Mismatch { tag: 0x12 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-eph-capsbase",
+        key: KeySource::Ephemeral,
+        caps: BASE_CAPS,
+        record: RecordMode::Mismatch { tag: 0x12 },
+        ..Variant::baseline()
+    },
+    // The box-key ladder, now that a mismatching chain yields `Failover` and
+    // the box is actually opened: peer-key source x digest half.
+    Variant {
+        name: "chain-tag12-ka",
+        record: RecordMode::Mismatch { tag: 0x12 },
+        half: SealHalf::ServerToClient,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag12-dockey",
+        key: KeySource::Document,
+        record: RecordMode::Mismatch { tag: 0x12 },
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag12-dockey-ka",
+        key: KeySource::Document,
+        record: RecordMode::Mismatch { tag: 0x12 },
+        half: SealHalf::ServerToClient,
+        ..Variant::baseline()
+    },
+    Variant {
+        name: "chain-tag12-docfirst",
+        key: KeySource::DocumentFirst,
+        record: RecordMode::Mismatch { tag: 0x12 },
+        ..Variant::baseline()
+    },
+    // The same shape minted from `--preauth-key` material; without that flag
+    // the row degrades to the absent record and is the control again.
+    Variant {
+        name: "chain-minted",
+        record: RecordMode::Minted,
+        ..Variant::baseline()
+    },
+];
+
 #[derive(Clone, Copy)]
 struct Variant {
     name: &'static str,
@@ -243,6 +549,21 @@ struct Variant {
     rupp: RuppMode,
     header_version: u8,
     box_version: u8,
+    body: BodyMode,
+    record: RecordMode,
+    echo: EchoMode,
+    half: SealHalf,
+}
+
+/// Which half of the derived pair seals the OCR2 box. The two-key client
+/// writer uses `digest[32..64]`; the four-key peer opens with the same half
+/// after its own derivation, so the other value is only a falsification row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SealHalf {
+    /// `digest[32..64]` — the client-to-server half.
+    ClientToServer,
+    /// `digest[0..32]` — the server-to-client half.
+    ServerToClient,
 }
 
 impl Variant {
@@ -259,8 +580,59 @@ impl Variant {
             rupp: RuppMode::Full,
             header_version: 3,
             box_version: 4,
+            body: BodyMode::Sealed,
+            record: RecordMode::Absent,
+            echo: EchoMode::Paired,
+            half: SealHalf::ClientToServer,
         }
     }
+}
+
+/// Which record bytes the sealed box echoes after the endpoint words.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EchoMode {
+    /// `len1 ‖ string1` (the 0.750 writer), or one zero byte when absent.
+    Paired,
+    /// `len0 ‖ string0 ‖ len1 ‖ string1` (the 0.745 capture's shape).
+    Both,
+    /// Nothing at all; the box ends after `addr_word`.
+    None,
+}
+
+/// What the attempt sends as the OCR2 payload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyMode {
+    /// The sealed 0x750 handshake box.
+    Sealed,
+    /// The plaintext (security-off) OCR2 body under the current id.
+    PlainCurrent,
+    /// The plaintext body under the legacy id (`0x07`).
+    PlainLegacy,
+    /// A datagram that is not an OCR2 at all: the receive-path control.
+    Garbage,
+    /// A second OCR1: proves the offline handler answers after the Reply 1.
+    Ocr1Again,
+    /// An OCR1 with an unsupported protocol version. A real RakNet peer
+    /// answers `Incompatible Protocol Version` (0x19), which distinguishes
+    /// "the peer parses and rejects" from "nothing reaches the peer".
+    Ocr1BadVersion(u8),
+}
+
+/// Which preauthentication record the header and box carry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordMode {
+    /// `A=0,len0=0` in the header and a zero echo byte in the box.
+    Absent,
+    /// A well-formed 33-byte chain whose token cannot match: the verifier
+    /// returns `Failover` when the tag has KeyRing material and `Fail`
+    /// otherwise (`docs/spec/preauth-tokens.md` §2.4).
+    Mismatch { tag: u8 },
+    /// A well-formed 50-byte chain (two mismatching records).
+    Mismatch50 { tag0: u8, tag1: u8 },
+    /// The legacy 32-byte form (implicit tag 6).
+    Legacy32,
+    /// Minted from CLI-supplied `PreAuthKey` material (`--preauth-key`).
+    Minted,
 }
 
 #[derive(Clone, Copy)]
@@ -296,6 +668,8 @@ enum PadSource {
     Minus71,
     /// Pad the inner OCR2 to `mtu - 40`, matching the writer's own target.
     Minus40,
+    /// Send the payload at its natural size.
+    None,
 }
 
 #[derive(Clone, Copy)]
@@ -309,6 +683,153 @@ enum RuppMode {
     Full,
     Bare,
     Empty,
+}
+
+/// Prints the public key material the join supplies (public values only) and
+/// whether the two fields carry the same bytes. Two fresh joins show whether
+/// the values are per-join or per-deployment.
+fn inspect_keys(
+    provider: &mut LiveTicketProvider<UreqTicketHttp, SystemTicketClock>,
+    credential: &SessionCredential,
+    target: &PlaceTarget,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for round in 0..2 {
+        let ticket = provider.place_ticket(credential, target)?;
+        let join = ticket.join();
+        let ephemeral = join.server_early_public_key();
+        let document = document_value(join, None);
+        let document_first = document_value(join, Some(()));
+        println!("join {round}:");
+        match ephemeral {
+            Some(key) => println!("  EphemeralEarlyPubKey  {}", hex(&key)),
+            None => println!("  EphemeralEarlyPubKey  absent"),
+        }
+        match &document {
+            Ok(key) => println!("  RakNetEarlyPublicKey  {}", hex(key)),
+            Err(error) => println!("  RakNetEarlyPublicKey  error: {error}"),
+        }
+        match &document_first {
+            Ok(key) => println!("  document first version {}", hex(key)),
+            Err(error) => println!("  document first version error: {error}"),
+        }
+        if let (Some(a), Ok(b)) = (ephemeral, document) {
+            println!("  equal: {}", a == b);
+        }
+        println!(
+            "  text = {}",
+            join.client_public_key_data().unwrap_or("<none>")
+        );
+        // A second join in the same run reveals per-join versus static values.
+        std::thread::sleep(Duration::from_millis(650));
+    }
+    Ok(())
+}
+
+/// The plaintext OCR1 payload: id, magic, protocol version 5, the RUPP opt-in
+/// byte, then zero padding to the MTU probe length.
+fn ocr1_datagram() -> Vec<u8> {
+    let payload_len = usize::from(CLIENT_MTU) - 28;
+    let mut payload = Vec::with_capacity(payload_len);
+    payload.push(ID_OCR1);
+    payload.extend_from_slice(&MAGIC);
+    payload.push(5);
+    payload.push(1);
+    payload.resize(payload_len, 0);
+    payload
+}
+
+/// The plaintext (security-off) OCR2 body: id, magic, server address, MTU,
+/// client GUID, supported version and capability word.
+fn plaintext_ocr2(
+    legacy: bool,
+    address: [u8; 4],
+    port: u16,
+    mtu: u16,
+    guid: u64,
+    caps: u64,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(46);
+    body.push(if legacy { 0x07 } else { ID_OCR2 });
+    body.extend_from_slice(&MAGIC);
+    body.push(4); // IPv4 address family discriminator
+    for octet in address {
+        body.push(!octet);
+    }
+    body.extend_from_slice(&port.to_be_bytes());
+    body.extend_from_slice(&mtu.to_be_bytes());
+    body.extend_from_slice(&guid.to_be_bytes());
+    body.extend_from_slice(&36u32.to_be_bytes());
+    body.extend_from_slice(&caps.to_be_bytes());
+    body
+}
+
+/// A datagram that is not an OCR2: the receive-path control.
+fn garbage_datagram(seed: u64) -> Vec<u8> {
+    let mut state = seed | 1;
+    let mut out = Vec::with_capacity(160);
+    for _ in 0..160 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push(state as u8);
+    }
+    out[0] = 0x42;
+    out
+}
+
+/// A well-formed record whose tokens cannot match any KeyRing key, so the
+/// verifier's verdict is `Failover` when the tag resolves and `Fail` when it
+/// does not (`docs/spec/preauth-tokens.md` §2.4).
+fn mismatch_record(mode: RecordMode) -> MintedRecord {
+    /// Distinguishes rows minted inside one process even when the clock's
+    /// granularity is coarser than a nanosecond.
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut prefix = [0u8; 16];
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(1)
+        ^ serial.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    prefix[..8].copy_from_slice(&nanos.to_le_bytes());
+    prefix[8..].copy_from_slice(&0x5A5A_A55A_0BAD_F00Du64.to_le_bytes());
+    let token = |salt: u8| {
+        let mut out = [0u8; 16];
+        let mut state = nanos ^ 0x9E37_79B9_7F4A_7C15 ^ (u64::from(salt) << 56);
+        for chunk in out.chunks_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            chunk.copy_from_slice(&state.to_le_bytes()[..chunk.len()]);
+        }
+        out
+    };
+    let mut string0 = prefix.to_vec();
+    let mut string1 = prefix.to_vec();
+    match mode {
+        RecordMode::Mismatch { tag } => {
+            string0.push(tag);
+            string0.extend_from_slice(&token(1));
+            string1.extend_from_slice(&token(6));
+        }
+        RecordMode::Mismatch50 { tag0, tag1 } => {
+            string0.push(tag0);
+            string0.extend_from_slice(&token(2));
+            string0.push(tag1);
+            string0.extend_from_slice(&token(3));
+            string1.extend_from_slice(&token(6));
+        }
+        RecordMode::Legacy32 => {
+            string0.extend_from_slice(&token(6));
+            string1.extend_from_slice(&token(6));
+        }
+        RecordMode::Absent | RecordMode::Minted => {}
+    }
+    MintedRecord {
+        outer_tag: 0x12,
+        string0,
+        string1,
+    }
 }
 
 fn one_attempt(
@@ -337,13 +858,7 @@ fn one_attempt(
 
     // OCR1 with the RUPP opt-in byte the 0.750 client writes after the
     // protocol version.
-    let payload_len = usize::from(CLIENT_MTU) - 28;
-    let mut ocr1 = Vec::with_capacity(payload_len);
-    ocr1.push(ID_OCR1);
-    ocr1.extend_from_slice(&MAGIC);
-    ocr1.push(5);
-    ocr1.push(1);
-    ocr1.resize(payload_len, 0);
+    let ocr1 = ocr1_datagram();
     socket.send(&rupp(&token, inner_ip, port, &ocr1))?;
 
     let start = Instant::now();
@@ -355,11 +870,12 @@ fn one_attempt(
         let (framing, payload) = strip_rupp(&datagram);
         if payload.first() == Some(&ID_REPLY1) && payload.len() >= 28 {
             let mtu = u16::from_be_bytes([payload[26], payload[27]]);
-            reply1 = Some((framing, mtu));
+            let guid = u64::from_be_bytes(payload[17..25].try_into().unwrap_or([0; 8]));
+            reply1 = Some((framing, mtu, guid));
             break;
         }
     }
-    let Some((reply1_framing, reply_mtu)) = reply1 else {
+    let Some((reply1_framing, reply_mtu, reply1_guid)) = reply1 else {
         return Ok(format!("{:<26} no Reply 1", variant.name));
     };
 
@@ -399,22 +915,41 @@ fn one_attempt(
         SecondU64::Random => compute_guid(),
         SecondU64::Zero => 0,
     };
-    let record = preauth.map(|preauth| mint_record(preauth, variant, peer_key));
-    let datagram = seal_ocr2(Ocr2Params {
-        keypair: &keypair,
-        peer_key: &peer_key,
-        variant,
-        mtu,
-        addr: peer_addr,
-        port: peer_port,
-        second,
-        record: record.as_ref(),
-    })?;
+    let record = match variant.record {
+        RecordMode::Absent => None,
+        RecordMode::Minted => preauth.map(|preauth| mint_record(preauth, variant, peer_key)),
+        other => Some(mismatch_record(other)),
+    };
+    let mut datagram = match variant.body {
+        BodyMode::Sealed => seal_ocr2(Ocr2Params {
+            keypair: &keypair,
+            peer_key: &peer_key,
+            variant,
+            mtu,
+            addr: peer_addr,
+            port: peer_port,
+            second,
+            record: record.as_ref(),
+        })?,
+        BodyMode::PlainCurrent => {
+            plaintext_ocr2(false, peer_addr, peer_port, mtu, second, variant.caps)
+        }
+        BodyMode::PlainLegacy => {
+            plaintext_ocr2(true, peer_addr, peer_port, mtu, second, variant.caps)
+        }
+        BodyMode::Garbage => garbage_datagram(second),
+        BodyMode::Ocr1Again => ocr1.clone(),
+        BodyMode::Ocr1BadVersion(version) => {
+            let mut payload = ocr1.clone();
+            payload[17] = version;
+            payload
+        }
+    };
     let inner_target = match variant.pad {
         PadSource::Minus71 => usize::from(mtu).saturating_sub(71),
         PadSource::Minus40 => usize::from(mtu).saturating_sub(40),
+        PadSource::None => 0,
     };
-    let mut datagram = datagram;
     if datagram.len() < inner_target {
         datagram.resize(inner_target, 0);
     }
@@ -461,7 +996,12 @@ fn one_attempt(
             row.push_str(" <reply2>");
         }
     }
-    row.push_str(&format!(" ocr2={}", hex(&hash[..8])));
+    let peer_hash = Sha256::digest(peer_key);
+    row.push_str(&format!(
+        " r1guid={reply1_guid:016x} peer={} ocr2={}",
+        hex(&peer_hash[..4]),
+        hex(&hash[..8])
+    ));
     Ok(row)
 }
 
@@ -517,16 +1057,27 @@ fn seal_ocr2(params: Ocr2Params<'_>) -> Result<Vec<u8>, Box<dyn std::error::Erro
     let complement = !u32::from_le_bytes(addr);
     plaintext.extend_from_slice(&complement.to_be_bytes());
     plaintext.extend_from_slice(&port.swap_bytes().to_be_bytes());
-    match record {
-        Some(record) => {
+    match (record, variant.echo) {
+        (Some(record), EchoMode::Both) => {
+            plaintext.push(u8::try_from(record.string0.len())?);
+            plaintext.extend_from_slice(&record.string0);
             plaintext.push(u8::try_from(record.string1.len())?);
             plaintext.extend_from_slice(&record.string1);
         }
-        None => plaintext.push(0),
+        (Some(record), _) => {
+            plaintext.push(u8::try_from(record.string1.len())?);
+            plaintext.extend_from_slice(&record.string1);
+        }
+        (None, EchoMode::None) => {}
+        (None, _) => plaintext.push(0),
     }
     header[box_len_at..box_len_at + 2].copy_from_slice(&(plaintext.len() as u16).to_be_bytes());
 
-    let (_, seal_key) = keypair.derive(peer_key)?;
+    let (k_a, k_b) = keypair.derive(peer_key)?;
+    let seal_key = match variant.half {
+        SealHalf::ClientToServer => k_b,
+        SealHalf::ServerToClient => k_a,
+    };
     let mut nonce = [0u8; 12];
     nonce[..8].copy_from_slice(&NONCE_BASE.to_le_bytes());
     nonce[8..].copy_from_slice(b"mber");
@@ -707,6 +1258,38 @@ mod tests {
             hex("8899aabbccddeeff0011223344556677 998332a5383a3b150547a8e1dcece0c7")
         );
         assert_eq!(record.outer_tag, 0x12);
+    }
+
+    /// The falsification rows must stay well-formed: the OCR2 parser's verdict
+    /// depends on the record *length* (`33`/`50`/`32`), and a row whose record
+    /// silently shrank would test the `Fail` path instead of `Failover`
+    /// (`docs/spec/preauth-tokens.md` §2.4).
+    #[test]
+    fn the_mismatch_records_keep_their_wire_shapes() {
+        let one = mismatch_record(RecordMode::Mismatch { tag: 0x12 });
+        assert_eq!(one.string0.len(), 33);
+        assert_eq!(one.string1.len(), 32);
+        assert_eq!(one.string0[16], 0x12);
+        assert_eq!(one.string1[..16], one.string0[..16]);
+
+        let two = mismatch_record(RecordMode::Mismatch50 {
+            tag0: 0x12,
+            tag1: 0x13,
+        });
+        assert_eq!(two.string0.len(), 50);
+        assert_eq!(two.string0[16], 0x12);
+        assert_eq!(two.string0[33], 0x13);
+        assert_eq!(two.string1.len(), 32);
+
+        let legacy = mismatch_record(RecordMode::Legacy32);
+        assert_eq!(legacy.string0.len(), 32);
+        assert_eq!(legacy.string1.len(), 32);
+        assert_eq!(legacy.outer_tag, 0x12);
+
+        // Two rows minted in the same process must not share a token: a
+        // repeated digest is the parser's `Dupe` verdict, a different path.
+        let again = mismatch_record(RecordMode::Mismatch { tag: 0x12 });
+        assert_ne!(again.string0, one.string0);
     }
 }
 

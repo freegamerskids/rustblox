@@ -12,6 +12,16 @@
 > can ship today. Do not guess, fake or hard-code a chain. §9 records the
 > experiments and their limits.
 >
+> **Update (2026-12-12, later).** The verdict mechanics were re-read and one
+> point in the table below is now known to be too strong: `Failover` (a
+> well-formed record with a wrong or unavailable key) **continues** into the
+> kex gate and the box open, exactly like `Pass`; only `Fail` (malformed
+> length, or the gate-on absent record) returns before decryption. A live
+> 40-row matrix using mismatching 33/50-byte chains therefore did open the box
+> stage for the first time, and was still silent, which points at the peer's
+> four-key key material rather than at the chain. See
+> `join-security.md` §8.4 and §2.4 step 5. Everything else below stands.
+>
 > **Update (2026-12-12, §9.5).** A 13-row live matrix that varied the endpoint,
 > every key the join supplies, `kex = 0` with the four built-in keys, the
 > MTU/padding target, the capability word, the connection id, the RUPP framing
@@ -358,20 +368,33 @@ on it through the table at 0x102bbc64c to the strings at
 
 | Value | String | Meaning in the parser |
 |------:|--------|-----------------------|
-| 0 | `Preauth-Fail` | no key material / empty record / malformed length; the attempt fails |
+| 0 | `Preauth-Fail` | malformed length (not 32/33/50, or a 32-byte form while the legacy flag is set) or the gate-on absent record; the attempt **returns before decryption** |
 | 1 | `Preauth-Pass` | all records matched; proceed |
-| 2 | `Preauth-Failover` | records well-formed, digest mismatch; the parser proceeds (fallback path) |
-| 3 | `Preauth-Dupe` | the computed digest was already in the connection's recent-digest set; duplicate handling (`Preauth-Dupe-Drop` exists for the drop case) |
+| 2 | `Preauth-Failover` | record well-formed, digest mismatch **or no key material for the tag**; the parser **proceeds to the kex gate and the box open** |
+| 3 | `Preauth-Dupe` | the computed digest was already in the connection's recent-digest set; the parser also proceeds, after logging `mac was previously used but did not create active rss` |
 
 Notes:
 
 - The gate byte at `conn+0x8c0` short-circuits to `Pass` when it is not 1.
   A server that does not enable preauth therefore accepts an empty record.
+- The length gate precedes the chain walk: `33`/`50` are always walked, `32`
+  only while the legacy flag at `0x10771ccb8` is clear, anything else is
+  `Fail`. A *missing* KeyRing version does **not** return `Fail`: the walk
+  records "no match" and the wrapper maps that to `Failover`.
+- `Fail` is the only verdict that returns early. `Pass`, `Failover` and
+  `Dupe` all continue into the key-exchange gate and the sealed box. The
+  `Preauth-Failover` handler (N1 0x102bbb675) builds the verdict string, logs
+  it, and falls through to the same continuation as `Preauth-Pass`
+  (0x102bbb64d → 0x102bbb6b0); `Preauth-Dupe` jumps there directly. So a
+  mismatching record is **not** equivalent to the absent form, and it is a
+  legitimate (if blunt) probe of the box stage — see
+  `join-security.md` §8.4, where every mismatching row was still silent,
+  which is what moved the remaining suspicion to the peer's four-key key
+  setup. It is still not a success path: nothing about `Failover` makes the
+  peer accept the join, and our client must never mint one as a pass.
 - On success the wrapper inserts the 16-byte digest into a set at
   `conn+0x8a8`; a second identical digest returns `Dupe`. This is an
   anti-replay check scoped to one connection object.
-- `Failover` is not a successful verification: it is the parser's cue to
-  continue through a fallback path. Our client must never rely on it.
 - The "duplicate" key is the *computed digest*, so replaying a captured
   `string0` on the same connection yields `Dupe` even though the token
   matches.
@@ -501,7 +524,7 @@ The verifier checks both records with the same message; either mismatch is
 | `len0 = 0` with the gate on | 0 (`Fail`) |
 | `len0 = 34`, or any length other than 32/33/50 | 0 (`Fail`) |
 | `len0 = 32` with the legacy flag set | 0 (`Fail`) |
-| tag present in no allowed KeyRing version | 0 (`Fail`) |
+| tag present in no allowed KeyRing version | 2 (`Failover`) — the key lookup returns empty and the walk records "no match"; the wrapper maps that to `Failover`, not `Fail` (§2.4) |
 | `string0` valid but `string1` absent | header still passes; the echo is not verified |
 
 Only the header token affects acceptance; the `string1` rows are included so
