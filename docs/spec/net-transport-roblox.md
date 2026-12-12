@@ -405,6 +405,97 @@ first connected message only after it has received a frame from the client, or
 after a short grace period, so that a lost Reply 2 does not leave a half-open
 state.
 
+### 5.6a RUPP edge envelope (live observation, 2026-12-12)
+
+A live game server is reached through the public `UdmuxEndpoints` relay, not
+through the private `MachineAddress` also carried in the join response. Every
+datagram the official client exchanges with that relay is prefixed with a
+small type/length/value header. This section records what a live capture of
+the official client (0.745, owned harness, black-box UDP observation) and a
+live exchange of our own client show. It is the layer below RakNet.
+
+| Field | Encoding | Confidence |
+|:------|:---------|:-----------|
+| marker | `01 00` | HIGH |
+| `header_len` | `u16be`, the **total** header length including marker and this field | HIGH |
+| TLV | `tag u8`, `length u8`, `value[length]` | HIGH |
+| payload | the inner RakNet (or QUIC) datagram | HIGH |
+
+`header_len` counts the whole header, not the TLV list: a header carrying a
+19-byte token TLV and an 8-byte endpoint TLV is `01 00 00 1F` followed by 27
+bytes, and the payload begins at byte 31. A decoder that treats the field as a
+TLV-list length strips four payload bytes and cannot complete the handshake.
+This was the first live failure our client hit.
+
+Observed TLVs:
+
+| Tag | Length | Value | Direction | Confidence |
+|:---:|:------:|:------|:----------|:-----------|
+| `0x01` | `0x11` | one version byte (`1` join, `2` server-assigned) and a 16-byte opaque token | both | HIGH |
+| `0x02` | `0x06` | four IPv4 bytes and `u16be` port (the inner RCC endpoint) | client→edge; edge→client in some sessions | MED |
+| other | any | unknown and must be skipped, not interpreted | — | LOW |
+
+- The RakNet token is the join script's `TokenValue` (16-byte standard
+  base64). The RbxTransport token is `NetStackTokenValue`, a different
+  16-byte value from the same response. Using the wrong one leaves the edge
+  silent. HIGH for the mapping (verified by an exchange that only answered
+  after the correct field was used).
+- The endpoint TLV value is `MachineAddress` as four IPv4 bytes followed by
+  `ServerPort` as `u16be`, not the relay's own address. HIGH for the live
+  RakNet capture.
+- The edge may answer with a **bare RakNet datagram** (no RUPP prefix) or with
+  a four-byte `01 00 00 04` header. Our client received a bare
+  `0x7E` Open Connection Reply 1; the official client's capture shows the
+  four-byte form for the same message. A receiver must accept both; HIGH.
+- The server's reply header carries a token version `2` value in TLV1. The
+  official client keeps stamping its version `1` join token in every outbound
+  header, before and after that reply; a wrapper must not adopt the version-2
+  value as its send token. HIGH from the same capture.
+
+The relay dial target differs by transport:
+
+| Transport | Target | Confidence |
+|:----------|:-------|:-----------|
+| RakNet | `UdmuxEndpoints[0]` address and port | HIGH |
+| RbxTransport (QUIC) | `UdmuxEndpoints[0]` address and `NetStackPort` | MED (public write-up plus live QUIC Retry) |
+
+`MachineAddress` is a datacenter-private address; dialling it from a client
+times out even though the join response advertises it. This is why a live
+RakNet join needs the RUPP wrapper; a rustblox-to-rustblox session can keep
+using the bare form.
+
+#### 5.6a.1 RakNet handshake against the live edge
+
+The live edge answers `0x7B` Open Connection Request 1 with a bare `0x7E`
+Reply 1 (negotiated MTU 1243 in one sample; 1200 in another) once the RUPP
+header carries the join token. A **plaintext** `0x78` Open Connection
+Request 2 is then silently dropped: no Reply 2 arrives, with the exact
+46-byte field layout in 5.5. The official client's OCR2 in the same session
+is padded to the MTU and its bytes after the magic are high entropy, matching
+the "encrypted tail" note in 5.5. The cipher, key derivation and nonce law
+for that tail are **OPEN**; a plaintext-only client reaches Reply 1 and stops.
+
+The RbxTransport path is a separate QUIC listener. A probe with a
+standard QUIC v1 Initial (ALPN `h3` and `rbx-rtcio` both tried), the join's
+`NetStackTokenValue` in TLV1, the RCC endpoint in TLV2 and the qdmux SNI
+grammar `{token-hex}-{rccIp-hex}-{rccPort-hex}.{vip-hex}.qdmux.roblox.com`
+receives a QUIC **Retry** from the edge; the post-Retry Initial is
+acknowledged and the server then sends no ServerHello or Handshake packet.
+The Retry's RUPP header carries a version-2 token, but keeping the join-time
+token in outbound headers is what produces the acknowledgement. Whether the
+silence after the ACK is a ClientHello-fingerprint gate, a missing
+WebTransport listener behind the edge, or a required custom TLS extension
+(`0xFF00`, eight capability bytes; `NetStackConfig.caps` is such a word) is
+OPEN. [INFERENCE] from a public write-up: the native ClientHello is
+fingerprint-parity (two ciphers, fourteen extensions, no GREASE) and the
+browser path only accepts HTTP/3, so a generic QUIC client is not enough.
+
+The official client's RakNet application handshake (same capture) reaches
+`Connection accepted`, creates a replicator, then receives disconnect reason
+`280` ("Disconnected from game, please reconnect") about 2.5 s after the
+transport handshake. The server-side reason is not public; `[INFERENCE]`
+it is a session/attestation verdict rather than a transport failure.
+
 ### 5.7 Connection Request
 
 `0x09`, client to server:
@@ -928,10 +1019,12 @@ Studio or Player. It is the only product-level discriminator in the plaintext
 handshake. It is not a security boundary.
 
 Current live Roblox traffic encrypts/seals application payloads after the
-handshake and wraps datagrams in RUPP for its edge. This spec does not define
-either. A rustblox peer that receives a sealed or RUPP-wrapped datagram MUST
-treat it as unsupported and MUST NOT guess at the plaintext. The `0x8A`
-ticket is likewise opaque.
+handshake and wraps datagrams in RUPP for its edge. Section 5.6a defines the
+RUPP framing from live observation and `rbx-net` implements it in
+`crates/rbx-net/src/roblox/rupp.rs`; the sealing keys and the encrypted OCR2
+tail remain undefined. A rustblox peer that receives a sealed datagram it
+cannot authenticate MUST treat it as unsupported and MUST NOT guess at the
+plaintext. The `0x8A` ticket is likewise opaque.
 
 ## 8. Session layer
 
@@ -2856,3 +2949,30 @@ without touching the state machines. The Rust wire shapes that are not
 inferences (`0x8A` current field order, `0x93` `u16` lengths, `0x9B` field
 order, `0x83` framing, `0x16` length layout) follow the MED/current tables in
 sections 8 and 9.
+
+## 18. Implementation notes: RUPP envelope (2026-12-12)
+
+`rbx-net`'s `roblox::rupp` module implements section 5.6a:
+
+- `RuppHeader::phase1` builds `01 00 | u16be total_len | token TLV | endpoint
+  TLV`; `RuppHeader::decode` accepts a header whose token TLV version is 1 or
+  2, preserves TLV `0x02` as the endpoint, and keeps unknown TLVs in
+  `extra`.
+- `RuppTransport` wraps another `Transport`: it appends the header to every
+  outgoing datagram, strips a received header, records the newest TLV `0x02`
+  as the endpoint echo, and records a version-2 TLV1 in `server_token`
+  without ever adopting it as the send token. A received datagram without
+  the marker is passed through unchanged, so a rustblox server and the live
+  edge share one transport path.
+- Live client wiring (`crates/player/src/engine/live.rs::live_endpoint`)
+  prefers `UdmuxEndpoints[0]` plus `TokenValue` when both are present and
+  otherwise dials the first advertised address directly. The inner endpoint
+  TLV is `MachineAddress:ServerPort`.
+- Synthetic vectors cover the 31-byte phase-1 header, the token-only header,
+  version-2 tokens, unknown TLVs, payload preservation, every truncation and
+  a memory-pair round trip.
+
+What is deliberately absent: the encrypted OCR2 tail, the AEAD seal over
+application datagrams, the RbxTransport QUIC layer and the 0x9B challenge
+solver. A plaintext client reaches Reply 1 against the live edge and no
+further. See section 5.6a.1 for the observation and the open questions.

@@ -37,6 +37,7 @@ pub mod join;
 pub mod messages;
 pub mod physics;
 pub mod remote;
+pub mod rupp;
 pub mod session;
 pub mod transport;
 pub mod visual;
@@ -71,6 +72,10 @@ pub use remote::{
     RemoteDelivery, RemoteError, RemoteGraph, RemoteInstance, RemoteInstances, RemoteKind,
     RemoteLane, RemoteLimits, RemotePayload, RemoteRole, RemoteService, RemoteTable, RemoteTableId,
     RemoteValue, RemoteWarning, remote_schema, with_remote_events,
+};
+pub use rupp::{
+    ENDPOINT_VALUE_LEN, MAX_HEADER_BYTES, RUPP_MARKER, RuppError, RuppHeader, RuppTransport,
+    TAG_ENDPOINT, TAG_TOKEN, TOKEN_VALUE_LEN,
 };
 pub use session::{
     ChallengePolicy, ClientConfig, ClientEvent, ClientJoinInfo, ClientSession, REJECT_LINGER_MS,
