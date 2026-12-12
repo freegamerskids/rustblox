@@ -1,0 +1,616 @@
+# Join ticket encryption and the RtcIo security key
+
+Status: binary-recovered behavioural/algorithmic spec. Pins: desktop
+`RobloxPlayer` 0.750.0.7502041 (127,835,808 bytes, Mach-O x86_64) and the
+Android `libroblox.so` from `com.roblox.client` 2.748.0.1527
+(`/tmp/apkx/lib/x86_64/libroblox.so`, 118,268,784 bytes), plus two fresh live
+Game Join responses captured 2026-12-12. The desktop image is the reference
+unless a row says Android; every claim carries an address, a wire observation
+or a labelled inference. No pseudocode is reproduced; layouts, algorithms and
+constants only.
+
+Scope: the top-level `joinTicket` object in the Game Join response, how the
+client turns it into session material (a decrypted JSON of server fields), what
+that plaintext contains, and where the `0x8A` join message's `security_key`,
+`crypto_hash` and body encryption come from on the RakNet and RtcIo paths. It
+supersedes `join-security.md` §3.1/§3.2 where they differ, and answers the
+question left open there: **over RtcIo the `0x8A` body is not encrypted.**
+
+Confidence labels: **HIGH** = read out of the image and/or observed on the wire;
+**MED** = one strong path, not observed end to end; **LOW/OPEN** = inferred or
+unresolved. "Live" means a fresh join response fetched in this study (values are
+described, never copied).
+
+## 1. Verdict
+
+1. The join response's `joinTicket` is
+   `{ SerializedClientFields, EncryptedServerFields }`; it has **no** top-level
+   signature field. `EncryptedServerFields` is
+   `{ ephPubKey, nonce, ciphertext, tag }` (HIGH: live response and
+   `joinTicket` consumers at desktop `0x10583b7dc`).
+2. `SerializedClientFields` is standard base64 of a JSON document of the join's
+   client-side fields (it contains `ClientPublicKeyData`, `EphemeralEarlyPubKey`,
+   `NetStackConfig`, `SessionId`, `UserId`, …) (HIGH: base64-decoded live value;
+   desktop producer `0x10583b7dc`, consumer `0x10555d33b`).
+3. `EncryptedServerFields` is decrypted with
+   **ECDH on NIST P-256 → HKDF-SHA256 (salt = 32 zero bytes, info =
+   `"ServerFields"`) → AES-256-GCM** (nonce 12 B, tag 16 B, no AAD). The plaintext
+   is a JSON document of server fields (`Timestamp`, `SessionId`,
+   `APIsecurityToken`, `UserId`, …) (HIGH for mechanism; the live `ephPubKey` is a
+   valid P-256 point; synthetic vector in §9.1).
+4. The client's ephemeral P-256 **private scalar** is a base64 32-byte String
+   held in the network peer's join settings (desktop `[peer+0x5b50]+0x1090`,
+   Android `[peer+0x5af8]+0x1090`) and is consumed only when the `0x90` join
+   info is built (HIGH for the call chain). **Its provenance is the open
+   question** (§5): it is not any of the six KeyRing applications and it is not
+   sent in the standard join body. It must reach the join service by a channel
+   outside the standard body or be derivable from a shared per-join value; §5.4
+   lists the experiments that decide it.
+5. **On RtcIo the `0x8A` body is plaintext.** The body cipher call is guarded by
+   the same "is RbxTransport" predicate as the transport selection, and is
+   skipped when the client uses `UseRbxTransportClient`
+   (desktop `0x1057c41c9`–`0x1057c41f4`). The `security_key` and `crypto_hash`
+   fields are still written, from build constants and from a hash of the join
+   ticket (§6).
+6. The `0x8A` `security_key` is a **build constant** derived at send time from a
+   40-byte literal, not join material; the `crypto_hash` is a 32-byte value
+   derived from the client ticket bytes (§6.4, §6.5).
+7. The ticket is processed when the client builds the `0x90` join info, in this
+   order: parse → key present → decrypt → timestamp window → signature →
+   duplicate suppression. The decrypted fields are merged into the join data
+   (`0x10583e877`), so later consumers (`0x8A`'s `SessionId`, `UserId`) see the
+   server-supplied values (HIGH for the merge; MED for which fields the `0x8A`
+   reads after the merge).
+
+## 2. The object in the join response
+
+Live shape, two fresh joins (2026-12-12):
+
+| Field | Encoding | Decoded size | Notes |
+|---|---|---:|---|
+| `joinTicket.SerializedClientFields` | base64, 3,784–3,792 chars | 2,838–2,844 B | JSON; keys include `ClientPublicKeyData`, `EphemeralEarlyPubKey`, `NetStackConfig`, `NetStackPort`, `TokenValue`, `SessionId`, `UserId`, `PlaceId`, `GameId`, `UniverseId` |
+| `joinTicket.EncryptedServerFields.ephPubKey` | base64, 88 chars | **64 B** | raw P-256 `X‖Y`, no `0x04`; validated on-curve live |
+| `…nonce` | base64, 16 chars | **12 B** | GCM nonce |
+| `…ciphertext` | base64, 3,500–3,512 chars | 2,624–2,634 B | GCM ciphertext, length = plaintext |
+| `…tag` | base64, 24 chars | **16 B** | GCM tag |
+
+The client's extractor (desktop `0x10583b7dc`, called from the `0x90` builder)
+reads exactly: `SerializedClientFields`, `EncryptedServerFields`, then
+`ephPubKey`, `nonce`, `ciphertext`, `tag`, and requires every one to be a
+non-empty string (`SerializedClientFields` only gates the parse). The struct it
+returns is five 24-byte strings (`SerializedClientFields`, `ephPubKey`, `nonce`,
+`ciphertext`, `tag`) plus a success byte at `+0x78`; a sibling consumer uses the
+same fields for interstitial-ad eligibility (desktop `0x10555ce28`).
+
+`SerializedClientFields` is not a container: it is the client-field JSON that
+the join service serialised and signed. Its byte string (not its parsed JSON) is
+the message the signature covers (§4.7).
+
+## 3. Where the client processes it
+
+The `0x90` builder desktop `0x10583f08a` (Android `0x6163436`) is the only path
+that consumes `__joinTicket`. Return statuses and the corresponding
+`JoinTicketV2_*` telemetry names:
+
+| Status | Telemetry event | Cause (address) |
+|---:|---|---|
+| 0 | `JoinTicketV2_Success` | all checks passed (`0x10583fb84`) |
+| 1 | `JoinTicketV2_NotPresent` | no `__joinTicket` or empty (`0x10583f13f`, `0x10583f1a5`) |
+| 2 | `JoinTicketV2_Attempted` / `NotEnrolled` | `UserId` missing (`0x10583f354`) or ≤ 0 (`0x10583f32a`) |
+| 3 | `JoinTicketV2_ParseError` | extractor failed, e.g. a missing subfield (`0x10583f45c`) |
+| 4 | `JoinTicketV2_KeyMissing` | base64 ephemeral-scalar argument empty (`0x10583f9ef`) |
+| 5 | `JoinTicketV2_DecryptError` | ECDH/HKDF/GCM open failed (`0x10583f7ff`) |
+| 6 | `JoinTicketV2_TimestampExpired` | `Timestamp` outside ±tolerance (`0x10583f8da`; check `0x10583e73e`) |
+| 7 | `JoinTicketV2_SignatureInvalid` | ECDSA verify failed (`0x10583fc0d`) |
+| 8 | `JoinTicketV2_Duplicate` | signature/ticket already seen (`0x10583fc40`) |
+
+The telemetry table is at `0x10764af08`; the builder references its entries
+directly (`0x10583f3e9`, `0x10583f475`, `0x10583f7b0`, `0x10583f880`, …). The
+tolerance used by the timestamp check is the flag
+`JoinTicketV2TimestampToleranceSec` (VMA `0x106d215cb`, read through
+`0x1077733e0`); the check accepts `now - timestamp` within ±that many seconds
+(`0x10583e7fe`–`0x10583e824`).
+
+## 4. Decryption
+
+### 4.1 Inputs
+
+The decrypt call (desktop `0x105a5e70a`; Android `0x63336bf`) takes five
+arguments, in this order:
+
+```
+arg1 = ciphertext  (bytes, arbitrary length)
+arg2 = ephPubKey   (bytes; 64 = raw X‖Y, otherwise used verbatim)
+arg3 = nonce       (must be 12 bytes)
+arg4 = tag         (must be 16 bytes)
+arg5 = client private scalar (must be 32 bytes, base64-decoded by the caller)
+```
+
+The length checks are at `0x105a5e72f`–`0x105a5e74e`: nonce `== 0xc`, tag
+`== 0x10`, scalar `== 0x20`. A wrong length returns an empty result, never an
+exception.
+
+### 4.2 P-256 key reconstruction (HIGH)
+
+The two keys are built with OpenSSL 3's provider API, both with
+`group = "prime256v1"`:
+
+* Client private: `BN_bin2bn(arg5, 32)` → `EVP_PKEY_fromdata(priv=BN)`
+  (desktop `0x105a5e7bb`, `0x102107350`; strings `"priv"` `0x106ac2b39`,
+  `"prime256v1"` `0x106ac9966`).
+* Server public: if `len(ephPubKey) == 64`, prepend `0x04` (uncompressed point)
+  and use 65 bytes; otherwise pass the bytes unchanged (so a 33-byte compressed
+  point would also work) (`0x105a5f75f`, checks `0x105a5f788`).
+* Shared secret: `EVP_PKEY_derive` (default EC KDF), 32-byte X coordinate
+  (`0x1021a00f0` set-peer, `0x1021a0100` derive).
+
+Live confirmation: the 64-byte `ephPubKey` of a fresh join satisfies the P-256
+curve equation (checked offline), and the sizes match the checks.
+
+### 4.3 KDF (HIGH)
+
+```
+IKM  = shared secret (32 bytes)
+salt = 32 bytes of 0x00   (constant block at 0x1069a7c90, length 0x20)
+info = "ServerFields"     (12 bytes, 0x1069a7c77)
+PRF  = HKDF, digest SHA256 (EVP_KDF_fetch("HKDF"), params "digest","key","salt","info")
+L    = 32 bytes           → AES key
+```
+
+Evidence: `"HKDF"` `0x106acd117`, `"digest"`, `"SHA256"` `0x1069a7c70`, `"key"`,
+`"salt"` with length 0x20, `"info"` with `"ServerFields"` and length 0xc
+(desktop `0x105a5ed0e`–`0x105a5ee3a`; Android `0x6333d0a`–`0x6333e31`).
+
+### 4.4 AEAD (HIGH for AES-GCM, MED for the exact key size)
+
+The cipher is `AES-GCM` (the cipher object's implementation strings are
+`aesni_gcm_init_key` and `aes_gcm_tls_cipher` in `crypto/evp/e_aes.c`, desktop
+`0x10218a3f0`, `0x10218a560`). Setup: `EVP_CIPHER_CTX_new`, init with the
+32-byte HKDF key, `SET_IVLEN(12)`, `SET_TAG(tag,16)`, one `DecryptUpdate` with
+the ciphertext, `DecryptFinal`. There is **no AAD update call** — the AAD is
+empty. The cipher object's key-length field is `0x20` and its IV-length field
+is `0x0c` (struct at `0x10742c970`, offsets +8 and +0xc), so this is
+AES-256-GCM with a 12-byte nonce (HIGH).
+
+### 4.5 Plaintext JSON (HIGH for the key set; MED for types)
+
+The decrypted bytes are a JSON object. The client parses it at desktop
+`0x10583d18d` and merges it into the join data at `0x10583e877`. Keys read by
+the parser (addresses of the name literals in brackets):
+
+| Key | Type | Key | Type |
+|---|---|---|---|
+| `Timestamp` | string (parsed clock value) | `SerializedClientFieldsSignature` | string (base64 64-byte ECDSA sig) |
+| `UserId` | int | `UserName` | string |
+| `DisplayName` | string | `HasVerifiedBadge` | bool |
+| `DomainUserId` | int | `UserIdMode` | int |
+| `GameLocale` | string | `UgcLocaleId` | string |
+| `SuperSafeChat` | bool | `CharacterAppearance` | string |
+| `MembershipType` | string | `HasRobloxSubscription` | bool |
+| `AgeChecked` | int | `AccountAge` | int |
+| `IsUnder13` | bool | `GameChatType` | string |
+| `WhoCanWhisperChatWithMeInExperiences` | string | `SessionId` | string |
+| `FollowUserId` | int | `CharacterAppearanceId` | int |
+| `CountryCode` | string | `AlternateName` | string |
+| `VerifiedAMP` | bool | `PrivateServerID` | string |
+| `PrivateServerOwnerID` | int | `PartyId` | string |
+| `MatchmakingAttributes` | string | `GameInstanceIsolationTag` | string |
+| `PlaceVersion` | int | `ServerClaimedTime` | int |
+| `APIsecurityToken` | string | `Rm3Tier0CadenceSeconds` | int (flag-gated) |
+| `BotScore` | number (optional) | `EventId` | string |
+
+The client's internal struct offsets (for evidence only): `UserId +0x68`,
+`UserName +0x30`, `DisplayName +0x48`, `HasVerifiedBadge +0x60`,
+`DomainUserId +0x70`, `UserIdMode +0x78`, `LocaleId +0x80`,
+`SuperSafeChat +0xa0`, `CharacterAppearance +0xa8`, `MembershipType +0xc0`,
+`HasRobloxSubscription +0xd8`, `AgeChecked +0xdc`, `AccountAge +0xe0`,
+`IsUnder13 +0xe4`, `GameChatType +0xe8`, `WhoCanWhisper… +0x100`,
+`SessionId +0x118`, `FollowUserId +0x130`, `CharacterAppearanceId +0x138`,
+`CountryCode +0x140`, `AlternateName +0x158`, `VerifiedAMP +0x170`,
+`PrivateServerOwnerID +0x178`, `PrivateServerID +0x180`, `PartyId +0x1b0`,
+`MatchmakingAttributes +0x1c8`, `GameInstanceIsolationTag +0x1e0`,
+`PlaceVersion +0x1e4` (flag `+0x1e8`), `ServerClaimedTime +0x1f0`,
+`APIsecurityToken +0x1f8`, `Rm3Tier0CadenceSeconds +0x210`, `BotScore +0x218`
+(flag `+0x220`). The struct is not part of the wire contract: an implementer
+parses JSON.
+
+### 4.6 What the client does with it
+
+`0x10583e877` takes the parsed struct and writes each field into the join-data
+object under the same key (`0x10583fe80` for integers, `0x10357ce86` for
+strings, `0x10359e70c` for bools). This is why the server can rely on
+`UserId`, `SessionId` and `APIsecurityToken` even though they are encrypted:
+the client adopts them into its own join data. The merge happens inside the
+`0x90` builder, so a later `0x8A` (built by `0x1057c3ef4`) reads the merged
+`[peer+0x200]` UserId / `[peer+0xef8]` SessionId.
+
+### 4.7 Signature and timestamp
+
+The plaintext carries `SerializedClientFieldsSignature` (string) and
+`Timestamp`. The signature value is base64-decoded by the builder (desktop
+`0x10583f957`/`0x10583fa9b`) and verified with ECDSA P-256 over the
+`SerializedClientFields` bytes by `0x105a5f58c`: a 64-byte signature, a P-256
+public key built from a 64-byte value (with `0x04` prefix, `0x105a5f75f`), then
+`EVP_PKEY_verify` (MED; the verifying key comes from the join settings'
+second String at `+0x10a8`, base64). A different KeyRing application
+`TicketPublicKey` also exists (`0x102be26fe`) with a 32-byte key and a
+64-byte signature and a certificate chain of `0x42`-byte records; its role is a
+different signature (LOW; probably the preauth/ticket chain, not this one).
+The timestamp check is `now - Timestamp ∈ [-T, +T]` with `T` from
+`JoinTicketV2TimestampToleranceSec` (`0x10583e73e`).
+
+## 5. Where the client's P-256 scalar comes from
+
+### 5.1 The call chain (HIGH)
+
+The ticket builder is called from the peer/network join code:
+
+```
+desktop 0x10598e64e:  r8  = [this+0x5b50]          ; join settings object
+                      rdx = r8 + 0x1090            ; arg3 = client scalar (base64 String)
+                      rcx = r8 + 0x10a8            ; arg4 = signature key (base64 String)
+                      r8  = r8 + 0x1130            ; arg5 = duplicate-ticket set
+                      call 0x10583f08a
+Android 0x6285995:    rdx = [r8+0x1090]; rcx = [r8+0x10a8]; r8 += 0x1130;
+                      call 0x6163436
+```
+
+Inside the builder the third argument is required non-empty (status 4 otherwise)
+and is base64-decoded; the decoded bytes must be 32 (`0x10583f4f6`, length check
+in the callee). So the client holds one 32-byte P-256 scalar per join settings
+object, base64-encoded, alongside a separate base64 signature key.
+
+### 5.2 What it is not (HIGH for these exclusions)
+
+The KeyRing applications that could plausibly carry the scalar are consumed by
+exactly two functions, neither of which is the ticket path:
+
+| Application name | Only non-initialiser consumer |
+|---|---|
+| `RakNetEarlyPublicKey`, `RakNetEarlySecretKey`, `RakNetEphemeralEarlyPublicKey`, `RakNetEphemeralEarlySecretKey` | `0x102ba22b6` (the four-key RakNet setup; builds two pairs from public+secret entries) |
+| `RbxTransportEphemeralEarlyPublicKey`, `RbxTransportEphemeralEarlySecretKey` | `0x102ba28a6` (returns the pair, or four built-in constants when the flag argument is set) |
+
+Method: all `RIP`-relative references to the six app-name static Strings were
+collected; the app-name literals themselves are initialised by 101 duplicated
+lazy-init stubs, and every real consumer is a function larger than 0x100 bytes.
+Results are above. Therefore the ticket scalar is **not** any KeyRing entry
+that the client reads for the RakNet or RbxTransport handshakes.
+
+The standard Game Join request body (desktop builder `0x105568202`) writes
+`placeId`, `gameJoinAttemptId`, `browserTrackerId`, `joinOrigin`, `eventId`,
+`gamerTag`, `isoContext`, `gameIdToExclude`, `partyId`, `squadId`,
+`dataModelRecording`, `networkDatareport`, `popUdpProbeReport`, `forcedPop`
+(plus the teleport/party variants' fields). No client key, key document or
+public key appears; a search for key-bearing header names over the image finds
+none.
+
+### 5.3 Live falsification of the obvious candidates (HIGH for the test)
+
+With the algorithm of §4, the following 32-byte values from a fresh join were
+tried as the client scalar against the live `EncryptedServerFields`:
+`EphemeralEarlyPubKey`, `NetStackConfig.pubKey`, `ClientPublicKeyData`'s
+`RakNetEarlyPublicKey` value, `TokenValue`, `NetStackTokenValue`, `UdmuxToken`,
+and a sweep of 77 derivations (raw/prefix/`SHA-256`/`SHA-512` halves and byte
+reversal of every string field of the join script and ticket). Every attempt
+fails the GCM tag. The test also confirms the rest of the pipeline: if the
+wrong scalar is used the failure is `InvalidTag`, not a length or point error.
+
+Consequently the scalar is not derivable from the returned join material by any
+of those simple functions. It is generated/held outside the standard join body.
+
+### 5.4 Hypotheses and the deciding experiments (OPEN)
+
+H1 — **Per-run keypair registered with the join service before the response.**
+The client generates a P-256 pair per run and sends the public key in a channel
+that is not the standard body (a header, a query parameter, an auth-ticket
+request, or a pre-join call). The join service encrypts to it.
+H2 — **Shared-secret derivation.** Both sides derive the pair from a per-join
+value the server generated and only the client receives (`TokenValue`,
+`RandomSeed1`, `EphemeralEarlyPubKey`, …) or from a fixed build secret plus the
+join nonce. The client would store the derived scalar at
+`[settings+0x1090]`.
+
+Experiments, in cost order:
+
+* **E1 (cheap, decisive for H1).** Capture the official client's
+  `POST /v1/join-game` request (body and headers) for one place with the same
+  account/cookie as a captured response. The request's field/header set either
+  contains a base64-encoded 64-byte P-256 public key, or it does not. Repeat with the
+  client's `NetStackConfig.pubKey`/`EphemeralEarlyPubKey` hashes to see whether
+  either is echoed.
+* **E2 (medium, decisive for H1 vs H2).** On a live join, break on desktop
+  `0x105a5e70a` (arg5 = scalar) and on the setter of `[peer+0x5b50]+0x1090`;
+  dump the String and compare it with the KeyRing file, the join script and the
+  ticket fields. This reads a session secret only to classify its source; do not
+  store it.
+* **E3 (medium, H2).** If the scalar is a KDF output, the join config must be
+  built from a value in the join script. Search the peer-settings constructor
+  for the field write (the call that stores the String at `+0x1090`); a
+  breakpoint on the store gives the source in one run.
+* **E4 (independent).** Ask the join service for a join with our own client
+  public key embedded in the suspected channel (header/query/body) and see
+  whether its `EncryptedServerFields.ephPubKey` changes to a point whose ECDH
+  with our private scalar opens the tag. This is the end-to-end acceptance
+  test, not a source proof.
+
+## 6. `0x8A` sealing, `security_key`, `crypto_hash`
+
+### 6.1 Builder and plaintext (HIGH; complements `join-security.md` §3.1)
+
+`0x1057c3ef4` writes, in order: `0x8A`, `varsint64` UserId (`[peer+0x200]`),
+`varstring` client ticket (`[peer+0x208]`), `u32` protocol version
+(`[peer+0x138]`), `varstring` security key, `varstring` platform name,
+`varstring` product name, `varuint` ticket hash, `varuint` ticket hash ^
+`0xF4520FF3` (self-check), `varstring` crypto hash, `varstring` SessionId
+(`[peer+0xef8]`), `u32 0xC001CAFE`.
+
+### 6.2 The RtcIo branch: no body cipher (HIGH)
+
+Two predicates decide the transport shape:
+
+* `0x1057c3e86(net)` = "RbxTransport in use": calls the `UseRbxTransportClient`
+  flag getter (`0x104d8e40c(0)`, flag table `0x107754830`) OR the global at
+  `0x107772a60`, then reads the peer's transport object. TRUE = RtcIo.
+* Before writing `0x8A`, when the predicate is TRUE (RtcIo), the builder calls
+  vtable `+0x40` on the security object at `[peer+0xee8]`/`[peer+0xef0]`
+  (`0x1057c3f2b`–`0x1057c3f50`). When it is FALSE (RakNet), it instead invokes
+  peer vtable `+0x2d8` with `(peer, 0x1000, 16 bytes at [peer+0x1e0], 16 bytes
+  at [peer+0x1f0])` (`0x1057c3f6c`–`0x1057c3fa1`). The roles of both calls are
+  unresolved (MED: security pre-join steps performed before `0x8A`).
+
+After the fields are written, the body-cipher call is guarded by the same
+predicate:
+
+```
+0x1057c41c9  call 0x1057c3e86 (is RbxTransport)
+0x1057c41d3  jne  0x1057c41f4      ; TRUE → skip the cipher entirely
+0x1057c41e5  call 0x105893eec       ; FALSE → encrypt body with AES-128
+```
+
+So a live RtcIo `0x8A` is the **plaintext** layout above (inside RtcIo's own
+framing and TLS); the "body first, then steady AEAD" rule in
+`join-security.md` §3.2 applies only to the RakNet datagram path.
+
+### 6.3 RakNet-only body cipher (MED)
+
+`0x105893eec` seals bytes `1..len-1` with a block cipher: 16-byte key, two
+16-byte schedules and a seeded counter state. The key is built just before the
+call as the first 16 characters of
+`sprintf("%d%d%d%d", …)` (`0x1057c4188`–`0x1057c41c4`), whose arguments in
+wire order are:
+
+* 1st = the integer at `[0x103ceb8b4(net)+0x380]` (place-scoped value),
+* 2nd = the constant at `0x1069aab4c` (`0xC2FDF7B3` at this pin),
+* 3rd = `0x105aa0fab()` = `mix(0x10777a510 * 0x763a05dd)`,
+* 4th = `0x105aa0f65()` = `0x10777a518`,
+
+then `String::resize(16)` keeps the first 16 characters.
+
+The exact mode/IV and the runtime values of the three words remain OPEN
+(`join-security.md` §8 Q3); this section only fixes the key material and its
+composition.
+
+### 6.4 `security_key` (HIGH for mechanism, OPEN for exact bytes)
+
+The field is built by `0x105aa12dc(out, &global, 0x2e)`:
+
+* source = the Roblox String at `0x107ae5fa0`, which the static initialiser
+  `0x105aa2197` sets to the 40-byte ASCII literal at `0x106d48734`:
+  `p85ns4s719soo715rr06p50s11nq32628rq3pp91`;
+* the builder appends the byte `0x21` (`'!'`) from `0x106b31f6e`, then, for
+  `k = 0,8,16,24` (four rounds, little-endian byte order), the bytes
+  `(0xC2FDF7B3 >> k)`, `(0x10777a518 >> k)`,
+  `(mix(0x10777a510 * 0x763A05DD) >> k)` and
+  `(mix(0x10777a510 * 0x10777a514 * 0x763A05DD) >> k)`, where `mix` is the
+  SIMD constant-time table mixer at `0x105aa0dc9`; then the character passed in
+  `edx` = `0x2e` (`'.'`) (`0x105aa1351`–`0x105aa14e7`).
+
+Consequences:
+
+* the key is deterministic per build and **not** join material; it is the same
+  for every join of this client build;
+* the `0x2e` in the builder is the appended character, **not** a 46-byte copy
+  length. Earlier notes read it as a length (`join-security.md` §3.1); the
+  corrected reading makes the field an ASCII string of the 40-byte literal plus
+  18 appended bytes (MED for the exact length until the mixer is emulated).
+* the only inputs are the literals above and the tables; an implementer can
+  reproduce the exact string by emulating `0x105aa12dc`, or take it from a
+  one-off instrumentation run. No secrets are involved.
+
+### 6.5 `crypto_hash` (HIGH for mechanism, MED for the mixer output)
+
+Written after the two ticket hashes:
+
+1. `h1 = XXH32(client_ticket_bytes, seed = 1)` (`0x1031edf13` is XXH32: primes
+   `0x9E3779B1`, `0x85EBCA77`, `0xC2B2AE3D`, `0x27D4EB2F`, `0x165667B1`; the
+   writer passes `edx = 1` at `0x1057c40bd`).
+2. `h2 = mix32(h1)` (`0x1057c4400`, a build-specific integer mixer; address
+   cited for emulation).
+3. The two `varuint`s are `h2` and `(h2 + 0xF4520FF3) mod 2^32`
+   (`0x1057c40d8`; the constant `0x0BADF00D` in `join-security.md` §3.1 is the
+   same value seen from the other side: `h2 - 0x0BADF00D ≡ h2 + 0xF4520FF3`).
+4. `buf32 = mix32bytes(h1, h2)` (`0x105aa1860`): with `A = h1`, `B = h2`,
+   for `i = 0..15` write `buf[2i] = low8(A)`, `buf[2i+1] = low8(B)`, then
+   `A = (A >> 8) + B`, `B = (B << 8) + A` (all 32-bit wrapping); the exact
+   recurrence is at `0x105aa1881`–`0x105aa18a5`.
+5. `crypto_hash = keystream_xor(buf32, key = String at 0x107ae6000)`
+   (`0x102d725cb` XORs the buffer with 64-byte blocks from a keyed generator
+   `0x102d72486`; RC4-shaped, MED on the exact primitive). The key
+   String is zero-initialised by the static initialiser and has no other
+   writer, so in this build it is empty and the XOR is the identity; the
+   function then returns without touching the buffer (`0x102d725ee`).
+6. The result is written as a `varstring`.
+
+The first hash is a standard XXH32 and can be verified offline (§9.2). The
+mixer `0x1057c4400` is build-specific and should be emulated or captured; until
+then the exact `crypto_hash` bytes are OPEN.
+
+## 7. Ordering and acceptance over RtcIo
+
+The RtcIo layer itself has no application handshake (`rtcio-app.md` §1). What a
+client sends, in order:
+
+1. a reliable stream whose first 7 bytes are `06 01 <app> <channelId be32>`;
+2. for the control channel (`0x6374726c`, "ctrl"), channel-open control
+   messages (`rtcio-app.md` §4);
+3. game packets in app 4 on data channels `0x00..0x1f`; the classic RakNet
+   packets (`0x8A`, `0x90`, …) are the message payload, unchanged.
+
+The join order in the client is `0x90` then `0x8A` (`join-security.md` §3.3;
+the `0x90` builder is `0x10583f08a`, the `0x8A` builder `0x1057c3ef4`). The
+`0x8A` builder additionally performs the transport-specific peer call described
+in §6.2 before appending the packet id; that call is the only `0x8A`-adjacent
+action that differs on RtcIo.
+
+What the live edge did in this study: after app-0 and app-4 unidirectional
+streams were opened and a 7-byte header plus 6-byte message was sent on each, it
+closed the QUIC connection with `CONNECTION_CLOSE(Application(error_code=0,
+reason=""))` and sent no `0x93`, `0x81` or `0x97`. That is not evidence about
+`0x8A` acceptance; it happened before any game packet could be observed.
+
+Acceptance requirements that are still OPEN:
+
+* whether the 6-byte server unidirectional messages (the server's control
+  writes) must be read/acknowledged before a data channel will carry `0x8A`;
+* whether app 4 channel 0 must be opened *after* the control channel handshake
+  completes;
+* whether the security-object vtable `+0x40` pre-call (the RtcIo branch,
+  §6.2) corresponds to an app-layer pre-join message that the edge requires.
+
+Experiment: replay the proven transport handshake, open app-0 and app-4 exactly
+as the official client's first writes do (capture its first 64-byte messages),
+then send `0x8A`; vary only the order (control first vs data first) and the
+channel id.
+
+## 8. Rejection surface
+
+`Application(error_code=0, reason="")` is a QUIC application close. QUIC gives
+application error codes no universal meaning; the RtcIo client classifies the
+reason (`reasonClass`, `reasonCode`, strings at `0x106…`:
+`ConnectionClosedNonePoints…`, `ConnectionClosedPerReasonClassEvents`,
+`rbxTransportReasonCode`) and, for a transport failure, logs
+`[DFLog::NetworkClient] RbxTransport connection closed, falling back to RakNet.
+Reason: {}` and retries over RakNet (`0x106d…`), or
+`RakNet connection closed, attempted fallback to RbxTransport, but it also
+failed` in the other direction. Error code 0 is therefore "closed with no
+reason" — neither success nor a named security rejection. The named
+`SecurityKeyMismatch`/`SecurityKeyRejected`/`NewSecurityKeyMismatch` strings
+belong to the RakNet disconnect enumeration and the RakNet close path
+(the `ConnectionError`/`DisconnectErrors` string tables; `SecurityKeyRejected` at `0x106d19b1c` is the
+RakNet password-rejected text), not to the RtcIo application close. A silent
+application close is consistent with an edge-side policy drop; no diagnostic
+byte is sent.
+
+## 9. Test vectors
+
+### 9.1 Synthetic join-ticket decryption
+
+Values are synthetic; they are not from a Roblox session.
+
+```
+curve          = P-256 (prime256v1)
+client scalar  = 6a3f19f2c1d84b7e5a09c3d2e1f40b8877665544332211ffeeddccbbaa998877
+client pub (X‖Y)= 627942347c5049a8c2c0649b909c465ceeee1110794065bada148f87b7f3abba
+                  67cb831a242c47f0a4bf3af5c2e25d5d7aea200331f7cca9e1d0c72b55f1c919
+server scalar  = 1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff001
+ephPubKey(X‖Y) = 4efed899b0f6e9c38fbbb040db51935580957df0a481255a2b0788afccee3e79
+                  1a539925516341a28f402c65f0f24b7673b9b9718bd8b95007a86e72f6d51aa0
+ECDH secret    = 8a1724f8a010d290682d2757b0affa523a5f2e8cd58a171228b1af04e5f30a44
+HKDF key       = 4aff722f3445c73485eccd2dcd4a2afd1611fc5d6e92297fb54268a6ce365067
+                 (salt = 32×0x00, info = "ServerFields", L = 32, SHA-256)
+nonce          = 000102030405060708090a0b
+plaintext      = {"Timestamp":1700000000,"SessionId":"synthetic-session",
+                  "UserId":1234,"APIsecurityToken":"synthetic-token"}
+ciphertext     = 8dad439b715821feb6d3869e1a7a1c0ea32b33a7a2ab94dec7880bce292db142
+                  25535a5b0ae059df0e64742dc08b92102c704c80612cc55c670bd106aea5a102
+                  88efbb63e6836a603343130a3028043de88acf34a30d104d09d0cb2e76667039
+                  7eaec34ea4c9331d283a50
+tag            = 5eb6d05b193b4688178c04ceabaffe42
+ciphertext len = 107 (plaintext length)
+```
+
+Expected: decrypt succeeds only with the scalar above; any other scalar fails
+GCM authentication. AAD is empty. The client builds the public key as
+`0x04‖X‖Y` before ECDH.
+
+### 9.2 XXH32 (ticket hash) vectors
+
+`XXH32(data, seed=1)`:
+
+| data | result |
+|---|---|
+| empty | `0x0B2CB792` |
+| `synthetic-ticket-bytes` | `0x727EF769` |
+| `join-ticket-test-vector` | `0x5BE07840` |
+
+Check: `XXH32("", 0) = 0x02CC5D05` (standard reference). The `0x8A` writer uses
+seed 1.
+
+### 9.3 Ticket parsing vectors
+
+* No `__joinTicket` (or an empty one) → status 1 (NotPresent); an existing
+  ticket whose `SerializedClientFields` is empty → status 3 (ParseError).
+* Missing `EncryptedServerFields.nonce` → status 3 (ParseError).
+* Empty key argument → status 4 (KeyMissing) before any ECDH.
+* A 12-byte nonce and a 16-byte tag are mandatory; a 13-byte nonce is a parse
+  error, not a decrypt attempt.
+* `ephPubKey` of 64 bytes is `X‖Y`; of any other length it is used verbatim as
+  an encoded point (33-byte compressed points work).
+
+### 9.4 Constants recorded by this spec
+
+| Name | Value / address |
+|---|---|
+| HKDF info | `ServerFields` (`0x1069a7c77`, 12 bytes) |
+| HKDF salt | 32 × `0x00` (`0x1069a7c90`, length 0x20) |
+| `security_key` base | `p85ns4s719soo715rr06p50s11nq32628rq3pp91` (`0x106d48734`, 40 bytes) |
+| `security_key` appended char | `0x2e` (`'.'`) |
+| `security_key` extra byte | `0x21` (`'!'`, `0x106b31f6e`) |
+| `crypto_hash` keystream key String | `0x107ae6000` (zero-initialised, empty in this build) |
+| self-check mask | `0xF4520FF3` (complement of `0x0BADF00D`) |
+| `0x8A` marker | `0xC001CAFE` |
+| ticket-hash seed | 1 |
+| `UseRbxTransportClient` flag table | `0x107754830`, default 1 |
+
+## 10. Open questions
+
+1. **Client scalar provenance (Q1).** §5.4 E1–E4. This is the one fact that
+   blocks a from-scratch client from opening a live `EncryptedServerFields`.
+2. **Exact `security_key` bytes (Q2).** §6.4: emulate `0x105aa12dc` or read the
+   field from one official-client `0x8A` over RakNet; the 40-byte literal and
+   the mixer addresses are recorded.
+3. **`0x1057c4400` mixer output (Q3).** Needed for an exact `crypto_hash`;
+   either emulate the function or read the field from the wire.
+4. **RtcIo acceptance ordering (Q4).** §7: whether the server's control
+   messages, channel ids, or the security-object `+0x40` pre-call are
+   prerequisites.
+5. **Whether the RCC validates `security_key`/`crypto_hash` on RtcIo (Q5).** The
+   body is plaintext on that path; if the RCC ignores the two fields, a client
+   may send the build-derived constant and a best-effort hash until measured.
+   Do not assume it does.
+6. **Signature key source (Q6).** The verifier key (`+0x10a8`, base64 64-byte
+   P-256) is not any KeyRing application examined; likely issued per join. Same
+   experiments as Q1 apply to the settings object.
+
+## 11. Evidence index
+
+| Fact | Evidence |
+|---|---|
+| Join ticket schema and sizes | live join responses; extractor `0x10583b7dc`; Android `0x6163436` |
+| Five-field extractor layout | `0x10583b7dc` (slots at +0, +0x18, +0x30, +0x48, +0x60; success at +0x78) |
+| P-256 reconstruction | `0x105a5f75f` (`group`/`prime256v1`/`pub`, `0x04` prefix at 64 B); `0x105a5e7bb` (`priv`, 32 B) |
+| HKDF and AES-GCM | `0x105a5ed0e`–`0x105a5ee3a`; `0x10218a3f0` (`aesni_gcm_init_key`); `0x1021952e0` (`EVP_CIPHER_CTX_new`) |
+| Nonce/tag/scalar length checks | `0x105a5e72f`–`0x105a5e74e` |
+| Plaintext parser and merge | `0x10583d18d`, `0x10583e877` |
+| Status/telemetry mapping | `0x10583f08a`; table `0x10764af08` |
+| Timestamp check | `0x10583e73e`; flag `0x106d215cb`, tolerance `0x1077733e0` |
+| Signature verify | `0x105a5f58c`; key arg from `[settings+0x10a8]` |
+| Client scalar argument and call chain | desktop `0x10598e64e`/`0x10583f08a`; Android `0x6285995`/`0x6163436`; settings field `+0x1090` |
+| KeyRing consumers | `0x102ba22b6` (four RakNet apps), `0x102ba28a6` (two RbxTransport apps) |
+| RtcIo body-seal guard | `0x1057c3e86`, `0x1057c41c9`–`0x1057c41f4` |
+| Transport pre-call | RtcIo `0x1057c3f2b`–`0x1057c3f50` (security vtable +0x40); RakNet `0x1057c3f6c`–`0x1057c3fa1` (peer vtable +0x2d8, 0x1000, `+0x1e0`/`+0x1f0`) |
+| RakNet body key | `0x1057c4188`–`0x1057c41c4` (`%d%d%d%d`, resize 16); constants `0x10777a510/514/518`, `0x1069aab4c` |
+| `security_key` builder | `0x105aa12dc`; literal `0x106d48734`; byte `0x106b31f6e`; mixer `0x105aa0dc9` |
+| `crypto_hash` | XXH32 `0x1031edf13`; mixer `0x1057c4400`; byte-mix `0x105aa1860`; RC4 `0x102d725cb`; key String `0x107ae6000` |
+| Close/fallback strings | `0x106d…` cluster (`ConnectionClosed*`, `rbxTransportReasonCode`, RakNet fallback log) |
+| Android cross-check | same decrypt shape: `0x63336bf` (checks), `0x6333d0a` (HKDF), `0x6333e93` (derive), `0x6333f06` (AES-GCM), `0x6333fed` (plaintext) |
