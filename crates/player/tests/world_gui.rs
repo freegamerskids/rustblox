@@ -191,6 +191,71 @@ fn a_billboard_gui_uses_its_adornee_even_when_parented_elsewhere() {
 }
 
 #[test]
+fn a_billboard_gui_adorns_an_attachment_world_frame() {
+    let dom = Dom::new(player::engine::PlaceClasses::default());
+    let workspace = dom.root().get_service("Workspace").unwrap().unwrap();
+    let starter_gui = dom.root().get_service("StarterGui").unwrap().unwrap();
+    camera(
+        &dom,
+        &workspace,
+        CFrame::look_at(Vector3::new(0.0, 10.0, 20.0), Vector3::new(0.0, 10.0, 0.0)),
+    );
+    let post = part(&dom, &workspace, "Post", Vector3::new(2.0, 2.0, 2.0));
+    let attachment = dom
+        .new_instance_with_parent("Attachment", Some(&post))
+        .expect("attachment");
+    set(
+        &attachment,
+        "WorldCFrame",
+        Variant::CFrame(CFrame::new(0.0, 10.0, 0.0)),
+    );
+    let screen = dom
+        .new_instance_with_parent("ScreenGui", Some(&starter_gui))
+        .expect("screen");
+    let billboard = dom
+        .new_instance_with_parent("BillboardGui", Some(&screen))
+        .expect("billboard");
+    set(
+        &billboard,
+        "Adornee",
+        Variant::Ref(Some(attachment.referent())),
+    );
+    set(
+        &billboard,
+        "Size",
+        Variant::UDim2(UDim2::from_offset(100.0, 50.0)),
+    );
+    set(
+        &billboard,
+        "StudsOffset",
+        Variant::Vector3(Vector3::new(0.0, 1.0, 0.0)),
+    );
+    set(
+        &billboard,
+        "StudsOffsetWorldSpace",
+        Variant::Vector3(Vector3::new(0.0, 0.0, 2.0)),
+    );
+    frame(
+        &dom,
+        &billboard,
+        "Child",
+        UDim2::from_scale(1.0, 1.0),
+        UDim2::from_scale(0.5, 0.5),
+    );
+
+    let gui = gui_frame(&dom);
+    assert_eq!(gui.world_layers.len(), 1);
+    let centre = [
+        (gui.world_layers[0].corners[0][0] + gui.world_layers[0].corners[2][0]) * 0.5,
+        (gui.world_layers[0].corners[0][1] + gui.world_layers[0].corners[2][1]) * 0.5,
+        (gui.world_layers[0].corners[0][2] + gui.world_layers[0].corners[2][2]) * 0.5,
+    ];
+    assert!((centre[0]).abs() < 1e-5, "centre {centre:?}");
+    assert!((centre[1] - 11.0).abs() < 1e-5, "centre {centre:?}");
+    assert!((centre[2] - 2.0).abs() < 1e-5, "centre {centre:?}");
+}
+
+#[test]
 fn world_gui_pointers_hit_surface_and_billboard_targets() {
     use rbx_input::{GuiHitTest, GuiPointer, GuiPointerKind, GuiTargetId};
 
