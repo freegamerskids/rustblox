@@ -62,6 +62,13 @@ struct SoundState {
     left_gain: f32,
     /// The constant-power right gain for this sound's stereo image.
     right_gain: f32,
+    /// The Doppler pitch multiplier for the current emitter and listener
+    /// velocities.
+    doppler: f32,
+    /// The emitter position on the previous mixer step, for Doppler.
+    emitter_previous: Option<Vector3>,
+    /// The emitter's estimated world velocity in studs per second.
+    emitter_velocity: Vector3,
     /// Whether the direct parent makes the sound positional.
     positional: bool,
     /// The last seen `SoundId` value, to detect asset writes.
@@ -81,6 +88,9 @@ impl SoundState {
             rolloff_gain: 1.0,
             left_gain: 1.0,
             right_gain: 1.0,
+            doppler: 1.0,
+            emitter_previous: None,
+            emitter_velocity: Vector3::ZERO,
             positional: false,
             last_sound_id: String::new(),
             last_audio_content: String::new(),
@@ -96,6 +106,7 @@ struct LocalSound {
     group: Option<Ref>,
     effects: Vec<LegacyEffect>,
     rolloff_gain: f32,
+    doppler: f32,
 }
 
 /// Reports audio that has already decoded, without starting a request.
@@ -134,6 +145,10 @@ pub struct AudioHost {
     mixer_time: f64,
     /// The user's `UserGameSettings.MasterVolume`, applied to the final mix.
     master_volume: f32,
+    /// The legacy listener position on the previous mixer step.
+    listener_previous: Option<Vector3>,
+    /// The listener's estimated world velocity in studs per second.
+    listener_velocity: Vector3,
     events: Vec<AudioEvent>,
     /// Tree revision the mirror was last reconciled with.
     synced_revision: Option<u64>,
@@ -174,6 +189,8 @@ impl AudioHost {
             local_serial: 1,
             mixer_time: 0.0,
             master_volume: 1.0,
+            listener_previous: None,
+            listener_velocity: Vector3::ZERO,
             events: Vec::new(),
             synced_revision: None,
         }
@@ -362,7 +379,10 @@ impl AudioHost {
                     &state.effects,
                     &self.groups,
                     state.group,
-                    state.rolloff_gain,
+                    VoiceMix {
+                        rolloff: state.rolloff_gain,
+                        doppler: state.doppler,
+                    },
                 );
             }
         }
@@ -377,19 +397,15 @@ impl AudioHost {
                     &local.effects,
                     &self.groups,
                     local.group,
-                    local.rolloff_gain,
+                    VoiceMix {
+                        rolloff: local.rolloff_gain,
+                        doppler: local.doppler,
+                    },
                 );
             }
         }
         self.mix_graph(&mut output, frames);
-        let master = self.master_volume;
-        for sample in &mut output {
-            *sample = if sample.is_finite() {
-                (*sample * master).clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-        }
+        apply_output_volume(&mut output, self.master_volume);
         output
     }
 
@@ -423,6 +439,7 @@ impl AudioHost {
                         rolloff: state.rolloff_gain,
                         left: state.left_gain,
                         right: state.right_gain,
+                        doppler: state.doppler,
                     },
                 );
             }
@@ -442,19 +459,13 @@ impl AudioHost {
                         rolloff: local.rolloff_gain,
                         left: 1.0,
                         right: 1.0,
+                        doppler: local.doppler,
                     },
                 );
             }
         }
         self.mix_graph_channels(&mut output, frames, STEREO_CHANNELS);
-        let master = self.master_volume;
-        for sample in &mut output {
-            *sample = if sample.is_finite() {
-                (*sample * master).clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-        }
+        apply_output_volume(&mut output, self.master_volume);
         output
     }
 
@@ -993,19 +1004,7 @@ impl AudioHost {
         let effects = self.legacy_effects(instance);
         let scale = self.rolloff_scale();
         let listener = self.legacy_listener();
-        let emitter = self.sound_emitter(instance);
-        let positional = emitter.is_some();
-        let distance = match (&emitter, &listener) {
-            (Some(emitter), Some(listener)) => Some((*emitter - listener.position()).magnitude()),
-            _ => None,
-        };
-        let (left_gain, right_gain) = match (&emitter, &listener) {
-            (Some(emitter), Some(listener)) => {
-                rbx_audio::pan_gains(listener.right_vector(), *emitter - listener.position())
-            }
-            (Some(_), None) => (0.0, 0.0),
-            (None, _) => (1.0, 1.0),
-        };
+        let spatial = self.sound_spatial(instance, &listener, scale);
         let asset_changed = {
             let state = self.sounds.get_mut(&referent).expect("state was inserted");
             let asset = if sound_id != state.last_sound_id {
@@ -1039,14 +1038,10 @@ impl AudioHost {
             let _ = state.sound.set_roll_off_max_distance(max_distance);
             state.group = group;
             state.effects = effects;
-            state.positional = positional;
-            state.rolloff_gain = match (positional, distance) {
-                (true, Some(distance)) => state.sound.roll_off_gain(distance, scale),
-                (true, None) => 0.0,
-                (false, _) => 1.0,
-            };
-            state.left_gain = left_gain;
-            state.right_gain = right_gain;
+            state.positional = spatial.positional;
+            state.rolloff_gain = spatial.rolloff_gain(&state.sound);
+            state.left_gain = spatial.left;
+            state.right_gain = spatial.right;
             asset_changed
         };
         if asset_changed {
@@ -1064,6 +1059,129 @@ impl AudioHost {
             && self.sounds[&referent].attempted != asset
         {
             self.try_load_sound(referent, &asset);
+        }
+    }
+
+    /// The positional state and gains of one sound for the current listener.
+    ///
+    /// Positions change without any audio-class property write (a `Part` or
+    /// `Attachment` moves every frame), so this is recomputed for every sound
+    /// each frame rather than only when the mirror walks.
+    fn sound_spatial(
+        &self,
+        instance: &Instance,
+        listener: &Option<CFrame>,
+        scale: f32,
+    ) -> SoundSpatial {
+        let emitter = self.sound_emitter(instance);
+        let Some(emitter) = emitter else {
+            return SoundSpatial {
+                positional: false,
+                emitter: None,
+                distance: None,
+                left: 1.0,
+                right: 1.0,
+                scale,
+            };
+        };
+        let Some(listener) = listener else {
+            return SoundSpatial {
+                positional: true,
+                emitter: Some(emitter),
+                distance: None,
+                left: 0.0,
+                right: 0.0,
+                scale,
+            };
+        };
+        let offset = emitter - listener.position();
+        let (left, right) = rbx_audio::pan_gains(listener.right_vector(), offset);
+        SoundSpatial {
+            positional: true,
+            emitter: Some(emitter),
+            distance: Some(offset.magnitude()),
+            left,
+            right,
+            scale,
+        }
+    }
+
+    /// `SoundService.DistanceFactor` and `DopplerScale`.
+    fn doppler_settings(&self) -> (f32, f32) {
+        let Some(service) = self.dom.root().find_service("SoundService").ok().flatten() else {
+            return (3.33, 1.0);
+        };
+        (
+            self.read_f32(&service, "DistanceFactor", 3.33),
+            self.read_f32(&service, "DopplerScale", 1.0),
+        )
+    }
+
+    /// Recomputes every live sound's spatial gain for the current listener.
+    ///
+    /// Called once per frame after the tree mirror settles, so moving parts
+    /// and a moving camera update rolloff and panning without a property
+    /// change on any audio instance.
+    pub fn refresh_spatial(&mut self, delta: f64) {
+        let dt = if delta.is_finite() && delta > 0.0 {
+            delta as f32
+        } else {
+            0.0
+        };
+        let listener = self.legacy_listener();
+        if let Some(listener) = &listener {
+            let position = listener.position();
+            if let (Some(previous), true) = (self.listener_previous, dt > 0.0) {
+                self.listener_velocity = (position - previous) * (1.0 / dt);
+            }
+            self.listener_previous = Some(position);
+        } else {
+            self.listener_previous = None;
+            self.listener_velocity = Vector3::ZERO;
+        }
+        if self.sounds.is_empty() {
+            return;
+        }
+        let scale = self.rolloff_scale();
+        let (distance_factor, doppler_scale) = self.doppler_settings();
+        let updates: Vec<(Ref, SoundSpatial)> = self
+            .sounds
+            .keys()
+            .filter_map(|referent| {
+                let instance = self.dom.instance(*referent)?;
+                Some((*referent, self.sound_spatial(&instance, &listener, scale)))
+            })
+            .collect();
+        for (referent, spatial) in updates {
+            let Some(state) = self.sounds.get_mut(&referent) else {
+                continue;
+            };
+            if let Some(emitter) = spatial.emitter {
+                if let (Some(previous), true) = (state.emitter_previous, dt > 0.0) {
+                    state.emitter_velocity = (emitter - previous) * (1.0 / dt);
+                }
+                state.emitter_previous = Some(emitter);
+            } else {
+                state.emitter_previous = None;
+                state.emitter_velocity = Vector3::ZERO;
+            }
+            state.doppler = match (&listener, spatial.emitter) {
+                (Some(listener), Some(emitter)) if spatial.positional => {
+                    rbx_audio::doppler_from_motion(
+                        listener.position(),
+                        self.listener_velocity,
+                        emitter,
+                        state.emitter_velocity,
+                        distance_factor,
+                        doppler_scale,
+                    )
+                }
+                _ => 1.0,
+            };
+            state.positional = spatial.positional;
+            state.rolloff_gain = spatial.rolloff_gain(&state.sound);
+            state.left_gain = spatial.left;
+            state.right_gain = spatial.right;
         }
     }
 
@@ -1614,6 +1732,7 @@ impl AudioHost {
                 state.group,
                 state.effects.clone(),
                 state.rolloff_gain,
+                state.doppler,
             )
         };
         let buffer = self.assets.get(&source).cloned();
@@ -1638,6 +1757,7 @@ impl AudioHost {
             group: snapshot.7,
             effects: snapshot.8,
             rolloff_gain: snapshot.9,
+            doppler: snapshot.10,
         });
         Ok(nil_result())
     }
@@ -2011,6 +2131,7 @@ impl AudioService for AudioHost {
         self.mixer_time += delta;
         self.sync();
         self.sync_detached_preloads();
+        self.refresh_spatial(delta);
         if delta == 0.0 {
             return;
         }
@@ -2299,6 +2420,46 @@ impl AudioService for AudioHost {
     }
 }
 
+/// One sound's position-dependent state for the current legacy listener.
+#[derive(Debug, Clone, Copy)]
+struct SoundSpatial {
+    positional: bool,
+    emitter: Option<Vector3>,
+    distance: Option<f32>,
+    left: f32,
+    right: f32,
+    scale: f32,
+}
+
+impl SoundSpatial {
+    /// The distance rolloff gain for a sound's current distance.
+    fn rolloff_gain(&self, sound: &EngineSound) -> f32 {
+        if !self.positional {
+            return 1.0;
+        }
+        match self.distance {
+            Some(distance) => sound.roll_off_gain(distance, self.scale),
+            None => 0.0,
+        }
+    }
+}
+
+/// Applies the master volume and the device clamp to a finished mix.
+fn apply_output_volume(output: &mut [f32], master_volume: f32) {
+    let volume = if master_volume.is_finite() {
+        master_volume.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    for sample in output {
+        *sample = if sample.is_finite() {
+            (*sample * volume).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+}
+
 fn mix_legacy_sound(
     output: &mut [f32],
     sound: &EngineSound,
@@ -2306,7 +2467,7 @@ fn mix_legacy_sound(
     effects: &[LegacyEffect],
     groups: &SoundGroups,
     group: Option<Ref>,
-    rolloff_gain: f32,
+    mix: VoiceMix,
 ) {
     let offset = sound.time_position() * f64::from(buffer.sample_rate());
     let source = OffsetSource {
@@ -2315,13 +2476,22 @@ fn mix_legacy_sound(
     };
     let options = LegacyVoiceOptions {
         start_group: group.map(Ref::get),
-        rolloff_gain,
-        doppler: 1.0,
+        rolloff_gain: mix.rolloff,
+        doppler: mix.doppler,
         output_sample_rate: SAMPLE_RATE as f32,
         output_channels: CHANNELS,
     };
     let mut voice = LegacyVoice::for_sound(&source, sound, effects, groups, options);
     voice.mix_into(output);
+}
+
+/// The per-frame rolloff and Doppler gains of one legacy voice.
+#[derive(Debug, Clone, Copy)]
+struct VoiceMix {
+    /// The distance rolloff gain.
+    rolloff: f32,
+    /// The Doppler pitch multiplier.
+    doppler: f32,
 }
 
 /// The per-frame gains applied to one legacy voice in a stereo render.
@@ -2333,6 +2503,8 @@ struct VoiceGains {
     left: f32,
     /// The constant-power right pan gain.
     right: f32,
+    /// The Doppler pitch multiplier.
+    doppler: f32,
 }
 
 /// Mixes one legacy voice into an interleaved stereo buffer with pan gains.
@@ -2353,7 +2525,7 @@ fn mix_legacy_sound_stereo(
     let options = LegacyVoiceOptions {
         start_group: group.map(Ref::get),
         rolloff_gain: gains.rolloff,
-        doppler: 1.0,
+        doppler: gains.doppler,
         output_sample_rate: SAMPLE_RATE as f32,
         output_channels: STEREO_CHANNELS,
     };
@@ -2618,5 +2790,26 @@ fn f64_value(value: &Variant) -> Result<f64, AudioServiceError> {
         _ => Err(AudioServiceError::InvalidArgument(
             "a number is required".to_owned(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_output_volume;
+
+    #[test]
+    fn the_master_volume_scales_the_final_mix_and_clamps() {
+        let mut output = [0.8_f32, -0.8, 0.25, -0.25];
+        apply_output_volume(&mut output, 0.5);
+        assert_eq!(output, [0.4, -0.4, 0.125, -0.125]);
+        let mut output = [0.8_f32, -0.8];
+        apply_output_volume(&mut output, 4.0);
+        assert_eq!(output, [0.8, -0.8], "the master volume clamps to one");
+        let mut output = [0.8_f32, -0.8];
+        apply_output_volume(&mut output, -1.0);
+        assert_eq!(output, [0.0, 0.0], "a negative volume is silent");
+        let mut output = [f32::NAN, 2.0];
+        apply_output_volume(&mut output, 1.0);
+        assert_eq!(output, [0.0, 1.0]);
     }
 }

@@ -356,7 +356,24 @@ pub(crate) fn member_function(
     .ok()
 }
 
+/// The canonical property a deprecated `Sound` alias names.
+fn alias(class: &str, name: &str) -> Option<&'static str> {
+    if class != "Sound" {
+        return None;
+    }
+    match name {
+        "EmitterSize" | "MinDistance" => Some("RollOffMinDistance"),
+        "MaxDistance" => Some("RollOffMaxDistance"),
+        "Pitch" => Some("PlaybackSpeed"),
+        "isPlaying" => Some("IsPlaying"),
+        _ => None,
+    }
+}
+
 /// Reads a host-computed property as a Luau value.
+///
+/// Deprecated `Sound` aliases resolve to the canonical host property or the
+/// canonical stored value, so a script cannot observe a stale alias slot.
 pub(crate) fn property(
     lua: &Lua,
     host: &Rc<RefCell<HostState>>,
@@ -366,14 +383,20 @@ pub(crate) fn property(
     let Some(service) = service(host) else {
         return Ok(None);
     };
-    let value = {
-        let mut service = service.borrow_mut();
-        service.property(instance.referent(), key)
-    };
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    Ok(Some(variant_to_lua(lua, host, &value)?))
+    let canonical = alias(instance.class_name(), key);
+    let lookup = canonical.unwrap_or(key);
+    let value = service.borrow_mut().property(instance.referent(), lookup);
+    if let Some(value) = value {
+        return Ok(Some(variant_to_lua(lua, host, &value)?));
+    }
+    if canonical.is_some() {
+        // A stored alias such as `EmitterSize` reads the canonical value.
+        let Some(value) = instance.get_property(lookup) else {
+            return Ok(None);
+        };
+        return Ok(Some(variant_to_lua(lua, host, &value)?));
+    }
+    Ok(None)
 }
 
 /// Routes a host-owned property write to the audio service.
@@ -397,6 +420,7 @@ pub(crate) fn write_property(
         Value::Nil => Variant::Ref(None),
         other => lua_to_variant(lua, host, other, None)?,
     };
+    let name = alias(class, name).unwrap_or(name);
     let handled = {
         let mut service = service.borrow_mut();
         service

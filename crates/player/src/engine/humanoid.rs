@@ -572,6 +572,7 @@ impl CharacterSystem {
             self.replicated.clear();
             return;
         };
+        let physics = Rc::clone(&self.physics);
         let delta = sim_delta as f32;
         let mut alive = HashSet::new();
         for descendant in workspace.descendants() {
@@ -588,10 +589,12 @@ impl CharacterSystem {
                 continue;
             };
             alive.insert(referent);
-            let root_position = descendant
+            let root = descendant
                 .parent()
                 .filter(|model| model.is_a("Model"))
-                .and_then(|model| character::find_root(&model))
+                .and_then(|model| character::find_root(&model));
+            let root_position = root
+                .as_ref()
                 .and_then(|root| match root.get_property("CFrame") {
                     Some(Variant::CFrame(cframe)) => Some(cframe.position()),
                     _ => None,
@@ -615,13 +618,36 @@ impl CharacterSystem {
             {
                 let difference = current - previous;
                 known.velocity = Vector3::new(difference.x, 0.0, difference.z) * (1.0 / delta);
+                // The client receives poses, not the server's physics state.
+                // Scripts such as the default character sounds read
+                // `AssemblyLinearVelocity`, so derive it from the replicated
+                // root motion, including the vertical component a landing
+                // sound needs. This is the velocity the real client observes.
+                if let Some(root) = &root {
+                    let velocity = difference * (1.0 / delta);
+                    let _ =
+                        root.load_property("AssemblyLinearVelocity", Variant::Vector3(velocity));
+                    // The script-facing velocity is read from the physics
+                    // mirror, so update the world in the same frame.
+                    if let Ok(mut physics) = physics.try_borrow_mut() {
+                        physics.set_assembly_linear_velocity(root.referent(), velocity);
+                    }
+                }
             }
             known.last_root = root_position;
-            if state != previous_state || known.reported_state != state {
-                known.reported_state = state;
+            if state != previous_state {
                 // The client receives the state transition but not the
                 // server's named state event, so it re-emits the documented
-                // per-state signal for scripts such as the default Animate.
+                // general and per-state signals for scripts such as the
+                // default character sounds and Animate.
+                signals.push(state_signal(
+                    referent,
+                    "StateChanged",
+                    vec![state_arg(previous_state), state_arg(state)],
+                ));
+            }
+            if state != previous_state || known.reported_state != state {
+                known.reported_state = state;
                 let event = match state {
                     state::JUMPING => Some("Jumping"),
                     state::FREEFALL => Some("FreeFalling"),
