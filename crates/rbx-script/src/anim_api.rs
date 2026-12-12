@@ -595,11 +595,16 @@ fn apply_writes(host: &Rc<RefCell<HostState>>, writes: &[AnimWrite]) -> Result<(
     Ok(())
 }
 
-fn fire_tween_event(
+/// Fires `Tween.Completed` and the deprecated `GuiObject:Tween*` callback, if
+/// this tween was started by one.
+pub(crate) fn fire_tween_event(
     lua: &Lua,
     host: &Rc<RefCell<HostState>>,
     event: TweenEvent,
 ) -> Result<(), ScriptError> {
+    // Remove the legacy record before firing anything, so a callback that
+    // starts a replacement tween never sees this one still owning a channel.
+    let legacy = crate::gui_api::take_legacy_tween(host, event.tween.0);
     let state = playback_state_value(lua, host, event.state)
         .map_err(|error| ScriptError::Lua(error.to_string()))?;
     let signal = crate::signal_api::HostSignal::Object {
@@ -607,7 +612,11 @@ fn fire_tween_event(
         id: event.tween.0,
         name: "Completed".to_owned(),
     };
-    crate::signal_api::fire_signal(lua, host, signal, vec![state])
+    crate::signal_api::fire_signal(lua, host, signal, vec![state])?;
+    if let Some(legacy) = legacy {
+        crate::gui_api::fire_legacy_tween_callback(lua, host, &legacy, event.state)?;
+    }
+    Ok(())
 }
 
 fn fire_animation_event(
@@ -752,7 +761,9 @@ pub(crate) fn playing_tracks_value(
     Ok(Value::Table(tracks))
 }
 
-fn provider(host: &Rc<RefCell<HostState>>) -> Result<Rc<RefCell<dyn AnimProvider>>, ScriptError> {
+pub(crate) fn provider(
+    host: &Rc<RefCell<HostState>>,
+) -> Result<Rc<RefCell<dyn AnimProvider>>, ScriptError> {
     host.borrow()
         .anim
         .clone()
@@ -781,7 +792,7 @@ fn expect_instance(value: &Value, member: &str) -> mlua::Result<Instance> {
     }
 }
 
-fn number(value: &Value, member: &str) -> mlua::Result<f64> {
+pub(crate) fn number(value: &Value, member: &str) -> mlua::Result<f64> {
     match value {
         Value::Number(number) => Ok(*number),
         Value::Integer(integer) => Ok(*integer as f64),
@@ -792,7 +803,7 @@ fn number(value: &Value, member: &str) -> mlua::Result<f64> {
     }
 }
 
-fn enum_value(value: &Value, enum_name: &str, member: &str) -> mlua::Result<u32> {
+pub(crate) fn enum_value(value: &Value, enum_name: &str, member: &str) -> mlua::Result<u32> {
     let Value::UserData(userdata) = value else {
         return Err(mlua::Error::RuntimeError(format!(
             "invalid argument to '{member}' ({enum_name} expected, got {})",

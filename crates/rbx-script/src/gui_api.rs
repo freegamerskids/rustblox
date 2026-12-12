@@ -14,15 +14,85 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use mlua::{AnyUserData, Function, Lua, Value};
-use rbx_variant::Ref;
+use mlua::{AnyUserData, Function, Lua, Table, Value, Variadic};
+use rbx_math::Vector2;
+use rbx_variant::{Ref, VariantType};
 
+use crate::anim::{PlaybackState, TweenHandle, TweenInfoSpec};
 use crate::enum_api;
 use crate::error::ScriptError;
 use crate::host::HostState;
 use crate::input::InputObjectView;
 use crate::instance_api::{self, InstanceData};
 use crate::signal_api;
+
+/// One node of the tree `LayerCollector:GetLayoutNodeTree` returns.
+///
+/// The dictionary shape is documented in `docs/spec/gui-layout.md` section
+/// 6.10; Roblox does not document the keys of this deprecated member.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutNodeTree {
+    /// The `GuiObject` (or layer collector) this node describes.
+    pub instance: Ref,
+    /// `AbsolutePosition`, relative to the layer canvas origin.
+    pub position: Vector2,
+    /// `AbsoluteSize`.
+    pub size: Vector2,
+    /// `AbsoluteRotation` in degrees.
+    pub rotation: f32,
+    /// Whether the node paints and participates in hit testing.
+    pub visible: bool,
+    /// The `AbsoluteContentSize` reported by an attached layout, or zero.
+    pub content_size: Vector2,
+    /// Child nodes in instance insertion order.
+    pub children: Vec<LayoutNodeTree>,
+}
+
+/// The pages of one `UIPageLayout`, in the layout engine's page order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageLayoutState {
+    /// Page referents ordered by their resolved page index.
+    pub pages: Vec<Ref>,
+    /// The page that currently occupies the content rectangle, if one was
+    /// selected. A layout that was never navigated reports `None` and starts
+    /// navigation from the first page.
+    pub current: Option<Ref>,
+}
+
+/// One `UIPageLayout` navigation request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageRequest {
+    /// `UIPageLayout:Next`.
+    Next,
+    /// `UIPageLayout:Previous`.
+    Previous,
+    /// `UIPageLayout:JumpTo(page)`.
+    JumpTo(Ref),
+    /// `UIPageLayout:JumpToIndex(index)`.
+    JumpToIndex(i64),
+}
+
+/// The pages one navigation changed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PageChange {
+    /// The new current page.
+    pub current: Option<Ref>,
+    /// Pages that started intersecting the viewport.
+    pub entered: Vec<Ref>,
+    /// Pages that stopped intersecting the viewport.
+    pub left: Vec<Ref>,
+}
+
+/// One deprecated `GuiObject:Tween*` transition.
+#[derive(Clone)]
+pub(crate) struct LegacyTween {
+    /// The animated instance.
+    pub(crate) target: Ref,
+    /// The properties the transition owns.
+    pub(crate) properties: Vec<String>,
+    /// The completion callback, if one was supplied.
+    pub(crate) callback: Option<Function>,
+}
 
 /// One `GuiObject` input event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -191,6 +261,34 @@ pub trait GuiInteraction {
     /// `GuiService.SelectedObject`, so gamepad navigation starts from the new
     /// object. The script layer fires the selection pair itself.
     fn set_selected_object(&self, _object: Option<Ref>) {}
+    /// The ordered `GuiObject` referents under a screen point, front-most
+    /// first. The point is in GUI space (relative to the top-left of the inset
+    /// area, as `BasePlayerGui:GetGuiObjectsAtPosition` documents it) and
+    /// `root` is the receiving `BasePlayerGui`, which scopes the result to its
+    /// own descendants.
+    fn gui_objects_at_position(&self, root: Ref, point: Vector2) -> Vec<Ref>;
+    /// The ordered `GuiObject` referents under a point in one layer
+    /// collector's canvas space, front-most first.
+    fn layer_gui_objects_at_position(&self, layer: Ref, point: Vector2) -> Vec<Ref>;
+    /// The layout node tree the engine resolved for one layer collector.
+    fn layout_node_tree(&self, layer: Ref) -> Option<LayoutNodeTree>;
+    /// The pages of one `UIPageLayout` in layout order.
+    fn page_layout_state(&self, layout: Ref) -> Option<PageLayoutState>;
+    /// Applies one page navigation to `layout`.
+    ///
+    /// `order` overrides the layout engine's page order with the caller's
+    /// custom-sort order; an empty slice uses the engine order. The provider
+    /// writes `CurrentPage` and reports the pages the transition changed so
+    /// the script layer can fire the events.
+    fn navigate_page_layout(
+        &self,
+        layout: Ref,
+        order: &[Ref],
+        request: PageRequest,
+    ) -> Result<PageChange, String>;
+    /// Runs a layout pass now and writes the computed `Absolute*` properties
+    /// back to the tree, as `UIPageLayout:ApplyLayout` requests.
+    fn apply_layout_now(&self, layout: Ref) -> Result<(), String>;
 }
 
 /// The receiver of GUI-layer signals delivered from inside an input dispatch.
@@ -528,14 +626,53 @@ fn selection_args(
     Ok(vec![Value::UserData(direction)])
 }
 
-/// The `TextBox` methods owned by the host.
+/// The GUI-layer methods owned by the host: the deprecated `GuiObject`
+/// transition family, the layer collector queries, and `UIPageLayout`
+/// navigation.
 pub(crate) fn member_function(
     lua: &Lua,
     host: &Rc<RefCell<HostState>>,
     instance: &rbx_dom::Instance,
     key: &str,
 ) -> Option<Function> {
-    if instance.class_name() != "TextBox" {
+    let class = instance.class_name();
+    if matches!(key, "TweenPosition" | "TweenSize" | "TweenSizeAndPosition") {
+        let metadata = host.borrow().metadata.clone();
+        if crate::host::is_a(metadata.as_ref(), class, "GuiObject") {
+            return legacy_tween_function(lua, host, instance, key);
+        }
+        return None;
+    }
+    if key == "GetGuiObjectsAtPosition" {
+        let metadata = host.borrow().metadata.clone();
+        let is_layer = crate::host::is_a(metadata.as_ref(), class, "LayerCollector");
+        let is_player_gui = crate::host::is_a(metadata.as_ref(), class, "BasePlayerGui");
+        if is_layer || is_player_gui {
+            return gui_objects_at_position_function(lua, host, instance, is_layer);
+        }
+        return None;
+    }
+    if key == "GetLayoutNodeTree" {
+        let metadata = host.borrow().metadata.clone();
+        if crate::host::is_a(metadata.as_ref(), class, "LayerCollector") {
+            return layout_node_tree_function(lua, host, instance);
+        }
+        return None;
+    }
+    if class == "UIPageLayout"
+        && matches!(
+            key,
+            "Next"
+                | "Previous"
+                | "JumpTo"
+                | "JumpToIndex"
+                | "ApplyLayout"
+                | "SetCustomSortFunction"
+        )
+    {
+        return page_layout_function(lua, host, instance, key);
+    }
+    if class != "TextBox" {
         return None;
     }
     let host = Rc::clone(host);
@@ -567,6 +704,553 @@ pub(crate) fn member_function(
             .ok(),
         _ => None,
     }
+}
+
+/// Strips the receiver argument every instance method receives.
+fn split_self(args: Variadic<Value>) -> mlua::Result<Vec<Value>> {
+    let mut values: Vec<Value> = args.into_iter().collect();
+    if values.is_empty() {
+        return Err(mlua::Error::RuntimeError(
+            "missing self argument".to_owned(),
+        ));
+    }
+    values.remove(0);
+    Ok(values)
+}
+
+/// One numeric argument with the standard Luau method-argument error.
+fn number_argument(values: &[Value], index: usize, member: &str) -> mlua::Result<f64> {
+    match values.get(index) {
+        Some(Value::Number(number)) => Ok(*number),
+        Some(Value::Integer(integer)) => Ok(*integer as f64),
+        Some(other) => Err(mlua::Error::RuntimeError(format!(
+            "invalid argument #{} to '{member}' (number expected, got {})",
+            index + 1,
+            other.type_name()
+        ))),
+        None => Err(mlua::Error::RuntimeError(format!(
+            "invalid argument #{} to '{member}' (number expected, got no value)",
+            index + 1
+        ))),
+    }
+}
+
+/// The GUI interaction provider, or the standard client-only error.
+fn gui_provider(host: &Rc<RefCell<HostState>>) -> mlua::Result<Rc<dyn GuiInteraction>> {
+    host.borrow().gui.clone().ok_or_else(|| {
+        mlua::Error::RuntimeError("GUI services are only available on the client".to_owned())
+    })
+}
+
+/// Builds one deprecated `GuiObject:Tween*` method.
+fn legacy_tween_function(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+    key: &str,
+) -> Option<Function> {
+    let host = Rc::clone(host);
+    let instance = instance.clone();
+    let member = key.to_owned();
+    lua.create_function(move |lua, args: Variadic<Value>| -> mlua::Result<bool> {
+        let values = split_self(args)?;
+        run_legacy_tween(lua, &host, &instance, &member, &values)
+    })
+    .ok()
+}
+
+/// Runs one deprecated transition:
+/// `(end, easingDirection, easingStyle, time, override, callback) -> bool`.
+fn run_legacy_tween(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+    member: &str,
+    values: &[Value],
+) -> mlua::Result<bool> {
+    let properties: &[&'static str] = match member {
+        "TweenPosition" => &["Position"],
+        "TweenSize" => &["Size"],
+        "TweenSizeAndPosition" => &["Size", "Position"],
+        other => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "{other} is not a GuiObject transition"
+            )));
+        }
+    };
+    let mut goals = Vec::with_capacity(properties.len());
+    for (offset, property) in properties.iter().enumerate() {
+        let Some(value) = values.get(offset) else {
+            return Err(mlua::Error::RuntimeError(format!(
+                "invalid argument #{} to '{member}' (UDim2 expected, got no value)",
+                offset + 1
+            )));
+        };
+        let converted = crate::convert::lua_to_variant(lua, host, value, Some(VariantType::UDim2))
+            .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
+        goals.push(((*property).to_owned(), converted));
+    }
+    let mut index = properties.len();
+    let easing_direction = match values.get(index) {
+        None | Some(Value::Nil) => 1,
+        Some(value) => crate::anim_api::enum_value(value, "EasingDirection", member)?,
+    };
+    index += 1;
+    let easing_style = match values.get(index) {
+        None | Some(Value::Nil) => 3,
+        Some(value) => crate::anim_api::enum_value(value, "EasingStyle", member)?,
+    };
+    index += 1;
+    let time = match values.get(index) {
+        None | Some(Value::Nil) => 1.0,
+        Some(value) => crate::anim_api::number(value, member)?,
+    };
+    index += 1;
+    let override_ = match values.get(index) {
+        None | Some(Value::Nil) => false,
+        Some(Value::Boolean(value)) => *value,
+        Some(other) => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "invalid argument #{} to '{member}' (boolean expected, got {})",
+                index + 1,
+                other.type_name()
+            )));
+        }
+    };
+    index += 1;
+    let callback = match values.get(index) {
+        None | Some(Value::Nil) => None,
+        Some(Value::Function(function)) => Some(function.clone()),
+        Some(other) => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "invalid argument #{} to '{member}' (function expected, got {})",
+                index + 1,
+                other.type_name()
+            )));
+        }
+    };
+
+    let target = instance.referent();
+    let conflicting = conflicting_legacy_tweens(host, target, properties);
+    if !conflicting.is_empty() && !override_ {
+        return Ok(false);
+    }
+
+    let info = TweenInfoSpec {
+        time,
+        easing_style,
+        easing_direction,
+        repeat_count: 0,
+        reverses: false,
+        delay_time: 0.0,
+    };
+    // Validation happens before a running transition is touched, so an
+    // invalid style or goal leaves it running.
+    let handle = {
+        let provider = crate::anim_api::provider(host)?;
+        provider
+            .borrow_mut()
+            .create_tween(target, &info, &goals)
+            .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?
+    };
+    // A superseded transition stops where it is and reports `Canceled`
+    // before the replacement captures its start values.
+    for handle in conflicting {
+        let events = {
+            let provider = crate::anim_api::provider(host)?;
+            provider
+                .borrow_mut()
+                .cancel_tween(TweenHandle(handle))
+                .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?
+        };
+        for event in events {
+            crate::anim_api::fire_tween_event(lua, host, event)
+                .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
+        }
+    }
+    let record = LegacyTween {
+        target,
+        properties: properties
+            .iter()
+            .map(|property| (*property).to_owned())
+            .collect(),
+        callback,
+    };
+    {
+        let mut state = host.borrow_mut();
+        state.legacy_tweens.insert(handle.0, record);
+        for property in properties {
+            state
+                .legacy_tween_owners
+                .insert((target, (*property).to_owned()), handle.0);
+        }
+    }
+    let displaced = {
+        let provider = crate::anim_api::provider(host)?;
+        provider.borrow_mut().play_tween(handle)
+    };
+    let displaced = match displaced {
+        Ok(events) => events,
+        Err(error) => {
+            take_legacy_tween(host, handle.0);
+            return Err(mlua::Error::RuntimeError(error.to_string()));
+        }
+    };
+    for event in displaced {
+        crate::anim_api::fire_tween_event(lua, host, event)
+            .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
+    }
+    Ok(true)
+}
+
+/// The legacy transitions that currently own one of `properties` on `target`.
+fn conflicting_legacy_tweens(
+    host: &Rc<RefCell<HostState>>,
+    target: Ref,
+    properties: &[&'static str],
+) -> Vec<u64> {
+    let mut owners = Vec::new();
+    {
+        let state = host.borrow();
+        for property in properties {
+            if let Some(handle) = state
+                .legacy_tween_owners
+                .get(&(target, (*property).to_owned()))
+                .copied()
+                && !owners.contains(&handle)
+            {
+                owners.push(handle);
+            }
+        }
+    }
+    let Ok(provider) = crate::anim_api::provider(host) else {
+        return Vec::new();
+    };
+    owners.retain(|handle| {
+        matches!(
+            provider.borrow_mut().tween_state(TweenHandle(*handle)),
+            Some(PlaybackState::Delayed | PlaybackState::Playing | PlaybackState::Paused)
+        )
+    });
+    owners
+}
+
+/// Removes one legacy transition and releases its property channels.
+pub(crate) fn take_legacy_tween(host: &Rc<RefCell<HostState>>, handle: u64) -> Option<LegacyTween> {
+    let record = host.borrow_mut().legacy_tweens.remove(&handle)?;
+    {
+        let mut state = host.borrow_mut();
+        for property in &record.properties {
+            let key = (record.target, property.clone());
+            if state.legacy_tween_owners.get(&key) == Some(&handle) {
+                state.legacy_tween_owners.remove(&key);
+            }
+        }
+    }
+    Some(record)
+}
+
+/// Calls one legacy transition's completion callback with `TweenStatus`.
+pub(crate) fn fire_legacy_tween_callback(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    record: &LegacyTween,
+    state: PlaybackState,
+) -> Result<(), ScriptError> {
+    let Some(callback) = record.callback.clone() else {
+        return Ok(());
+    };
+    let name = if state == PlaybackState::Completed {
+        "Completed"
+    } else {
+        "Canceled"
+    };
+    let status = enum_api::item_value(lua, host, "TweenStatus", name)?;
+    callback
+        .call::<()>(Value::UserData(status))
+        .map_err(|error| ScriptError::Lua(error.to_string()))
+}
+
+/// Builds `BasePlayerGui:GetGuiObjectsAtPosition` or the layer-collector
+/// version of the same member.
+fn gui_objects_at_position_function(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+    is_layer: bool,
+) -> Option<Function> {
+    let host = Rc::clone(host);
+    let receiver = instance.referent();
+    lua.create_function(move |lua, args: Variadic<Value>| -> mlua::Result<Table> {
+        let values = split_self(args)?;
+        let x = number_argument(&values, 0, "GetGuiObjectsAtPosition")? as f32;
+        let y = number_argument(&values, 1, "GetGuiObjectsAtPosition")? as f32;
+        let provider = gui_provider(&host)?;
+        let point = Vector2::new(x, y);
+        let hits = if is_layer {
+            provider.layer_gui_objects_at_position(receiver, point)
+        } else {
+            provider.gui_objects_at_position(receiver, point)
+        };
+        let table = lua.create_table()?;
+        let mut index = 1;
+        for hit in hits {
+            let target = host.borrow().instance(hit);
+            let Some(target) = target else {
+                continue;
+            };
+            table.set(index, instance_api::instance_value(lua, &host, &target)?)?;
+            index += 1;
+        }
+        Ok(table)
+    })
+    .ok()
+}
+
+/// Builds `LayerCollector:GetLayoutNodeTree`.
+fn layout_node_tree_function(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+) -> Option<Function> {
+    let host = Rc::clone(host);
+    let layer = instance.referent();
+    lua.create_function(move |lua, args: Variadic<Value>| -> mlua::Result<Table> {
+        let _ = split_self(args)?;
+        let provider = gui_provider(&host)?;
+        let Some(tree) = provider.layout_node_tree(layer) else {
+            return lua.create_table();
+        };
+        layout_node_table(lua, &host, &tree)
+    })
+    .ok()
+}
+
+/// Converts one layout node into its script dictionary.
+fn layout_node_table(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    node: &LayoutNodeTree,
+) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let instance = host.borrow().instance(node.instance);
+    if let Some(instance) = instance {
+        table.set(
+            "Instance",
+            instance_api::instance_value(lua, host, &instance)?,
+        )?;
+    }
+    table.set(
+        "AbsolutePosition",
+        Value::UserData(crate::datatypes::create_userdata(lua, node.position)?),
+    )?;
+    table.set(
+        "AbsoluteSize",
+        Value::UserData(crate::datatypes::create_userdata(lua, node.size)?),
+    )?;
+    table.set("AbsoluteRotation", node.rotation)?;
+    table.set("Visible", node.visible)?;
+    table.set(
+        "AbsoluteContentSize",
+        Value::UserData(crate::datatypes::create_userdata(lua, node.content_size)?),
+    )?;
+    let children = lua.create_table()?;
+    for (index, child) in node.children.iter().enumerate() {
+        children.set(index + 1, layout_node_table(lua, host, child)?)?;
+    }
+    table.set("Children", children)?;
+    Ok(table)
+}
+
+/// Builds one `UIPageLayout` method.
+fn page_layout_function(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    instance: &rbx_dom::Instance,
+    key: &str,
+) -> Option<Function> {
+    let host = Rc::clone(host);
+    let layout = instance.clone();
+    let member = key.to_owned();
+    lua.create_function(move |lua, args: Variadic<Value>| -> mlua::Result<()> {
+        let values = split_self(args)?;
+        run_page_layout(lua, &host, &layout, &member, &values)
+    })
+    .ok()
+}
+
+/// Runs one `UIPageLayout` method.
+fn run_page_layout(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    layout: &rbx_dom::Instance,
+    member: &str,
+    values: &[Value],
+) -> mlua::Result<()> {
+    let referent = layout.referent();
+    match member {
+        "ApplyLayout" => {
+            let provider = gui_provider(host)?;
+            provider
+                .apply_layout_now(referent)
+                .map_err(mlua::Error::RuntimeError)?;
+            Ok(())
+        }
+        "SetCustomSortFunction" => {
+            match values.first() {
+                Some(Value::Nil) | None => {
+                    host.borrow_mut().page_sort_functions.remove(&referent);
+                }
+                Some(Value::Function(function)) => {
+                    host.borrow_mut()
+                        .page_sort_functions
+                        .insert(referent, function.clone());
+                }
+                Some(other) => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #1 to 'SetCustomSortFunction' \
+                         (function expected, got {})",
+                        other.type_name()
+                    )));
+                }
+            }
+            Ok(())
+        }
+        "Next" | "Previous" | "JumpTo" | "JumpToIndex" => {
+            let provider = gui_provider(host)?;
+            let Some(state) = provider.page_layout_state(referent) else {
+                return Ok(());
+            };
+            let order = custom_page_order(lua, host, layout, &state)?;
+            let request = match member {
+                "Next" => PageRequest::Next,
+                "Previous" => PageRequest::Previous,
+                "JumpTo" => {
+                    let Some(value) = values.first() else {
+                        return Err(mlua::Error::RuntimeError(
+                            "invalid argument #1 to 'JumpTo' (Instance expected, got no value)"
+                                .to_owned(),
+                        ));
+                    };
+                    let Value::UserData(userdata) = value else {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "invalid argument #1 to 'JumpTo' (Instance expected, got {})",
+                            value.type_name()
+                        )));
+                    };
+                    let data = userdata.borrow::<InstanceData>()?;
+                    PageRequest::JumpTo(data.instance.referent())
+                }
+                _ => {
+                    let index = number_argument(values, 0, member)? as i64;
+                    PageRequest::JumpToIndex(index)
+                }
+            };
+            let change = provider
+                .navigate_page_layout(referent, &order, request)
+                .map_err(mlua::Error::RuntimeError)?;
+            let changed = !change.entered.is_empty() || !change.left.is_empty();
+            for page in change.left {
+                fire_page_event(lua, host, referent, "PageLeave", page)?;
+            }
+            for page in change.entered {
+                fire_page_event(lua, host, referent, "PageEnter", page)?;
+            }
+            // A request that leaves the layout on the page it already shows
+            // starts no transition, so `Stopped` does not fire for it.
+            if changed && let Some(page) = change.current {
+                fire_page_event(lua, host, referent, "Stopped", page)?;
+            }
+            Ok(())
+        }
+        other => Err(mlua::Error::RuntimeError(format!(
+            "{other} is not a UIPageLayout method"
+        ))),
+    }
+}
+
+/// The page order a navigation uses: the engine order, or the custom
+/// comparator's order when `SortOrder` is `Custom` and one is installed.
+fn custom_page_order(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    layout: &rbx_dom::Instance,
+    state: &PageLayoutState,
+) -> mlua::Result<Vec<Ref>> {
+    let custom = matches!(
+        layout.get_property("SortOrder"),
+        Some(rbx_variant::Variant::Enum(rbx_variant::EnumValue(1)))
+    );
+    if !custom {
+        return Ok(Vec::new());
+    }
+    let comparator = host
+        .borrow()
+        .page_sort_functions
+        .get(&layout.referent())
+        .cloned();
+    let Some(comparator) = comparator else {
+        return Ok(Vec::new());
+    };
+    match sort_pages_with(lua, host, &comparator, &state.pages)? {
+        Some(order) => Ok(order),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Sorts pages with a script comparator, returning `None` when a page
+/// instance disappeared mid-call.
+fn sort_pages_with(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    comparator: &Function,
+    pages: &[Ref],
+) -> mlua::Result<Option<Vec<Ref>>> {
+    let mut values = Vec::with_capacity(pages.len());
+    for referent in pages {
+        let instance = host.borrow().instance(*referent);
+        let Some(instance) = instance else {
+            return Ok(None);
+        };
+        values.push((
+            *referent,
+            instance_api::instance_value(lua, host, &instance)?,
+        ));
+    }
+    let mut index = 1;
+    while index < values.len() {
+        let mut position = index;
+        while position > 0 {
+            let before = comparator
+                .call::<bool>((values[position].1.clone(), values[position - 1].1.clone()))?;
+            if !before {
+                break;
+            }
+            values.swap(position, position - 1);
+            position -= 1;
+        }
+        index += 1;
+    }
+    Ok(Some(
+        values.into_iter().map(|(referent, _)| referent).collect(),
+    ))
+}
+
+/// Fires one `UIPageLayout` event with the page as its argument.
+fn fire_page_event(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    layout: Ref,
+    name: &str,
+    page: Ref,
+) -> mlua::Result<()> {
+    let instance = host.borrow().instance(page);
+    let Some(instance) = instance else {
+        return Ok(());
+    };
+    let value = instance_api::instance_value(lua, host, &instance)?;
+    signal_api::fire_named(lua, host, layout, name, vec![Value::UserData(value)])
+        .map_err(|error| mlua::Error::RuntimeError(error.to_string()))
 }
 
 /// Writes one engine-owned property without the read-only refusal.

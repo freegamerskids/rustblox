@@ -79,6 +79,7 @@ tracker assets were used.
 | S17 | Roblox Creator Hub, `ImageLabel`: <https://create.roblox.com/docs/reference/engine/classes/ImageLabel> | `ScaleType`, `SliceCenter`, `SliceScale`, `TileSize`, source rectangles |
 | S18 | Roblox Creator Hub, `UICorner`, `UIStroke`, `UIGradient` and `ScrollingFrame`: class references | Radius rules, stroke geometry, gradient parameters, scroll canvas |
 | S19 | Roblox Creator Hub enum pages for `AutomaticSize`, `ZIndexBehavior`, `SurfaceGuiSizingMode`, `ScaleType`, `TextTruncate`, `SortOrder`, `FillDirection`, `StartCorner`, `TableMajorAxis`, `UIFlexMode`, `UIFlexAlignment`, `ItemLineAlignment`, `AspectType`, `StrokeSizingMode`, `BorderStrokePosition` and `TextXAlignment`/`TextYAlignment` | Enum values and meanings |
+| S20 | Roblox Creator Hub, `BasePlayerGui`: <https://create.roblox.com/docs/reference/engine/classes/BasePlayerGui> | `GetGuiObjectsAtPosition` screen point relative to the inset, and the front-to-back result order |
 
 ### 2.2 Tracker reference
 
@@ -591,6 +592,32 @@ unless an `IgnoreGuiInset` layer or core UI covers them.
 In H3 the hit list is `child`, `parent` because the child paints after the
 parent (pre-order tie) and the list is reversed.
 
+### 5.4 Script hit queries
+
+`GetGuiObjectsAtPosition(x, y)` exposes the same hit list to scripts [S20]. It
+never consults `Active`, run-service state or the input sink: the geometry is
+the whole contract. `LayerCollector` declares the same member without a
+documented description [S12][T1]; its canvas-relative point is this spec's
+decision.
+
+- `BasePlayerGui:GetGuiObjectsAtPosition(x, y)` (on `PlayerGui`, `StarterGui`
+  and `CoreGui`) takes the point in GUI space, relative to the top-left corner
+  after the `GuiService` inset, and adds the inset before testing. The result
+  is limited to descendants of the receiving container and covers the screen
+  layers plus any world canvas projected under the point, in front of it.
+  `StarterGui` returns objects only for the layers the client actually maps:
+  its own `ScreenGui` children when the tree has no `PlayerGui`, otherwise the
+  `PlayerGui` copies are a different subtree and are not returned.
+- `LayerCollector:GetGuiObjectsAtPosition(x, y)` takes the point relative to
+  the collector's own canvas origin — the inset content rectangle for a
+  `ScreenGui`, the canvas rectangle for a `SurfaceGui`/`BillboardGui` — and
+  returns that layer's hit list.
+- The list is front-most first and contains every retained object, containers
+  included, exactly as section 5.2 orders it. Invisible subtrees, clipped
+  points and zero-area objects are absent.
+- A collector the client does not map as a layer (the `PluginGui` variants,
+  `AdGui`, `SurfaceGuiBase`, `GuiMain`) returns an empty list.
+
 ## 6. Layout pipeline
 
 ### 6.1 `UIPadding`
@@ -889,16 +916,28 @@ index of `CurrentPage`, and `p` the resolved `Padding`.
   current page. Out-of-range indices wrap modulo `n`; `Circular = false` stops
   at the ends for `Next`/`Previous`, while `Circular = true` wraps and uses the
   shortest path around the boundary.
-- `Animated = true` interpolates the page offset over `TweenTime` seconds
-  (clamped to at least `0.01`) using `EasingStyle`/`EasingDirection`;
-  `Animated = false` jumps instantly. The end state is exactly the static
-  positions above. `EasingStyle.Bezier` and `Spring` are rejected and leave the
-  property unchanged.
+- The methods write `CurrentPage` itself; a script cannot assign the
+  read-only property. `JumpTo(page)` raises an argument error when `page` is
+  not a page of that layout. `JumpToIndex` wraps any integer modulo `n`.
+  `SetCustomSortFunction(function)` installs the comparator that
+  `SortOrder.Custom` uses to order pages for navigation; `nil` removes it.
+  `ApplyLayout()` runs a layout pass immediately and writes the computed
+  `AbsolutePosition`/`AbsoluteSize`/`AbsoluteRotation` values back to the tree,
+  so a script can read them in the same call.
+- `Animated = true` is specified to interpolate the page offset over
+  `TweenTime` seconds (clamped to at least `0.01`) using
+  `EasingStyle`/`EasingDirection`; `Animated = false` jumps instantly. The
+  current engine has no page-transition animation state, so both values apply
+  the static end positions immediately (open question 31). `EasingStyle.Bezier`
+  and `Spring` are rejected by the property write path.
 - `GamepadInputEnabled`, `ScrollWheelInputEnabled` and `TouchInputEnabled`
   control the input hooks that call `Next`/`Previous`; event delivery and sink
   decisions belong to `docs/spec/input.md`.
-- `PageEnter` fires when a page's rectangle starts intersecting the parent's
-  clip region and `PageLeave` when it stops; the input-facing page selection
+- `PageLeave(page)` and `PageEnter(page)` fire, in that order, when a
+  navigation changes the current page, followed by `Stopped(currentPage)`.
+  Arguments are the page instances. A request that leaves the current page
+  unchanged (for example `Next` at the last page with `Circular = false`)
+  starts no transition and fires no event. The input-facing page selection
   algorithm is out of scope.
 
 ### 6.8 `AutomaticSize`
@@ -1013,6 +1052,30 @@ constraint range (section 7.3). Defaults are `1` and `100` *(C1)*. If the
 minimum is greater than the maximum, the maximum is used for both *(Decision)*.
 The constraint applies only to text-bearing classes (`TextLabel`,
 `TextButton`, `TextBox`).
+
+### 6.11 Layout node tree query
+
+`LayerCollector:GetLayoutNodeTree()` returns the resolved layout of the layer
+as a dictionary tree. Roblox does not document this deprecated member's keys;
+the canonical shape is recorded here and in open question 30.
+
+```text
+{
+  Instance = <the layer collector, or the GuiObject>,
+  AbsolutePosition = Vector2,   -- relative to the layer canvas origin
+  AbsoluteSize = Vector2,
+  AbsoluteRotation = number,    -- degrees
+  Visible = boolean,
+  AbsoluteContentSize = Vector2, -- the attached layout's block, or 0
+  Children = { <node>, ... },   -- instance insertion order
+}
+```
+
+The root is the layer collector at its canvas rectangle. Its children are the
+layer's `GuiObject` roots in instance order; each child follows its own
+instance children, resolved with the same geometry the renderer uses, hidden
+subtrees included. A collector the client does not map as a layer returns an
+empty table.
 
 ## 7. Text
 
@@ -1845,6 +1908,21 @@ what rustblox implements; the original may differ.
     is content for an enabled automatic axis. The reference discusses text
     content but not images. The original may treat the image as having no
     intrinsic content size. Tests use text or explicit sizes.
+
+30. **`GetLayoutNodeTree` dictionary shape.** The API reference declares the
+    member deprecated and returns `Dictionary` without documenting a key. The
+    canonical shape is the one in section 6.11 (`Instance`,
+    `AbsolutePosition`, `AbsoluteSize`, `AbsoluteRotation`, `Visible`,
+    `AbsoluteContentSize`, `Children`). The original key set was not observed,
+    so scripts written against it may see different names; nothing in the
+    pinned CoreScripts calls the member.
+
+31. **`UIPageLayout` animated transitions.** The reference says `Animated`
+    interpolates over `TweenTime`; the current engine resolves pages with a
+    static index and has no transition clock, so a navigation applies the end
+    positions immediately whether `Animated` is true or false. `PageEnter`,
+    `PageLeave` and `Stopped` fire on the state change. The animate-in-between
+    behaviour is a tracked gap, not a decision against the reference.
 
 ## 13. Implementation notes (`rbx-gui`)
 

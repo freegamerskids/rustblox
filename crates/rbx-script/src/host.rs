@@ -523,6 +523,13 @@ pub(crate) struct HostState {
     pub(crate) callback_values: HashMap<(Ref, String), Function>,
     /// Whether each stored callback was registered by a core script.
     pub(crate) callback_core_owners: HashMap<(Ref, String), bool>,
+    /// The deprecated `GuiObject:TweenPosition`/`TweenSize` transitions this
+    /// host started, keyed by the provider tween handle.
+    pub(crate) legacy_tweens: HashMap<u64, crate::gui_api::LegacyTween>,
+    /// The legacy tween that owns each `(instance, property)` channel.
+    pub(crate) legacy_tween_owners: HashMap<(Ref, String), u64>,
+    /// `UIPageLayout:SetCustomSortFunction` comparators, keyed by layout.
+    pub(crate) page_sort_functions: HashMap<Ref, Function>,
     /// The generic not-implemented function answered for a reflected method
     /// that has no dedicated implementation, keyed by class and member name.
     pub(crate) unimplemented_methods: HashMap<(String, String), Function>,
@@ -790,6 +797,9 @@ impl HostState {
             protected_instances: HashSet::new(),
             callback_values: HashMap::new(),
             callback_core_owners: HashMap::new(),
+            legacy_tweens: HashMap::new(),
+            legacy_tween_owners: HashMap::new(),
+            page_sort_functions: HashMap::new(),
             unimplemented_methods: HashMap::new(),
             instance_metatables: HashMap::new(),
             explicit_world_pivots: HashSet::new(),

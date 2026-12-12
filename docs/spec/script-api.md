@@ -547,9 +547,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | Callbacks | 21 |
 | Events | 11133 |
 | Reflected function/callback members | 44573 |
-| Members with dedicated behaviour | 44175 |
-| Members with the not-implemented placeholder | 398 |
-| Distinct implemented member names | 3180 |
+| Members with dedicated behaviour | 44256 |
+| Members with the not-implemented placeholder | 317 |
+| Distinct implemented member names | 3191 |
 
 
 | Class | Properties | Readable | Gated | Refused | Functions | Callbacks | Events | Implemented |
@@ -561,7 +561,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `AchievementService` | 23 | 8 | 15 | 0 | 46 | 0 | 10 | 46 |
 | `ActivityHistoryEventService` | 23 | 8 | 15 | 0 | 42 | 0 | 11 | 42 |
 | `Actor` | 41 | 13 | 28 | 0 | 68 | 0 | 10 | 65 |
-| `AdGui` | 53 | 31 | 22 | 0 | 47 | 1 | 14 | 45 |
+| `AdGui` | 53 | 31 | 22 | 0 | 47 | 1 | 14 | 47 |
 | `AdPlacement` | 30 | 15 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `AdPortal` | 26 | 9 | 17 | 0 | 42 | 0 | 10 | 42 |
 | `AdService` | 23 | 8 | 15 | 0 | 66 | 4 | 28 | 70 |
@@ -669,13 +669,13 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `BaseCoreGuiConfiguration` | 24 | 9 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `BaseImportData` | 26 | 11 | 15 | 0 | 45 | 0 | 12 | 45 |
 | `BasePart` | 103 | 77 | 26 | 0 | 77 | 0 | 16 | 77 |
-| `BasePlayerGui` | 23 | 8 | 15 | 0 | 44 | 0 | 10 | 43 |
+| `BasePlayerGui` | 23 | 8 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `BaseRemoteEvent` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `BaseScript` | 34 | 12 | 22 | 0 | 42 | 0 | 10 | 42 |
 | `BaseWrap` | 36 | 14 | 22 | 0 | 48 | 0 | 11 | 48 |
 | `Beam` | 44 | 29 | 15 | 0 | 43 | 0 | 10 | 43 |
 | `BevelMesh` | 29 | 11 | 18 | 0 | 42 | 0 | 10 | 42 |
-| `BillboardGui` | 63 | 41 | 22 | 0 | 45 | 0 | 11 | 43 |
+| `BillboardGui` | 63 | 41 | 22 | 0 | 45 | 0 | 11 | 45 |
 | `BinaryStringValue` | 24 | 8 | 16 | 0 | 42 | 0 | 10 | 42 |
 | `BindableEvent` | 23 | 8 | 15 | 0 | 43 | 0 | 11 | 43 |
 | `BindableFunction` | 23 | 8 | 15 | 0 | 43 | 1 | 10 | 44 |
@@ -708,7 +708,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `CallingService` | 23 | 8 | 15 | 0 | 47 | 0 | 12 | 47 |
 | `CalloutService` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 45 |
 | `Camera` | 44 | 27 | 17 | 0 | 62 | 0 | 12 | 62 |
-| `CanvasGroup` | 82 | 51 | 31 | 0 | 48 | 0 | 29 | 45 |
+| `CanvasGroup` | 82 | 51 | 31 | 0 | 48 | 0 | 29 | 48 |
 | `Capture` | 8 | 7 | 1 | 0 | 3 | 0 | 1 | 3 |
 | `CaptureService` | 23 | 8 | 15 | 0 | 101 | 0 | 24 | 101 |
 | `CapturesPages` | 24 | 9 | 15 | 0 | 44 | 0 | 10 | 42 |
@@ -764,7 +764,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `ControllerSensor` | 24 | 9 | 15 | 0 | 43 | 0 | 11 | 42 |
 | `ControllerService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `CookiesService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `CoreGui` | 25 | 9 | 16 | 0 | 47 | 0 | 11 | 46 |
+| `CoreGui` | 25 | 9 | 16 | 0 | 47 | 0 | 11 | 47 |
 | `CoreGuiConfiguration` | 26 | 11 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `CorePackages` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `CoreScript` | 34 | 12 | 22 | 0 | 42 | 0 | 10 | 42 |
@@ -825,7 +825,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `DigitsRigDescription` | 64 | 49 | 15 | 0 | 51 | 0 | 10 | 51 |
 | `DisplayWakeLock` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `DistortionSoundEffect` | 26 | 11 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `DockWidgetPluginGui` | 48 | 25 | 23 | 0 | 48 | 0 | 23 | 45 |
+| `DockWidgetPluginGui` | 48 | 25 | 23 | 0 | 48 | 0 | 23 | 47 |
 | `DoubleConstrainedValue` | 27 | 12 | 15 | 0 | 42 | 0 | 11 | 42 |
 | `DraftsService` | 23 | 8 | 15 | 0 | 52 | 0 | 16 | 52 |
 | `DragDetector` | 57 | 38 | 19 | 0 | 47 | 0 | 23 | 42 |
@@ -888,7 +888,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `FollowTwistBoneBehavior` | 30 | 15 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `ForceField` | 24 | 9 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `FormFactorPart` | 106 | 79 | 27 | 0 | 77 | 0 | 16 | 77 |
-| `Frame` | 80 | 50 | 30 | 0 | 48 | 0 | 29 | 45 |
+| `Frame` | 80 | 50 | 30 | 0 | 48 | 0 | 29 | 48 |
 | `FriendPages` | 24 | 9 | 15 | 0 | 44 | 0 | 10 | 42 |
 | `FriendService` | 23 | 8 | 15 | 0 | 43 | 0 | 14 | 43 |
 | `FriendsCallingInstance` | 30 | 8 | 22 | 0 | 42 | 0 | 10 | 42 |
@@ -916,10 +916,10 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `GuiBase` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `GuiBase2d` | 40 | 19 | 21 | 0 | 42 | 0 | 11 | 42 |
 | `GuiBase3d` | 27 | 12 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `GuiButton` | 91 | 55 | 36 | 0 | 48 | 0 | 37 | 45 |
-| `GuiLabel` | 79 | 49 | 30 | 0 | 48 | 0 | 29 | 45 |
-| `GuiMain` | 52 | 28 | 24 | 0 | 44 | 0 | 11 | 42 |
-| `GuiObject` | 79 | 49 | 30 | 0 | 48 | 0 | 29 | 45 |
+| `GuiButton` | 91 | 55 | 36 | 0 | 48 | 0 | 37 | 48 |
+| `GuiLabel` | 79 | 49 | 30 | 0 | 48 | 0 | 29 | 48 |
+| `GuiMain` | 52 | 28 | 24 | 0 | 44 | 0 | 11 | 44 |
+| `GuiObject` | 79 | 49 | 30 | 0 | 48 | 0 | 29 | 48 |
 | `GuiService` | 48 | 21 | 27 | 0 | 107 | 1 | 32 | 108 |
 | `GuidRegistryService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `HSRDataContentProvider` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
@@ -952,14 +952,14 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `IKControl` | 34 | 19 | 15 | 0 | 49 | 0 | 10 | 43 |
 | `ILegacyStudioBridge` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `IXPService` | 23 | 8 | 15 | 0 | 63 | 0 | 13 | 63 |
-| `ImageButton` | 109 | 71 | 38 | 0 | 49 | 0 | 37 | 46 |
+| `ImageButton` | 109 | 71 | 38 | 0 | 49 | 0 | 37 | 49 |
 | `ImageHandleAdornment` | 38 | 22 | 16 | 0 | 42 | 0 | 14 | 42 |
-| `ImageLabel` | 93 | 61 | 32 | 0 | 49 | 0 | 29 | 46 |
+| `ImageLabel` | 93 | 61 | 32 | 0 | 49 | 0 | 29 | 49 |
 | `ImageScreenCaptureService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `ImportSession` | 24 | 8 | 16 | 0 | 46 | 0 | 12 | 46 |
 | `IncrementalPatchBuilder` | 29 | 14 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `InputAction` | 33 | 12 | 21 | 0 | 46 | 0 | 14 | 45 |
-| `InputActionLabel` | 91 | 61 | 30 | 0 | 48 | 0 | 29 | 45 |
+| `InputActionLabel` | 91 | 61 | 30 | 0 | 48 | 0 | 29 | 48 |
 | `InputBinding` | 48 | 31 | 17 | 0 | 44 | 0 | 10 | 43 |
 | `InputContext` | 27 | 11 | 16 | 0 | 43 | 0 | 11 | 43 |
 | `InputDebugService` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 45 |
@@ -990,7 +990,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `KeyframeSequence` | 29 | 11 | 18 | 0 | 45 | 0 | 10 | 45 |
 | `KeyframeSequenceProvider` | 23 | 8 | 15 | 0 | 50 | 0 | 10 | 50 |
 | `LanguageService` | 23 | 8 | 15 | 0 | 43 | 0 | 10 | 43 |
-| `LayerCollector` | 45 | 23 | 22 | 0 | 44 | 0 | 11 | 42 |
+| `LayerCollector` | 45 | 23 | 22 | 0 | 44 | 0 | 11 | 44 |
 | `LegacyStudioBridge` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Light` | 27 | 12 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Lighting` | 47 | 30 | 17 | 0 | 49 | 0 | 11 | 44 |
@@ -1140,7 +1140,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `PlayerData` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `PlayerDataService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `PlayerEmulatorService` | 31 | 8 | 23 | 0 | 45 | 0 | 10 | 45 |
-| `PlayerGui` | 27 | 11 | 16 | 0 | 46 | 0 | 11 | 43 |
+| `PlayerGui` | 27 | 11 | 16 | 0 | 46 | 0 | 11 | 44 |
 | `PlayerHydrationService` | 23 | 8 | 15 | 0 | 42 | 0 | 11 | 42 |
 | `PlayerListConfiguration` | 25 | 10 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `PlayerMouse` | 37 | 22 | 15 | 0 | 42 | 0 | 21 | 42 |
@@ -1154,7 +1154,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `PluginConnectionService` | 23 | 8 | 15 | 0 | 44 | 0 | 11 | 44 |
 | `PluginDebugService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `PluginDragEvent` | 27 | 12 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `PluginGui` | 47 | 24 | 23 | 0 | 47 | 0 | 23 | 44 |
+| `PluginGui` | 47 | 24 | 23 | 0 | 47 | 0 | 23 | 46 |
 | `PluginGuiService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `PluginManagementService` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 45 |
 | `PluginManager` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 45 |
@@ -1181,7 +1181,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `ProximityPromptService` | 26 | 11 | 15 | 0 | 42 | 0 | 18 | 42 |
 | `PublishService` | 23 | 8 | 15 | 0 | 50 | 0 | 10 | 50 |
 | `PyramidHandleAdornment` | 39 | 23 | 16 | 0 | 42 | 0 | 14 | 42 |
-| `QWidgetPluginGui` | 48 | 24 | 24 | 0 | 47 | 0 | 23 | 44 |
+| `QWidgetPluginGui` | 48 | 24 | 24 | 0 | 47 | 0 | 23 | 46 |
 | `QueueMessage` | 26 | 11 | 15 | 0 | 43 | 0 | 10 | 42 |
 | `QueueService` | 23 | 8 | 15 | 0 | 43 | 0 | 10 | 43 |
 | `RTAnimationTracker` | 28 | 13 | 15 | 0 | 43 | 0 | 12 | 43 |
@@ -1204,7 +1204,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `ReflectionMetadataProperties` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `ReflectionMetadataYieldFunctions` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `ReflectionService` | 23 | 8 | 15 | 0 | 49 | 0 | 10 | 49 |
-| `RelativeGui` | 79 | 49 | 30 | 0 | 48 | 0 | 29 | 45 |
+| `RelativeGui` | 79 | 49 | 30 | 0 | 48 | 0 | 29 | 48 |
 | `RemoteCommandService` | 23 | 8 | 15 | 0 | 48 | 0 | 18 | 48 |
 | `RemoteCursorService` | 23 | 8 | 15 | 0 | 42 | 0 | 16 | 42 |
 | `RemoteDebuggerServer` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
@@ -1244,7 +1244,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `SafetyService` | 24 | 8 | 16 | 0 | 56 | 0 | 13 | 56 |
 | `SceneAnalysisService` | 23 | 8 | 15 | 0 | 49 | 0 | 10 | 49 |
 | `SceneSnapshot` | 2 | 2 | 0 | 0 | 6 | 0 | 1 | 6 |
-| `ScreenGui` | 52 | 28 | 24 | 0 | 44 | 0 | 11 | 42 |
+| `ScreenGui` | 52 | 28 | 24 | 0 | 44 | 0 | 11 | 44 |
 | `ScreenshotCapture` | 8 | 7 | 1 | 0 | 3 | 0 | 1 | 3 |
 | `ScreenshotHud` | 34 | 19 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Script` | 35 | 12 | 22 | 1 | 43 | 0 | 10 | 43 |
@@ -1264,7 +1264,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `ScriptRuntime` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `ScriptScannerService` | 23 | 8 | 15 | 0 | 42 | 0 | 14 | 42 |
 | `ScriptService` | 23 | 8 | 15 | 0 | 43 | 0 | 10 | 43 |
-| `ScrollingFrame` | 106 | 69 | 37 | 0 | 53 | 0 | 29 | 48 |
+| `ScrollingFrame` | 106 | 69 | 37 | 0 | 53 | 0 | 29 | 51 |
 | `Seat` | 109 | 82 | 27 | 0 | 78 | 0 | 18 | 78 |
 | `Selection` | 29 | 9 | 20 | 0 | 48 | 0 | 12 | 48 |
 | `SelectionBox` | 33 | 17 | 16 | 0 | 42 | 0 | 10 | 42 |
@@ -1322,7 +1322,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `StartPageService` | 23 | 8 | 15 | 0 | 59 | 0 | 13 | 59 |
 | `StarterCharacterScripts` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `StarterGear` | 24 | 9 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `StarterGui` | 33 | 12 | 21 | 0 | 50 | 0 | 11 | 49 |
+| `StarterGui` | 33 | 12 | 21 | 0 | 50 | 0 | 11 | 50 |
 | `StarterPack` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `StarterPlayer` | 57 | 33 | 24 | 0 | 45 | 0 | 10 | 45 |
 | `StarterPlayerScripts` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
@@ -1364,8 +1364,8 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `StylingService` | 23 | 8 | 15 | 0 | 47 | 0 | 10 | 47 |
 | `SunRaysEffect` | 26 | 11 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `SurfaceAppearance` | 40 | 19 | 21 | 0 | 42 | 0 | 10 | 42 |
-| `SurfaceGui` | 60 | 36 | 24 | 0 | 44 | 0 | 11 | 42 |
-| `SurfaceGuiBase` | 48 | 26 | 22 | 0 | 44 | 0 | 11 | 42 |
+| `SurfaceGui` | 60 | 36 | 24 | 0 | 44 | 0 | 11 | 44 |
+| `SurfaceGuiBase` | 48 | 26 | 22 | 0 | 44 | 0 | 11 | 44 |
 | `SurfaceLight` | 30 | 15 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `SurfaceSelection` | 29 | 14 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `SwimController` | 31 | 16 | 15 | 0 | 42 | 0 | 10 | 42 |
@@ -1398,11 +1398,11 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `TestRunResult` | 9 | 9 | 0 | 0 | 4 | 0 | 1 | 3 |
 | `TestService` | 37 | 22 | 15 | 0 | 83 | 0 | 13 | 83 |
 | `TestSuite` | 4 | 4 | 0 | 0 | 5 | 0 | 1 | 3 |
-| `TextBox` | 124 | 82 | 42 | 0 | 53 | 0 | 32 | 50 |
+| `TextBox` | 124 | 82 | 42 | 0 | 53 | 0 | 32 | 53 |
 | `TextBoxService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `TextButton` | 120 | 81 | 39 | 0 | 49 | 0 | 37 | 46 |
+| `TextButton` | 120 | 81 | 39 | 0 | 49 | 0 | 37 | 49 |
 | `TextChannel` | 26 | 10 | 16 | 0 | 49 | 2 | 11 | 49 |
-| `TextChannelWindow` | 84 | 53 | 31 | 0 | 48 | 0 | 29 | 45 |
+| `TextChannelWindow` | 84 | 53 | 31 | 0 | 48 | 0 | 29 | 48 |
 | `TextChatCommand` | 29 | 14 | 15 | 0 | 42 | 0 | 11 | 42 |
 | `TextChatConfigurations` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `TextChatMessage` | 48 | 19 | 29 | 0 | 42 | 0 | 10 | 42 |
@@ -1412,7 +1412,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `TextFilterResult` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 42 |
 | `TextFilterTranslatedResult` | 25 | 10 | 15 | 0 | 44 | 0 | 10 | 42 |
 | `TextGenerator` | 27 | 12 | 15 | 0 | 43 | 0 | 10 | 42 |
-| `TextLabel` | 108 | 75 | 33 | 0 | 49 | 0 | 29 | 46 |
+| `TextLabel` | 108 | 75 | 33 | 0 | 49 | 0 | 29 | 49 |
 | `TextService` | 23 | 8 | 15 | 0 | 50 | 0 | 10 | 50 |
 | `TextSource` | 28 | 10 | 18 | 0 | 42 | 0 | 10 | 42 |
 | `Texture` | 56 | 37 | 19 | 0 | 42 | 0 | 10 | 42 |
@@ -1459,7 +1459,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `UILayout` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `UIListLayout` | 35 | 18 | 17 | 0 | 44 | 0 | 10 | 42 |
 | `UIPadding` | 27 | 12 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `UIPageLayout` | 38 | 23 | 15 | 0 | 48 | 0 | 13 | 42 |
+| `UIPageLayout` | 38 | 23 | 15 | 0 | 48 | 0 | 13 | 48 |
 | `UIScale` | 24 | 9 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `UIShadow` | 33 | 18 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `UISizeConstraint` | 25 | 10 | 15 | 0 | 42 | 0 | 10 | 42 |
@@ -1490,14 +1490,14 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `VideoCapture` | 10 | 8 | 2 | 0 | 3 | 0 | 1 | 3 |
 | `VideoCaptureService` | 25 | 8 | 17 | 0 | 45 | 0 | 14 | 45 |
 | `VideoDeviceInput` | 27 | 12 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `VideoDisplay` | 86 | 56 | 30 | 0 | 51 | 0 | 30 | 48 |
-| `VideoFrame` | 96 | 64 | 32 | 0 | 51 | 0 | 37 | 46 |
+| `VideoDisplay` | 86 | 56 | 30 | 0 | 51 | 0 | 30 | 51 |
+| `VideoFrame` | 96 | 64 | 32 | 0 | 51 | 0 | 37 | 49 |
 | `VideoPlayer` | 38 | 20 | 18 | 0 | 50 | 0 | 14 | 46 |
 | `VideoSampler` | 4 | 4 | 0 | 0 | 4 | 0 | 1 | 3 |
 | `VideoScreenCaptureService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `VideoService` | 23 | 8 | 15 | 0 | 44 | 0 | 12 | 44 |
 | `ViewportCamera` | 44 | 27 | 17 | 0 | 62 | 0 | 12 | 62 |
-| `ViewportFrame` | 88 | 55 | 33 | 0 | 49 | 0 | 29 | 46 |
+| `ViewportFrame` | 88 | 55 | 33 | 0 | 49 | 0 | 29 | 49 |
 | `VirtualFileSystem` | 23 | 8 | 15 | 0 | 54 | 0 | 10 | 54 |
 | `VirtualInput` | 3 | 3 | 0 | 0 | 10 | 0 | 1 | 10 |
 | `VirtualInputManager` | 24 | 8 | 16 | 0 | 67 | 0 | 12 | 67 |

@@ -107,7 +107,10 @@ pub use effects::{EffectApiError, EffectService};
 pub use error::{ErrorRecord, OutputKind, OutputRecord, ScriptError};
 pub use flags::{FlagSource, FlagValue};
 pub use frame::ScriptFramePhases;
-pub use gui_api::{GuiInputEvent, GuiInteraction, GuiMouseEvent, GuiSignal, GuiSignalSink};
+pub use gui_api::{
+    GuiInputEvent, GuiInteraction, GuiMouseEvent, GuiSignal, GuiSignalSink, LayoutNodeTree,
+    PageChange, PageLayoutState, PageRequest,
+};
 pub use host::{LuaUrlRegistration, ScriptContext, ScriptContextKind};
 pub use input::{
     ActionCallView, ActionInputView, BoundActionInfoView, CORE_ACTION_PRIORITY, InputActionHandler,

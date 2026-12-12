@@ -398,15 +398,15 @@ pub(crate) fn transform_cframe_write(
     if !is_transform_alias(name) {
         return Ok(None);
     }
-    let Some(spec) = metadata.property_spec(class, name) else {
-        // A virtual alias: `Camera` exposes the three views even though the
-        // database declares only `CFrame`.
-        if transform_kind(metadata, class).is_none() {
-            return Ok(None);
-        }
-        return transform_cframe_value(metadata, instance, class, name, value).map(Some);
-    };
-    if !spec.writable {
+    // Only transform-bearing classes view their `CFrame` through these names.
+    // A `GuiObject` declares its own `Position` and `Rotation` properties, and
+    // `Camera` exposes the three views as virtual aliases of `CFrame`.
+    if transform_kind(metadata, class).is_none() {
+        return Ok(None);
+    }
+    if let Some(spec) = metadata.property_spec(class, name)
+        && !spec.writable
+    {
         return Ok(None);
     }
     transform_cframe_value(metadata, instance, class, name, value).map(Some)

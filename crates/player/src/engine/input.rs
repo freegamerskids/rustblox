@@ -22,7 +22,8 @@ use rbx_math::{Vector2, Vector3};
 use rbx_script::{
     ActionCallView, ActionInputView, BoundActionInfoView, GuiInteraction, GuiSignalSink,
     InputActionHandler, InputEventSink, InputEventView, InputObjectView, InputProperty,
-    InputProvider, InputProviderError, ScriptMetadata,
+    InputProvider, InputProviderError, LayoutNodeTree, PageChange, PageLayoutState, PageRequest,
+    ScriptMetadata,
 };
 use rbx_variant::{EnumValue, Ref, Variant};
 
@@ -1471,6 +1472,82 @@ fn remove_suppression(queue: &RefCell<Vec<u64>>, id: u64) -> bool {
     false
 }
 
+impl InputRuntime {
+    /// Maps the GUI scene and lays it out with the deterministic font metrics
+    /// the input layer uses, returning the resolved layout.
+    fn gui_scene_layout(&self) -> (GuiScene, rbx_gui::GuiLayout) {
+        let viewport = Viewport::desktop(self.shared.client_size.get(), self.gui_inset.get());
+        let scene = GuiScene::from_dom_profiled(&self.shared.dom, viewport.size, None);
+        let layout = scene.layout(&viewport, &MonospaceFontMetrics::default());
+        (scene, layout)
+    }
+}
+
+/// Whether `instance` is `root` or a descendant of it.
+fn is_under(instance: &Instance, root: &Instance) -> bool {
+    let target = root.referent();
+    let mut current = Some(instance.clone());
+    while let Some(node) = current {
+        if node.referent() == target {
+            return true;
+        }
+        current = node.parent();
+    }
+    false
+}
+
+/// The page referents of one `UIPageLayout` in layout order, with the page the
+/// layout engine marked current.
+fn page_nodes(
+    layout: &rbx_gui::GuiLayout,
+    layout_instance: &Instance,
+) -> Option<(Vec<Ref>, Option<Ref>)> {
+    let parent = layout_instance.parent()?;
+    let parent_index = layout
+        .nodes
+        .iter()
+        .position(|node| node.id.0 == parent.referent().get())?;
+    let node = &layout.nodes[parent_index];
+    let mut pages = Vec::new();
+    let mut current = None;
+    for &child_index in &node.children {
+        let child = &layout.nodes[child_index];
+        if let Some(index) = child.page_index
+            && let Some(referent) = Ref::new(child.id.0)
+        {
+            pages.push((index, referent));
+        }
+        if child.page_current {
+            current = Ref::new(child.id.0);
+        }
+    }
+    pages.sort_by_key(|(index, _)| *index);
+    Some((
+        pages.into_iter().map(|(_, referent)| referent).collect(),
+        current,
+    ))
+}
+
+/// Converts one resolved object and its descendants into a layout tree node.
+fn layout_tree_node(layout: &rbx_gui::GuiLayout, index: usize) -> Option<LayoutNodeTree> {
+    let node = layout.nodes.get(index)?;
+    let instance = Ref::new(node.id.0)?;
+    let children = node
+        .children
+        .iter()
+        .filter_map(|&child| layout_tree_node(layout, child))
+        .collect();
+    Some(LayoutNodeTree {
+        instance,
+        position: node.absolute_position,
+        size: node.absolute_size,
+        rotation: node.absolute_rotation,
+        visible: node.visible,
+        content_size: node.layout_content_size,
+        children,
+    })
+}
+
 impl GuiInteraction for InputRuntime {
     fn capture_text_box_focus(&self, object: Ref) {
         *self.direct_focus.borrow_mut() = Some(object);
@@ -1520,6 +1597,149 @@ impl GuiInteraction for InputRuntime {
             .borrow_mut()
             .push(ServiceMutation::Select(target));
         self.apply_pending_mutations();
+    }
+
+    fn gui_objects_at_position(&self, root: Ref, point: Vector2) -> Vec<Ref> {
+        let Some(root_instance) = self.shared.dom.instance(root) else {
+            return Vec::new();
+        };
+        let (scene, layout) = self.gui_scene_layout();
+        let point = point + self.gui_inset.get();
+        let ids = match scene.world_camera() {
+            Some(camera) => layout.hit_ids_with_world(camera, point),
+            None => layout.hit_ids(point),
+        };
+        ids.into_iter()
+            .filter_map(|id| {
+                let instance = scene.instance(id)?;
+                if is_under(instance, &root_instance) {
+                    Ref::new(id.0)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn layer_gui_objects_at_position(&self, layer: Ref, point: Vector2) -> Vec<Ref> {
+        let (_scene, layout) = self.gui_scene_layout();
+        let Some(index) = layout
+            .layers
+            .iter()
+            .position(|resolved| resolved.id.0 == layer.get())
+        else {
+            return Vec::new();
+        };
+        let origin = layout.layers[index].canvas.min();
+        layout
+            .hit_test_layer(index, origin + point)
+            .into_iter()
+            .filter_map(|node| Ref::new(node.id.0))
+            .collect()
+    }
+
+    fn layout_node_tree(&self, layer: Ref) -> Option<LayoutNodeTree> {
+        let (_scene, layout) = self.gui_scene_layout();
+        let index = layout
+            .layers
+            .iter()
+            .position(|resolved| resolved.id.0 == layer.get())?;
+        let canvas = layout.layers[index].canvas;
+        let size = Vector2::new(canvas.width(), canvas.height());
+        let children = layout
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.layer == index && node.parent.is_none())
+            .filter_map(|(node_index, _)| layout_tree_node(&layout, node_index))
+            .collect();
+        Some(LayoutNodeTree {
+            instance: layer,
+            position: canvas.min(),
+            size,
+            rotation: 0.0,
+            visible: true,
+            content_size: size,
+            children,
+        })
+    }
+
+    fn page_layout_state(&self, layout: Ref) -> Option<PageLayoutState> {
+        let instance = self.shared.dom.instance(layout)?;
+        let (_scene, resolved) = self.gui_scene_layout();
+        let (pages, current) = page_nodes(&resolved, &instance)?;
+        Some(PageLayoutState { pages, current })
+    }
+
+    fn navigate_page_layout(
+        &self,
+        layout: Ref,
+        order: &[Ref],
+        request: PageRequest,
+    ) -> Result<PageChange, String> {
+        let instance = self
+            .shared
+            .dom
+            .instance(layout)
+            .ok_or_else(|| "the UIPageLayout no longer exists".to_owned())?;
+        let (_scene, resolved) = self.gui_scene_layout();
+        let Some((engine_pages, current)) = page_nodes(&resolved, &instance) else {
+            return Ok(PageChange::default());
+        };
+        let pages: Vec<Ref> = if order.is_empty() {
+            engine_pages.clone()
+        } else {
+            order
+                .iter()
+                .copied()
+                .filter(|page| engine_pages.contains(page))
+                .collect()
+        };
+        if pages.is_empty() {
+            return Ok(PageChange::default());
+        }
+        let current_index = current
+            .and_then(|page| pages.iter().position(|candidate| *candidate == page))
+            .unwrap_or(0);
+        let circular = matches!(instance.get_property("Circular"), Some(Variant::Bool(true)));
+        let target = match request {
+            PageRequest::Next => rbx_gui::next_page_index(current_index, pages.len(), circular)
+                .unwrap_or(current_index),
+            PageRequest::Previous => {
+                rbx_gui::previous_page_index(current_index, pages.len(), circular)
+                    .unwrap_or(current_index)
+            }
+            PageRequest::JumpTo(page) => pages
+                .iter()
+                .position(|candidate| *candidate == page)
+                .ok_or_else(|| "JumpTo expects a page of this UIPageLayout".to_owned())?,
+            PageRequest::JumpToIndex(index) => {
+                rbx_gui::jump_page_index(index, pages.len()).unwrap_or(current_index)
+            }
+        };
+        let next = pages[target];
+        let previous = pages[current_index];
+        let changed = next != previous;
+        let _ = instance.load_property("CurrentPage", Variant::Ref(Some(next)));
+        Ok(PageChange {
+            current: Some(next),
+            entered: if changed { vec![next] } else { Vec::new() },
+            left: if changed { vec![previous] } else { Vec::new() },
+        })
+    }
+
+    fn apply_layout_now(&self, _layout: Ref) -> Result<(), String> {
+        let viewport = Viewport::desktop(self.shared.client_size.get(), self.gui_inset.get());
+        let scene = GuiScene::from_dom_profiled(&self.shared.dom, viewport.size, None);
+        let resolved = scene.layout(&viewport, &MonospaceFontMetrics::default());
+        let mut written = 0;
+        scene
+            .sync_absolute_properties(&resolved)
+            .map_err(|error| error.to_string())?;
+        scene
+            .sync_layer_properties(&viewport, &resolved, &mut written)
+            .map_err(|error| error.to_string())?;
+        Ok(())
     }
 }
 

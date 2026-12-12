@@ -8,6 +8,9 @@ This spec covers the two time-driven property systems of the engine:
   `TweenBase:Play/Pause/Cancel`, `TweenBase.PlaybackState`, the `Completed`
   event, channel conflicts on one property, and the interpolation rules for
   every tweenable property type.
+- the deprecated `GuiObject:TweenPosition`/`TweenSize`/`TweenSizeAndPosition`
+  helpers, which are a thin, conflict-checked front end over the same timeline
+  (section 6.10).
 - The **animation system** — `Animator`, `AnimationTrack`, `AnimationController`,
   `Animation`, `KeyframeSequence`, `Keyframe`, `Pose`, `KeyframeMarker`, the
   pose-easing styles, marker and keyframe events, weight/priority blending,
@@ -82,6 +85,9 @@ the open-questions section.
   <https://create.roblox.com/docs/reference/engine/enums/PoseEasingDirection>
 - [S23] *UI animation/tweens*, the engine's tweening guide:
   <https://create.roblox.com/docs/ui/animation>
+- [S24] `GuiObject` class, including the deprecated `TweenPosition`,
+  `TweenSize` and `TweenSizeAndPosition`:
+  <https://create.roblox.com/docs/reference/engine/classes/GuiObject>
 
 ### 2.2 Tracker facts
 
@@ -762,6 +768,56 @@ and reaches 0 one second later.
 `GetValue` has no relation to a `Tween` instance or to an instance's
 properties. It is the pure easing function of section 5.4. It is the supported
 way to evaluate a curve for custom interpolation loops [S2][C3].
+
+### 6.10 Deprecated `GuiObject` transition methods
+
+Every `GuiObject` (and therefore every subclass: `Frame`, `TextLabel`,
+`VideoFrame`, `CanvasGroup`, ...) still declares the three legacy helpers. The
+argument list, defaults and the Bezier/Spring error are recorded by the pinned
+API dump [T1] and documented in [S24]:
+
+```text
+GuiObject:TweenPosition(endPosition, easingDirection = Out,
+    easingStyle = Quad, time = 1, override = false, callback = nil) -> bool
+GuiObject:TweenSize(endSize, easingDirection = Out,
+    easingStyle = Quad, time = 1, override = false, callback = nil) -> bool
+GuiObject:TweenSizeAndPosition(endSize, endPosition, easingDirection = Out,
+    easingStyle = Quad, time = 1, override = false, callback = nil) -> bool
+```
+
+- Each call is `TweenService:Create` with
+  `TweenInfo.new(time, easingStyle, easingDirection, 0, false, 0)` and then
+  `Play`, so the motion, frame timing and property write rules are exactly
+  sections 5-6. `TweenPosition` animates `Position`; `TweenSize` animates
+  `Size`; `TweenSizeAndPosition` animates both.
+- The start value is captured when the transition starts, not when it is
+  created. A superseded transition keeps the value it reached and the
+  replacement starts from there.
+- `Animated` is not involved; the `time` argument is the duration. Negative
+  times clamp to zero; `EasingStyle.Bezier` and `Spring` are rejected by
+  `TweenInfo` validation.
+- **Conflict rule.** A legacy transition that is still running on an owned
+  property is the only conflict source. With `override = false` a call whose
+  property set intersects a running legacy transition returns `false` and
+  changes nothing: the earlier transition keeps running. With `override = true`
+  the superseded transition is cancelled first — it stops at its current value
+  and invokes its callback with `TweenStatus.Canceled` — and the new transition
+  starts from that value and returns `true`. `TweenSizeAndPosition` owns both
+  channels, so it conflicts with a running `TweenPosition`, a running
+  `TweenSize`, or both. A transition on a different property never conflicts.
+- A `TweenService` tween that owns the same property is not a conflict source
+  for the `false` return, but starting the legacy transition cancels it through
+  the normal channel-ownership rule (section 6.8) and its `Completed(Cancelled)`
+  still fires.
+- **Callback.** The optional callback receives exactly one argument, the
+  `TweenStatus` enum: `Completed` when the final leg reaches the endpoint (or
+  completes at time zero), `Canceled` when the transition is superseded, when a
+  `TweenService` tween takes the property, or when the target is destroyed. It
+  is called once and never again; the call happens on the frame the transition
+  ends, before `Heartbeat` handlers.
+- The helpers return `false` only for the conflict case; argument errors raise
+  the ordinary Luau argument error. They are available in every context that
+  has the tween provider, including a server that never renders the GUI.
 
 ## 7. Animation object model
 
