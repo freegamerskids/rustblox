@@ -42,7 +42,7 @@ file maps it to the reference and lists the remaining gaps.
 | `SmoothWaterFSUnified`/`VSUnified`, `SmoothWaterFSClippedUnifiedFlow` | `shaders/terrain.wgsl` water path | Partial | Water samples two scrolling copies of the official water normal map, combines them with the analytic wave normal, and reflects the real skybox through the reference Fresnel response. Refraction and the flow-map permutation are still absent. |
 | `SkyFS`/`VS`, `SkyLinearFS`, `SkyRGBEFS`, `AdvSkyFS`/`VS`, `AdvSkyLinearFS`, `AdvSkyEnvFS`, `AdvSkyRGBEFS` | `shaders/sky.wgsl`, `gpu/sky.rs`, `gpu/uniforms.rs`, `sky_tint.rs` | Matched model | The six `Sky` faces become a `Rgba8Unorm` cubemap in WebGPU face order, are multiplied by the reference's top/bottom tint gradient, then gamma-2 decoded per the reference's `(2 * colour)^2` decode. `SkyboxOrientation` rotates both the sampled direction and the tint's height gradient; the atmosphere adds a horizon veil and sun glare. The procedural gradient remains the fallback when faces are missing. |
 | `AdvSunFS`/`VS`, `AdvStarsFS`/`VS`, `StarsFS`/`VS` | `shaders/sky.wgsl` camera-facing sprites and procedural star field | Matched model | `SunTextureId`/`MoonTextureId` sprites are camera-facing tangent-plane quads at `SunAngularSize`/`MoonAngularSize` (procedural discs when no image is loaded). `StarCount` sets the expected density of a deterministic 2-pixel star field; `CelestialBodiesShown` hides all three. |
-| `CloudsVS`, `CloudsCompFS`, `CloudsCompSingleTapFS`, `CloudsWindFS`, `CloudsWind2dFS`, `CloudsBsmFS`, `CloudsSunCoverFS`, `CloudsDistFS`, `CloudsClearToSkyColorFS` | — | Not implemented | No volumetric cloud model or cloud shadow map. |
+| `CloudsVS`, `CloudsCompFS`, `CloudsCompSingleTapFS`, `CloudsWindFS`, `CloudsWind2dFS`, `CloudsBsmFS`, `CloudsSunCoverFS`, `CloudsDistFS`, `CloudsClearToSkyColorFS`, `CloudsReprojectFilterFS`, `CloudsUpsampleNoHistoryFS`, `CloudsWindGenReflectionMapFS` | `shaders/clouds.wgsl`, `shaders/cloud_composite.wgsl`, `gpu/clouds.rs` | Partial | A procedural volumetric layer driven by the reflected `Clouds` properties. The reference's baked distance-field/detail/advection textures are replaced by our own noise volume; the Beer shadow map, ground sun-cover map, reflection map and temporal reprojection are not implemented. |
 | `ParticleCustomFS`/`VS`, `ParticleCustomVS_Soft`, `ParticleCurveFS`/`VS`, `ParticleCurveAddFS`, `ParticleCurveModulateFS`, `ParticleCurveCrazyFS`, `ParticleLightingFS`/`VS`, `TrailFS`, `TrailFSLight`, `TrailFSLightUnified`, `TrailVS`, `TrailVSLight`, `TrailVSLightUnified` | `shaders/effects.wgsl` | Partial | Our effects pass covers the billboard/ribbon geometry, layered textures, lighting influence and fog fade. The reference's `LightingAtlas` 3D grid, soft-particle depth fade and curve-driven blend modes are not modelled. |
 | `ImageProcessFS`, `ImageProcessBloomFS`, `ImageProcessBlurBloomFS`, `ImageProcessAlphaFS`, `ImageProcessLQNeonFS` | `shaders/tonemap.wgsl`, `shaders/bloom.wgsl`, `post.rs` | Matched display model | The reference applies its rational curve per channel, then one 3×3 colour matrix with per-channel offsets and a single clamp. We match the curve, exposure placement, the matrix position and the sRGB encode (section 2.14.5); `ColorCorrectionEffect` maps onto that matrix. The `ImageProcessAlphaFS` and `ImageProcessLQNeonFS` permutations are still not modelled. |
 | `FXCompositingFS`, `FXCompositingLinearFS`, `ImageProcessFXCompositionFS`, `ImageProcessBlurFXCompositionFS` | `shaders/tonemap.wgsl`, `shaders/bloom.wgsl` | Matched model | The reference stores each layer as `sqrt(clamp(x·0.25))`, adds the decoded layer values, then curves. We store the bloom layer in the same encoding and decode it once in the display pass; scene and sun-ray targets stay linear `Rgba16Float`, so their 4.0 storage ceiling is not imposed (section 2.14.4). |
@@ -735,6 +735,129 @@ replaced by the pair-mean test; alpha-tested parts are excluded from the
 depth prepass and cast no SSAO; `occ` (the voxel sky-occlusion split) remains
 `0`.
 
+### 2.18 Volumetric clouds — the `Clouds*` family
+
+A `Clouds` instance describes a cloud layer above the sky. The pinned reflection
+dump (`Full-API-Dump.json`, tracker commit `4b5c98b9`) declares four members:
+
+| Member | Type | Default | Meaning |
+|:--|:--|:--|:--|
+| `Color` | `Color3` | `1, 1, 1` | cloud tint |
+| `Cover` | `float` | `0.5` | coverage threshold, documented range `[0, 1]` |
+| `Density` | `float` | `0.7` | extinction scale, documented range `[0, 1]` |
+| `Enabled` | `bool` | `true` | whether the layer draws |
+
+Public documentation and some API revisions call the second member `Coverage`; the
+pinned dump calls it `Cover`, and the integration accepts both spellings.
+Newer clients also expose a wind/offset control; `Workspace.GlobalWind`
+(already replicated for particles) advects the layer, and a `Clouds.Offset`
+is read when the reflection database has one.
+
+**Reference pass chain.** The layer is a sky-dome effect, not world geometry:
+
+1. `CloudsDistFS` / `CloudsDist2dFS` intersect each view ray with two
+   concentric spheres. The camera position is scaled by `0.00028` (`1/3571.43`)
+   before the intersection, and the spheres are centred `971` scaled units
+   above the camera with radii `sqrt(946729) = 973` and
+   `sqrt(951600.25) = 975.5`. The output stores the entry distance in one
+   channel (scaled by `0.002`) and `1/7` in the other; `CloudsDist2dFS` uses
+   the wider radii `sqrt(948676) = 974` and `sqrt(953552.25) = 976.5` and
+   bends the ray's `y` component. The 2D variant is the low-quality path.
+2. `CloudsBsmFS` bakes a Beer shadow map from the sun: 13 steps up and 13
+   down through the layer, sampling the same distance field, and writes
+   `(1 - 0.5·depthFirst, averageDensity, 1 - 0.5·depthLast, lastHitDepth)`.
+   Its coverage threshold is `1.04 · Cover`.
+3. `CloudsWindFS` ray-marches the layer. The step count is the quality
+   uniform (`CB5[2].z`, 10 to 46 in the variants we inspected). Every step
+   samples a 3D distance-field texture with the coordinate scaled
+   `(1/32, 1, 1/32)`, a 3D detail texture at two frequencies, and a 2D
+   advection texture scrolled by the wind uniform. A blue-noise texel jitters
+   the ray start. Per step the extinction is
+   `Density · 50 · (Cover − field) / steps` (the density uniform is ramped by
+   camera altitude), transmittance accumulates as `exp(-extinction)`, and the
+   in-scattered radiance accumulates with the usual
+   `(1 − exp(−extinction)) · transmittance` weight. A 48-entry phase table
+   indexed by `(0.5 + 0.5·dot(sun, view))·46.5` modulates the sun term, whose
+   components are a broad `0.29·exp2(−23.7·shadow)`, a sharp forward lobe
+   `0.169 · smoothstep(0, 1.5, |sun·view|) · exp2(−659.5·shadow)`, a
+   density-dependent silver lining with `exp2(−10·shadow)`, plus a
+   height/ambient term and a final forward-scatter glow. `shadow` is the
+   Beer-shadow-map depth term. The output is the premultiplied in-scatter and
+   coverage `1 − transmittance`, encoded with the reference's sqrt-HDR
+   convention.
+4. `CloudsSunCoverFS` turns the shadow map into a ground/global sun cover
+   value with 25 taps around the sun direction and
+   `max(0, 1 − strength · mean²)`.
+5. `CloudsCompFS` composites the (half-resolution) cloud target with a 3×3
+   tent (weights `4/2/1`, total 16), decodes `sqrt(clamp(rgb · exposure))`,
+   squares the alpha, discards coverage `≤ 0.12`, discards view directions
+   with `y < −0.01`, and writes `gl_FragDepth = 0.5`. `CloudsCompSingleTapFS`
+   is the one-tap variant. `CloudsClearToSkyColorFS` clears the target to the
+   sky colour so samples outside the marched region do not darken it.
+6. `CloudsReprojectFilterFS` accumulates up to 7 frames of history, rejecting
+   reprojections whose distance changes by more than `0.001` or whose colour
+   sum changes by more than `0.153`; `CloudsUpsampleNoHistoryFS` is the
+   no-history tent path with a distance fade at `(dist·500 − 227.45)/0.0976`.
+   `CloudsWindGenReflectionMapFS` writes the low-resolution cloud map used for
+   reflections.
+
+**Our implementation.** `shaders/clouds.wgsl` marches one shadowless cloud
+layer at full render resolution and `shaders/cloud_composite.wgsl` tent-filters
+it into the scene. The field is our own deterministic 64³ `Rgba8Unorm` value
+noise volume (`gpu/clouds.rs`): `R` is a domain-warped billow field, `G` and
+`B` are detail octaves. Cloud coordinates are the perspective projection of a
+layer at `1200` studs with a `300`-stud slab, one noise repeat per `3000`
+studs, advected by `Workspace.GlobalWind` and the run clock. The density is
+
+```text
+field    = max(R + 0.95·(G − 0.5) + 0.40·(B − 0.5), 0)
+coverT   = Cover
+density  = clamp((coverT − field) · 3.5, 0, 1) · Density · profile(height)
+```
+
+with a `smoothstep` window on the column height. 32 steps accumulate the same
+Beer–Lambert integrals as the reference; the extinction per fully covered
+column is `44`. Sun visibility is approximated analytically per sample as a
+column above the sample (`density · 44 · (1−height) / max(sun.y, 0.18)`) instead
+of reading the baked Beer shadow map; the phase is the analytic fit
+`0.22 + 1.9·max(mu,0)^8 + 0.12·max(−mu,0)^4`. Ambient is the surface ambient
+selection (`max(Ambient, OutdoorAmbient)` scaled by `AmbientOcclusionIntensity`
+plus `sky_irradiance` scaled by `EnvironmentDiffuseScale`), and the top of each
+column is lit more than its base. Near the horizon the compressed cloud band
+blends into the same sky radiance the sky pass drew, so the layer fades into the
+sky instead of ending on a seam.
+
+Placement is exact and depth-free: the cloud target is filled before the scene
+pass, and the composite draws inside the scene pass immediately after the sky
+and before every opaque, decal, transparent and terrain draw. Clouds are the
+layer at infinity, so every piece of geometry covers them; they never read or
+write the depth buffer and cannot darken or tint a surface. With no `Clouds`
+instance, or with `Enabled = false`, both passes are skipped and the frame is
+bit-identical to the pre-cloud renderer. `Cover = 0` and `Density = 0` also
+produce a bit-identical clear sky.
+
+Evidence: `gpu_screenshots_clouds` writes `target/headless/clouds/{clear,
+default,high,disabled,geometry-clear,geometry-clouds}.png` at 1280×720 and
+checks: disabled equals clear bit for bit; Cover = 0 and Density = 0 equal
+clear; a repeated frame is identical; `Color` tints the layer; high cover
+covers more pixels than the default; every pixel covered by a wall is identical
+with and without clouds; and rays below the horizon stay cloudless. The
+deterministic volume is checked by `gpu::clouds` tests. The release-mode
+`gpu_cloud_pass_cost` run measures the pass at 1280×720 on the development
+RTX 3080: repeated runs put the cloud pass delta at 0.13–0.19 ms; the final
+run measured 0.19 ms (0.12 ms clear-sky frame, 0.31 ms with the default
+layer). That is well inside the 7 ms steady-state budget. Temporal
+reprojection was therefore left out: the single-frame, full-resolution result
+passes the visual and property checks at a cost that does not justify a
+history buffer or the ghosting it brings.
+
+Differs by: no baked distance field, detail, advection or blue-noise textures;
+no Beer shadow map, ground `CloudsSunCover` map or reflection map; no
+half-resolution temporal reprojection (single frame, full resolution). The
+reference's sqrt-HDR target is unnecessary because our scene target is linear
+`Rgba16Float`. Particle, grass and surface shading do not yet read cloud
+shadows, so the layer does not darken the world below it.
+
 ## 3. Reference parameters adopted
 
 | Parameter | Value | Where |
@@ -858,10 +981,13 @@ targets plus the four mip levels), a 16.0 MB reduction.
 ## 5. Gaps and open questions
 
 1. **Clouds.** The sky tint gradient, procedural star field and
-   `SunTextureId`/`MoonTextureId` sprites are implemented (§2.11). The
-   reference's volumetric cloud model (`CloudsVS`/`CloudsCompFS`) is still
-   unimplemented, although the default skybox face images themselves already
-   contain the stock cloud layer.
+   `SunTextureId`/`MoonTextureId` sprites are implemented (§2.11). A `Clouds`
+   instance now draws a volumetric layer over the sky (§2.18). The default
+   skybox face images themselves already contain the stock cloud layer, so a
+   place with both shows the painted layer below the procedural one; the
+   remaining cloud gaps are the baked distance-field/detail/advection
+   textures, the Beer shadow map and ground sun-cover map, the reflection map
+   and temporal reprojection.
 2. **Colour matrix — resolved, with caveats.** `ImageProcessFS`'s 3×3 matrix
    plus offsets is now the post-curve stage and the whole
    `ColorCorrectionEffect` chain folds into it (section 2.14.5). Remaining:

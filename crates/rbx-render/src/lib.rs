@@ -83,7 +83,7 @@ pub use quality::{
     resolve,
 };
 pub use scene::{
-    Appearance, DecalDraw, DecalPlacement, DrawItem, FrameInput, Geometry, Highlight,
+    Appearance, Clouds, DecalDraw, DecalPlacement, DrawItem, FrameInput, Geometry, Highlight,
     HighlightDepthMode, HighlightTargets, MAX_HIGHLIGHTS, MaterialMaps, OverlayPlacement,
     RenderSnapshot, ResampleMode, Scene, ScenePart, Sky, SkyFace, SurfaceAlphaMode, SurfaceMaps,
     TerrainDecoration, TerrainDraw, TerrainMeshData, TerrainVertex, TextureData, WATER_WAVELENGTH,

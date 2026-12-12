@@ -27,6 +27,8 @@ pub(crate) enum BindingKind {
     UnfilterableTexture,
     /// A sampled float 2D texture array.
     TextureArray,
+    /// A sampled float 3D texture.
+    Texture3d,
     /// A sampled float cubemap.
     CubeTexture,
     /// A depth texture.
@@ -298,6 +300,20 @@ const BLOOM_BINDINGS: &[BindingSpec] = &[
     binding(0, 2, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
 ];
 
+const CLOUD_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::FRAGMENT),
+    binding(0, 6, BindingKind::CubeTexture, ShaderStages::FRAGMENT),
+    binding(0, 7, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+    binding(1, 0, BindingKind::Uniform, ShaderStages::FRAGMENT),
+    binding(1, 1, BindingKind::Texture3d, ShaderStages::FRAGMENT),
+    binding(1, 2, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+];
+
+const CLOUD_COMPOSITE_BINDINGS: &[BindingSpec] = &[
+    binding(1, 0, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(1, 1, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+];
+
 const FULLSCREEN_BINDINGS: &[BindingSpec] = BLOOM_BINDINGS;
 
 const SUN_RAYS_BINDINGS: &[BindingSpec] = &[
@@ -355,6 +371,16 @@ pub(crate) const SHADERS: &[ShaderDef] = &[
         name: "sky",
         body: include_str!("../../shaders/sky.wgsl"),
         bindings: SKY_BINDINGS,
+    },
+    ShaderDef {
+        name: "clouds",
+        body: include_str!("../../shaders/clouds.wgsl"),
+        bindings: CLOUD_BINDINGS,
+    },
+    ShaderDef {
+        name: "cloud_composite",
+        body: include_str!("../../shaders/cloud_composite.wgsl"),
+        bindings: CLOUD_COMPOSITE_BINDINGS,
     },
     ShaderDef {
         name: "blur",
@@ -496,6 +522,11 @@ fn binding_type(kind: BindingKind) -> wgpu::BindingType {
             view_dimension: wgpu::TextureViewDimension::D2Array,
             multisampled: false,
         },
+        BindingKind::Texture3d => wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D3,
+            multisampled: false,
+        },
         BindingKind::CubeTexture => wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: true },
             view_dimension: wgpu::TextureViewDimension::Cube,
@@ -550,7 +581,7 @@ mod tests {
 
     use super::{BindingKind, COMMON, SHADERS, ShaderDef, source};
     use crate::gpu::uniforms::{
-        BloomUniforms, BlurUniforms, DrawUniforms, EffectUniforms, FrameUniforms,
+        BloomUniforms, BlurUniforms, CloudUniforms, DrawUniforms, EffectUniforms, FrameUniforms,
         FullscreenUniforms, GrassUniforms, HighlightCompositeUniforms, HighlightDilateUniforms,
         LightUniform, ShadowUniforms, SunRaysUniforms, TonemapUniforms,
     };
@@ -610,6 +641,7 @@ mod tests {
             BindingKind::Texture
             | BindingKind::UnfilterableTexture
             | BindingKind::TextureArray
+            | BindingKind::Texture3d
             | BindingKind::CubeTexture => StructuralKind::Texture,
             BindingKind::DepthTexture => StructuralKind::DepthTexture,
             BindingKind::FilteringSampler | BindingKind::NonFilteringSampler => {
@@ -674,6 +706,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ShadowUniforms>(), 64);
         assert_eq!(std::mem::size_of::<BlurUniforms>(), 256);
         assert_eq!(std::mem::size_of::<BloomUniforms>(), 48);
+        assert_eq!(std::mem::size_of::<CloudUniforms>(), 48);
         assert_eq!(std::mem::size_of::<FullscreenUniforms>(), 16);
         assert_eq!(std::mem::size_of::<SunRaysUniforms>(), 48);
         assert_eq!(std::mem::size_of::<HighlightDilateUniforms>(), 32);

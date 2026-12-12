@@ -17,6 +17,7 @@ use crate::mesh::MeshData;
 use crate::scene::{Appearance, DecalDraw, DrawItem, Geometry, RenderSnapshot, TerrainDraw};
 
 use super::GpuError;
+use super::clouds::CloudNoise;
 use super::math::Mat4;
 use super::mesh_cache::{GpuEffectVertex, GpuGrassMesh, GpuMesh, MeshCache, upload_grass};
 use super::overlay::{ImageHandle, OverlayPass, OverlaySubmission, OverlayTextures};
@@ -26,8 +27,9 @@ use super::ssao::SsaoChain;
 use super::targets::{Samplers, ShadowTargets, Targets, placeholder_shadow, shadow_texture};
 use super::texture_cache::TextureCache;
 use super::uniforms::{
-    self, EffectUniforms, FrameUniforms, FullscreenUniforms, HighlightCompositeUniforms,
-    HighlightDilateUniforms, LightUniform, MAX_LIGHTS, ShadowUniforms, SunRaysUniforms,
+    self, CloudUniforms, EffectUniforms, FrameUniforms, FullscreenUniforms,
+    HighlightCompositeUniforms, HighlightDilateUniforms, LightUniform, MAX_LIGHTS, ShadowUniforms,
+    SunRaysUniforms,
 };
 use super::world_gui::{WorldGuiPass, WorldGuiSubmission};
 
@@ -83,6 +85,14 @@ struct PreparedGrass {
     casts: bool,
 }
 
+/// Optional scene-pass attachments: the animated grass blades and the cloud
+/// composite bind group. Bundling them keeps the pass signature stable as
+/// subsystems add optional draws.
+struct SceneExtras<'a> {
+    grass: Option<&'a PreparedGrass>,
+    cloud_composite: Option<&'a wgpu::BindGroup>,
+}
+
 /// The generated blade mesh, kept until the camera, terrain or settings move
 /// far enough to need a new one.
 #[derive(Debug)]
@@ -127,6 +137,8 @@ pub struct GpuRenderer {
     meshes: MeshCache,
     textures: TextureCache,
     sky: SkyTextures,
+    cloud_buffer: wgpu::Buffer,
+    cloud_bind_group: wgpu::BindGroup,
     materials: MaterialImages,
     default_materials: Option<Arc<MaterialTextures>>,
     frame_key: (u32, u64, usize, u64),
@@ -167,6 +179,31 @@ impl GpuRenderer {
         let world_gui = WorldGuiPass::new(&device);
         let mut textures = TextureCache::default();
         let sky = SkyTextures::new(&device, &queue, &mut textures);
+        let clouds = CloudNoise::new(&device, &queue);
+        let cloud_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rbx-render cloud uniforms"),
+            size: std::mem::size_of::<CloudUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cloud_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rbx-render clouds"),
+            layout: &layouts.cloud,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: cloud_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(clouds.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&samplers.effects),
+                },
+            ],
+        });
         let material_white = textures.material_placeholder(&device, &queue, false);
         let terrain = create_terrain_bind_group(
             &device,
@@ -204,6 +241,8 @@ impl GpuRenderer {
             meshes: MeshCache::default(),
             textures,
             sky,
+            cloud_buffer,
+            cloud_bind_group,
             materials,
             default_materials: None,
             frame_key: (0, 0, 0, 0),
@@ -557,13 +596,27 @@ impl GpuRenderer {
                 &ssao_terrain,
             );
         }
+        let cloud_composite = if snapshot.clouds.is_some_and(|clouds| clouds.enabled) {
+            let uniform = uniforms::cloud_uniforms(
+                snapshot.clouds.as_ref().expect("clouds checked above"),
+                self.elapsed_time,
+            );
+            self.queue
+                .write_buffer(&self.cloud_buffer, 0, bytes_of(&uniform));
+            Some(self.encode_clouds(&mut encoder, targets))
+        } else {
+            None
+        };
         self.encode_scene(
             &mut encoder,
             targets,
             &opaque,
             &transparent,
             &terrain,
-            grass.as_ref(),
+            SceneExtras {
+                grass: grass.as_ref(),
+                cloud_composite: cloud_composite.as_ref(),
+            },
         );
         if let Some(effect_uniforms) = &effect_uniforms {
             self.encode_effects(&mut encoder, targets, effect_uniforms, &effects);
@@ -1181,6 +1234,48 @@ impl GpuRenderer {
         }
     }
 
+    /// Renders the cloud layer and returns the bind group the scene pass
+    /// composites it with.
+    fn encode_clouds(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &Targets,
+    ) -> wgpu::BindGroup {
+        let composite = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rbx-render cloud composite"),
+            layout: &self.layouts.cloud_composite,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&targets.clouds.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.samplers.color),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("rbx-render clouds"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &targets.clouds.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(CLEAR_HDR),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipelines.clouds);
+        pass.set_bind_group(0, &self.frame_bind_group, &[]);
+        pass.set_bind_group(1, &self.cloud_bind_group, &[]);
+        pass.draw(0..3, 0..1);
+        composite
+    }
+
     fn encode_scene(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1188,7 +1283,7 @@ impl GpuRenderer {
         opaque: &[PreparedDraw],
         transparent: &[PreparedDraw],
         terrain: &[PreparedTerrain],
-        grass: Option<&PreparedGrass>,
+        extras: SceneExtras<'_>,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("rbx-render scene"),
@@ -1214,6 +1309,15 @@ impl GpuRenderer {
         pass.set_pipeline(&self.pipelines.sky);
         pass.set_bind_group(0, &self.frame_bind_group, &[]);
         pass.draw(0..3, 0..1);
+        // Clouds are the layer at infinity: composite them over the sky
+        // before any geometry, so every part and transparent surface draws
+        // in front of them and nothing is occluded.
+        if let Some(composite) = extras.cloud_composite {
+            pass.set_pipeline(&self.pipelines.cloud_composite);
+            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            pass.set_bind_group(1, composite, &[]);
+            pass.draw(0..3, 0..1);
+        }
         for draw in opaque {
             pass.set_pipeline(pipeline_for(&self.pipelines.scene, draw, false));
             pass.set_bind_group(1, &draw.bind_group, &[]);
@@ -1245,7 +1349,7 @@ impl GpuRenderer {
             pass.set_bind_group(1, &draw.bind_group, &[]);
             set_terrain_mesh(&mut pass, draw);
         }
-        if let Some(grass) = grass {
+        if let Some(grass) = extras.grass {
             pass.set_pipeline(&self.pipelines.grass);
             pass.set_bind_group(1, &grass.bind_group, &[]);
             set_grass_mesh(&mut pass, grass);

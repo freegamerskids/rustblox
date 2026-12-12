@@ -205,6 +205,65 @@ impl Sky {
     }
 }
 
+/// A `Clouds` instance's render description.
+///
+/// The reflection defaults are `Color = (1, 1, 1)`, `Cover = 0.5`,
+/// `Density = 0.7` and `Enabled = true`. The renderer draws a volumetric
+/// cloud layer only when a `Clouds` instance provides this description and
+/// `enabled` is set, so a place without one keeps its previous sky.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Clouds {
+    /// Cloud tint (`Color`), authored gamma-2 encoded like other colours.
+    pub color: Color3,
+    /// Coverage threshold in `[0, 1]` (`Cover`); higher covers more sky.
+    pub cover: f32,
+    /// Extinction scale in `[0, 1]` (`Density`).
+    pub density: f32,
+    /// Whether the pass runs (`Enabled`). `false` reproduces the cloudless
+    /// image exactly.
+    pub enabled: bool,
+    /// Horizontal wind in studs per second, from `Workspace.GlobalWind`.
+    pub wind: Vector2,
+    /// Advection offset in studs, from a `Clouds.Offset` when the client
+    /// exposes one; otherwise zero.
+    pub offset: Vector2,
+}
+
+impl Default for Clouds {
+    fn default() -> Self {
+        Self {
+            color: Color3::new(1.0, 1.0, 1.0),
+            cover: 0.5,
+            density: 0.7,
+            enabled: true,
+            wind: Vector2::ZERO,
+            offset: Vector2::ZERO,
+        }
+    }
+}
+
+impl Clouds {
+    /// The values with their documented ranges applied.
+    pub fn clamped(mut self) -> Self {
+        self.color = Color3::new(
+            crate::finite_clamp(self.color.r, 0.0, 1.0, 1.0),
+            crate::finite_clamp(self.color.g, 0.0, 1.0, 1.0),
+            crate::finite_clamp(self.color.b, 0.0, 1.0, 1.0),
+        );
+        self.cover = crate::finite_clamp(self.cover, 0.0, 1.0, 0.5);
+        self.density = crate::finite_clamp(self.density, 0.0, 1.0, 0.7);
+        self.wind = Vector2::new(
+            crate::finite_or(self.wind.x, 0.0),
+            crate::finite_or(self.wind.y, 0.0),
+        );
+        self.offset = Vector2::new(
+            crate::finite_or(self.offset.x, 0.0),
+            crate::finite_or(self.offset.y, 0.0),
+        );
+        self
+    }
+}
+
 /// The runtime maps of a `MaterialVariant` applied to a part.
 ///
 /// The part colour still tints the colour map; the maps replace the built-in
@@ -817,6 +876,8 @@ pub struct Scene {
     pub effects: Vec<crate::effects::EffectDraw>,
     /// The first `Sky` under `Lighting`, when one exists.
     pub sky: Option<Sky>,
+    /// The first `Clouds` under `Lighting`, when one exists.
+    pub clouds: Option<Clouds>,
     /// Material texture atlases for this frame.
     pub materials: Option<Arc<MaterialTextures>>,
 }
@@ -1155,6 +1216,7 @@ impl FrameInput {
             effects: self.scene.effects.clone(),
             post_effects,
             sky: self.scene.sky.clone().map(Sky::clamped),
+            clouds: self.scene.clouds.map(Clouds::clamped),
             materials: self.scene.materials.clone(),
         })
     }
@@ -1209,6 +1271,8 @@ pub struct RenderSnapshot {
     pub post_effects: Vec<PostEffect>,
     /// The sky background, when a `Sky` or the default skybox is available.
     pub sky: Option<Sky>,
+    /// The volumetric cloud layer, when a `Clouds` instance exists.
+    pub clouds: Option<Clouds>,
     /// Material texture atlases for this frame.
     pub materials: Option<Arc<MaterialTextures>>,
 }

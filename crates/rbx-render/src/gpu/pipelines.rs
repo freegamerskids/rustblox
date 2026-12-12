@@ -88,6 +88,8 @@ pub(crate) struct PassLayouts {
     pub fullscreen: BindGroupLayout,
     pub sun_rays: BindGroupLayout,
     pub tonemap: BindGroupLayout,
+    pub cloud: BindGroupLayout,
+    pub cloud_composite: BindGroupLayout,
     pub effects: BindGroupLayout,
     pub grass: BindGroupLayout,
     pub terrain_detail: BindGroupLayout,
@@ -167,6 +169,19 @@ impl PassLayouts {
             device,
             shaders::shader("ssao_composite"),
         ));
+        let mut clouds =
+            shaders::create_bind_group_layouts(device, shaders::shader("clouds")).into_iter();
+        let _clouds_frame = clouds.next().expect("cloud shader has a frame group");
+        let cloud = clouds.next().expect("cloud shader has a cloud group");
+        let mut cloud_composite =
+            shaders::create_bind_group_layouts(device, shaders::shader("cloud_composite"))
+                .into_iter();
+        let _composite_frame = cloud_composite
+            .next()
+            .expect("cloud composite shader has an unused frame group");
+        let cloud_composite = cloud_composite
+            .next()
+            .expect("cloud composite shader has a texture group");
         let mut effects =
             shaders::create_bind_group_layouts(device, shaders::shader("effects")).into_iter();
         let _effects_frame = effects.next().expect("effects shader has a frame group");
@@ -185,6 +200,8 @@ impl PassLayouts {
             fullscreen,
             sun_rays,
             tonemap,
+            cloud,
+            cloud_composite,
             effects: effects_layout,
             grass: grass_params,
             terrain_detail,
@@ -379,6 +396,8 @@ pub(crate) struct Pipelines {
     pub highlight_dilate: RenderPipeline,
     pub highlight_composite: RenderPipeline,
     pub sky: RenderPipeline,
+    pub clouds: RenderPipeline,
+    pub cloud_composite: RenderPipeline,
     pub blur: RenderPipeline,
     /// Additive bloom shader: the tent upsample accumulates into the
     /// next-higher level instead of overwriting it.
@@ -531,6 +550,9 @@ impl Pipelines {
         let terrain_module = shaders::create_module(device, shaders::shader("terrain"));
         let shadow_module = shaders::create_module(device, shaders::shader("shadow"));
         let sky_module = shaders::create_module(device, shaders::shader("sky"));
+        let clouds_module = shaders::create_module(device, shaders::shader("clouds"));
+        let cloud_composite_module =
+            shaders::create_module(device, shaders::shader("cloud_composite"));
         let blur_module = shaders::create_module(device, shaders::shader("blur"));
         let bloom_module = shaders::create_module(device, shaders::shader("bloom"));
         let fullscreen_module = shaders::create_module(device, shaders::shader("fullscreen"));
@@ -565,6 +587,16 @@ impl Pipelines {
             device,
             "rbx-render sky",
             std::slice::from_ref(&layouts.frame),
+        );
+        let clouds_layout = pipeline_layout(
+            device,
+            "rbx-render clouds",
+            &[layouts.frame.clone(), layouts.cloud.clone()],
+        );
+        let cloud_composite_layout = pipeline_layout(
+            device,
+            "rbx-render cloud composite",
+            &[layouts.frame.clone(), layouts.cloud_composite.clone()],
         );
         let blur_layout = pipeline_layout(
             device,
@@ -923,6 +955,36 @@ impl Pipelines {
                 cull: None,
             },
         );
+        let clouds = fullscreen_pipeline(
+            device,
+            "rbx-render clouds",
+            &clouds_layout,
+            &clouds_module,
+            &clouds_module,
+            HDR_FORMAT,
+            None,
+        );
+        let cloud_composite = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render cloud composite",
+                layout: &cloud_composite_layout,
+                vertex: &cloud_composite_module,
+                fragment: Some(&cloud_composite_module),
+                buffers: &[],
+                // The composite draws inside the scene pass, whose depth
+                // attachment must match the pipeline state. It never tests
+                // or writes depth: clouds lie behind every piece of geometry.
+                depth: Some(depth_state(
+                    false,
+                    CompareFunction::Always,
+                    DepthBiasState::default(),
+                )),
+                blend: Some(premultiplied_blend()),
+                format: HDR_FORMAT,
+                cull: None,
+            },
+        );
         let blur = fullscreen_pipeline(
             device,
             "rbx-render blur",
@@ -1010,6 +1072,8 @@ impl Pipelines {
             highlight_dilate,
             highlight_composite,
             sky,
+            clouds,
+            cloud_composite,
             blur,
             bloom,
             fullscreen_add,

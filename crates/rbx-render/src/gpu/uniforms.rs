@@ -212,6 +212,42 @@ pub(crate) struct FullscreenUniforms {
     pub params: [f32; 4],
 }
 
+/// Cloud-layer uniforms, mirroring `CloudUniforms` in `clouds.wgsl`.
+///
+/// `color` is the gamma-2-decoded `Clouds.Color` tint, `params` holds
+/// coverage, density, the advection time and the detail erosion strength,
+/// and `wind` holds the horizontal wind and the authored offset in studs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct CloudUniforms {
+    pub color: [f32; 4],
+    pub params: [f32; 4],
+    pub wind: [f32; 4],
+}
+
+/// Packs a `Clouds` description for the cloud pass.
+pub(crate) fn cloud_uniforms(clouds: &crate::scene::Clouds, time: f32) -> CloudUniforms {
+    CloudUniforms {
+        color: [
+            clouds.color.r * clouds.color.r,
+            clouds.color.g * clouds.color.g,
+            clouds.color.b * clouds.color.b,
+            0.0,
+        ],
+        // `Cover` is a threshold on the noise field's `[0, 1]` distribution.
+        // Cover 0 keeps the threshold at zero, so the density stays zero and
+        // the sky is clear; the reflected default 0.5 sits at the field's
+        // midpoint, leaving gaps between the cumulus cells.
+        params: [clouds.cover, clouds.density, time.max(0.0), 0.95],
+        wind: [
+            clouds.wind.x,
+            clouds.wind.y,
+            clouds.offset.x,
+            clouds.offset.y,
+        ],
+    }
+}
+
 /// Sun-ray uniforms, mirroring `SunRaysUniforms` in `sun_rays.wgsl`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]

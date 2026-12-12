@@ -50,6 +50,7 @@ pub(crate) struct Targets {
     pub width: u32,
     pub height: u32,
     pub scene: TextureWithView,
+    pub clouds: TextureWithView,
     pub depth: TextureWithView,
     pub a: TextureWithView,
     pub b: TextureWithView,
@@ -103,6 +104,14 @@ impl Targets {
             width,
             height,
             scene: hdr("rbx-render scene"),
+            clouds: create_texture(
+                device,
+                "rbx-render cloud layer",
+                width,
+                height,
+                super::pipelines::HDR_FORMAT,
+                hdr_usage,
+            ),
             depth: create_texture(
                 device,
                 "rbx-render depth",

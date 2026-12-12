@@ -15,6 +15,7 @@
 //! without a GPU adapter; only [`GpuRenderer::new`](crate::gpu::GpuRenderer::new) and the ignored GPU test
 //! need one.
 
+mod clouds;
 mod math;
 mod mesh_cache;
 mod overlay;
@@ -2512,6 +2513,290 @@ mod tests {
             pixel_luminance(&moon_pixels, SKY_CAPTURE_SIZE as usize, centre, centre) > 0.3,
             "the moon sprite is missing"
         );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; writes target/headless/clouds/*.png"]
+    fn gpu_screenshots_clouds() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the cloud screenshot");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 1280_u32;
+        let height = 720_u32;
+        let camera = Camera {
+            cframe: CFrame::look_at(
+                Vector3::new(0.0, 30.0, 40.0),
+                Vector3::new(0.0, 420.0, -1200.0),
+            ),
+            ..Camera::with_viewport(Vector2::new(width as f32, height as f32))
+        };
+        let sky = || crate::Sky {
+            faces: std::array::from_fn(|_| Some(sky_face(135, 180, 235))),
+            celestial_bodies_shown: false,
+            ..crate::Sky::new()
+        };
+        let render = |renderer: &mut GpuRenderer,
+                      clouds: Option<crate::Clouds>,
+                      parts: Vec<ScenePart>|
+         -> Vec<u8> {
+            let input = FrameInput {
+                camera: Some(camera),
+                scene: Scene {
+                    parts,
+                    sky: Some(sky()),
+                    clouds,
+                    ..Scene::default()
+                },
+                ..FrameInput::default()
+            };
+            let snapshot = input.build().expect("camera present");
+            renderer
+                .render_to_rgba(&snapshot, width, height)
+                .expect("cloud render succeeds")
+        };
+        let clear = render(&mut renderer, None, Vec::new());
+        let default_clouds = render(&mut renderer, Some(crate::Clouds::default()), Vec::new());
+        let high = render(
+            &mut renderer,
+            Some(crate::Clouds {
+                cover: 1.0,
+                density: 1.0,
+                ..crate::Clouds::default()
+            }),
+            Vec::new(),
+        );
+        let disabled = render(
+            &mut renderer,
+            Some(crate::Clouds {
+                enabled: false,
+                cover: 1.0,
+                density: 1.0,
+                ..crate::Clouds::default()
+            }),
+            Vec::new(),
+        );
+        assert_eq!(
+            disabled, clear,
+            "Clouds.Enabled = false must reproduce the cloudless image bit for bit"
+        );
+        let cover_zero = render(
+            &mut renderer,
+            Some(crate::Clouds {
+                cover: 0.0,
+                ..crate::Clouds::default()
+            }),
+            Vec::new(),
+        );
+        assert_eq!(
+            cover_zero, clear,
+            "Clouds.Cover = 0 must leave a clear sky bit for bit"
+        );
+        let density_zero = render(
+            &mut renderer,
+            Some(crate::Clouds {
+                density: 0.0,
+                ..crate::Clouds::default()
+            }),
+            Vec::new(),
+        );
+        assert_eq!(
+            density_zero, clear,
+            "Clouds.Density = 0 must leave a clear sky bit for bit"
+        );
+        let tinted = render(
+            &mut renderer,
+            Some(crate::Clouds {
+                cover: 1.0,
+                density: 1.0,
+                color: Color3::new(1.0, 0.25, 0.2),
+                ..crate::Clouds::default()
+            }),
+            Vec::new(),
+        );
+        let mut red = 0i64;
+        let mut blue = 0i64;
+        for y in 0..(height as usize / 2) {
+            for x in 0..width as usize {
+                let index = (y * width as usize + x) * 4;
+                red += i64::from(tinted[index]);
+                blue += i64::from(tinted[index + 2]);
+            }
+        }
+        assert!(
+            red > blue,
+            "Clouds.Color must tint the layer (red {red}, blue {blue})"
+        );
+        let repeated = render(&mut renderer, Some(crate::Clouds::default()), Vec::new());
+        assert_eq!(
+            default_clouds, repeated,
+            "the cloud pass must be deterministic for the same snapshot"
+        );
+
+        let wall = ScenePart {
+            id: RenderId(3),
+            path: "Workspace.CloudWall".to_owned(),
+            cframe: CFrame::new(0.0, 150.0, -400.0),
+            geometry: Geometry::Primitive {
+                shape: PartShape::Block,
+                size: Vector3::new(500.0, 400.0, 8.0),
+            },
+            appearance: crate::Appearance {
+                color: Color3::new(0.3, 0.3, 0.35),
+                material: crate::Material::Slate,
+                ..crate::Appearance::default()
+            },
+            ..ScenePart::default()
+        };
+        let geometry_clear = render(&mut renderer, None, vec![wall.clone()]);
+        let geometry_clouds = render(&mut renderer, Some(crate::Clouds::default()), vec![wall]);
+        let mut covered = 0usize;
+        let mut cloud_pixels = 0usize;
+        for index in (0..clear.len()).step_by(4) {
+            let differs = clear[index..index + 3] != geometry_clear[index..index + 3];
+            if differs {
+                covered += 1;
+                assert_eq!(
+                    geometry_clear[index..index + 4],
+                    geometry_clouds[index..index + 4],
+                    "clouds drew over geometry at byte {index}"
+                );
+            } else if geometry_clear[index..index + 4] != geometry_clouds[index..index + 4] {
+                cloud_pixels += 1;
+            }
+        }
+        assert!(covered > 10_000, "the wall covers only {covered} pixels");
+        assert!(
+            cloud_pixels > 10_000,
+            "clouds cover only {cloud_pixels} sky pixels"
+        );
+
+        // Count pixels that differ from the clear sky in the upper half. The
+        // higher coverage setting must cover at least as much sky.
+        let coverage = |pixels: &[u8]| {
+            let mut count = 0usize;
+            for y in 0..(height as usize / 2) {
+                for x in 0..width as usize {
+                    let index = (y * width as usize + x) * 4;
+                    if pixels[index..index + 3] != clear[index..index + 3] {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+        let default_coverage = coverage(&default_clouds);
+        let high_coverage = coverage(&high);
+        assert!(
+            default_coverage > 20_000,
+            "the default cloud layer covers only {default_coverage} pixels"
+        );
+        assert!(
+            high_coverage > default_coverage,
+            "high cover {high_coverage} does not exceed the default {default_coverage}"
+        );
+        // The reference discards rays below the cloud shell's horizon. The
+        // camera is pitched up, so the last rows look at the lower sky and
+        // must stay cloudless.
+        for y in (height as usize - 10)..height as usize {
+            for x in 0..width as usize {
+                let index = (y * width as usize + x) * 4;
+                assert_eq!(
+                    default_clouds[index..index + 4],
+                    clear[index..index + 4],
+                    "a ray below the horizon drew a cloud at ({x}, {y})"
+                );
+            }
+        }
+
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/headless/clouds");
+        std::fs::create_dir_all(&directory).expect("clouds directory");
+        for (name, pixels) in [
+            ("clear.png", &clear),
+            ("default.png", &default_clouds),
+            ("high.png", &high),
+            ("disabled.png", &disabled),
+            ("geometry-clear.png", &geometry_clear),
+            ("geometry-clouds.png", &geometry_clouds),
+        ] {
+            let path = directory.join(name);
+            std::fs::write(&path, encode_png(pixels, width, height)).expect("screenshot written");
+            println!("wrote {}", path.display());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; prints the cloud pass cost"]
+    fn gpu_cloud_pass_cost() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the cloud cost measurement");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 1280_u32;
+        let height = 720_u32;
+        let camera = Camera {
+            cframe: CFrame::look_at(
+                Vector3::new(0.0, 30.0, 40.0),
+                Vector3::new(0.0, 420.0, -1200.0),
+            ),
+            ..Camera::with_viewport(Vector2::new(width as f32, height as f32))
+        };
+        let sky = crate::Sky {
+            faces: std::array::from_fn(|_| Some(sky_face(135, 180, 235))),
+            celestial_bodies_shown: false,
+            ..crate::Sky::new()
+        };
+        let snapshot_for = |clouds: Option<crate::Clouds>| {
+            FrameInput {
+                camera: Some(camera),
+                scene: Scene {
+                    sky: Some(sky.clone()),
+                    clouds,
+                    ..Scene::default()
+                },
+                ..FrameInput::default()
+            }
+            .build()
+            .expect("camera present")
+        };
+        let clear = snapshot_for(None);
+        let cloudy = snapshot_for(Some(crate::Clouds::default()));
+        let frames = 30;
+        let time = |renderer: &mut GpuRenderer, snapshot: &crate::RenderSnapshot| {
+            let wait = |renderer: &GpuRenderer| {
+                renderer
+                    .device()
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .expect("device poll");
+            };
+            // Warm the pipelines and the target set first.
+            renderer
+                .render_to_offscreen_with_overlay(snapshot, width, height, None)
+                .expect("warm-up render");
+            wait(renderer);
+            let start = std::time::Instant::now();
+            for _ in 0..frames {
+                renderer
+                    .render_to_offscreen_with_overlay(snapshot, width, height, None)
+                    .expect("timed render");
+            }
+            // The offscreen call submits and returns; waiting here makes the
+            // loop measure the GPU frame, not just command encoding.
+            wait(renderer);
+            start.elapsed().as_secs_f64() * 1000.0 / f64::from(frames)
+        };
+        let clear_ms = time(&mut renderer, &clear);
+        let cloudy_ms = time(&mut renderer, &cloudy);
+        println!(
+            "1280x720: clear sky {clear_ms:.3} ms, default Clouds {cloudy_ms:.3} ms, cloud pass {:.3} ms",
+            cloudy_ms - clear_ms
+        );
+        assert!(cloudy_ms > 0.0);
     }
 
     #[test]
