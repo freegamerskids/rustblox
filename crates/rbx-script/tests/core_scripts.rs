@@ -237,3 +237,52 @@ end, false, false)
         ]
     );
 }
+
+#[test]
+fn lua_url_delivery_parks_and_fires_linking_service_urls() {
+    let mut context = new_context(ScriptContextKind::Client);
+    let _linking = service(&mut context, "LinkingService");
+    let core_gui = service(&mut context, "CoreGui");
+    // A link that arrives before the shell starts listening is parked and
+    // returned by StartLuaUrlDelivery.
+    assert!(
+        !context
+            .deliver_lua_url("roblox://navigation/games", Some("attribution"))
+            .expect("parked link")
+    );
+    let script = make_script(
+        &mut context,
+        &core_gui,
+        "Linking",
+        "LocalScript",
+        r#"
+local linking = game:GetService("LinkingService")
+linking.OnLuaUrl:Connect(function(_, url, attribution)
+    print("live", url, attribution)
+end)
+local first = linking:StartLuaUrlDelivery()
+print("parked", first and first.url, first and first.attributionUrl)
+"#,
+    );
+    context.mark_core_script(&script);
+    context.boot();
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+    assert_eq!(
+        context.printed_lines(),
+        vec!["parked roblox://navigation/games attribution"]
+    );
+    // Once listening, a new link fires OnLuaUrl immediately.
+    assert!(
+        context
+            .deliver_lua_url("roblox://navigation/home", None)
+            .expect("live link")
+    );
+    assert_eq!(
+        context.printed_lines(),
+        vec![
+            "parked roblox://navigation/games attribution",
+            "live roblox://navigation/home nil",
+        ]
+    );
+    assert!(context.errors().is_empty(), "{:?}", context.errors());
+}

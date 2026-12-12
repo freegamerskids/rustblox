@@ -429,6 +429,12 @@ pub(crate) struct HostState {
     pub(crate) next_message_subscription: u64,
     /// Messages Lua published, for the host to answer or act on.
     pub(crate) published_messages: VecDeque<(String, Table)>,
+    /// A Lua URL waiting for `LinkingService:StartLuaUrlDelivery`.
+    pub(crate) pending_lua_url: Option<(String, Option<String>)>,
+    /// Whether the app has asked `LinkingService` to start URL delivery.
+    pub(crate) lua_url_listening: bool,
+    /// The most recently delivered Lua URL.
+    pub(crate) last_lua_url: Option<String>,
     /// `MemStorageService` items.
     pub(crate) mem_storage: HashMap<String, String>,
     /// Localization entries by `LocalizationTable` instance.
@@ -651,6 +657,9 @@ impl HostState {
             message_subscriptions: Vec::new(),
             next_message_subscription: 0,
             published_messages: VecDeque::new(),
+            pending_lua_url: None,
+            lua_url_listening: false,
+            last_lua_url: None,
             callback_core: false,
             localization_tables: HashMap::new(),
             core_localization_tables: Vec::new(),
@@ -1403,6 +1412,45 @@ impl ScriptContext {
             .published_messages
             .drain(..)
             .collect()
+    }
+
+    /// Delivers one URL to the app's `LinkingService.OnLuaUrl` listeners.
+    ///
+    /// A URL delivered before the app calls `StartLuaUrlDelivery` is held for
+    /// that call, matching the native client's startup deep-link path. Returns
+    /// whether the event fired rather than being parked.
+    pub fn deliver_lua_url(
+        &mut self,
+        url: &str,
+        attribution_url: Option<&str>,
+    ) -> Result<bool, ScriptError> {
+        self.state.borrow_mut().last_lua_url = Some(url.to_owned());
+        if !self.state.borrow().lua_url_listening {
+            self.state.borrow_mut().pending_lua_url =
+                Some((url.to_owned(), attribution_url.map(str::to_owned)));
+            return Ok(false);
+        }
+        let service = self
+            .state
+            .borrow()
+            .data_model
+            .get_service("LinkingService")?
+            .ok_or_else(|| ScriptError::Lua("the DataModel has no LinkingService".to_owned()))?;
+        let mut args = vec![
+            mlua::Value::Nil,
+            mlua::Value::String(self.lua.create_string(url)?),
+        ];
+        if let Some(attribution) = attribution_url {
+            args.push(mlua::Value::String(self.lua.create_string(attribution)?));
+        }
+        crate::signal_api::fire_named(
+            &self.lua,
+            &self.state,
+            service.referent(),
+            "OnLuaUrl",
+            args,
+        )?;
+        Ok(true)
     }
 
     /// The URL patterns registered through `LinkingService`.

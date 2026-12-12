@@ -910,6 +910,7 @@ pub(crate) fn member_function(
             let host = Rc::clone(host);
             lua.create_function(move |_, _args: mlua::Variadic<Value>| {
                 require_core(&host, "StopLuaUrlDelivery")?;
+                host.borrow_mut().lua_url_listening = false;
                 Ok(())
             })
             .ok()
@@ -926,9 +927,30 @@ pub(crate) fn member_function(
         }
         ("LinkingService", "StartLuaUrlDelivery") => {
             let host = Rc::clone(host);
-            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
+            lua.create_function(move |lua, _args: mlua::Variadic<Value>| {
                 require_core(&host, "StartLuaUrlDelivery")?;
-                Ok(())
+                host.borrow_mut().lua_url_listening = true;
+                let pending = host.borrow_mut().pending_lua_url.take();
+                let Some((url, attribution)) = pending else {
+                    return Ok(Value::Nil);
+                };
+                let result = lua.create_table()?;
+                result.set("url", url)?;
+                if let Some(attribution) = attribution {
+                    result.set("attributionUrl", attribution)?;
+                }
+                Ok(Value::Table(result))
+            })
+            .ok()
+        }
+        ("LinkingService", "GetLastLuaUrl") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |lua, _: AnyUserData| {
+                require_core(&host, "GetLastLuaUrl")?;
+                match host.borrow().last_lua_url.clone() {
+                    Some(url) => Ok(Value::String(lua.create_string(&url)?)),
+                    None => Ok(Value::Nil),
+                }
             })
             .ok()
         }

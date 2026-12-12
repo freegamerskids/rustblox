@@ -200,6 +200,9 @@ impl ScriptMetadata for FixtureMetadata {
         if class == "ScriptContext" && event == "Error" {
             return true;
         }
+        if class == "LinkingService" && event == "OnLuaUrl" {
+            return true;
+        }
         class == "RunService"
             && matches!(
                 event,
