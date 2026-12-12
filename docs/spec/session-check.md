@@ -115,3 +115,45 @@ perform `GET /v1/users/authenticated` through the app transport, map
 `2xx`/`401`/failure to the states above, compare the user id with
 `Players.LocalPlayer`, and deliver the result on the bridge. This document is
 the behavioural contract for that work; it is not implemented yet.
+
+## 7. Third source: the client binary
+
+Checked before choosing the host bridge design (0.750.0.7502041 macOS,
+127,835,808 bytes):
+
+- Four literal `RSB1` byte sequences exist. Three are inside `__TEXT,__text`
+  (`0x15a522e`, `0x15a667d`, `0x15a680f`) as immediates in code; the fourth is
+  a read-only constant at file `0x64c4f70` (`__TEXT,__const`, VA
+  `0x1064c4f70`) followed directly by the eight-byte Luau compiled-source
+  signature. It is the source-reader's format constant, not a blob.
+- Sixteen zstd frame magics exist. The ones in `__TEXT,__const` are format
+  constants or C++ typeinfo layouts (for example `0x64bb7fe`, whose frame
+  header is all zeroes followed by a mangled C++ name). None of the sixteen
+  decompresses as a frame.
+
+The desktop executable does not embed the app shell, matching
+`corescripts-pack.md` §6. The app-only `Server`/`AppSessionService` bridge is
+therefore not a patch that can be loaded from the binary; it is a native shell
+responsibility.
+
+## 8. Host-owned native-shell bridge (option 2)
+
+The LuaApp requires a `Server` service in its React services context. Its
+components connect through `ExternalEventConnection`, which needs an event
+object with `Connect(callback)`; the receiver reacts to children named
+`AuthenticatedCredentials` and `usernameSuggestion` and the session-check
+manager listens for `SessionCheckStatusChanged`. A host bridge must therefore:
+
+1. provide a `Server` value with the native-shell signals, including
+   `NativeShellEvent` and the session-check status signal;
+2. deliver an authenticated-credentials event carrying the signed-in user
+   (the app stores user id, username, display name, membership and locale);
+3. deliver `SessionCheckStatusChanged` with the states in §5 after the host
+   performs `GET /v1/users/authenticated` through the app transport, mapping
+   2xx/401/failure and comparing the user id with `Players.LocalPlayer`;
+4. keep the bridge host-owned Luau/native code, not a modified copy of Roblox's
+   app shell. The app's call sites define the props, event names and payload
+   shapes; the implementation is ours.
+
+This section is the behavioural contract for that bridge. The current host
+still stops at the missing bridge; no home tiles are rendered.
