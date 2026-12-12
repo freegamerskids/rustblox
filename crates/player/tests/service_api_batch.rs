@@ -310,3 +310,47 @@ print("invalid", invalid)
     );
     assert!(errors(&mut engine).is_empty());
 }
+
+#[test]
+fn instance_descendant_queries_and_removal() {
+    let source = r##"
+local function first(value)
+    return tostring(value):match("^[^\n]*")
+end
+local model = Instance.new("Model")
+local folder = Instance.new("Folder")
+folder.Name = "Fruit"
+folder.Parent = model
+local part = Instance.new("Part")
+part.Name = "RedTree"
+part.Parent = folder
+part:AddTag("Apple")
+print("query", #model:QueryDescendants("Part"), #model:QueryDescendants(".Apple"), #model:QueryDescendants("#RedTree"), #model:QueryDescendants("Folder > Part"), #model:QueryDescendants("Frame"))
+print("actor", model:GetActor() == nil)
+local ok, message = pcall(function() model:FindFirstDescendant("RedTree") end)
+print("descendant", ok, first(message))
+print("modified", part:IsPropertyModified("CanCollide"))
+local okProperty, propertyMessage = pcall(function() part:IsPropertyModified("NotAProperty") end)
+print("bad-property", okProperty, first(propertyMessage))
+part:Remove()
+print("removed", part.Parent == nil, folder:FindFirstChild("RedTree") ~= nil)
+local actor = Instance.new("Actor")
+local inner = Instance.new("Part")
+inner.Parent = actor
+print("actor2", inner:GetActor() == actor)
+"##;
+    let mut engine = engine(source, None);
+    assert_eq!(
+        lines(&mut engine),
+        [
+            "query 1 1 1 1 0",
+            "actor true",
+            "descendant false runtime error: FindFirstDescendant is not enabled",
+            "modified false",
+            "bad-property false runtime error: Invalid argument to IsPropertyModified(): Class Part has no property named `NotAProperty`",
+            "removed true false",
+            "actor2 true",
+        ]
+    );
+    assert!(errors(&mut engine).is_empty());
+}
