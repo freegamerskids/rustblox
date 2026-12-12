@@ -89,11 +89,11 @@ pub use scene::{
     TerrainDecoration, TerrainDraw, TerrainMeshData, TerrainVertex, TextureData, WATER_WAVELENGTH,
     WaterAppearance, water_wave_height,
 };
+pub use sky_tint::{SkyTint, sky_tint, tint_at};
 pub use terrain_material::{
     TERRAIN_BOTTOM_TILING_RATIO, TERRAIN_HEIGHT_BLEND, TERRAIN_MATERIALS,
     TERRAIN_SIDE_TILING_RATIO, TerrainAxis, TerrainDetailMaps, has_terrain_projection,
 };
-pub use sky_tint::{SkyTint, sky_tint, tint_at};
 pub use transparency::{
     RenderPass, decal_alpha, decal_effective_transparency, effective_transparency,
 };
