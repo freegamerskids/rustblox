@@ -315,6 +315,9 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     crate::asset_service_api::install(lua, host)?;
     crate::analytics_api::install(lua, host)?;
     crate::avatar_editor_api::install(lua, host)?;
+    crate::player_api::install(lua, host)?;
+    crate::social_api::install(lua, host)?;
+    crate::generation_api::install(lua, host)?;
     crate::pathfinding_api::install(lua, host)?;
     legacy_globals(lua, host)?;
     // Roblox's Luau adds `utf8.nfcnormalize`; the linked stdlib does not.

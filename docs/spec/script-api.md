@@ -547,9 +547,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | Callbacks | 21 |
 | Events | 11133 |
 | Reflected function/callback members | 44573 |
-| Members with dedicated behaviour | 43469 |
-| Members with the not-implemented placeholder | 1104 |
-| Distinct implemented member names | 2623 |
+| Members with dedicated behaviour | 43593 |
+| Members with the not-implemented placeholder | 980 |
+| Distinct implemented member names | 2746 |
 
 
 | Class | Properties | Readable | Gated | Refused | Functions | Callbacks | Events | Implemented |
@@ -652,7 +652,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `AvatarChatService` | 26 | 8 | 18 | 0 | 52 | 0 | 13 | 52 |
 | `AvatarClothingRules` | 74 | 22 | 52 | 0 | 43 | 0 | 10 | 43 |
 | `AvatarCollisionRules` | 30 | 13 | 17 | 0 | 42 | 0 | 10 | 42 |
-| `AvatarCreationService` | 23 | 8 | 15 | 0 | 64 | 0 | 23 | 46 |
+| `AvatarCreationService` | 23 | 8 | 15 | 0 | 64 | 0 | 23 | 64 |
 | `AvatarEditorService` | 23 | 8 | 15 | 0 | 105 | 0 | 27 | 105 |
 | `AvatarEffectDescription` | 25 | 10 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `AvatarImportService` | 23 | 8 | 15 | 0 | 47 | 0 | 10 | 47 |
@@ -900,7 +900,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `GameSettings` | 24 | 8 | 16 | 0 | 42 | 0 | 11 | 42 |
 | `GamepadService` | 24 | 9 | 15 | 0 | 47 | 0 | 11 | 45 |
 | `GeneratedFolder` | 26 | 10 | 16 | 0 | 43 | 0 | 10 | 42 |
-| `GenerationService` | 23 | 8 | 15 | 0 | 66 | 0 | 12 | 48 |
+| `GenerationService` | 23 | 8 | 15 | 0 | 66 | 0 | 12 | 66 |
 | `GenericChallengeService` | 23 | 8 | 15 | 0 | 47 | 0 | 15 | 47 |
 | `GenericSettings` | 23 | 8 | 15 | 0 | 46 | 0 | 14 | 46 |
 | `Geometry` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
@@ -1028,7 +1028,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `ManualSurfaceJointInstance` | 30 | 15 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `ManualWeld` | 30 | 15 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `MarkerCurve` | 25 | 9 | 16 | 0 | 46 | 0 | 10 | 42 |
-| `MarketplaceService` | 23 | 8 | 15 | 0 | 117 | 1 | 65 | 97 |
+| `MarketplaceService` | 23 | 8 | 15 | 0 | 117 | 1 | 65 | 118 |
 | `MatchmakingService` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 42 |
 | `MaterialGenerationService` | 23 | 8 | 15 | 0 | 43 | 0 | 10 | 43 |
 | `MaterialImportData` | 37 | 22 | 15 | 0 | 45 | 0 | 12 | 45 |
@@ -1136,7 +1136,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `PlatformCloudStorageService` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 45 |
 | `PlatformFriendsService` | 23 | 8 | 15 | 0 | 47 | 0 | 10 | 47 |
 | `PlatformLibraries` | 23 | 8 | 15 | 0 | 42 | 0 | 12 | 42 |
-| `Player` | 98 | 47 | 51 | 0 | 134 | 0 | 51 | 96 |
+| `Player` | 98 | 47 | 51 | 0 | 134 | 0 | 51 | 134 |
 | `PlayerData` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `PlayerDataService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `PlayerEmulatorService` | 31 | 8 | 23 | 0 | 45 | 0 | 10 | 45 |
@@ -1146,7 +1146,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `PlayerMouse` | 37 | 22 | 15 | 0 | 42 | 0 | 21 | 42 |
 | `PlayerScripts` | 23 | 8 | 15 | 0 | 54 | 0 | 14 | 50 |
 | `PlayerViewService` | 23 | 8 | 15 | 0 | 46 | 0 | 10 | 45 |
-| `Players` | 39 | 20 | 19 | 0 | 79 | 0 | 29 | 69 |
+| `Players` | 39 | 20 | 19 | 0 | 79 | 0 | 29 | 79 |
 | `Plugin` | 31 | 10 | 21 | 0 | 92 | 2 | 16 | 94 |
 | `PluginAction` | 31 | 12 | 19 | 0 | 42 | 0 | 11 | 42 |
 | `PluginCapabilities` | 24 | 8 | 16 | 0 | 42 | 0 | 10 | 42 |
@@ -1301,7 +1301,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `Smoke` | 30 | 15 | 15 | 0 | 43 | 0 | 10 | 43 |
 | `SmoothVoxelsUpgraderService` | 23 | 8 | 15 | 0 | 44 | 0 | 11 | 44 |
 | `Snap` | 30 | 15 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `SocialService` | 23 | 8 | 15 | 0 | 67 | 1 | 25 | 51 |
+| `SocialService` | 23 | 8 | 15 | 0 | 67 | 1 | 25 | 68 |
 | `SolidModelContentProvider` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `Sound` | 56 | 34 | 22 | 0 | 52 | 0 | 22 | 52 |
 | `SoundEffect` | 25 | 10 | 15 | 0 | 42 | 0 | 10 | 42 |
@@ -1324,7 +1324,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `StarterGear` | 24 | 9 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `StarterGui` | 33 | 12 | 21 | 0 | 50 | 0 | 11 | 49 |
 | `StarterPack` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
-| `StarterPlayer` | 57 | 33 | 24 | 0 | 45 | 0 | 10 | 43 |
+| `StarterPlayer` | 57 | 33 | 24 | 0 | 45 | 0 | 10 | 45 |
 | `StarterPlayerScripts` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 42 |
 | `StartupMessageService` | 23 | 8 | 15 | 0 | 44 | 0 | 10 | 44 |
 | `StateMachineDefinition` | 24 | 8 | 16 | 0 | 42 | 0 | 10 | 42 |

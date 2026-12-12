@@ -2288,7 +2288,8 @@ The local engine implements:
 | `PlayerOwnsAssetAsync`, `PlayerOwnsBundleAsync` | catalogue ownership |
 | `PromptProductPurchase`, `PromptGamePassPurchase`, `PromptPurchase`, `PromptBundlePurchase` | local prompt flow |
 | `ProcessReceipt`, `BindReceiptHandler` | local receipt flow |
-| `PromptPremiumPurchase`, `PromptSubscriptionPurchase`, `PromptRobuxTransferAsync`, `PromptBulkPurchase`, collectibles/native prompts | unsupported; raises or finishes false per 10.7 |
+| `PromptPremiumPurchase`, `PromptRobloxSubscriptionPurchase`, `PromptSubscriptionPurchase`, `PromptBulkPurchase`, `PromptCancelSubscription`, `PromptVIPServerPurchase` | recorded locally; close with no purchase per 10.7 |
+| `PromptRobuxTransferAsync`, collectibles/native prompts, `OpenShop` | unsupported; raises per 10.7 |
 | `IsPurchaseSimulated`, `ClearProductInfoCaches`, `PlayerCanMakePurchases` | host-only or no-op |
 
 ### 10.2 Offline policy
@@ -2509,20 +2510,46 @@ server if the same player is present there). S14 states the same guarantee.
   yielded `ProcessReceipt` beyond the `BindToClose` timeout; the receipt stays
   open in `receipts.json`.
 
-### 10.7 Unsupported purchases and errors
+### 10.7 Prompts without a purchase backend and errors
+
+The prompt kinds whose purchase UI has no local backend are recorded like the
+catalogue prompts and obey the same one-open-prompt-per-player rule. The
+client cannot show their platform UI, so each prompt closes at the next
+Heartbeat without a purchase and fires its documented close event:
+
+| Prompt | Close event |
+|---|---|
+| `PromptPremiumPurchase(player)` | `PromptPremiumPurchaseFinished()` (no arguments) |
+| `PromptRobloxSubscriptionPurchase(user)` | `PromptRobloxSubscriptionPurchaseFinished(user, false)` |
+| `PromptSubscriptionPurchase(user, subscriptionId)` | `PromptSubscriptionPurchaseFinished(user, subscriptionId, false)` |
+| `PromptBulkPurchase(player, lineItems, options)` | `PromptBulkPurchaseFinished(player, Enum.MarketplaceBulkPurchasePromptStatus.Aborted, results)`; `results.RobuxSpent` is 0 and every item reports `Enum.MarketplaceItemPurchaseStatus.SystemError` |
+| `PromptCancelSubscription(user, subscriptionId)` | none |
+| `PromptVIPServerPurchase(player)` | none |
+
+`PromptBulkPurchase` is server-only and validates the documented line-item
+shape: at most 20 items, at most one `PurchaseOptions` entry per item, and no
+`PurchaseOption.TimedOption`. `PromptRobuxTransferAsync` validates the sender,
+the positive receiver id and the positive amount and then raises the
+unsupported-method error because no Robux can move in the local engine.
 
 These methods raise
 `MarketplaceService: <method> is not available in the local engine.`:
 
-`PromptPremiumPurchase`, `PromptSubscriptionPurchase`,
-`PromptCancelSubscription`, `PromptRobuxTransferAsync`,
-`PromptBulkPurchase`, `PromptCollectiblesPurchase`,
-`PromptCollectibleBundlePurchase`, `PromptNativePurchase`,
-`PromptNativePurchaseWithContext`, `PromptThirdPartyPurchase`,
-`PromptVIPServerPurchase`, `PromptExperienceDetailsAsync`,
+`PromptCollectiblesPurchase`, `PromptCollectibleBundlePurchase`,
+`PromptNativePurchase`, `PromptNativePurchaseWithContext`,
+`PromptThirdPartyPurchase`, `OpenShop`, `PromptExperienceDetailsAsync`,
 `RankProductsAsync`, `RecommendTopProductsAsync`,
 `SignalClientPurchaseSuccess`, `SignalServerLuaDialogClosed` and the
 `Signal*` test/admin methods.
+
+The subscription, pass-ownership, price-level and Robux-transfer query
+members (`GetPassOwnershipAsync`, `GetRobloxSubscriptionDetailsAsync`,
+`GetSubscriptionProductInfoAsync`, `GetUserSubscriptionDetailsAsync`,
+`GetUserSubscriptionPaymentHistoryAsync`, `GetUserSubscriptionStatusAsync`,
+`GetUsersPriceLevelsAsync`, `CanUsersTransferRobuxAsync`) have no local
+backend. Each validates its documented arguments and raises
+`MarketplaceService:<method> requires the Roblox <service> service, which
+this client does not have`.
 
 | Situation | Error string |
 |---|---|
@@ -2533,7 +2560,8 @@ These methods raise
 | invalid `ProcessReceipt` return | `ProcessReceipt: must return Enum.ProductPurchaseDecision` |
 | duplicate handler | `BindReceiptHandler: handler already registered` |
 | unsupported receipt type | `BindReceiptHandler: receipt type is not available in the local engine` |
-| unsupported method | `MarketplaceService: <method> is not available in the local engine.` |
+| unsupported prompt or method | `MarketplaceService: <method> is not available in the local engine.` |
+| unavailable query backend | `MarketplaceService:<method> requires the Roblox <service> service, which this client does not have` |
 
 ## 11. BindToClose and shutdown
 

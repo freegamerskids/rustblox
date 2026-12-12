@@ -47,6 +47,40 @@ return function(begin_call, wait)
 end
 "#;
 
+/// Wraps a host method so `pcall` receives its error text alone.
+///
+/// The service trampoline raises `error(text, 0)` for the same reason: a Rust
+/// function returning `Err` reaches Luau with the engine's location prefix and
+/// a traceback. Methods that are not parked on the service scheduler use this
+/// guard so their typed failures read exactly like the reference messages.
+pub(crate) fn error_guard(lua: &Lua, function: Function) -> mlua::Result<Function> {
+    let factory: Function = lua
+        .load(
+            r#"
+return function(inner)
+    return function(...)
+        local results = table.pack(pcall(inner, ...))
+        if not results[1] then
+            local text = tostring(results[2])
+            local newline = string.find(text, "\n", 1, true)
+            if newline then
+                text = string.sub(text, 1, newline - 1)
+            end
+            local prefix = "runtime error: "
+            if string.sub(text, 1, #prefix) == prefix then
+                text = string.sub(text, #prefix + 1)
+            end
+            error(text, 0)
+        end
+        return table.unpack(results, 2, results.n)
+    end
+end
+"#,
+        )
+        .eval()?;
+    factory.call(function)
+}
+
 /// Returns the installed runtime, if any.
 fn runtime(host: &Rc<RefCell<HostState>>) -> Option<Rc<dyn ServiceRuntime>> {
     host.borrow().services.clone()
@@ -2167,12 +2201,14 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         let (_, values) = split_self(args)?;
         begin_prompt(lua, host, values, PromptEventKind::Bundle)
     })?;
-    let marketplace_methods: [(&str, Function); 11] = [
+    let marketplace_methods: [(&str, Function); 13] = [
         ("GetProductInfo", product_info.clone()),
         ("GetProductInfoAsync", product_info),
         ("GetDeveloperProductsAsync", developer_products),
         ("UserOwnsGamePassAsync", owns_pass),
+        ("PlayerOwnsAsset", owns_asset.clone()),
         ("PlayerOwnsAssetAsync", owns_asset),
+        ("PlayerOwnsBundle", owns_bundle.clone()),
         ("PlayerOwnsBundleAsync", owns_bundle),
         ("PromptProductPurchase", prompt_product),
         ("PromptGamePassPurchase", prompt_pass),
@@ -2189,6 +2225,305 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     ];
     for (name, function) in marketplace_methods {
         methods.push((("MarketplaceService".to_owned(), name.to_owned()), function));
+    }
+    let guard_start = methods.len();
+
+    // Purchase prompts whose UI has no local backend. The call validates the
+    // documented arguments, records the prompt and returns; the close event
+    // fires at the next Heartbeat when the local client closes the prompt
+    // without purchasing anything.
+    methods.push((
+        (
+            "MarketplaceService".to_owned(),
+            "PromptPremiumPurchase".to_owned(),
+        ),
+        lua.create_function(|_, (this, player): (AnyUserData, Value)| {
+            let (_, host) = prompt_service(&this, "PromptPremiumPurchase")?;
+            let player = prompt_player(&host, &player, "PromptPremiumPurchase", 1)?;
+            record_prompt(
+                &host,
+                &player,
+                "PromptPremiumPurchase",
+                services::PendingPrompt::Premium {
+                    player: player.referent(),
+                },
+            )
+        })?,
+    ));
+    methods.push((
+        (
+            "MarketplaceService".to_owned(),
+            "PromptRobloxSubscriptionPurchase".to_owned(),
+        ),
+        lua.create_function(|_, (this, player): (AnyUserData, Value)| {
+            let (_, host) = prompt_service(&this, "PromptRobloxSubscriptionPurchase")?;
+            let player = prompt_player(&host, &player, "PromptRobloxSubscriptionPurchase", 1)?;
+            record_prompt(
+                &host,
+                &player,
+                "PromptRobloxSubscriptionPurchase",
+                services::PendingPrompt::RobloxSubscription {
+                    player: player.referent(),
+                },
+            )
+        })?,
+    ));
+    methods.push((
+        (
+            "MarketplaceService".to_owned(),
+            "PromptSubscriptionPurchase".to_owned(),
+        ),
+        lua.create_function(
+            |_, (this, player, subscription): (AnyUserData, Value, String)| {
+                let (_, host) = prompt_service(&this, "PromptSubscriptionPurchase")?;
+                let player = prompt_player(&host, &player, "PromptSubscriptionPurchase", 1)?;
+                record_prompt(
+                    &host,
+                    &player,
+                    "PromptSubscriptionPurchase",
+                    services::PendingPrompt::Subscription {
+                        player: player.referent(),
+                        subscription_id: subscription,
+                    },
+                )
+            },
+        )?,
+    ));
+    methods.push((
+        (
+            "MarketplaceService".to_owned(),
+            "PromptCancelSubscription".to_owned(),
+        ),
+        lua.create_function(
+            |_, (this, player, subscription): (AnyUserData, Value, String)| {
+                let (_, host) = prompt_service(&this, "PromptCancelSubscription")?;
+                let player = prompt_player(&host, &player, "PromptCancelSubscription", 1)?;
+                // Cancelling has no documented close event; the prompt is
+                // recorded and discarded at the next Heartbeat unchanged.
+                record_prompt(
+                    &host,
+                    &player,
+                    "PromptCancelSubscription",
+                    services::PendingPrompt::CancelSubscription {
+                        player: player.referent(),
+                        subscription_id: subscription,
+                    },
+                )
+            },
+        )?,
+    ));
+    methods.push((
+        (
+            "MarketplaceService".to_owned(),
+            "PromptVIPServerPurchase".to_owned(),
+        ),
+        lua.create_function(|_, (this, player): (AnyUserData, Value)| {
+            let (_, host) = prompt_service(&this, "PromptVIPServerPurchase")?;
+            let player = prompt_player(&host, &player, "PromptVIPServerPurchase", 1)?;
+            record_prompt(
+                &host,
+                &player,
+                "PromptVIPServerPurchase",
+                services::PendingPrompt::VipServer {
+                    player: player.referent(),
+                },
+            )
+        })?,
+    ));
+    methods.push((
+        (
+            "MarketplaceService".to_owned(),
+            "PromptBulkPurchase".to_owned(),
+        ),
+        lua.create_function(
+            |_, (this, player, line_items, options): (AnyUserData, Value, Value, Value)| {
+                let (_, host) = prompt_service(&this, "PromptBulkPurchase")?;
+                if host.borrow().kind == ScriptContextKind::Client {
+                    return Err(mlua::Error::RuntimeError(
+                        "PromptBulkPurchase can only be called from the server".to_owned(),
+                    ));
+                }
+                let player = prompt_player(&host, &player, "PromptBulkPurchase", 1)?;
+                let items = bulk_line_items(&line_items, "PromptBulkPurchase")?;
+                if !matches!(options, Value::Table(_)) {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #3 to 'PromptBulkPurchase' (Dictionary expected, got \
+                         {})",
+                        options.type_name()
+                    )));
+                }
+                record_prompt(
+                    &host,
+                    &player,
+                    "PromptBulkPurchase",
+                    services::PendingPrompt::Bulk {
+                        player: player.referent(),
+                        items,
+                    },
+                )
+            },
+        )?,
+    ));
+    methods.push((
+        (
+            "MarketplaceService".to_owned(),
+            "PromptRobuxTransferAsync".to_owned(),
+        ),
+        lua.create_function(
+            |_, (this, sender, receiver, amount): (AnyUserData, Value, Value, Value)| {
+                let (_, host) = prompt_service(&this, "PromptRobuxTransferAsync")?;
+                if host.borrow().kind == ScriptContextKind::Client {
+                    return Err(mlua::Error::RuntimeError(
+                        "PromptRobuxTransferAsync can only be called from the server".to_owned(),
+                    ));
+                }
+                prompt_player(&host, &sender, "PromptRobuxTransferAsync", 1)?;
+                let receiver = arg_integer("PromptRobuxTransferAsync", 2, &receiver)?;
+                if receiver <= 0 {
+                    return Err(mlua::Error::RuntimeError(
+                        "invalid argument #2 to 'PromptRobuxTransferAsync' \
+                         (receiverUserId must be a positive integer)"
+                            .to_owned(),
+                    ));
+                }
+                let amount = arg_integer("PromptRobuxTransferAsync", 3, &amount)?;
+                if amount <= 0 {
+                    return Err(mlua::Error::RuntimeError(
+                        "invalid argument #3 to 'PromptRobuxTransferAsync' (amount must be a \
+                         positive integer)"
+                            .to_owned(),
+                    ));
+                }
+                // No Robux can move in the local engine.
+                Err::<(), _>(unsupported_marketplace("PromptRobuxTransferAsync"))
+            },
+        )?,
+    ));
+
+    // Members that read Roblox's marketplace, subscription, transfer or shop
+    // backends. They validate their documented arguments and then fail with a
+    // typed error instead of returning invented data.
+    methods.push((
+        ("MarketplaceService".to_owned(), "OpenShop".to_owned()),
+        lua.create_function(|_, (this, player): (AnyUserData, Value)| {
+            let (_, host) = prompt_service(&this, "OpenShop")?;
+            prompt_player(&host, &player, "OpenShop", 1)?;
+            Err::<(), _>(unsupported_marketplace("OpenShop"))
+        })?,
+    ));
+    methods.push((
+        (
+            "MarketplaceService".to_owned(),
+            "RankProductsAsync".to_owned(),
+        ),
+        lua.create_function(|_, (this, identifiers): (AnyUserData, Table)| {
+            let (_, _) = prompt_service(&this, "RankProductsAsync")?;
+            let _ = identifiers;
+            Err::<(), _>(unsupported_marketplace("RankProductsAsync"))
+        })?,
+    ));
+    methods.push((
+        (
+            "MarketplaceService".to_owned(),
+            "RecommendTopProductsAsync".to_owned(),
+        ),
+        lua.create_function(|_, (this, info_types): (AnyUserData, Table)| {
+            let (_, _) = prompt_service(&this, "RecommendTopProductsAsync")?;
+            let _ = info_types;
+            Err::<(), _>(unsupported_marketplace("RecommendTopProductsAsync"))
+        })?,
+    ));
+    methods.push((
+        (
+            "MarketplaceService".to_owned(),
+            "CanUsersTransferRobuxAsync".to_owned(),
+        ),
+        lua.create_function(
+            |_, (this, sender, _receiver): (AnyUserData, Value, Value)| {
+                let (_, host) = prompt_service(&this, "CanUsersTransferRobuxAsync")?;
+                prompt_player(&host, &sender, "CanUsersTransferRobuxAsync", 1)?;
+                Err::<(), _>(remote_marketplace(
+                    "CanUsersTransferRobuxAsync",
+                    "Robux transfer",
+                ))
+            },
+        )?,
+    ));
+    methods.push((
+        (
+            "MarketplaceService".to_owned(),
+            "GetPassOwnershipAsync".to_owned(),
+        ),
+        lua.create_function(|_, (this, player, pass): (AnyUserData, Value, Value)| {
+            let (_, host) = prompt_service(&this, "GetPassOwnershipAsync")?;
+            prompt_player(&host, &player, "GetPassOwnershipAsync", 1)?;
+            arg_integer("GetPassOwnershipAsync", 2, &pass)?;
+            Err::<(), _>(remote_marketplace(
+                "GetPassOwnershipAsync",
+                "pass ownership",
+            ))
+        })?,
+    ));
+    for (name, has_id) in [
+        ("GetRobloxSubscriptionDetailsAsync", false),
+        ("GetUserSubscriptionDetailsAsync", true),
+        ("GetUserSubscriptionPaymentHistoryAsync", true),
+        ("GetUserSubscriptionStatusAsync", true),
+    ] {
+        methods.push((
+            ("MarketplaceService".to_owned(), name.to_owned()),
+            lua.create_function(
+                move |_, (this, player, subscription): (AnyUserData, Value, Option<String>)| {
+                    let (_, host) = prompt_service(&this, name)?;
+                    prompt_player(&host, &player, name, 1)?;
+                    if has_id && subscription.is_none() {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "invalid argument #2 to '{name}' (string expected, got nil)"
+                        )));
+                    }
+                    Err::<(), _>(remote_marketplace(name, "subscription"))
+                },
+            )?,
+        ));
+    }
+    methods.push((
+        (
+            "MarketplaceService".to_owned(),
+            "GetSubscriptionProductInfoAsync".to_owned(),
+        ),
+        lua.create_function(|_, (this, subscription): (AnyUserData, String)| {
+            let (_, _) = prompt_service(&this, "GetSubscriptionProductInfoAsync")?;
+            let _ = subscription;
+            Err::<(), _>(remote_marketplace(
+                "GetSubscriptionProductInfoAsync",
+                "subscription",
+            ))
+        })?,
+    ));
+    methods.push((
+        (
+            "MarketplaceService".to_owned(),
+            "GetUsersPriceLevelsAsync".to_owned(),
+        ),
+        lua.create_function(|_, (this, user_ids): (AnyUserData, Table)| {
+            let (_, _) = prompt_service(&this, "GetUsersPriceLevelsAsync")?;
+            let _ = user_ids;
+            Err::<(), _>(remote_marketplace(
+                "GetUsersPriceLevelsAsync",
+                "regional pricing",
+            ))
+        })?,
+    ));
+    methods.push((
+        ("MarketplaceService".to_owned(), "ProcessReceipt".to_owned()),
+        lua.create_function(|_, _: MultiValue| -> mlua::Result<()> {
+            Err(mlua::Error::RuntimeError(
+                "MarketplaceService.ProcessReceipt has no callback assigned".to_owned(),
+            ))
+        })?,
+    ));
+    for (_, function) in methods.iter_mut().skip(guard_start) {
+        *function = error_guard(lua, function.clone())?;
     }
 
     let set_metadata = wrapped(lua, host, &wait, self_begin(begin_set_metadata))?;
@@ -2940,6 +3275,25 @@ pub(crate) fn member_function(
     key: &str,
 ) -> Option<Function> {
     let class = instance.class_name();
+    // Callback members read back the assigned function. `ProcessReceipt`
+    // lives in the service host, the other callbacks in the generic callback
+    // table; with nothing assigned the installed function raises.
+    if class == "MarketplaceService"
+        && key == "ProcessReceipt"
+        && let Some(callback) = host.borrow().service_host.process_receipt.clone()
+    {
+        return Some(callback);
+    }
+    if class == "SocialService"
+        && key == "OnCallInviteInvoked"
+        && let Some(callback) = host
+            .borrow()
+            .callback_values
+            .get(&(instance.referent(), key.to_owned()))
+            .cloned()
+    {
+        return Some(callback);
+    }
     let function = {
         let state = host.borrow();
         state
@@ -2948,7 +3302,6 @@ pub(crate) fn member_function(
             .get(&(class.to_owned(), key.to_owned()))?
             .clone()
     };
-    let _ = class;
     Some(function)
 }
 
@@ -3285,6 +3638,7 @@ fn player_value(lua: &Lua, host: &Rc<RefCell<HostState>>, user_id: u64) -> mlua:
 
 /// Runs the Heartbeat service phase: messaging delivery and prompt resolution.
 pub(crate) fn heartbeat(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
+    resolve_local_prompts(lua, host)?;
     let Some(runtime) = runtime(host) else {
         return Ok(());
     };
@@ -3298,6 +3652,129 @@ pub(crate) fn heartbeat(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), 
         fire_marketplace_events(lua, host, &provider, events)?;
     }
     Ok(())
+}
+
+/// Fires the close events of the prompts recorded for a missing backend.
+///
+/// Each prompt belongs to one context, so a server-recorded prompt closes on
+/// the server and a client-recorded prompt closes on that client. A player
+/// who left before the Heartbeat discards their prompt without an event.
+fn resolve_local_prompts(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), ScriptError> {
+    let pending = std::mem::take(&mut host.borrow_mut().service_host.pending_prompts);
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let Some(service) = service_instance(host, "MarketplaceService") else {
+        return Ok(());
+    };
+    for prompt in pending {
+        match prompt {
+            services::PendingPrompt::Premium { player } => {
+                if host.borrow().instance(player).is_none() {
+                    continue;
+                }
+                signal_api::fire_named(
+                    lua,
+                    host,
+                    service,
+                    "PromptPremiumPurchaseFinished",
+                    Vec::new(),
+                )?;
+            }
+            services::PendingPrompt::RobloxSubscription { player } => {
+                let Some(value) = live_player_value(lua, host, player)? else {
+                    continue;
+                };
+                signal_api::fire_named(
+                    lua,
+                    host,
+                    service,
+                    "PromptRobloxSubscriptionPurchaseFinished",
+                    vec![value, Value::Boolean(false)],
+                )?;
+            }
+            services::PendingPrompt::Subscription {
+                player,
+                subscription_id,
+            } => {
+                let Some(value) = live_player_value(lua, host, player)? else {
+                    continue;
+                };
+                signal_api::fire_named(
+                    lua,
+                    host,
+                    service,
+                    "PromptSubscriptionPurchaseFinished",
+                    vec![
+                        value,
+                        Value::String(lua.create_string(&subscription_id)?),
+                        Value::Boolean(false),
+                    ],
+                )?;
+            }
+            services::PendingPrompt::Bulk { player, items } => {
+                let Some(value) = live_player_value(lua, host, player)? else {
+                    continue;
+                };
+                let results = lua.create_table()?;
+                results.set("RobuxSpent", 0)?;
+                let rows = lua.create_table()?;
+                for (index, item) in items.iter().enumerate() {
+                    let row = lua.create_table()?;
+                    row.set(
+                        "type",
+                        Value::UserData(crate::enum_api::item_value(
+                            lua,
+                            host,
+                            "MarketplaceProductType",
+                            &item.product_type,
+                        )?),
+                    )?;
+                    row.set("id", Value::String(lua.create_string(&item.id)?))?;
+                    // Nothing could be purchased: every line item reports a
+                    // system error, and the prompt reports `Aborted`.
+                    row.set(
+                        "status",
+                        crate::api::enum_value_for(lua, host, "MarketplaceItemPurchaseStatus", 2)?,
+                    )?;
+                    rows.raw_set(index + 1, row)?;
+                }
+                results.set("Items", rows)?;
+                let status = crate::api::enum_value_for(
+                    lua,
+                    host,
+                    "MarketplaceBulkPurchasePromptStatus",
+                    2,
+                )?;
+                signal_api::fire_named(
+                    lua,
+                    host,
+                    service,
+                    "PromptBulkPurchaseFinished",
+                    vec![value, status, Value::Table(results)],
+                )?;
+            }
+            // Cancelling a subscription and buying a VIP server have no
+            // documented close event; the prompt simply ends unpurchased.
+            services::PendingPrompt::CancelSubscription { .. }
+            | services::PendingPrompt::VipServer { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+/// The Lua value of a player that is still in the tree.
+fn live_player_value(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    player: rbx_variant::Ref,
+) -> Result<Option<Value>, ScriptError> {
+    let Some(instance) = host.borrow().instance(player) else {
+        return Ok(None);
+    };
+    Ok(Some(Value::UserData(instance_api::instance_value(
+        lua, host, &instance,
+    )?)))
 }
 
 /// Disconnects subscriptions whose host connection is no longer live.
@@ -5845,6 +6322,165 @@ fn player_argument(host: &Rc<RefCell<HostState>>, value: &Value) -> mlua::Result
             "invalid Player argument".to_owned(),
         )),
     }
+}
+
+/// The `MarketplaceService` receiver of a local prompt call.
+fn prompt_service(
+    this: &AnyUserData,
+    member: &str,
+) -> mlua::Result<(Instance, Rc<RefCell<HostState>>)> {
+    let data = this
+        .borrow::<InstanceData>()
+        .map_err(|_| mlua::Error::RuntimeError(format!("{member} expects a MarketplaceService")))?;
+    if data.instance.class_name() != "MarketplaceService" {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{member} is a MarketplaceService method"
+        )));
+    }
+    Ok((data.instance.clone(), Rc::clone(&data.host)))
+}
+
+/// A required `Player` argument for a prompt method.
+fn prompt_player(
+    host: &Rc<RefCell<HostState>>,
+    value: &Value,
+    member: &str,
+    position: usize,
+) -> mlua::Result<Instance> {
+    let Value::UserData(userdata) = value else {
+        return Err(mlua::Error::RuntimeError(format!(
+            "invalid argument #{position} to '{member}' (Player expected, got {})",
+            value.type_name()
+        )));
+    };
+    let data = userdata.borrow::<InstanceData>().map_err(|_| {
+        mlua::Error::RuntimeError(format!(
+            "invalid argument #{position} to '{member}' (Player expected)"
+        ))
+    })?;
+    let player = data.instance.clone();
+    if !player.is_a("Player") {
+        return Err(mlua::Error::RuntimeError(format!(
+            "invalid argument #{position} to '{member}' (Player expected, got {})",
+            player.class_name()
+        )));
+    }
+    let _ = host;
+    Ok(player)
+}
+
+/// Records a prompt that the local client will close without purchasing.
+fn record_prompt(
+    host: &Rc<RefCell<HostState>>,
+    player: &Instance,
+    member: &str,
+    prompt: services::PendingPrompt,
+) -> mlua::Result<()> {
+    if host.borrow().kind == ScriptContextKind::Client {
+        let local = host
+            .borrow()
+            .network
+            .as_ref()
+            .and_then(|network| network.borrow().local_player());
+        if local != Some(player.referent()) {
+            return Err(mlua::Error::RuntimeError(format!(
+                "{member} can only prompt the local player from a LocalScript"
+            )));
+        }
+    }
+    let mut state = host.borrow_mut();
+    // Only one prompt per player may be open; a second call before the first
+    // resolves is ignored with no event and no error.
+    if state
+        .service_host
+        .pending_prompts
+        .iter()
+        .any(|open| open.player() == player.referent())
+    {
+        return Ok(());
+    }
+    state.service_host.pending_prompts.push(prompt);
+    Ok(())
+}
+
+/// The canonical unsupported-method error.
+fn unsupported_marketplace(member: &str) -> mlua::Error {
+    mlua::Error::RuntimeError(format!(
+        "MarketplaceService: {member} is not available in the local engine."
+    ))
+}
+
+/// A typed failure for a marketplace member backed by a web service.
+fn remote_marketplace(member: &str, service: &str) -> mlua::Error {
+    mlua::Error::RuntimeError(format!(
+        "MarketplaceService:{member} requires the Roblox {service} service, which this client \
+         does not have"
+    ))
+}
+
+/// Validates the documented `PromptBulkPurchase` line-item shape.
+fn bulk_line_items(value: &Value, member: &str) -> mlua::Result<Vec<services::BulkPromptItem>> {
+    let Value::Table(items) = value else {
+        return Err(mlua::Error::RuntimeError(format!(
+            "invalid argument #2 to '{member}' (Array expected, got {})",
+            value.type_name()
+        )));
+    };
+    let mut converted = Vec::new();
+    for item in items.clone().sequence_values::<Value>() {
+        let item = item?;
+        let Value::Table(item) = item else {
+            return Err(mlua::Error::RuntimeError(format!(
+                "invalid argument #2 to '{member}' (line item table expected)"
+            )));
+        };
+        let kind = item.get::<Value>("Type")?;
+        let product_type = enum_item_name(&kind, "MarketplaceProductType", member)?;
+        let id = match item.get::<Value>("Id")? {
+            Value::String(text) => text.to_str()?.to_string(),
+            Value::Integer(number) if number > 0 => number.to_string(),
+            Value::Number(number)
+                if number.is_finite() && number.fract() == 0.0 && number > 0.0 =>
+            {
+                (number as i64).to_string()
+            }
+            _ => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "invalid argument #2 to '{member}' (line item Id must be a string)"
+                )));
+            }
+        };
+        if let Value::Table(options) = item.get::<Value>("PurchaseOptions")? {
+            let options = options
+                .sequence_values::<Value>()
+                .collect::<mlua::Result<Vec<_>>>()?;
+            if options.len() > 1 {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "invalid argument #2 to '{member}' (PurchaseOptions supports one entry)"
+                )));
+            }
+            for option in options {
+                let Value::Table(option) = option else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #2 to '{member}' (PurchaseOptions entry must be a table)"
+                    )));
+                };
+                let kind = enum_item_name(&option.get::<Value>("Type")?, "PurchaseOption", member)?;
+                if kind == "TimedOption" {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #2 to '{member}' (TimedOption is no longer accepted)"
+                    )));
+                }
+            }
+        }
+        converted.push(services::BulkPromptItem { product_type, id });
+    }
+    if converted.len() > 20 {
+        return Err(mlua::Error::RuntimeError(format!(
+            "invalid argument #2 to '{member}' (no more than 20 line items can be added)"
+        )));
+    }
+    Ok(converted)
 }
 
 fn begin_player_owns(

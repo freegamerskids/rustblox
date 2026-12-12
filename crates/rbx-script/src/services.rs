@@ -642,6 +642,75 @@ pub enum PromptEventKind {
     Bundle,
 }
 
+/// One marketplace prompt the local host records without a purchase backend.
+///
+/// The unsupported prompt kinds share the documented prompt lifecycle: the
+/// call validates its arguments, records the prompt and returns, and the
+/// matching `*Finished` event fires at the next Heartbeat when the local
+/// client closes the prompt without purchasing anything.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PendingPrompt {
+    /// `PromptPremiumPurchase`.
+    Premium {
+        /// The player who received the prompt.
+        player: rbx_variant::Ref,
+    },
+    /// `PromptRobloxSubscriptionPurchase`.
+    RobloxSubscription {
+        /// The player who received the prompt.
+        player: rbx_variant::Ref,
+    },
+    /// `PromptSubscriptionPurchase`.
+    Subscription {
+        /// The player who received the prompt.
+        player: rbx_variant::Ref,
+        /// The subscription shown in the prompt.
+        subscription_id: String,
+    },
+    /// `PromptCancelSubscription`, which has no close event.
+    CancelSubscription {
+        /// The player who received the prompt.
+        player: rbx_variant::Ref,
+        /// The subscription shown in the prompt.
+        subscription_id: String,
+    },
+    /// `PromptVIPServerPurchase`, which has no close event.
+    VipServer {
+        /// The player who received the prompt.
+        player: rbx_variant::Ref,
+    },
+    /// `PromptBulkPurchase`.
+    Bulk {
+        /// The player who received the prompt.
+        player: rbx_variant::Ref,
+        /// The recorded line items.
+        items: Vec<BulkPromptItem>,
+    },
+}
+
+impl PendingPrompt {
+    /// The player the prompt belongs to.
+    pub(crate) fn player(&self) -> rbx_variant::Ref {
+        match self {
+            Self::Premium { player }
+            | Self::RobloxSubscription { player }
+            | Self::Subscription { player, .. }
+            | Self::CancelSubscription { player, .. }
+            | Self::VipServer { player }
+            | Self::Bulk { player, .. } => *player,
+        }
+    }
+}
+
+/// One recorded `PromptBulkPurchase` line item.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BulkPromptItem {
+    /// The `Enum.MarketplaceProductType` item name.
+    pub(crate) product_type: String,
+    /// The asset or bundle id, as the string the prompt reports.
+    pub(crate) id: String,
+}
+
 /// The DataStore backend used by the server script API.
 pub trait DataStoreProvider {
     /// Validates and opens a standard store identity.
@@ -1554,6 +1623,19 @@ pub(crate) struct HostServices {
     pub(crate) teleport_option_data: std::collections::HashMap<rbx_variant::Ref, ServiceValue>,
     /// The currently assigned `ProcessReceipt` callback.
     pub(crate) process_receipt: Option<Function>,
+    /// Prompts that have no purchase backend, resolved at the next Heartbeat.
+    pub(crate) pending_prompts: Vec<PendingPrompt>,
+    /// Legacy `Player:Save*` values, keyed by player and key.
+    pub(crate) player_values:
+        std::collections::HashMap<(rbx_variant::Ref, String), rbx_variant::Variant>,
+    /// The service time of the last `PromptAgeCheck` per player.
+    pub(crate) age_check_prompts: std::collections::HashMap<rbx_variant::Ref, f64>,
+    /// Extra replication foci per player, in the order they were added.
+    pub(crate) replication_foci: std::collections::HashMap<rbx_variant::Ref, Vec<rbx_variant::Ref>>,
+    /// The visible self-view position, or `None` while the view is hidden.
+    pub(crate) self_view: Option<u32>,
+    /// The mock selfie image set through `AvatarCreationService`.
+    pub(crate) mock_selfie: Option<rbx_variant::Ref>,
     /// Whether the server is closing.
     pub(crate) closing: bool,
     /// Whether the shutdown wait budget has expired.

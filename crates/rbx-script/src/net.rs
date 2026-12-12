@@ -487,6 +487,22 @@ pub trait NetworkService {
     fn consumes_dom_events(&self) -> bool {
         false
     }
+
+    /// The transport's round-trip latency in milliseconds.
+    ///
+    /// `Player:GetNetworkPing` reports this in seconds. The default is zero:
+    /// the in-process local transports measure no latency of their own.
+    fn latency_ms(&self) -> f64 {
+        0.0
+    }
+
+    /// Kicks one player off the server.
+    ///
+    /// Returns whether the transport disconnected `player`. `false` leaves
+    /// the caller to remove the player from the tree itself.
+    fn kick_player(&mut self, _player: Ref, _message: Option<&str>) -> bool {
+        false
+    }
 }
 
 /// The callback thread this invocation belongs to.
@@ -1020,6 +1036,21 @@ fn fire_players_signal(
         values.push(enum_item_value(lua, host, "PlayerExitReason", reason)?);
     }
     signal_api::fire_named(lua, host, players.referent(), name, values)
+}
+
+/// Removes a player from the server tree for `Player:Kick`.
+///
+/// Used when the host has no network transport that can disconnect the peer:
+/// the documented `PlayerRemoving(player, Enum.PlayerExitReason.CreatorKick)`
+/// signal fires and the player leaves the tree.
+pub(crate) fn remove_player_for_kick(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    player: &rbx_dom::Instance,
+) -> Result<(), ScriptError> {
+    fire_players_signal(lua, host, "PlayerRemoving", player.referent(), Some(2))?;
+    let _ = player.destroy();
+    Ok(())
 }
 
 fn player_first(
