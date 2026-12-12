@@ -1762,3 +1762,68 @@ fn scrolled_clip_rectangles_stay_in_canvas_space() {
         "a row below the viewport-sized content frame must stay hittable after scrolling"
     );
 }
+
+#[test]
+fn canvas_group_transparency_composes_down_the_subtree() {
+    let mut group = frame(2, 0.0, 0.0, 100.0, 100.0);
+    group.group_transparency = Some(0.5);
+    let mut child = frame(3, 0.0, 0.0, 100.0, 100.0);
+    child.background.as_mut().expect("background").transparency = 0.0;
+    let mut nested = frame(4, 0.0, 0.0, 100.0, 100.0);
+    nested.group_transparency = Some(0.5);
+    nested.children.push(object(child));
+    group.children.push(object(nested));
+    let laid = layout(&screen(1, vec![object(group)]));
+    let rects: Vec<f32> = laid
+        .draws
+        .iter()
+        .filter_map(|command| match command {
+            DrawCommand::Rect(rect) => Some(rect.transparency),
+            _ => None,
+        })
+        .collect();
+    // The group's own background and the nested content both flatten through
+    // 0.5 and then 0.5 again: 1 - (1 - 0.5) * (1 - 0.5) = 0.75.
+    assert!(
+        rects.iter().any(|transparency| (transparency - 0.5).abs() <= EPSILON),
+        "{rects:?}"
+    );
+    assert!(
+        rects.iter().any(|transparency| (transparency - 0.75).abs() <= EPSILON),
+        "{rects:?}"
+    );
+}
+
+#[test]
+fn ui_shadow_draws_layers_behind_its_owner() {
+    let mut owner = frame(2, 20.0, 20.0, 100.0, 40.0);
+    owner.background.as_mut().expect("background").color = Color3::new(1.0, 1.0, 1.0);
+    let mut shadow = rbx_gui::Shadow::new(NodeId(3));
+    shadow.blur = UDim::new(0.0, 8.0);
+    shadow.transparency = 0.75;
+    owner.children.push(Node::Shadow(shadow));
+    let laid = layout(&screen(1, vec![object(owner)]));
+    let rects: Vec<_> = laid
+        .draws
+        .iter()
+        .filter_map(|command| match command {
+            DrawCommand::Rect(rect) => Some(rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rects.len(), 9, "eight shadow layers and the background");
+    // Layers precede the owner's background and grow outwards.
+    let background = rects.last().expect("background");
+    assert_eq!(background.color, Color3::new(1.0, 1.0, 1.0));
+    for layer in &rects[..8] {
+        assert!(layer.transparency > 0.5, "one shadow layer: {}", layer.transparency);
+        assert!(
+            layer.rect.half_size.x >= background.rect.half_size.x,
+            "a shadow layer never sits inside the owner"
+        );
+    }
+    assert!(
+        rects[0].rect.half_size.x > rects[7].rect.half_size.x,
+        "the outermost layer is drawn first"
+    );
+}

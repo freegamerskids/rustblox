@@ -46,6 +46,8 @@ pub enum Node {
     Corner(Corner),
     /// A `UIStroke`.
     Stroke(Stroke),
+    /// A `UIShadow`.
+    Shadow(Shadow),
     /// A `UIGradient`.
     Gradient(Gradient),
     /// A `UIFlexItem`.
@@ -71,6 +73,7 @@ impl Node {
             Self::Scale(node) => node.id,
             Self::Corner(node) => node.id,
             Self::Stroke(node) => node.id,
+            Self::Shadow(node) => node.id,
             Self::Gradient(node) => node.id,
             Self::FlexItem(node) => node.id,
             Self::SizeConstraint(node) => node.id,
@@ -171,6 +174,9 @@ pub struct ObjectNode {
     pub automatic_size: AutomaticSize,
     /// Whether descendants are clipped to this object's rendered rectangle.
     pub clips_descendants: bool,
+    /// The object's own `CanvasGroup.GroupTransparency`, when it is a
+    /// `CanvasGroup`. The renderer flattens the subtree through this alpha.
+    pub group_transparency: Option<f32>,
     /// The background fill, when the class draws one.
     pub background: Option<Background>,
     /// The border, when the class draws one.
@@ -199,6 +205,7 @@ impl ObjectNode {
             layout_order: 0,
             automatic_size: AutomaticSize::None,
             clips_descendants: false,
+            group_transparency: None,
             background: None,
             border: None,
             content: Content::None,
@@ -750,6 +757,47 @@ impl Stroke {
             sizing_mode: StrokeSizingMode::FixedSize,
             z_index: 0,
             gradient: None,
+        }
+    }
+}
+
+/// `UIShadow` properties.
+///
+/// A shadow is a soft silhouette drawn behind its owner. The GUI layout emits
+/// concentric rounded rects that approximate the blur, so no offscreen pass is
+/// needed for this effect.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shadow {
+    /// Node identity.
+    pub id: NodeId,
+    /// Shadow colour.
+    pub color: Color3,
+    /// Shadow transparency at the silhouette's core.
+    pub transparency: f32,
+    /// Blur radius, resolved against the object's shorter side.
+    pub blur: UDim,
+    /// Spread as a per-axis inset (negative values shrink).
+    pub spread: UDim2,
+    /// Offset from the object's position.
+    pub offset: UDim2,
+    /// Paint-order key.
+    pub z_index: i32,
+    /// Whether the shadow draws.
+    pub enabled: bool,
+}
+
+impl Shadow {
+    /// A disabled shadow with the class defaults.
+    pub fn new(id: NodeId) -> Self {
+        Self {
+            id,
+            color: Color3::new(0.0, 0.0, 0.0),
+            transparency: 0.0,
+            blur: UDim::new(0.0, 0.0),
+            spread: UDim2::default(),
+            offset: UDim2::default(),
+            z_index: 1,
+            enabled: true,
         }
     }
 }

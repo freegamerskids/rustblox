@@ -39,13 +39,15 @@ pub use geometry::{ClipRegion, CornerRadii, Edges, RotatedRect, StrokeGeometry};
 pub use gradient::GradientPaint;
 pub use image::{ImageLayout, ImagePlacement};
 pub use layout::{
-    GuiLayout, LayerClass, ResolvedLayer, ResolvedObject, ResolvedStroke, jump_page_index,
+    GuiLayout, LayerClass, ResolvedLayer, ResolvedObject, ResolvedShadow, ResolvedStroke,
+    jump_page_index,
     next_page_index, previous_page_index, shortest_page_delta,
 };
 pub use node::{
     AspectRatioConstraint, Background, BillboardGui, Border, Content, Corner, FlexItem, Gradient,
     GridLayout, Gui, ImageProps, Insets, Layer, ListLayout, Node, NodeId, ObjectNode, Padding,
-    PageLayout, Scale, ScreenGui, ScrollingProps, SizeConstraint, Stroke, SurfaceGui, TableLayout,
+    PageLayout, Scale, ScreenGui, ScrollingProps, Shadow, SizeConstraint, Stroke, SurfaceGui,
+    TableLayout,
     TextBoxProps, TextProps, TextSizeConstraint, TextStroke, Viewport,
 };
 pub use rich_text::{

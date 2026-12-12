@@ -1047,6 +1047,14 @@ impl Engine {
         self.services = Some(services);
     }
 
+    /// Shares one badge store with this context.
+    pub fn set_badge_store(
+        &mut self,
+        store: Option<std::rc::Rc<std::cell::RefCell<rbx_script::BadgeStore>>>,
+    ) {
+        self.context.set_badge_store(store);
+    }
+
     /// The installed local service backends.
     pub fn services(&self) -> Option<&ServicesHost> {
         self.services.as_ref()
@@ -1596,6 +1604,12 @@ impl Engine {
         let scheduler_start = phases.as_ref().map(|_| std::time::Instant::now());
         self.context
             .advance_profiled(seconds, phases.as_deref_mut().map(|p| &mut p.script));
+        if self.context.kind() == ScriptContextKind::Client {
+            // Badge awards made by the server context are delivered on the
+            // client's next frame, exactly where a replicated event would
+            // land: after script resumptions and before the frame's UI sync.
+            let _ = self.context.fire_badge_awards();
+        }
         if let (Some(phases), Some(start)) = (phases.as_deref_mut(), scheduler_start) {
             phases.scheduler += start.elapsed();
         }

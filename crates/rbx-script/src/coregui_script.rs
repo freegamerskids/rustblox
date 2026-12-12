@@ -107,7 +107,7 @@ pub(crate) fn member_function(
             })
             .ok(),
         ("GuiService", "SetMenuIsOpen") => lua
-            .create_function(move |_, args: Variadic<Value>| -> mlua::Result<()> {
+            .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<()> {
                 let (this, args) = self_args(args, "SetMenuIsOpen")?;
                 let host = instance_host(&this, "GuiService")?;
                 let provider = provider_of(&host)?;
@@ -124,7 +124,12 @@ pub(crate) fn member_function(
                     Some(Value::Nil) | None => None,
                     _ => return Err(invalid_argument("SetMenuIsOpen", 2, "string")),
                 };
+                let was_open = provider.menu_is_open();
                 provider.set_menu_is_open(open, menu);
+                if was_open != open {
+                    let event = if open { "MenuOpened" } else { "MenuClosed" };
+                    fire_gui_event(lua, &host, &this, event, Vec::new())?;
+                }
                 Ok(())
             })
             .ok(),
@@ -173,14 +178,11 @@ pub(crate) fn member_function(
         | ("GuiService", "BroadcastNotification")
         | ("GuiService", "DismissNotification")
         | ("GuiService", "SetGameplayPausedNotificationEnabled")
-        | ("GuiService", "SetInspectMenuEnabled")
-        | ("GuiService", "SetEmotesMenuOpen")
         | ("GuiService", "ClearError")
         | ("GuiService", "SetPurchasePromptIsShown")
         | ("GuiService", "SetSafeZoneOffsets")
         | ("GuiService", "SetHardwareSafeAreaInsets")
-        | ("GuiService", "SetGlobalGuiInset")
-        | ("GuiService", "CloseInspectMenu") => lua
+        | ("GuiService", "SetGlobalGuiInset") => lua
             .create_function(move |_, _args: Variadic<Value>| Ok(()))
             .ok(),
         ("GuiService", "GetNotificationTypeList") => lua
@@ -198,9 +200,6 @@ pub(crate) fn member_function(
             .ok(),
         ("GuiService", "GetErrorCode") => lua
             .create_function(move |_, _args: Variadic<Value>| Ok(0i64))
-            .ok(),
-        ("GuiService", "GetEmotesMenuOpen") => lua
-            .create_function(move |_, _args: Variadic<Value>| Ok(false))
             .ok(),
         ("GuiService", "GetHardwareSafeViewport") => lua
             .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<Value> {
@@ -252,8 +251,142 @@ pub(crate) fn member_function(
         ("GuiService", "GetInspectMenuEnabled") => lua
             .create_function(move |_, args: Variadic<Value>| -> mlua::Result<bool> {
                 let (this, _) = self_args(args, "GetInspectMenuEnabled")?;
-                let _ = instance_host(&this, "GuiService")?;
-                Ok(false)
+                let host = instance_host(&this, "GuiService")?;
+                Ok(provider_of(&host)?.inspect_menu_enabled())
+            })
+            .ok(),
+        ("GuiService", "SetInspectMenuEnabled") => lua
+            .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<()> {
+                let (this, args) = self_args(args, "SetInspectMenuEnabled")?;
+                let host = instance_host(&this, "GuiService")?;
+                let enabled = match args.first() {
+                    Some(Value::Boolean(value)) => *value,
+                    _ => return Err(invalid_argument("SetInspectMenuEnabled", 1, "boolean")),
+                };
+                let provider = provider_of(&host)?;
+                let previous = provider.inspect_menu_enabled();
+                provider.set_inspect_menu_enabled(enabled);
+                if previous != enabled {
+                    fire_gui_event(
+                        lua,
+                        &host,
+                        &this,
+                        "InspectMenuEnabledChangedSignal",
+                        vec![Value::Boolean(enabled)],
+                    )?;
+                }
+                Ok(())
+            })
+            .ok(),
+        ("GuiService", "SetEmotesMenuOpen") => lua
+            .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<()> {
+                let (this, args) = self_args(args, "SetEmotesMenuOpen")?;
+                let host = instance_host(&this, "GuiService")?;
+                let open = match args.first() {
+                    Some(Value::Boolean(value)) => *value,
+                    _ => return Err(invalid_argument("SetEmotesMenuOpen", 1, "boolean")),
+                };
+                let provider = provider_of(&host)?;
+                let previous = provider.emotes_menu_open();
+                provider.set_emotes_menu_open(open);
+                if previous != open {
+                    fire_gui_event(
+                        lua,
+                        &host,
+                        &this,
+                        "EmotesMenuOpenChanged",
+                        vec![Value::Boolean(open)],
+                    )?;
+                }
+                Ok(())
+            })
+            .ok(),
+        ("GuiService", "CloseInspectMenu") => lua
+            .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<()> {
+                let (this, _) = self_args(args, "CloseInspectMenu")?;
+                let host = instance_host(&this, "GuiService")?;
+                fire_gui_event(lua, &host, &this, "CloseInspectMenuRequest", Vec::new())
+            })
+            .ok(),
+        ("GuiService", "InspectPlayerFromUserId") => lua
+            .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<()> {
+                let (this, args) = self_args(args, "InspectPlayerFromUserId")?;
+                let host = instance_host(&this, "GuiService")?;
+                let user_id = match args.first() {
+                    Some(Value::Number(value)) => *value as i64,
+                    Some(Value::Integer(value)) => *value,
+                    _ => return Err(invalid_argument("InspectPlayerFromUserId", 1, "number")),
+                };
+                inspect_from_user_id(lua, &host, &this, user_id, None)
+            })
+            .ok(),
+        ("GuiService", "InspectPlayerFromUserIdWithCtx") => lua
+            .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<()> {
+                let (this, args) = self_args(args, "InspectPlayerFromUserIdWithCtx")?;
+                let host = instance_host(&this, "GuiService")?;
+                let user_id = match args.first() {
+                    Some(Value::Number(value)) => *value as i64,
+                    Some(Value::Integer(value)) => *value,
+                    _ => {
+                        return Err(invalid_argument(
+                            "InspectPlayerFromUserIdWithCtx",
+                            1,
+                            "number",
+                        ));
+                    }
+                };
+                let ctx = match args.get(1) {
+                    Some(Value::String(text)) => Some(text.to_str()?.to_string()),
+                    Some(Value::Nil) | None => None,
+                    _ => {
+                        return Err(invalid_argument(
+                            "InspectPlayerFromUserIdWithCtx",
+                            2,
+                            "string",
+                        ));
+                    }
+                };
+                inspect_from_user_id(lua, &host, &this, user_id, ctx)
+            })
+            .ok(),
+        ("GuiService", "InspectPlayerFromHumanoidDescription") => lua
+            .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<()> {
+                let (this, args) = self_args(args, "InspectPlayerFromHumanoidDescription")?;
+                let host = instance_host(&this, "GuiService")?;
+                let description = args
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| {
+                        invalid_argument("InspectPlayerFromHumanoidDescription", 1, "HumanoidDescription")
+                    })?;
+                let name = match args.get(1) {
+                    Some(Value::String(text)) => Value::String(lua.create_string(text.as_bytes())?),
+                    Some(Value::Nil) | None => Value::Nil,
+                    _ => {
+                        return Err(invalid_argument(
+                            "InspectPlayerFromHumanoidDescription",
+                            2,
+                            "string",
+                        ));
+                    }
+                };
+                if !provider_of(&host)?.inspect_menu_enabled() {
+                    return Ok(());
+                }
+                fire_gui_event(
+                    lua,
+                    &host,
+                    &this,
+                    "InspectPlayerFromHumanoidDescriptionRequest",
+                    vec![description, name],
+                )
+            })
+            .ok(),
+        ("GuiService", "GetEmotesMenuOpen") => lua
+            .create_function(move |_, args: Variadic<Value>| -> mlua::Result<bool> {
+                let (this, _) = self_args(args, "GetEmotesMenuOpen")?;
+                let host = instance_host(&this, "GuiService")?;
+                Ok(provider_of(&host)?.emotes_menu_open())
             })
             .ok(),
         ("StarterGui", "SetCoreGuiEnabled") => lua
@@ -283,6 +416,17 @@ pub(crate) fn member_function(
                 let host = instance_host(&this, "StarterGui")?;
                 let name = string_arg(&args, 0, "SetCore")?;
                 let provider = provider_of(&host)?;
+                // A running core UI registers its own SetCore handlers (the
+                // Roblox NotificationScript2 registers "SendNotification",
+                // ExpChat registers "ChatMakeSystemMessage" and so on). Those
+                // handlers own the visible surface; the native queue below is
+                // only the fallback chrome when no handler is installed.
+                let callback = host.borrow().set_core_callbacks.get(&name).cloned();
+                if let Some(callback) = callback {
+                    let values: Vec<Value> = args.iter().skip(1).cloned().collect();
+                    callback.call::<()>(MultiValue::from_vec(values))?;
+                    return Ok(());
+                }
                 match name.as_str() {
                     "SendNotification" => {
                         let Value::Table(table) = args
@@ -334,6 +478,55 @@ pub(crate) fn member_function(
             .ok(),
         _ => None,
     }
+}
+
+/// Fires one reflected `GuiService` event on `this`.
+fn fire_gui_event(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    this: &AnyUserData,
+    name: &str,
+    args: Vec<Value>,
+) -> mlua::Result<()> {
+    let referent = this
+        .borrow::<InstanceData>()
+        .map_err(|_| mlua::Error::RuntimeError("expected GuiService".to_owned()))?
+        .instance
+        .referent();
+    crate::signal_api::fire_signal(
+        lua,
+        host,
+        crate::signal_api::HostSignal::Named {
+            instance: referent,
+            name: name.to_owned(),
+        },
+        args,
+    )
+    .map_err(mlua::Error::from)
+}
+
+/// Fires `InspectPlayerFromUserIdWithCtxRequest` when the menu is enabled.
+fn inspect_from_user_id(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    this: &AnyUserData,
+    user_id: i64,
+    ctx: Option<String>,
+) -> mlua::Result<()> {
+    if !provider_of(host)?.inspect_menu_enabled() {
+        return Ok(());
+    }
+    let context = match ctx {
+        Some(ctx) => Value::String(lua.create_string(&ctx)?),
+        None => Value::Nil,
+    };
+    fire_gui_event(
+        lua,
+        host,
+        this,
+        "InspectPlayerFromUserIdWithCtxRequest",
+        vec![Value::Integer(user_id), context],
+    )
 }
 
 /// Reads the host-owned `GuiService` properties.

@@ -472,6 +472,8 @@ pub(crate) struct HostState {
     pub(crate) get_core_callbacks: HashMap<String, Function>,
     /// `StarterGui:RegisterSetCore` callbacks.
     pub(crate) set_core_callbacks: HashMap<String, Function>,
+    /// The badge awards shared by this context and its peers.
+    pub(crate) badge_store: Option<Rc<RefCell<crate::badge_api::BadgeStore>>>,
     /// Instances only core scripts may delete or reparent.
     pub(crate) protected_instances: HashSet<Ref>,
     /// Script-assigned callback members, keyed by instance and member name.
@@ -700,6 +702,7 @@ impl HostState {
             mem_storage: HashMap::new(),
             get_core_callbacks: HashMap::new(),
             set_core_callbacks: HashMap::new(),
+            badge_store: None,
             protected_instances: HashSet::new(),
             callback_values: HashMap::new(),
             callback_core_owners: HashMap::new(),
@@ -1937,6 +1940,30 @@ impl ScriptContext {
         let service = data_model.get_service(class)?;
         flush(&self.lua, &self.state)?;
         Ok(service)
+    }
+
+    /// Installs the badge store shared with this context's peers.
+    pub fn set_badge_store(
+        &mut self,
+        store: Option<Rc<RefCell<crate::badge_api::BadgeStore>>>,
+    ) {
+        self.state.borrow_mut().badge_store = store;
+    }
+
+    /// Fires the `BadgeService.OnBadgeAwarded` events waiting in the store.
+    ///
+    /// The client engine calls this once per frame; the queue is shared with
+    /// the server context, so a server `AwardBadge` reaches the client's
+    /// notification UI without a network round trip.
+    pub fn fire_badge_awards(&mut self) -> Result<(), ScriptError> {
+        if self.state.borrow().badge_store.is_none() {
+            return Ok(());
+        }
+        let Some(service) = self.get_service("BadgeService")? else {
+            return Ok(());
+        };
+        let state = Rc::clone(&self.state);
+        crate::badge_api::deliver_awards(&self.lua, &state, &service)
     }
 
     /// Writes a property from host code, applying the script lifecycle rules

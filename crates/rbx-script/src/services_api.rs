@@ -2593,6 +2593,70 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         ),
         voice_enabled_for_user,
     ));
+    // `Stats` is a diagnostic surface. Analytics code reads the browser
+    // tracker id, and the Developer Console and emotes analytics query memory
+    // figures. An offline client has no tracker and no captured memory, so the
+    // typed answers are zero and the category lists are empty.
+    let stats_methods: [(&str, Function); 10] = [
+        (
+            "GetBrowserTrackerId",
+            lua.create_function(|_, (_this,): (AnyUserData,)| Ok(0i64))?,
+        ),
+        (
+            "GetHarmonyQualityLevel",
+            lua.create_function(|_, (_this,): (AnyUserData,)| Ok(0i64))?,
+        ),
+        (
+            "GetMemoryCategoryNames",
+            lua.create_function(|lua, (_this,): (AnyUserData,)| lua.create_table())?,
+        ),
+        (
+            "GetMemoryUsageMbAllCategories",
+            lua.create_function(|lua, (_this,): (AnyUserData,)| lua.create_table())?,
+        ),
+        (
+            "GetMemoryUsageMbAllCategoriesFiltered",
+            lua.create_function(
+                |lua, (_this, _filter): (AnyUserData, Value)| lua.create_table(),
+            )?,
+        ),
+        (
+            "GetMemoryUsageMbFiltered",
+            lua.create_function(
+                |lua, (_this, _filter): (AnyUserData, Value)| lua.create_table(),
+            )?,
+        ),
+        (
+            "GetMemoryUsageMbForTag",
+            lua.create_function(|_, (_this, _tag): (AnyUserData, String)| Ok(0.0f64))?,
+        ),
+        (
+            "GetTotalMemoryUsageMb",
+            lua.create_function(|_, (_this,): (AnyUserData,)| Ok(0.0f64))?,
+        ),
+        (
+            "ResetHarmonyMemoryTarget",
+            lua.create_function(|_, (_this,): (AnyUserData,)| Ok(()))?,
+        ),
+        (
+            "SetHarmonyMemoryTarget",
+            lua.create_function(|_, (_this, _target): (AnyUserData, i64)| Ok(()))?,
+        ),
+    ];
+    for (name, function) in stats_methods {
+        methods.push((("Stats".to_owned(), name.to_owned()), function));
+    }
+    let paginated_memory = lua.create_function(
+        |lua, (_this, _cursor): (AnyUserData, Option<String>)| lua.create_table(),
+    )?;
+    methods.push((
+        (
+            "Stats".to_owned(),
+            "GetPaginatedMemoryByTexture".to_owned(),
+        ),
+        paginated_memory,
+    ));
+
     let mut state = host.borrow_mut();
     for (key, function) in methods {
         state.functions.service_methods.insert(key, function);

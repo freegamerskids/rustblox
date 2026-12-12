@@ -255,6 +255,7 @@ fn renderable_pseudo(class: &str) -> bool {
         class,
         "UICorner"
             | "UIStroke"
+            | "UIShadow"
             | "UIPadding"
             | "UIListLayout"
             | "UIGridLayout"

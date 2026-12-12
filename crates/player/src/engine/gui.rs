@@ -1679,6 +1679,15 @@ fn map_children(
     let mut children = Vec::new();
     for child in instance.children() {
         let class = child.class_name();
+        // A `Folder` is not a `GuiObject`: it contributes no layout box and
+        // its GUI descendants lay out against the nearest real GUI ancestor.
+        // CoreScripts rely on this transparent-container rule (the emotes
+        // menu and the blocking modal mount a `Folder` root under `RobloxGui`).
+        if matches!(class, "Folder" | "Configuration") {
+            let mut nested = map_children(&child, screen_gui, selection, style, instances, targets);
+            children.append(&mut nested);
+            continue;
+        }
         if let Some(kind) = gui_kind(class) {
             children.push(Node::Object(map_object(
                 &child, kind, screen_gui, selection, style, instances, targets,
@@ -1807,6 +1816,8 @@ fn map_object(
             .unwrap_or_default(),
         clips_descendants: props.bool("ClipsDescendants").unwrap_or(false)
             || instance.class_name() == "CanvasGroup",
+        group_transparency: (instance.class_name() == "CanvasGroup")
+            .then(|| props.f32("GroupTransparency").unwrap_or(0.0)),
         background,
         border,
         content,
@@ -2215,6 +2226,16 @@ fn map_modifier(
                     let props = EffectiveProperties::new(gradient, style);
                     map_gradient(node_id(gradient), &props)
                 }),
+        }),
+        "UIShadow" => Node::Shadow(rbx_gui::Shadow {
+            id,
+            color: props.color3("Color").unwrap_or(Color3::new(0.0, 0.0, 0.0)),
+            transparency: props.f32("Transparency").unwrap_or(0.0),
+            blur: props.udim("BlurRadius").unwrap_or_default(),
+            spread: props.udim2("Spread").unwrap_or_default(),
+            offset: props.udim2("Offset").unwrap_or_default(),
+            z_index: props.i32("ZIndex").unwrap_or(1),
+            enabled: props.bool("Enabled").unwrap_or(true),
         }),
         "UIGradient" => Node::Gradient(map_gradient(id, props)),
         "UIFlexItem" => Node::FlexItem(FlexItem {

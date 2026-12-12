@@ -342,6 +342,7 @@ impl Session {
             ));
         }
         let metadata: Rc<dyn ScriptMetadata> = Rc::new(ReflectionMetadata::default());
+        let badge_store = Rc::new(RefCell::new(rbx_script::BadgeStore::new()));
         let mut server = Engine::with_metadata_and_content(
             dom,
             ScriptContextKind::Server,
@@ -349,6 +350,7 @@ impl Session {
             content.clone(),
         )
         .map_err(SessionError::Engine)?;
+        server.set_badge_store(Some(Rc::clone(&badge_store)));
         setup_server(&mut server);
         let server_dom = server.context().dom();
         let players =
@@ -548,6 +550,7 @@ impl Session {
             )
             .map_err(SessionError::Engine)?;
             engine.set_local_player(local_player.as_ref().map(Instance::referent));
+            engine.set_badge_store(Some(Rc::clone(&badge_store)));
             let client_network = Rc::new(RefCell::new(ClientNetwork::new(
                 join.client,
                 engine.context().dom(),

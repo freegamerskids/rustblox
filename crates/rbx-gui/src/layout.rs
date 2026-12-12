@@ -111,6 +111,9 @@ pub struct ResolvedObject {
     pub visible: bool,
     /// Whether descendants clip to this object.
     pub clips_descendants: bool,
+    /// The flattened alpha inherited from this object and its `CanvasGroup`
+    /// ancestors (`GroupTransparency` composed down the subtree).
+    pub group_transparency: f32,
     /// The class's `ZIndex`.
     pub z_index: i32,
     /// The class's `LayoutOrder`.
@@ -167,10 +170,29 @@ pub struct ResolvedObject {
     pub image_resample: crate::enums::ResampleMode,
     /// Enabled `UIStroke` bands.
     pub strokes: Vec<ResolvedStroke>,
+    /// Enabled `UIShadow` silhouettes, paint-order sorted.
+    pub shadows: Vec<ResolvedShadow>,
     /// The clip region applied to this object's own drawing and hit area.
     pub clip: ClipId,
     /// Resolved child node indices in insertion order.
     pub children: Vec<usize>,
+}
+
+/// One enabled `UIShadow`, with its `UDim` values resolved to pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedShadow {
+    /// Shadow colour.
+    pub color: rbx_math::Color3,
+    /// Shadow transparency at the silhouette's core.
+    pub transparency: f32,
+    /// Blur radius in pixels.
+    pub blur: f32,
+    /// Per-axis spread inset in pixels (negative values shrink).
+    pub spread: Vector2,
+    /// Offset in pixels.
+    pub offset: Vector2,
+    /// Paint-order key.
+    pub z_index: i32,
 }
 
 impl ResolvedObject {
@@ -765,6 +787,11 @@ impl<'a> Builder<'a> {
             kind: node.kind,
             visible: node.visible && parent.is_none_or(|parent| self.nodes[parent].visible),
             clips_descendants: node.clips_descendants,
+            group_transparency: {
+                let inherited = parent.map_or(0.0, |parent| self.nodes[parent].group_transparency);
+                let own = node.group_transparency.unwrap_or(0.0).clamp(0.0, 1.0);
+                1.0 - (1.0 - inherited) * (1.0 - own)
+            },
             z_index: node.z_index,
             layout_order: node.layout_order,
             absolute_position,
@@ -796,6 +823,7 @@ impl<'a> Builder<'a> {
             image_transparency: 0.0,
             image_resample: crate::enums::ResampleMode::Default,
             strokes: Vec::new(),
+            shadows: Vec::new(),
             clip: placement.clip,
             children: Vec::new(),
         });
@@ -977,6 +1005,25 @@ impl<'a> Builder<'a> {
             }
         }
         strokes.sort_by_key(|stroke| stroke.z_index);
+        let mut shadows: Vec<ResolvedShadow> = node
+            .children
+            .iter()
+            .filter_map(|child| match child {
+                Node::Shadow(shadow) if shadow.enabled && shadow.transparency < 1.0 => {
+                    let shorter = absolute_size.x.min(absolute_size.y);
+                    Some(ResolvedShadow {
+                        color: shadow.color,
+                        transparency: shadow.transparency,
+                        blur: resolve_udim(shadow.blur, shorter),
+                        spread: resolve_udim2(shadow.spread, absolute_size),
+                        offset: resolve_udim2(shadow.offset, absolute_size),
+                        z_index: shadow.z_index,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        shadows.sort_by_key(|shadow| shadow.z_index);
         let node_ref = &mut self.nodes[index];
         node_ref.text = text;
         node_ref.image = image;
@@ -988,7 +1035,64 @@ impl<'a> Builder<'a> {
         node_ref.image_transparency = image_transparency;
         node_ref.image_resample = image_resample;
         node_ref.strokes = strokes;
+        node_ref.shadows = shadows;
     }
+
+    /// Emits the layered rounded rects that approximate a `UIShadow`.
+    fn shadow_draws(&self, node: &ResolvedObject, commands: &mut Vec<DrawCommand>) {
+        if node.shadows.is_empty() {
+            return;
+        }
+        let base_corner = node.corner.unwrap_or_default();
+        for shadow in &node.shadows {
+            let spread = shadow.spread;
+            let mut min = node.rect().min() + spread + shadow.offset;
+            let mut max = node.rect().max() - spread + shadow.offset;
+            if max.x <= min.x || max.y <= min.y {
+                continue;
+            }
+            let _ = (&mut min, &mut max);
+            let rect = Rect::new(min, max);
+            let blur = shadow.blur.max(0.0);
+            let _ = &rect;
+            const LAYERS: usize = 8;
+            let alpha = 1.0 - shadow.transparency.clamp(0.0, 1.0);
+            let per_layer = 1.0 - (1.0 - alpha).powf(1.0 / LAYERS as f32);
+            for layer in (0..LAYERS).rev() {
+                let t = layer as f32 / (LAYERS - 1) as f32;
+                let grow = blur * t;
+                let layer_rect = Rect::new(
+                    rect.min() - Vector2::new(grow, grow),
+                    rect.max() + Vector2::new(grow, grow),
+                );
+                if layer_rect.width() <= 0.0 || layer_rect.height() <= 0.0 {
+                    continue;
+                }
+                let radii = CornerRadii::new(
+                    base_corner.top_left + grow,
+                    base_corner.top_right + grow,
+                    base_corner.bottom_right + grow,
+                    base_corner.bottom_left + grow,
+                    Vector2::new(layer_rect.width(), layer_rect.height()),
+                );
+                commands.push(DrawCommand::Rect(RectDraw {
+                    rect: RotatedRect::axis_aligned(layer_rect),
+                    color: shadow.color,
+                    transparency: 1.0 - per_layer,
+                    corner: radii,
+                    z_index: shadow.z_index,
+                }));
+            }
+        }
+    }
+}
+
+/// Composes a draw's own transparency with a flattened group alpha.
+fn compose_alpha(transparency: f32, group: f32) -> f32 {
+    if group <= 0.0 {
+        return transparency;
+    }
+    1.0 - (1.0 - transparency.clamp(0.0, 1.0)) * (1.0 - group)
 }
 
 // Second half of the layout engine: measurement, layouts, tables, drawing.
@@ -1600,9 +1704,13 @@ impl<'a> Builder<'a> {
         let quad = node.quad();
         let corner = node.corner.unwrap_or_default();
         let gradient = node.gradient.clone();
+        let group = node.group_transparency;
         // A zero-sized object still draws its text: labels are allowed to be
         // shorter or narrower than their glyphs, and the text overflows.
         let has_area = node.absolute_size.x > 0.0 && node.absolute_size.y > 0.0;
+        if has_area {
+            self.shadow_draws(node, commands);
+        }
         if has_area
             && let Some(background) = node.background
             && background.transparency < 1.0
@@ -1619,7 +1727,7 @@ impl<'a> Builder<'a> {
                     commands.push(DrawCommand::Rect(RectDraw {
                         rect: quad,
                         color: background.color,
-                        transparency: background.transparency,
+                        transparency: compose_alpha(background.transparency, group),
                         corner,
                         z_index: node.z_index,
                     }));
@@ -1657,7 +1765,7 @@ impl<'a> Builder<'a> {
                 outer: geometry.band_outer,
                 inner: geometry.band_inner,
                 color: border.color,
-                transparency: border.transparency,
+                transparency: compose_alpha(border.transparency, group),
                 join: LineJoinMode::Miter,
                 position,
                 corner,
@@ -1672,7 +1780,7 @@ impl<'a> Builder<'a> {
                     clip: quad,
                     source: placement.source,
                     color: node.image_color,
-                    transparency: node.image_transparency,
+                    transparency: compose_alpha(node.image_transparency, group),
                     corner,
                     resample: node.image_resample,
                     gradient: gradient.clone(),
@@ -1691,7 +1799,7 @@ impl<'a> Builder<'a> {
                         max - node.absolute_position,
                     )),
                     color: selected.color,
-                    transparency: selected.transparency,
+                    transparency: compose_alpha(selected.transparency, group),
                     corner: CornerRadii::default(),
                     z_index: node.z_index,
                 }));
@@ -1707,11 +1815,23 @@ impl<'a> Builder<'a> {
                 let runs: Vec<PlacedRun> = line
                     .runs
                     .iter()
-                    .map(|run| PlacedRun {
-                        text: run.text.clone(),
-                        style: run.style.clone(),
-                        position: node.content_origin + run.position + text_offset,
-                        width: run.width,
+                    .map(|run| {
+                        let mut style = run.style.clone();
+                        style.transparency = style
+                            .transparency
+                            .map(|value| compose_alpha(value, group));
+                        if let Some(mark) = &mut style.mark {
+                            mark.transparency = compose_alpha(mark.transparency, group);
+                        }
+                        if let Some(stroke) = &mut style.stroke {
+                            stroke.transparency = compose_alpha(stroke.transparency, group);
+                        }
+                        PlacedRun {
+                            text: run.text.clone(),
+                            style,
+                            position: node.content_origin + run.position + text_offset,
+                            width: run.width,
+                        }
                     })
                     .collect();
                 if runs.is_empty() {
@@ -1746,7 +1866,7 @@ impl<'a> Builder<'a> {
                         max - node.absolute_position,
                     )),
                     color: caret.color,
-                    transparency: caret.transparency,
+                    transparency: compose_alpha(caret.transparency, group),
                     corner: CornerRadii::default(),
                     z_index: node.z_index,
                 }));
@@ -1763,7 +1883,7 @@ impl<'a> Builder<'a> {
                 outer: stroke.geometry.band_outer,
                 inner: stroke.geometry.band_inner,
                 color: stroke.color,
-                transparency: stroke.transparency,
+                transparency: compose_alpha(stroke.transparency, group),
                 join: stroke.join,
                 position: stroke.position,
                 corner,

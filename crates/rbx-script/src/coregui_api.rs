@@ -134,6 +134,22 @@ pub trait CoreGuiService {
     /// Updates the menu state reported to scripts.
     fn set_menu_is_open(&self, open: bool, menu: Option<String>);
 
+    /// The current `GuiService:GetInspectMenuEnabled()` value.
+    fn inspect_menu_enabled(&self) -> bool {
+        true
+    }
+
+    /// Updates the inspect-menu availability reported to scripts.
+    fn set_inspect_menu_enabled(&self, _enabled: bool) {}
+
+    /// Whether the emotes menu reports itself open.
+    fn emotes_menu_open(&self) -> bool {
+        false
+    }
+
+    /// Updates the emotes-menu state reported to scripts.
+    fn set_emotes_menu_open(&self, _open: bool) {}
+
     /// Queues one notification for the notifications module.
     fn send_notification(&self, notification: CoreNotification);
 

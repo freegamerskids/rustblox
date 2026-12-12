@@ -13,6 +13,7 @@
 
 mod anim;
 mod anim_api;
+mod badge_api;
 mod api;
 mod audio;
 mod camera_api;
@@ -66,6 +67,7 @@ pub use api::{
     font_alias_property, font_size_pixels, font_size_value, normalize_loaded_font_aliases,
     transform_property,
 };
+pub use badge_api::BadgeStore;
 pub use audio::{
     AudioArgument, AudioEnumValue, AudioEvent, AudioResultValue, AudioService, AudioServiceError,
     AudioValue, PlayerEvent, SoundAsset, SoundAssetResolver, SoundEvent, WiringEvent,

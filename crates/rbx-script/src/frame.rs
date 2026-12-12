@@ -554,7 +554,11 @@ pub(crate) fn install_run_service(
     })?;
     let is_run_mode = lua.create_function(move |_, this: AnyUserData| {
         run_service_receiver(&this, "IsRunMode")?;
-        Ok(true)
+        // `IsRunMode` reports Studio's *Run* mode only. A live client and a
+        // Play-mode session are both running with a client/server pair, so
+        // CoreScripts use `IsClient() and not IsRunMode()` to detect a real
+        // client; returning true here made them skip every client-only mount.
+        Ok(false)
     })?;
     let mut state = host.borrow_mut();
     for (name, function) in [

@@ -542,6 +542,8 @@ struct CoreGuiState {
     enabled: RefCell<[bool; 10]>,
     topbar: Cell<Rect>,
     menu_open: Cell<bool>,
+    inspect_menu_enabled: Cell<bool>,
+    emotes_menu_open: Cell<bool>,
     notifications: RefCell<VecDeque<CoreNotification>>,
 }
 
@@ -554,6 +556,8 @@ impl CoreGuiState {
                 Vector2::new(0.0, DEFAULT_TOPBAR_HEIGHT),
             )),
             menu_open: Cell::new(false),
+            inspect_menu_enabled: Cell::new(true),
+            emotes_menu_open: Cell::new(false),
             notifications: RefCell::new(VecDeque::new()),
         }
     }
@@ -591,6 +595,22 @@ impl CoreGuiService for CoreGuiState {
 
     fn set_menu_is_open(&self, open: bool, _menu: Option<String>) {
         self.menu_open.set(open);
+    }
+
+    fn inspect_menu_enabled(&self) -> bool {
+        self.inspect_menu_enabled.get()
+    }
+
+    fn set_inspect_menu_enabled(&self, enabled: bool) {
+        self.inspect_menu_enabled.set(enabled);
+    }
+
+    fn emotes_menu_open(&self) -> bool {
+        self.emotes_menu_open.get()
+    }
+
+    fn set_emotes_menu_open(&self, open: bool) {
+        self.emotes_menu_open.set(open);
     }
 
     fn send_notification(&self, notification: CoreNotification) {
