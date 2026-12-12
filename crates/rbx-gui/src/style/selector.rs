@@ -92,6 +92,33 @@ impl fmt::Display for SelectorError {
 
 impl std::error::Error for SelectorError {}
 
+/// Parses a selector that targets a pseudo-instance.
+///
+/// `Instance:GetStyled` accepts an optional selector for the phantom instance
+/// it should read. The documented spelling is a pseudo filter (`"::UICorner"`,
+/// `"::UIStroke #Outer"`); a bare class name is also accepted. Returns the last
+/// pseudo target in the selector, or `None` when no compound names one.
+#[must_use]
+pub fn parse_pseudo_selector(selector: &str) -> Option<Pseudo> {
+    let selector = selector.trim();
+    if selector.is_empty() {
+        return None;
+    }
+    let owned;
+    let text = if selector.starts_with("::") || selector.contains("::") {
+        selector
+    } else {
+        owned = format!("::{selector}");
+        &owned
+    };
+    let list = parse(text).ok()?;
+    list.selectors
+        .iter()
+        .flat_map(|complex| complex.parts.iter())
+        .filter_map(|part| part.compound.pseudo.clone())
+        .next_back()
+}
+
 /// Parses a selector string.
 ///
 /// A malformed selector is reported as an error; the caller keeps the rule

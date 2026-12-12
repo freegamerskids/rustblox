@@ -190,6 +190,47 @@ impl ResolvedStyle {
             .collect()
     }
 
+    /// The winning style value of one instance property, without the
+    /// instance's own value. `None` when no rule sets it.
+    pub fn styled_value(&self, owner: StyleId, property: &str) -> Option<&Variant> {
+        self.objects
+            .get(&owner)
+            .and_then(|values| values.get(property))
+    }
+
+    /// The winning style value of one pseudo-instance property.
+    pub fn pseudo_value(
+        &self,
+        owner: StyleId,
+        class: &str,
+        name: Option<&str>,
+        property: &str,
+    ) -> Option<&Variant> {
+        self.pseudo(owner, class, name)
+            .and_then(|values| values.get(property))
+    }
+
+    /// Every instance identity with an effective style map.
+    pub fn object_ids(&self) -> impl Iterator<Item = StyleId> + '_ {
+        self.objects.keys().copied()
+    }
+
+    /// Every pseudo-instance with its owner and effective style map.
+    pub fn all_pseudo_instances(&self) -> impl Iterator<Item = (StyleId, PseudoInstance<'_>)> {
+        self.pseudo
+            .iter()
+            .map(|((owner, class, name), properties)| {
+                (
+                    *owner,
+                    PseudoInstance {
+                        class,
+                        name: name.as_deref(),
+                        properties,
+                    },
+                )
+            })
+    }
+
     /// Whether any style value applies to the instance.
     pub fn is_styled(&self, id: StyleId) -> bool {
         self.objects.contains_key(&id)

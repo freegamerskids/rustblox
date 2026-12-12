@@ -102,7 +102,9 @@ pub use services::{
     ServiceTicket, ServiceUnsupported, ServiceUpdateDecision, ServiceUpdateOutcome, ServiceValue,
     SortedTransform, TeleportAsyncOutcome, TeleportProvider,
 };
-pub use style_api::{decode_rule_properties, encode_rule_properties, rule_properties};
+pub use style_api::{
+    StyledValueProvider, decode_rule_properties, encode_rule_properties, rule_properties,
+};
 pub use terrain::{
     TerrainApiError, TerrainChannel, TerrainChannelRead, TerrainChannelWrite, TerrainProvider,
     TerrainRegionCell, TerrainRegionSnapshot, TerrainVoxels,

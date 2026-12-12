@@ -184,6 +184,13 @@ impl FrameDriver {
             selected,
             phases.as_deref_mut(),
         )?;
+        let styled_changes = self.gui_cache.take_styled_changes();
+        if !styled_changes.is_empty() {
+            host.engine_mut()
+                .context_mut()
+                .fire_styled_changes(&styled_changes)
+                .map_err(|error| PlayError::Engine(crate::engine::EngineError::Script(error)))?;
+        }
         let GuiFrame {
             draw_list,
             hit_test,

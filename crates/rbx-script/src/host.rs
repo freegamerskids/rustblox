@@ -368,6 +368,8 @@ pub(crate) struct HostState {
     pub(crate) camera: Option<Rc<dyn crate::CameraProjection>>,
     /// The font-engine text measurement behind `TextService`.
     pub(crate) text_measure: Option<Rc<dyn crate::TextMeasure>>,
+    /// The resolved style cascade behind `Instance:GetStyled`.
+    pub(crate) styled: Option<Rc<dyn crate::style_api::StyledValueProvider>>,
     /// The `GuiService.SelectedObject` referent, when a script selected one.
     pub(crate) selected_object: Option<Ref>,
     /// The client core UI registry, when the host installed one.
@@ -508,6 +510,7 @@ impl HostState {
             gui: None,
             camera: None,
             text_measure: None,
+            styled: None,
             selected_object: None,
             core_gui: None,
             core_scripts: HashSet::new(),
@@ -1032,6 +1035,14 @@ impl ScriptContext {
         self.state.borrow_mut().camera = None;
     }
 
+    /// Installs the resolved style cascade behind `Instance:GetStyled`.
+    pub fn set_styled_value_provider(
+        &mut self,
+        provider: Rc<dyn crate::style_api::StyledValueProvider>,
+    ) {
+        self.state.borrow_mut().styled = Some(provider);
+    }
+
     /// Installs the font engine behind `TextService:GetTextSize` and
     /// `GetTextBoundsAsync`.
     ///
@@ -1243,6 +1254,47 @@ impl ScriptContext {
         signals: Vec<crate::gui_api::GuiSignal>,
     ) -> Result<(), ScriptError> {
         crate::gui_api::dispatch(&self.lua, &self.state, signals)?;
+        flush(&self.lua, &self.state)?;
+        drain_workpoint(&self.lua, &self.state)
+    }
+
+    /// Fires the style-property signals for the properties a style rebuild
+    /// changed.
+    ///
+    /// Each changed instance receives one argument-less
+    /// `StyledPropertiesChanged`; `GetStyledPropertyChangedSignal(property)`
+    /// receives one occurrence per changed property. Domains that are no
+    /// longer in the tree are skipped.
+    pub fn fire_styled_changes(&mut self, changes: &[(Ref, String)]) -> Result<(), ScriptError> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut seen_instances: HashSet<Ref> = HashSet::new();
+        let mut seen_properties: HashSet<(Ref, String)> = HashSet::new();
+        for (referent, property) in changes {
+            if self.state.borrow().instance(*referent).is_none() {
+                continue;
+            }
+            if seen_instances.insert(*referent) {
+                crate::signal_api::fire_named(
+                    &self.lua,
+                    &self.state,
+                    *referent,
+                    crate::style_api::STYLED_PROPERTIES_CHANGED,
+                    Vec::new(),
+                )?;
+            }
+            if seen_properties.insert((*referent, property.clone())) {
+                let name = crate::style_api::styled_property_signal_name(property);
+                crate::signal_api::fire_named(
+                    &self.lua,
+                    &self.state,
+                    *referent,
+                    &name,
+                    Vec::new(),
+                )?;
+            }
+        }
         flush(&self.lua, &self.state)?;
         drain_workpoint(&self.lua, &self.state)
     }

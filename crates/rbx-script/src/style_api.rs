@@ -527,6 +527,34 @@ fn collect_token_scope(
     }
 }
 
+/// The style-resolved property queries `Instance:GetStyled` and
+/// `Instance:GetStyledPropertyChangedSignal` expose to scripts.
+///
+/// The integration layer implements this over the same resolved style cascade
+/// the renderer uses; `rbx-script` cannot depend on the GUI engine.
+pub trait StyledValueProvider {
+    /// The winning style value of `property` on `instance`.
+    ///
+    /// Without a selector the return value excludes values the instance set
+    /// itself, so the caller can apply explicit-property precedence. With a
+    /// selector the return value is the final value of the named
+    /// pseudo-instance.
+    fn styled_value(
+        &self,
+        instance: &Instance,
+        property: &str,
+        selector: Option<&str>,
+    ) -> Option<Variant>;
+}
+
+/// The `Instance.StyledPropertiesChanged` event name.
+pub(crate) const STYLED_PROPERTIES_CHANGED: &str = "StyledPropertiesChanged";
+
+/// The per-property signal name behind `GetStyledPropertyChangedSignal`.
+pub(crate) fn styled_property_signal_name(property: &str) -> String {
+    format!("StyledPropertiesChanged\0{property}")
+}
+
 /// The topmost ancestor of `instance`.
 fn tree_root(instance: &Instance) -> Instance {
     let mut root = instance.clone();
@@ -579,6 +607,58 @@ pub(crate) fn member_function(
     key: &str,
 ) -> Option<Function> {
     let class = instance.class_name();
+    if key == "GetStyled" {
+        let host = Rc::clone(host);
+        return lua
+            .create_function(
+                move |lua, (this, name, selector): (AnyUserData, String, Option<String>)| {
+                    let instance = this.borrow::<InstanceData>()?.instance.clone();
+                    let selector = selector.filter(|selector| !selector.is_empty());
+                    let value = {
+                        let provider = host.borrow().styled.clone();
+                        provider.and_then(|provider| {
+                            provider.styled_value(&instance, &name, selector.as_deref())
+                        })
+                    };
+                    let value = match value {
+                        Some(value) => value,
+                        None if selector.is_some() => return Ok(Value::Nil),
+                        None => {
+                            let stored = instance
+                                .get_property(&name)
+                                .or_else(|| instance.get_property_for_load(&name));
+                            match stored {
+                                Some(value) => value,
+                                None => {
+                                    let metadata = host.borrow().metadata.clone();
+                                    match metadata.default_property(instance.class_name(), &name) {
+                                        Some(value) => value,
+                                        None => return Ok(Value::Nil),
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    variant_to_lua(lua, &host, &value).map_err(mlua::Error::from)
+                },
+            )
+            .ok();
+    }
+    if key == "GetStyledPropertyChangedSignal" {
+        let host = Rc::clone(host);
+        return lua
+            .create_function(move |lua, (this, property): (AnyUserData, String)| {
+                let instance = this.borrow::<InstanceData>()?.instance.clone();
+                let signal = crate::signal_api::HostSignal::Named {
+                    instance: instance.referent(),
+                    name: styled_property_signal_name(&property),
+                };
+                let value = crate::signal_api::signal_value(lua, &host, signal)
+                    .map_err(mlua::Error::from)?;
+                Ok(Value::UserData(value))
+            })
+            .ok();
+    }
     match (class, key) {
         ("StyleRule", "SetProperties") => {
             let host = Rc::clone(host);

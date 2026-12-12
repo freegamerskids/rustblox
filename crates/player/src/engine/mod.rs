@@ -716,6 +716,10 @@ impl Engine {
             content.borrow_mut().prime(&dom);
         }
         let mut context = ScriptContext::new(kind, dom, Rc::clone(&metadata))?;
+        if kind == ScriptContextKind::Client {
+            let dom = context.dom();
+            context.set_styled_value_provider(style::StyledHost::new(&dom));
+        }
         let terrain = TerrainEngine::install(context.dom())?;
         let terrain_provider: Rc<RefCell<dyn rbx_script::TerrainProvider>> = terrain.clone();
         context.set_terrain_provider(terrain_provider);

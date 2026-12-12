@@ -140,6 +140,12 @@ pub struct GuiSceneCache {
 }
 
 impl GuiSceneCache {
+    /// Takes the style-value changes the style cache produced since the last
+    /// frame.
+    pub(crate) fn take_styled_changes(&mut self) -> Vec<(rbx_variant::Ref, String)> {
+        self.style.take_styled_changes()
+    }
+
     /// Maps the GUI scene, reusing the cached style when the tree is unchanged.
     pub(crate) fn scene(&mut self, dom: &Dom, mut phases: Option<&mut GuiScenePhases>) -> GuiScene {
         let structure_epoch = dom.structure_epoch();
@@ -1030,9 +1036,7 @@ fn map_object(
         groups: &groups,
         behavior,
     };
-    let size = props
-        .udim2("Size")
-        .unwrap_or_else(|| rbx_math::UDim2::from_offset(100.0, 100.0));
+    let size = props.udim2("Size").unwrap_or_default();
     let background_transparency = props.f32("BackgroundTransparency").unwrap_or(0.0);
     let background = if kind == GuiKind::Frame || background_transparency < 1.0 {
         Some(Background {

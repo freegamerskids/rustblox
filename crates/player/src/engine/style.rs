@@ -13,15 +13,17 @@
 //! property itself. Because the DOM materialises class defaults, "set
 //! itself" means the stored value differs from the reflected default.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::rc::Rc;
 
-use rbx_dom::Instance;
+use rbx_dom::{Dom, Instance};
 use rbx_gui::style::{
     ResolvedStyle, StyleCatalog, StyleDerive, StyleLink, StyleNode, StyleRule, StyleSheet,
     StyleState,
 };
+use rbx_variant::Ref;
 use rbx_variant::{Variant, VariantType};
 
 /// The properties the host writes back while laying the GUI out or while
@@ -784,6 +786,8 @@ pub(crate) struct StyleResolverCache {
     tags_epoch: u64,
     change_epoch: u64,
     valid: bool,
+    /// Style-value changes the last rebuild produced.
+    styled_changes: Vec<(Ref, String)>,
 }
 
 struct WatchedNode {
@@ -801,6 +805,7 @@ impl Default for StyleResolverCache {
             tags_epoch: 0,
             change_epoch: 0,
             valid: false,
+            styled_changes: Vec::new(),
         }
     }
 }
@@ -872,6 +877,7 @@ impl StyleResolverCache {
         let Some(root) = roots.first() else {
             self.resolver = Rc::new(StyleResolver::empty());
             self.watch.clear();
+            self.styled_changes.clear();
             self.valid = true;
             self.structure_epoch = dom.structure_epoch();
             self.tags_epoch = dom.tags_epoch();
@@ -891,12 +897,183 @@ impl StyleResolverCache {
                 instance,
             })
             .collect();
-        self.resolver = Rc::new(resolver);
+        let resolver = Rc::new(resolver);
+        if self.valid {
+            self.styled_changes = diff_styled(&self.resolver, &resolver);
+        } else {
+            self.styled_changes.clear();
+        }
+        self.resolver = resolver;
         self.structure_epoch = dom.structure_epoch();
         self.tags_epoch = dom.tags_epoch();
         self.change_epoch = dom.change_epoch();
         self.valid = true;
         Rc::clone(&self.resolver)
+    }
+
+    /// Takes the style-value changes the last rebuild produced.
+    pub(crate) fn take_styled_changes(&mut self) -> Vec<(Ref, String)> {
+        std::mem::take(&mut self.styled_changes)
+    }
+}
+
+/// Diffs two resolved style maps for `StyledPropertiesChanged`.
+///
+/// Only values the cascade supplies are compared; an explicit instance value
+/// changing is reported by `Changed`/`GetPropertyChangedSignal`, not by the
+/// styled event.
+fn diff_styled(old: &StyleResolver, new: &StyleResolver) -> Vec<(Ref, String)> {
+    let mut changes: Vec<(Ref, String)> = Vec::new();
+    let mut ids: BTreeSet<u64> = old.resolved.object_ids().collect();
+    ids.extend(new.resolved.object_ids());
+    for id in ids {
+        let old_values = old.resolved.object(id);
+        let new_values = new.resolved.object(id);
+        if old_values == new_values {
+            continue;
+        }
+        let Some(referent) = Ref::new(id) else {
+            continue;
+        };
+        let mut names: BTreeSet<&str> = BTreeSet::new();
+        if let Some(values) = old_values {
+            names.extend(values.keys().map(String::as_str));
+        }
+        if let Some(values) = new_values {
+            names.extend(values.keys().map(String::as_str));
+        }
+        for name in names {
+            if old_values.and_then(|values| values.get(name))
+                != new_values.and_then(|values| values.get(name))
+            {
+                changes.push((referent, name.to_owned()));
+            }
+        }
+    }
+    // Pseudo-instance properties belong to the owner's styled property set.
+    let old_pseudo = pseudo_value_map(old);
+    let new_pseudo = pseudo_value_map(new);
+    let mut owners: BTreeSet<u64> = old_pseudo.keys().map(|key| key.0).collect();
+    owners.extend(new_pseudo.keys().map(|key| key.0));
+    for owner in owners {
+        let mut keys: BTreeSet<(&String, &Option<String>, &String)> = BTreeSet::new();
+        for key in old_pseudo.keys().filter(|key| key.0 == owner) {
+            keys.insert((&key.1, &key.2, &key.3));
+        }
+        for key in new_pseudo.keys().filter(|key| key.0 == owner) {
+            keys.insert((&key.1, &key.2, &key.3));
+        }
+        let Some(referent) = Ref::new(owner) else {
+            continue;
+        };
+        for key in keys {
+            let old_key = (owner, key.0.clone(), key.1.clone(), key.2.clone());
+            if old_pseudo.get(&old_key) != new_pseudo.get(&old_key) {
+                changes.push((referent, key.2.clone()));
+            }
+        }
+    }
+    changes.sort();
+    changes.dedup();
+    changes
+}
+
+/// Every pseudo-instance property as `(owner, class, name, property)`.
+fn pseudo_value_map(
+    resolver: &StyleResolver,
+) -> BTreeMap<(u64, String, Option<String>, String), Variant> {
+    let mut map = BTreeMap::new();
+    for (owner, pseudo) in resolver.resolved.all_pseudo_instances() {
+        for (property, value) in pseudo.properties {
+            map.insert(
+                (
+                    owner,
+                    pseudo.class.to_owned(),
+                    pseudo.name.map(str::to_owned),
+                    property.clone(),
+                ),
+                value.clone(),
+            );
+        }
+    }
+    map
+}
+
+/// The script-facing side of the resolved style cascade.
+///
+/// It keeps its own [`StyleResolverCache`] so `Instance:GetStyled` works
+/// between GUI frames; the resolver rebuilds only when a style input changes.
+pub(crate) struct StyledHost {
+    dom: Dom,
+    cache: RefCell<StyleResolverCache>,
+}
+
+impl StyledHost {
+    /// Creates a provider over one instance tree.
+    pub(crate) fn new(dom: &Dom) -> Rc<Self> {
+        Rc::new(Self {
+            dom: dom.clone(),
+            cache: RefCell::new(StyleResolverCache::default()),
+        })
+    }
+
+    /// The resolver for the tree's current GUI roots.
+    fn resolver(&self) -> Rc<StyleResolver> {
+        let roots = super::gui::player_gui_roots(&self.dom);
+        self.cache.borrow_mut().resolver(&self.dom, &roots, None)
+    }
+}
+
+impl rbx_script::StyledValueProvider for StyledHost {
+    fn styled_value(
+        &self,
+        instance: &Instance,
+        property: &str,
+        selector: Option<&str>,
+    ) -> Option<Variant> {
+        let resolver = self.resolver();
+        match selector {
+            Some(selector) => resolver.selector_value(instance, selector, property),
+            None => resolver.effective(instance, property),
+        }
+    }
+}
+
+impl StyleResolver {
+    /// The effective value of a property targeted through a pseudo-instance
+    /// selector, for `Instance:GetStyled(name, selector)`.
+    ///
+    /// A real child of the pseudo class is the pseudo-instance; otherwise the
+    /// style cascade's phantom properties are read, then the class default.
+    pub(crate) fn selector_value(
+        &self,
+        instance: &Instance,
+        selector: &str,
+        property: &str,
+    ) -> Option<Variant> {
+        let pseudo = rbx_gui::style::parse_pseudo_selector(selector)?;
+        let database = rbx_reflection::database();
+        let real = instance.children().into_iter().find(|child| {
+            database.is_a(child.class_name(), &pseudo.class)
+                && pseudo
+                    .name
+                    .as_ref()
+                    .is_none_or(|name| child.name() == *name)
+        });
+        if let Some(real) = real {
+            return self
+                .effective(&real, property)
+                .or_else(|| real.get_property(property))
+                .or_else(|| database.default_value(real.class_name(), property));
+        }
+        let id = instance.referent().get();
+        let values = self
+            .resolved
+            .pseudo(id, &pseudo.class, pseudo.name.as_deref())?;
+        values
+            .get(property)
+            .map(|value| coerce_property(&pseudo.class, property, value.clone()))
+            .or_else(|| database.default_value(&pseudo.class, property))
     }
 }
 

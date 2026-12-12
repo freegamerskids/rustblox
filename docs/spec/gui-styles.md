@@ -48,6 +48,7 @@ Out of scope:
 | S6 | Developer Forum, *StyleRule Priority is overwritten when parented*: <https://devforum.roblox.com/t/stylerule-priority-property-is-overwritten-when-parented-to-a-stylesheet-or-another-stylerule/3253743> | Priority auto-assignment history and the post-release clarification |
 | S7 | Reflection database generated from the pinned `Full-API-Dump.json` (client `0.750.0.7502041`, tracker commit `4b5c98b994505976bace94f57b458306d223e7f2`) | Member names, kinds, tags and value types |
 | S8 | Black-box observation of the pinned client's Foundation-generated style sheets at runtime (instance classes, selectors, attributes and resulting pixels) | Live sheet shape, priority values and which pseudo-instances appear |
+| S9 | Creator Hub, `Instance:GetStyled`, `Instance:GetStyledPropertyChangedSignal` and `Instance.StyledPropertiesChanged`: <https://create.roblox.com/docs/reference/engine/classes/Instance> | Script query result, selector argument, signal identity and firing |
 
 The puppet behaviour of `Foundation`'s generated rules (token names, tag names
 and priority numbers) is observed, not copied: this repository ships no Roblox
@@ -244,6 +245,43 @@ Properties the host writes back while laying out or running input (`GuiState`,
 is mediated through the style cascade, that write is seen as an instance
 override.
 
+### 8.1 Script queries and change signals
+
+`Instance:GetStyled(name, selector?)` returns the same resolution the renderer
+uses, following the order above: the instance's own value, then the winning
+styled value, then the class default. It differs from a plain property read
+only in the middle step. An unknown property with no style value and no class
+default returns `nil`.
+
+The optional `selector` targets a pseudo-instance under the instance, for
+example `frame:GetStyled("CornerRadius", "::UICorner")` or the named spelling
+`"::UIStroke #Outer"`. A bare class name (`"UICorner"`) is accepted as the same
+selector. When a real child of that class and name exists it is the pseudo
+instance; its own value wins over the phantom properties, then the real
+child's class default. A selector that resolves to no pseudo-instance returns
+`nil`.
+
+`Instance:GetStyledPropertyChangedSignal(property)` returns the
+`RBXScriptSignal` for one style property. Repeated calls with the same property
+return the same signal object. It fires with no arguments when the resolved
+style value of that property changes; the handler reads the new value through
+`GetStyled`. `StyledPropertiesChanged` is the aggregate event: it fires once
+per style rebuild when any style-supplied value on the instance changed,
+including a declaration that was removed.
+
+Only values supplied by the cascade are compared. An explicit write to an
+instance property is a normal `Changed`/`GetPropertyChangedSignal` event, not a
+styled-property change. The first resolution after a tree becomes styled does
+not replay the whole style map as changes for instances whose style inputs did
+not change.
+
+The engine reports changes in `ResolvedStyle` terms:
+`ResolvedStyle::styled_value`, `pseudo_value`, `object_ids` and
+`all_pseudo_instances`. A host that resolves styles for its scripts implements
+`rbx-script`'s `StyledValueProvider`; the trait answers the cascade value (or
+the final pseudo value when a selector is given), and the script layer applies
+explicit-property precedence and class defaults.
+
 ## 9. Live recomputation
 
 Style resolution is a pure function of the tree. A tag added or removed, an
@@ -286,6 +324,10 @@ the acceptance vectors for the engine half.
 | Nearest link | links at the root and at an intermediate node | nearest sheet wins |
 | Unresolved token | `$Missing` | declaration dropped |
 | Malformed selector | `.Tag:` | rule inert, one reported error |
+| Styled query | styled `Rotation` and no instance value | `GetStyled("Rotation")` is the styled value |
+| Explicit query | styled `Rotation` plus instance-set `Rotation` | `GetStyled("Rotation")` is the instance value |
+| Pseudo query | `.Tag ::UICorner` with `CornerRadius` | `GetStyled("CornerRadius", "::UICorner")` is the phantom value |
+| Change signal | style rebuild changes `Visible` | `GetStyledPropertyChangedSignal("Visible")` fires with no arguments |
 
 End-to-end acceptance: with Roblox's own CoreScripts booted, the Foundation
 `StyleSheet`/`StyleLink` pair materialises text at the typography token's font

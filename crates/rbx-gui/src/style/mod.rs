@@ -59,6 +59,7 @@ pub use catalog::{
 };
 pub use selector::{
     Combinator, ComplexSelector, Compound, Part, Pseudo, SelectorError, SelectorList, Specificity,
+    parse_pseudo_selector,
 };
 
 /// Parses a `StyleRule.Selector` string.

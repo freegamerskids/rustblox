@@ -502,6 +502,12 @@ fn instance_signal(this: &InstanceData, key: &str) -> Option<HostSignal> {
             instance: instance.referent(),
             name: key.to_owned(),
         },
+        // The style event exists on every instance but the reflected
+        // declaration lives on `Instance`; answer it without a metadata walk.
+        "StyledPropertiesChanged" => HostSignal::Named {
+            instance: instance.referent(),
+            name: key.to_owned(),
+        },
         _ => {
             let class = instance.class_name();
             let metadata = this.host.borrow().metadata.clone();
