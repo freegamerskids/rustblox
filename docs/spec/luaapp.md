@@ -733,5 +733,21 @@ Observed from `player app --headless --frames 300`, the deep-link run with
 6. **Join handoff** is not reached because Play requires the signed-in home
    feed.
 
+7. **Native session check.** With a credential, the flags the app observes are
+   `EnableHandleEngineSessionCheckAtStartup = true` (PCDesktopClient) and
+   `SessionCheckInEngineEnabled = true` (host engine feature); the Lua-defined
+   `EnableSessionCheckManagerToListenOnce` stays `false`, and forcing it true
+   does not change the outcome. The host now computes the authenticated-user
+   result once, compares it with the nominated `Players.LocalPlayer`, and
+   publishes `SessionCheckStatusChanged` with `{status, httpStatusCode,
+   errorStatus}` as soon as the app subscribes (repeating for later
+   subscribers). The app still never subscribes to that bus and never calls
+   `Players:GetUserId`, so the auth manager is not instantiated on this
+   startup path. The home feed also still builds `"sessionId": []`. The
+   missing piece is the native startup/auth entry that runs the app's auth
+   controller; session-result delivery alone cannot wake it.
+
+Confidence: High for items 1–5 (captured GUI tree, request log, message-bus
+trace); item 6 is untested on the current shell.
 Confidence: High for items 1–5 (captured GUI tree, request log, message-bus
 trace); item 6 is untested on the current shell.
