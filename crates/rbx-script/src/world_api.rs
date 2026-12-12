@@ -17,14 +17,14 @@ use rbx_variant::{Ref, Variant};
 use crate::datatypes;
 use crate::datatypes::query::{OverlapParamsData, RaycastParamsData, RaycastResultData};
 use crate::error::ScriptError;
-use crate::host::{self, HostState};
+use crate::host::{self, HostState, ScriptContextKind, flush};
 use crate::instance_api;
 use crate::world::{
     AssemblyVelocity, OverlapQuery, RaycastQuery, WorldQueries, WorldQueryError, WorldRaycastResult,
 };
 
-/// The `Workspace` query functions and the `BasePart:GetMass` method.
-const WORLD_METHODS: [&str; 12] = [
+/// The `WorldRoot` query and collision-group functions.
+const WORLD_METHODS: [&str; 29] = [
     "Raycast",
     "Blockcast",
     "Spherecast",
@@ -37,7 +37,34 @@ const WORLD_METHODS: [&str; 12] = [
     "FindPartOnRay",
     "FindPartOnRayWithIgnoreList",
     "FindPartOnRayWithWhitelist",
+    "findPartOnRay",
+    "FindPartsInRegion3",
+    "FindPartsInRegion3WithIgnoreList",
+    "FindPartsInRegion3WithWhiteList",
+    "findPartsInRegion3",
+    "IsRegion3Empty",
+    "IsRegion3EmptyWithIgnoreList",
+    "ArePartsTouchingOthers",
+    "BulkMoveTo",
+    "RegisterCollisionGroup",
+    "UnregisterCollisionGroup",
+    "RenameCollisionGroup",
+    "GetRegisteredCollisionGroups",
+    "GetMaxCollisionGroups",
+    "IsCollisionGroupRegistered",
+    "CollisionGroupsAreCollidable",
+    "CollisionGroupSetCollidable",
 ];
+
+/// The `Workspace`-only diagnostics and legacy joint members.
+const WORKSPACE_METHODS: [&str; 3] = ["GetPhysicsThrottling", "GetRealPhysicsFPS", "PGSIsEnabled"];
+
+/// The default `FindPartsInRegion3` result cap.
+const REGION3_DEFAULT_MAX_PARTS: usize = 20;
+
+/// The `Enum.BulkMoveMode` item that also raises the derived property
+/// signals.
+const BULK_MOVE_FIRE_ALL_EVENTS: u32 = 0;
 
 /// The `BasePart` methods answered by the provider.
 const BASE_METHODS: [&str; 4] = [
@@ -267,35 +294,43 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
             Ok(host.borrow().sim_time)
         })?,
     ));
-    functions.push((
-        "FindPartOnRay",
-        lua.create_function(
-            |lua,
-             (this, ray, ignore_water, _terrain_cells): (
-                AnyUserData,
-                Value,
-                Option<bool>,
-                Option<bool>,
-            )| {
-                let (instance, host) = instance_self(&this)?;
-                require_world_root(&host, &instance, "FindPartOnRay")?;
-                let ray = ray_value(&ray, "FindPartOnRay")?;
-                let params = RaycastQuery {
-                    ignore_water: ignore_water.unwrap_or(false),
-                    ..RaycastQuery::default()
-                };
-                let result = run_raycast(&host, |provider| {
-                    provider.raycast(ray.origin, ray.direction, &params)
-                })?;
-                legacy_ray_value(lua, &host, result)
-            },
-        )?,
-    ));
+    // The deprecated raycast keeps its own argument order and returns the
+    // hit, the contact point, the normal and the material; a miss reads as
+    // `nil` and the ray's end point.
+    let find_part_on_ray = lua.create_function(
+        |lua,
+         (this, ray, ignore_instance, _terrain_cells, ignore_water): (
+            AnyUserData,
+            Value,
+            Option<Value>,
+            Option<bool>,
+            Option<bool>,
+        )| {
+            let (instance, host) = instance_self(&this)?;
+            require_world_root(&host, &instance, "FindPartOnRay")?;
+            let ray = ray_value(&ray, "FindPartOnRay")?;
+            let exclude = optional_instance(ignore_instance.as_ref())?;
+            let params = RaycastQuery {
+                filter: crate::world::QueryFilter {
+                    exclude,
+                    ..crate::world::QueryFilter::default()
+                },
+                ignore_water: ignore_water.unwrap_or(false),
+                ..RaycastQuery::default()
+            };
+            let result = run_raycast(&host, |provider| {
+                provider.raycast(ray.origin, ray.direction, &params)
+            })?;
+            legacy_ray_value(lua, &host, ray, result)
+        },
+    )?;
+    functions.push(("FindPartOnRay", find_part_on_ray.clone()));
+    functions.push(("findPartOnRay", find_part_on_ray));
     functions.push((
         "FindPartOnRayWithIgnoreList",
         lua.create_function(
             |lua,
-             (this, ray, ignore_list, ignore_water, _terrain_cells): (
+             (this, ray, ignore_list, _terrain_cells, ignore_water): (
                 AnyUserData,
                 Value,
                 Value,
@@ -317,7 +352,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
                 let result = run_raycast(&host, |provider| {
                     provider.raycast(ray.origin, ray.direction, &params)
                 })?;
-                legacy_ray_value(lua, &host, result)
+                legacy_ray_value(lua, &host, ray, result)
             },
         )?,
     ));
@@ -347,11 +382,322 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
                     let result = run_raycast(&host, |provider| {
                         provider.raycast(ray.origin, ray.direction, &params)
                     })?;
-                    legacy_ray_value(lua, &host, result)
+                    legacy_ray_value(lua, &host, ray, result)
                 },
             )?,
         ),
     );
+
+    // `docs/spec/physics.md` 3.11.7: the legacy Region3 queries are bounds
+    // queries against an axis-aligned box with `OverlapParams` defaults. The
+    // result order is the provider's stable part order.
+    let find_parts_in_region3 = lua.create_function(
+        |lua,
+         (this, region, ignore_instance, max_parts): (
+            AnyUserData,
+            Value,
+            Option<Value>,
+            Option<Value>,
+        )| {
+            let (instance, host) = instance_self(&this)?;
+            require_world_root(&host, &instance, "FindPartsInRegion3")?;
+            let region = region_value(&region, "FindPartsInRegion3")?;
+            let exclude = optional_instance(ignore_instance.as_ref())?;
+            let max_parts = region_max_parts(max_parts.as_ref(), "FindPartsInRegion3")?;
+            let parts = region_parts(&host, region, exclude, None, max_parts)?;
+            parts_value(lua, &host, parts)
+        },
+    )?;
+    functions.push(("FindPartsInRegion3", find_parts_in_region3.clone()));
+    functions.push(("findPartsInRegion3", find_parts_in_region3));
+    functions.push(
+        (
+            "FindPartsInRegion3WithIgnoreList",
+            lua.create_function(
+                |lua,
+                 (this, region, ignore_list, max_parts): (
+                    AnyUserData,
+                    Value,
+                    Value,
+                    Option<Value>,
+                )| {
+                    let (instance, host) = instance_self(&this)?;
+                    require_world_root(&host, &instance, "FindPartsInRegion3WithIgnoreList")?;
+                    let region = region_value(&region, "FindPartsInRegion3WithIgnoreList")?;
+                    let exclude = instance_list(&ignore_list, "FindPartsInRegion3WithIgnoreList")?;
+                    let max_parts =
+                        region_max_parts(max_parts.as_ref(), "FindPartsInRegion3WithIgnoreList")?;
+                    let parts = region_parts(&host, region, exclude, None, max_parts)?;
+                    parts_value(lua, &host, parts)
+                },
+            )?,
+        ),
+    );
+    functions.push(
+        (
+            "FindPartsInRegion3WithWhiteList",
+            lua.create_function(
+                |lua,
+                 (this, region, whitelist, max_parts): (
+                    AnyUserData,
+                    Value,
+                    Value,
+                    Option<Value>,
+                )| {
+                    let (instance, host) = instance_self(&this)?;
+                    require_world_root(&host, &instance, "FindPartsInRegion3WithWhiteList")?;
+                    let region = region_value(&region, "FindPartsInRegion3WithWhiteList")?;
+                    let include = instance_list(&whitelist, "FindPartsInRegion3WithWhiteList")?;
+                    let max_parts =
+                        region_max_parts(max_parts.as_ref(), "FindPartsInRegion3WithWhiteList")?;
+                    let parts = region_parts(&host, region, Vec::new(), Some(include), max_parts)?;
+                    parts_value(lua, &host, parts)
+                },
+            )?,
+        ),
+    );
+    functions.push((
+        "IsRegion3Empty",
+        lua.create_function(
+            |_, (this, region, ignore_instance): (AnyUserData, Value, Option<Value>)| {
+                let (instance, host) = instance_self(&this)?;
+                require_world_root(&host, &instance, "IsRegion3Empty")?;
+                let region = region_value(&region, "IsRegion3Empty")?;
+                let exclude = optional_instance(ignore_instance.as_ref())?;
+                let parts = region_parts(&host, region, exclude, None, 1)?;
+                Ok(parts.is_empty())
+            },
+        )?,
+    ));
+    functions.push((
+        "IsRegion3EmptyWithIgnoreList",
+        lua.create_function(
+            |_, (this, region, ignore_list): (AnyUserData, Value, Value)| {
+                let (instance, host) = instance_self(&this)?;
+                require_world_root(&host, &instance, "IsRegion3EmptyWithIgnoreList")?;
+                let region = region_value(&region, "IsRegion3EmptyWithIgnoreList")?;
+                let exclude = instance_list(&ignore_list, "IsRegion3EmptyWithIgnoreList")?;
+                let parts = region_parts(&host, region, exclude, None, 1)?;
+                Ok(parts.is_empty())
+            },
+        )?,
+    ));
+    functions.push((
+        "ArePartsTouchingOthers",
+        lua.create_function(
+            |_, (this, part_list, _overlap_ignored): (AnyUserData, Value, Option<Value>)| {
+                let (instance, host) = instance_self(&this)?;
+                require_world_root(&host, &instance, "ArePartsTouchingOthers")?;
+                let parts = instance_list(&part_list, "ArePartsTouchingOthers")?;
+                let provider = provider(&host).map_err(mlua::Error::from)?;
+                for referent in parts {
+                    let touching = provider
+                        .borrow_mut()
+                        .touching_parts(referent)
+                        .map_err(|error| mlua::Error::from(ScriptError::WorldQuery(error)))?;
+                    if !touching.is_empty() {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            },
+        )?,
+    ));
+    functions.push((
+        "BulkMoveTo",
+        lua.create_function(
+            |lua,
+             (this, part_list, cframe_list, event_mode): (
+                AnyUserData,
+                Value,
+                Value,
+                Option<Value>,
+            )| {
+                let (instance, host) = instance_self(&this)?;
+                require_world_root(&host, &instance, "BulkMoveTo")?;
+                let parts = instance_list(&part_list, "BulkMoveTo")?;
+                let cframes = cframes_from_value(&cframe_list, "BulkMoveTo")?;
+                if parts.len() != cframes.len() {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "BulkMoveTo expects partList and cframeList to have the same length (got {} and {})",
+                        parts.len(),
+                        cframes.len()
+                    )));
+                }
+                let mode = bulk_move_mode(event_mode.as_ref())?;
+                let metadata = host.borrow().metadata.clone();
+                let mut resolved = Vec::with_capacity(parts.len());
+                for referent in parts {
+                    let Some(part) = host.borrow().instance(referent) else {
+                        return Err(mlua::Error::RuntimeError(
+                            "BulkMoveTo expects BaseParts that are in the tree".to_owned(),
+                        ));
+                    };
+                    if !host::is_a(metadata.as_ref(), part.class_name(), "BasePart") {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "BulkMoveTo expects BaseParts, got {}",
+                            part.class_name()
+                        )));
+                    }
+                    resolved.push(part);
+                }
+                for (part, cframe) in resolved.iter().zip(cframes) {
+                    part.set_property("CFrame", Variant::CFrame(cframe))
+                        .map_err(|error| {
+                            mlua::Error::RuntimeError(format!(
+                                "BulkMoveTo could not move {}: {error}",
+                                part.get_full_name()
+                            ))
+                        })?;
+                    if mode == BULK_MOVE_FIRE_ALL_EVENTS {
+                        // `Enum.BulkMoveMode.FireAllEvents` also raises the
+                        // derived property signals; the tree itself only
+                        // records the `CFrame` write.
+                        for property in ["Position", "Orientation", "Rotation"] {
+                            crate::signal_api::fire_dom_signal(
+                                lua,
+                                &host,
+                                part.get_property_changed_signal(property),
+                                Vec::new(),
+                            )
+                            .map_err(mlua::Error::from)?;
+                        }
+                    }
+                }
+                flush(lua, &host)?;
+                Ok(())
+            },
+        )?,
+    ));
+
+    // Collision groups are stored in the physics world's registry.
+    functions.push((
+        "RegisterCollisionGroup",
+        lua.create_function(|_, (this, name): (AnyUserData, String)| {
+            let (instance, host) = instance_self(&this)?;
+            require_world_root(&host, &instance, "RegisterCollisionGroup")?;
+            require_server_collision_groups(&host, "RegisterCollisionGroup")?;
+            let provider = provider(&host).map_err(mlua::Error::from)?;
+            provider
+                .borrow_mut()
+                .register_collision_group(&name)
+                .map_err(world_error)
+        })?,
+    ));
+    functions.push((
+        "UnregisterCollisionGroup",
+        lua.create_function(|_, (this, name): (AnyUserData, String)| {
+            let (instance, host) = instance_self(&this)?;
+            require_world_root(&host, &instance, "UnregisterCollisionGroup")?;
+            require_server_collision_groups(&host, "UnregisterCollisionGroup")?;
+            let provider = provider(&host).map_err(mlua::Error::from)?;
+            provider
+                .borrow_mut()
+                .unregister_collision_group(&name)
+                .map_err(world_error)
+        })?,
+    ));
+    functions.push((
+        "RenameCollisionGroup",
+        lua.create_function(|_, (this, from, to): (AnyUserData, String, String)| {
+            let (instance, host) = instance_self(&this)?;
+            require_world_root(&host, &instance, "RenameCollisionGroup")?;
+            require_server_collision_groups(&host, "RenameCollisionGroup")?;
+            let provider = provider(&host).map_err(mlua::Error::from)?;
+            provider
+                .borrow_mut()
+                .rename_collision_group(&from, &to)
+                .map_err(world_error)
+        })?,
+    ));
+    functions.push((
+        "GetRegisteredCollisionGroups",
+        lua.create_function(|lua, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            require_world_root(&host, &instance, "GetRegisteredCollisionGroups")?;
+            let names = {
+                let provider = provider(&host).map_err(mlua::Error::from)?;
+                provider.borrow_mut().registered_collision_groups()
+            };
+            let table: Table = lua.create_table()?;
+            for (index, name) in names.into_iter().enumerate() {
+                table.raw_set(index + 1, lua.create_string(&name)?)?;
+            }
+            Ok(table)
+        })?,
+    ));
+    functions.push((
+        "GetMaxCollisionGroups",
+        lua.create_function(|_, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            require_world_root(&host, &instance, "GetMaxCollisionGroups")?;
+            let provider = provider(&host).map_err(mlua::Error::from)?;
+            Ok(provider.borrow_mut().max_collision_groups() as i64)
+        })?,
+    ));
+    functions.push((
+        "IsCollisionGroupRegistered",
+        lua.create_function(|_, (this, name): (AnyUserData, String)| {
+            let (instance, host) = instance_self(&this)?;
+            require_world_root(&host, &instance, "IsCollisionGroupRegistered")?;
+            let provider = provider(&host).map_err(mlua::Error::from)?;
+            Ok(provider.borrow_mut().is_collision_group_registered(&name))
+        })?,
+    ));
+    functions.push((
+        "CollisionGroupsAreCollidable",
+        lua.create_function(|_, (this, first, second): (AnyUserData, String, String)| {
+            let (instance, host) = instance_self(&this)?;
+            require_world_root(&host, &instance, "CollisionGroupsAreCollidable")?;
+            let provider = provider(&host).map_err(mlua::Error::from)?;
+            Ok(provider
+                .borrow_mut()
+                .collision_groups_are_collidable(&first, &second))
+        })?,
+    ));
+    functions.push((
+        "CollisionGroupSetCollidable",
+        lua.create_function(
+            |_, (this, first, second, collidable): (AnyUserData, String, String, bool)| {
+                let (instance, host) = instance_self(&this)?;
+                require_world_root(&host, &instance, "CollisionGroupSetCollidable")?;
+                require_server_collision_groups(&host, "CollisionGroupSetCollidable")?;
+                let provider = provider(&host).map_err(mlua::Error::from)?;
+                provider
+                    .borrow_mut()
+                    .set_collision_groups_collidable(&first, &second, collidable)
+                    .map_err(world_error)
+            },
+        )?,
+    ));
+
+    // `Workspace` physics diagnostics: fixed local simulation reports a full
+    // solver rate and no throttling (`docs/spec/physics.md` 3.6).
+    functions.push((
+        "GetPhysicsThrottling",
+        lua.create_function(|_, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            require_workspace(&host, &instance, "GetPhysicsThrottling")?;
+            Ok(100_i64)
+        })?,
+    ));
+    functions.push((
+        "GetRealPhysicsFPS",
+        lua.create_function(|_, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            require_workspace(&host, &instance, "GetRealPhysicsFPS")?;
+            Ok(240.0_f64)
+        })?,
+    ));
+    functions.push((
+        "PGSIsEnabled",
+        lua.create_function(|_, this: AnyUserData| {
+            let (instance, host) = instance_self(&this)?;
+            require_workspace(&host, &instance, "PGSIsEnabled")?;
+            Ok(true)
+        })?,
+    ));
+
     let mut state = host.borrow_mut();
     for (name, function) in functions {
         state.functions.world_methods.insert(name, function);
@@ -397,6 +743,8 @@ pub(crate) fn member_function(
     drop(state);
     let allowed = if BASE_METHODS.contains(&key) {
         host::is_a(metadata.as_ref(), class, "BasePart")
+    } else if WORKSPACE_METHODS.contains(&key) {
+        host::is_a(metadata.as_ref(), class, "Workspace")
     } else {
         WORLD_METHODS.contains(&key) && host::is_a(metadata.as_ref(), class, "WorldRoot")
     };
@@ -544,13 +892,17 @@ fn instance_list(value: &Value, member: &str) -> mlua::Result<Vec<Ref>> {
 fn legacy_ray_value(
     lua: &Lua,
     host: &Rc<RefCell<HostState>>,
+    ray: rbx_math::Ray,
     result: Option<WorldRaycastResult>,
 ) -> mlua::Result<(Value, Value, Value, Value)> {
     let Some(result) = result else {
-        return Ok((Value::Nil, Value::Nil, Value::Nil, Value::Nil));
+        // A miss reads as no part and the end point of the ray.
+        let end = datatypes::create_userdata(lua, ray.origin + ray.direction)?;
+        return Ok((Value::Nil, Value::UserData(end), Value::Nil, Value::Nil));
     };
     let Some(instance) = host.borrow().instance(result.instance) else {
-        return Ok((Value::Nil, Value::Nil, Value::Nil, Value::Nil));
+        let end = datatypes::create_userdata(lua, ray.origin + ray.direction)?;
+        return Ok((Value::Nil, Value::UserData(end), Value::Nil, Value::Nil));
     };
     let object = instance_api::instance_value(lua, host, &instance)?;
     let position = datatypes::create_userdata(lua, result.position)?;
@@ -622,6 +974,162 @@ fn require_base_part(
     } else {
         Err(mlua::Error::RuntimeError(format!(
             "{member} is not a valid member of {class}"
+        )))
+    }
+}
+
+/// The `Workspace`-only member guard.
+fn require_workspace(
+    host: &Rc<RefCell<HostState>>,
+    instance: &Instance,
+    member: &str,
+) -> mlua::Result<()> {
+    let class = instance.class_name();
+    let metadata = host.borrow().metadata.clone();
+    if host::is_a(metadata.as_ref(), class, "Workspace") {
+        Ok(())
+    } else {
+        Err(mlua::Error::RuntimeError(format!(
+            "{member} is not a valid member of {class}"
+        )))
+    }
+}
+
+/// The `Region3` behind a script value.
+fn region_value(value: &Value, member: &str) -> mlua::Result<rbx_math::Region3> {
+    let region = datatypes::userdata::<rbx_math::Region3>(value, "Region3").map_err(|error| {
+        mlua::Error::RuntimeError(format!("{member} expects a Region3: {error}"))
+    })?;
+    for corner in [region.min, region.max] {
+        if !corner.x.is_finite() || !corner.y.is_finite() || !corner.z.is_finite() {
+            return Err(mlua::Error::RuntimeError(format!(
+                "{member} expects a finite Region3"
+            )));
+        }
+    }
+    if region.min.x > region.max.x || region.min.y > region.max.y || region.min.z > region.max.z {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{member} expects a Region3 whose Min does not exceed its Max"
+        )));
+    }
+    Ok(region)
+}
+
+/// The `maxParts` cap of a legacy Region3 query, defaulting to 20.
+fn region_max_parts(value: Option<&Value>, member: &str) -> mlua::Result<usize> {
+    match value {
+        None | Some(Value::Nil) => Ok(REGION3_DEFAULT_MAX_PARTS),
+        Some(Value::Integer(value)) => Ok((*value).max(0) as usize),
+        Some(Value::Number(value)) if value.is_finite() => Ok((*value).max(0.0) as usize),
+        Some(other) => Err(mlua::Error::RuntimeError(format!(
+            "{member} expects maxParts to be a number, got {}",
+            datatypes::describe(other)
+        ))),
+    }
+}
+
+/// Runs a Region3 bounds query through the provider.
+fn region_parts(
+    host: &Rc<RefCell<HostState>>,
+    region: rbx_math::Region3,
+    exclude: Vec<Ref>,
+    include: Option<Vec<Ref>>,
+    max_parts: usize,
+) -> mlua::Result<Vec<Ref>> {
+    if max_parts == 0 {
+        // The legacy cap stops the search immediately.
+        return Ok(Vec::new());
+    }
+    let size = region.max - region.min;
+    let center = (region.min + region.max) * 0.5;
+    let query = OverlapQuery {
+        filter: crate::world::QueryFilter {
+            include,
+            exclude,
+            ..crate::world::QueryFilter::default()
+        },
+        max_parts,
+        tolerance: 0.0,
+    };
+    run_parts(host, |provider| {
+        provider.part_bounds_in_box(CFrame::from_position(center), size, &query)
+    })
+}
+
+/// The instance list of a `BulkMoveTo` cframe argument.
+fn cframes_from_value(value: &Value, member: &str) -> mlua::Result<Vec<CFrame>> {
+    let Value::Table(table) = value else {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{member} expects a CFrame array, got {}",
+            datatypes::describe(value)
+        )));
+    };
+    let mut list = Vec::new();
+    for entry in table.sequence_values::<Value>() {
+        list.push(cframe_value(&entry?, member)?);
+    }
+    Ok(list)
+}
+
+/// Converts a provider failure into the script error a caller observes.
+fn world_error(error: WorldQueryError) -> mlua::Error {
+    mlua::Error::from(ScriptError::WorldQuery(error))
+}
+
+/// The validated `Enum.BulkMoveMode` value; `FireAllEvents` is the default.
+fn bulk_move_mode(value: Option<&Value>) -> mlua::Result<u32> {
+    let Some(value) = value else {
+        return Ok(BULK_MOVE_FIRE_ALL_EVENTS);
+    };
+    if matches!(value, Value::Nil) {
+        return Ok(BULK_MOVE_FIRE_ALL_EVENTS);
+    }
+    let number = enum_number_value(value).ok_or_else(|| {
+        mlua::Error::RuntimeError("BulkMoveTo expects an Enum.BulkMoveMode".to_owned())
+    })?;
+    if number <= 1 {
+        Ok(number)
+    } else {
+        Err(mlua::Error::RuntimeError(format!(
+            "BulkMoveTo received an unknown BulkMoveMode value {number}"
+        )))
+    }
+}
+
+/// The numeric value of an enum item or non-negative number argument.
+fn enum_number_value(value: &Value) -> Option<u32> {
+    match value {
+        Value::UserData(userdata) if userdata.is::<crate::enum_api::EnumItemData>() => userdata
+            .borrow::<crate::enum_api::EnumItemData>()
+            .ok()
+            .map(|item| item.value),
+        Value::Integer(value) => Some((*value).max(0) as u32),
+        Value::Number(value) if value.is_finite() && *value >= 0.0 => Some(*value as u32),
+        _ => None,
+    }
+}
+
+/// The referents of an optional instance argument.
+fn optional_instance(value: Option<&Value>) -> mlua::Result<Vec<Ref>> {
+    match value {
+        None | Some(Value::Nil) => Ok(Vec::new()),
+        Some(value) => Ok(vec![instance_ref(value, "query filter")?]),
+    }
+}
+
+/// Rejects a collision-group mutation from a client or plugin caller.
+///
+/// The registry documents its mutators as server-only; reads stay available
+/// everywhere.
+fn require_server_collision_groups(
+    host: &Rc<RefCell<HostState>>,
+    member: &str,
+) -> mlua::Result<()> {
+    if host.borrow().kind == ScriptContextKind::Server {
+        Ok(())
+    } else {
+        Err(mlua::Error::RuntimeError(format!(
+            "{member} can only be called from the server"
         )))
     }
 }

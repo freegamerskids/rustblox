@@ -429,6 +429,87 @@ pub trait WorldQueries {
     /// assemblies.
     fn awake_part_count(&mut self) -> usize;
 
+    /// `WorldRoot:RegisterCollisionGroup(name)`.
+    ///
+    /// A duplicate name, the reserved `Default` name, an empty name or a full
+    /// registry is refused.
+    fn register_collision_group(&mut self, name: &str) -> Result<(), WorldQueryError>;
+
+    /// `WorldRoot:UnregisterCollisionGroup(name)`.
+    ///
+    /// An unknown name is a no-op; `Default` is refused.
+    fn unregister_collision_group(&mut self, name: &str) -> Result<(), WorldQueryError>;
+
+    /// `WorldRoot:RenameCollisionGroup(from, to)`.
+    ///
+    /// An unknown source name is a no-op; `Default` on either side and a
+    /// duplicate destination name are refused.
+    fn rename_collision_group(&mut self, from: &str, to: &str) -> Result<(), WorldQueryError>;
+
+    /// `WorldRoot:GetRegisteredCollisionGroups()`: registration-slot order.
+    fn registered_collision_groups(&mut self) -> Vec<String>;
+
+    /// `WorldRoot:GetMaxCollisionGroups()`.
+    fn max_collision_groups(&mut self) -> usize;
+
+    /// `WorldRoot:IsCollisionGroupRegistered(name)`.
+    fn is_collision_group_registered(&mut self, name: &str) -> bool;
+
+    /// `WorldRoot:CollisionGroupsAreCollidable(name1, name2)`.
+    ///
+    /// An unregistered name collides with every group.
+    fn collision_groups_are_collidable(&mut self, first: &str, second: &str) -> bool;
+
+    /// `WorldRoot:CollisionGroupSetCollidable(name1, name2, collidable)`.
+    ///
+    /// Either name being unregistered is refused.
+    fn set_collision_groups_collidable(
+        &mut self,
+        first: &str,
+        second: &str,
+        collidable: bool,
+    ) -> Result<(), WorldQueryError>;
+
+    /// `BasePart:CanCollideWith(part)`.
+    ///
+    /// The collision predicate of `docs/spec/physics.md` 3.7.1 without the
+    /// geometry step. `false` when either part is outside the world.
+    fn can_collide_with(&mut self, first: Ref, second: Ref) -> bool;
+
+    /// `BasePart:GetJoints()`: the active joints and constraints connected to
+    /// `part`.
+    fn joints_of(&mut self, part: Ref) -> Result<Vec<Ref>, WorldQueryError>;
+
+    /// `BasePart:GetNoCollisionConstraints()`: the enabled constraints that
+    /// name `part`.
+    fn no_collision_constraints_of(&mut self, part: Ref) -> Result<Vec<Ref>, WorldQueryError>;
+
+    /// `BasePart:IsGrounded()`: whether `part`'s assembly holds it in place,
+    /// meaning the assembly contains an anchored part.
+    fn is_grounded(&mut self, part: Ref) -> bool;
+
+    /// `BasePart:AngularAccelerationToTorque(angAcceleration, angVelocity)`.
+    ///
+    /// `None` when the part is outside the world or its assembly is anchored;
+    /// both cases read as an infinite vector.
+    fn angular_acceleration_to_torque(
+        &mut self,
+        part: Ref,
+        ang_acceleration: Vector3,
+        ang_velocity: Vector3,
+    ) -> Option<Vector3>;
+
+    /// `BasePart:TorqueToAngularAcceleration(torque, angVelocity)`.
+    ///
+    /// `None` when the part is outside the world or its assembly is anchored;
+    /// both cases read as the zero vector.
+    fn torque_to_angular_acceleration(
+        &mut self,
+        part: Ref,
+        torque: Vector3,
+        ang_velocity: Vector3,
+    ) -> Option<Vector3>;
+
     /// `BasePart:ApplyImpulse(impulse)`: adds an impulse at the assembly's
     /// centre of mass.
     fn apply_impulse(

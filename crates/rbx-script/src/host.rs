@@ -496,6 +496,9 @@ pub(crate) struct HostState {
     /// Models whose `WorldPivot` has been set explicitly. A model absent from
     /// this set still tracks the centre of its bounding box.
     pub(crate) explicit_world_pivots: HashSet<Ref>,
+    /// Per-model persistent-player lists, as stored by
+    /// `Model:AddPersistentPlayer`/`RemovePersistentPlayer`.
+    pub(crate) persistent_players: HashMap<Ref, Vec<Ref>>,
 }
 
 impl HostState {
@@ -720,6 +723,7 @@ impl HostState {
             unimplemented_methods: HashMap::new(),
             instance_metatables: HashMap::new(),
             explicit_world_pivots: HashSet::new(),
+            persistent_players: HashMap::new(),
         })
     }
 

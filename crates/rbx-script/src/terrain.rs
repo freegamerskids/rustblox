@@ -309,6 +309,42 @@ pub trait TerrainProvider {
     /// `Terrain:WorldToCellPreferEmpty(position)`.
     fn world_to_cell_prefer_empty(&mut self, position: Vector3) -> Vector3;
 
+    /// `Terrain:GetCell(x, y, z)`: the legacy cell view as
+    /// `(CellMaterial, CellBlock, CellOrientation)` values.
+    fn get_cell(&mut self, cell: Vector3int16) -> Result<(u32, u32, u32), TerrainApiError>;
+
+    /// `Terrain:SetCell(x, y, z, material)`: the legacy whole-cell write.
+    fn set_cell(&mut self, cell: Vector3int16, material: u32) -> Result<(), TerrainApiError>;
+
+    /// `Terrain:SetCells(region, material)`.
+    fn set_cells(&mut self, region: Region3int16, material: u32) -> Result<(), TerrainApiError>;
+
+    /// `Terrain:GetWaterCell(x, y, z)` as
+    /// `(has_water, WaterForce, WaterDirection)` values.
+    fn get_water_cell(&mut self, cell: Vector3int16) -> Result<(bool, u32, u32), TerrainApiError>;
+
+    /// `Terrain:SetWaterCell(x, y, z)`: full water occupancy in one cell.
+    fn set_water_cell(&mut self, cell: Vector3int16) -> Result<(), TerrainApiError>;
+
+    /// `Terrain:GetMaterialSlot(slotIndex)`: `(Material, variant, colour)`,
+    /// or `None` for a reserved or unset slot.
+    fn get_material_slot(
+        &mut self,
+        slot: u32,
+    ) -> Result<Option<(u32, String, rbx_math::Color3)>, TerrainApiError>;
+
+    /// `Terrain:SetMaterialSlot(slotIndex, baseMaterial, variant, colour)`.
+    fn set_material_slot(
+        &mut self,
+        slot: u32,
+        base_material: u32,
+        variant: &str,
+        color: rbx_math::Color3,
+    ) -> Result<(), TerrainApiError>;
+
+    /// `Terrain:ResetMaterialSlot(slotIndex)`.
+    fn reset_material_slot(&mut self, slot: u32) -> Result<(), TerrainApiError>;
+
     /// `Terrain:GetMaterialColor(material)`.
     fn get_material_color(&mut self, material: u32) -> Result<rbx_math::Color3, TerrainApiError>;
 

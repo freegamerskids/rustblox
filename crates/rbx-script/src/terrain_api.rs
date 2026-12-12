@@ -16,13 +16,28 @@ use crate::instance_api;
 use crate::terrain::{
     TerrainApiError, TerrainChannel, TerrainChannelRead, TerrainChannelWrite, TerrainVoxels,
 };
-use mlua::{AnyUserData, Function, Lua, Table, Value};
+use mlua::{AnyUserData, Function, Lua, MultiValue, Table, Value};
 use rbx_dom::Instance;
 use rbx_math::{CFrame, Color3, Region3, Region3int16, Vector3, Vector3int16};
 use rbx_variant::Variant;
 
 /// The methods this module answers on a `Terrain` instance.
-pub(crate) const TERRAIN_METHODS: [&str; 21] = [
+pub(crate) const TERRAIN_METHODS: [&str; 36] = [
+    "AutowedgeCell",
+    "AutowedgeCells",
+    "ClearVoxelsAsync_beta",
+    "GetCell",
+    "GetMaterialSlot",
+    "GetWaterCell",
+    "IterateVoxelsAsync_beta",
+    "ModifyVoxelsAsync_beta",
+    "ReadVoxelsAsync_beta",
+    "ResetMaterialSlot",
+    "SetCell",
+    "SetCells",
+    "SetMaterialSlot",
+    "SetWaterCell",
+    "WriteVoxelsAsync_beta",
     "FillBlock",
     "FillBall",
     "FillCylinder",
@@ -359,6 +374,182 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         })?,
     ));
 
+    // Deprecated legacy cell members. Each mirrors the documented legacy
+    // behaviour of `docs/spec/terrain.md` 3.5.10 on the smooth grid.
+    functions.push((
+        "GetCell",
+        lua.create_function(|lua, (this, x, y, z): (AnyUserData, Value, Value, Value)| {
+            let (instance, host) = instance_self(&this)?;
+            require_terrain(&instance, "GetCell")?;
+            let cell = cell_arguments(&x, &y, &z, "GetCell")?;
+            let (material, block, orientation) = run(&host, |provider| provider.get_cell(cell))?;
+            Ok((
+                crate::api::enum_value_for(lua, &host, "CellMaterial", material)?,
+                crate::api::enum_value_for(lua, &host, "CellBlock", block)?,
+                crate::api::enum_value_for(lua, &host, "CellOrientation", orientation)?,
+            ))
+        })?,
+    ));
+    functions.push((
+        "SetCell",
+        lua.create_function(
+            |_,
+             (this, x, y, z, material, _block, _orientation): (
+                AnyUserData,
+                Value,
+                Value,
+                Value,
+                Value,
+                Option<Value>,
+                Option<Value>,
+            )| {
+                let (instance, host) = instance_self(&this)?;
+                require_terrain(&instance, "SetCell")?;
+                let cell = cell_arguments(&x, &y, &z, "SetCell")?;
+                let material = cell_material_number(&host, &material, "SetCell")?;
+                run(&host, |provider| provider.set_cell(cell, material))
+            },
+        )?,
+    ));
+    functions.push((
+        "SetCells",
+        lua.create_function(
+            |_,
+             (this, region, material, _block, _orientation): (
+                AnyUserData,
+                Value,
+                Value,
+                Option<Value>,
+                Option<Value>,
+            )| {
+                let (instance, host) = instance_self(&this)?;
+                require_terrain(&instance, "SetCells")?;
+                let region = region_int16_value(&region, "SetCells")?;
+                let material = cell_material_number(&host, &material, "SetCells")?;
+                run(&host, |provider| provider.set_cells(region, material))
+            },
+        )?,
+    ));
+    functions.push((
+        "GetWaterCell",
+        lua.create_function(|lua, (this, x, y, z): (AnyUserData, Value, Value, Value)| {
+            let (instance, host) = instance_self(&this)?;
+            require_terrain(&instance, "GetWaterCell")?;
+            let cell = cell_arguments(&x, &y, &z, "GetWaterCell")?;
+            let (water, force, direction) = run(&host, |provider| provider.get_water_cell(cell))?;
+            Ok((
+                water,
+                crate::api::enum_value_for(lua, &host, "WaterForce", force)?,
+                crate::api::enum_value_for(lua, &host, "WaterDirection", direction)?,
+            ))
+        })?,
+    ));
+    functions.push((
+        "SetWaterCell",
+        lua.create_function(
+            |_,
+             (this, x, y, z, _force, _direction): (
+                AnyUserData,
+                Value,
+                Value,
+                Value,
+                Option<Value>,
+                Option<Value>,
+            )| {
+                let (instance, host) = instance_self(&this)?;
+                require_terrain(&instance, "SetWaterCell")?;
+                let cell = cell_arguments(&x, &y, &z, "SetWaterCell")?;
+                run(&host, |provider| provider.set_water_cell(cell))
+            },
+        )?,
+    ));
+    functions.push((
+        "AutowedgeCell",
+        lua.create_function(|_, (this, x, y, z): (AnyUserData, Value, Value, Value)| {
+            let (instance, _host) = instance_self(&this)?;
+            require_terrain(&instance, "AutowedgeCell")?;
+            let _ = cell_arguments(&x, &y, &z, "AutowedgeCell")?;
+            // Documented: always `true`, no operation.
+            Ok(true)
+        })?,
+    ));
+    functions.push((
+        "AutowedgeCells",
+        lua.create_function(|_, (this, region): (AnyUserData, Value)| {
+            let (instance, _host) = instance_self(&this)?;
+            require_terrain(&instance, "AutowedgeCells")?;
+            let _ = region_int16_value(&region, "AutowedgeCells")?;
+            // Documented: no operation.
+            Ok(())
+        })?,
+    ));
+    functions.push((
+        "GetMaterialSlot",
+        lua.create_function(
+            |lua, (this, slot): (AnyUserData, Value)| -> mlua::Result<MultiValue> {
+                let (instance, host) = instance_self(&this)?;
+                require_terrain(&instance, "GetMaterialSlot")?;
+                let slot = slot_index(&slot, "GetMaterialSlot")?;
+                let Some((base, variant, color)) =
+                    run(&host, |provider| provider.get_material_slot(slot))?
+                else {
+                    return Ok(MultiValue::from_iter([Value::Nil]));
+                };
+                Ok(MultiValue::from_iter([
+                    material_table_value(lua, &host, base)?,
+                    Value::String(lua.create_string(&variant)?),
+                    Value::UserData(datatypes::create_userdata(lua, color)?),
+                ]))
+            },
+        )?,
+    ));
+    functions.push((
+        "SetMaterialSlot",
+        lua.create_function(
+            |_, (this, slot, base, variant, color): (AnyUserData, Value, Value, Value, Value)| {
+                let (instance, host) = instance_self(&this)?;
+                require_terrain(&instance, "SetMaterialSlot")?;
+                let slot = slot_index(&slot, "SetMaterialSlot")?;
+                let base = material_number(&host, &base, "SetMaterialSlot")?;
+                let variant = key_string(&variant, "SetMaterialSlot")?;
+                let color = color_value(&color, "SetMaterialSlot")?;
+                run(&host, |provider| {
+                    provider.set_material_slot(slot, base, &variant, color)
+                })
+            },
+        )?,
+    ));
+    functions.push((
+        "ResetMaterialSlot",
+        lua.create_function(|_, (this, slot): (AnyUserData, Value)| {
+            let (instance, host) = instance_self(&this)?;
+            require_terrain(&instance, "ResetMaterialSlot")?;
+            let slot = slot_index(&slot, "ResetMaterialSlot")?;
+            run(&host, |provider| provider.reset_material_slot(slot))
+        })?,
+    ));
+    // The streamed voxel operations return `Terrain*Operation` instances and
+    // are Studio-only; this engine has no operation objects. Each member is a
+    // dedicated typed failure instead of the generic placeholder.
+    for name in [
+        "ClearVoxelsAsync_beta",
+        "ReadVoxelsAsync_beta",
+        "WriteVoxelsAsync_beta",
+        "ModifyVoxelsAsync_beta",
+        "IterateVoxelsAsync_beta",
+    ] {
+        functions.push((
+            name,
+            lua.create_function(move |_, this: AnyUserData| -> mlua::Result<()> {
+                let (instance, _host) = instance_self(&this)?;
+                require_terrain(&instance, name)?;
+                Err(mlua::Error::RuntimeError(format!(
+                    "Terrain:{name} is not supported: streamed voxel operations are not available in this engine"
+                )))
+            })?,
+        ));
+    }
+
     let mut state = host.borrow_mut();
     for (name, function) in functions {
         state.functions.terrain_methods.insert(name, function);
@@ -555,6 +746,85 @@ fn cframe_value(value: &Value, member: &str) -> mlua::Result<CFrame> {
 fn region_value(value: &Value, member: &str) -> mlua::Result<Region3> {
     datatypes::userdata::<Region3>(value, "Region3")
         .map_err(|error| mlua::Error::RuntimeError(format!("{member} expects a Region3: {error}")))
+}
+
+/// The three integer cell coordinates of a legacy cell member.
+fn cell_arguments(x: &Value, y: &Value, z: &Value, member: &str) -> mlua::Result<Vector3int16> {
+    let x = integer_component(x, member)?;
+    let y = integer_component(y, member)?;
+    let z = integer_component(z, member)?;
+    Ok(Vector3int16::new(x as i16, y as i16, z as i16))
+}
+
+/// One integral cell coordinate that fits `Vector3int16`.
+fn integer_component(value: &Value, member: &str) -> mlua::Result<i32> {
+    let number = number(value, member)?;
+    let rounded = number.round();
+    if !number.is_finite() || (rounded - number).abs() > 1.0e-6 {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{member} expects integral cell coordinates"
+        )));
+    }
+    if rounded < f32::from(i16::MIN) || rounded > f32::from(i16::MAX) {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{member} cell coordinate {rounded} is outside the terrain grid"
+        )));
+    }
+    Ok(rounded as i32)
+}
+
+/// A validated `Enum.CellMaterial` argument.
+fn cell_material_number(
+    host: &Rc<RefCell<HostState>>,
+    value: &Value,
+    member: &str,
+) -> mlua::Result<u32> {
+    let number = match value {
+        Value::UserData(userdata) if userdata.is::<EnumItemData>() => {
+            let item = userdata.borrow::<EnumItemData>()?;
+            if item.enum_name != "CellMaterial" {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "{member} expects an Enum.CellMaterial, got Enum.{}",
+                    item.enum_name
+                )));
+            }
+            item.value
+        }
+        Value::Integer(value) if *value >= 0 => *value as u32,
+        Value::Number(value) if value.is_finite() && *value >= 0.0 => *value as u32,
+        other => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "{member} expects an Enum.CellMaterial, got {}",
+                datatypes::describe(other)
+            )));
+        }
+    };
+    let known = host
+        .borrow()
+        .metadata
+        .enum_items("CellMaterial")
+        .is_some_and(|items| items.iter().any(|(_, item)| *item == number));
+    if known {
+        Ok(number)
+    } else {
+        Err(mlua::Error::RuntimeError(format!(
+            "{member} received an unknown CellMaterial value {number}"
+        )))
+    }
+}
+
+/// A non-negative slot index argument.
+fn slot_index(value: &Value, member: &str) -> mlua::Result<u32> {
+    match value {
+        Value::Integer(value) if *value >= 0 => Ok(*value as u32),
+        Value::Number(value) if value.is_finite() && *value >= 0.0 && value.fract() == 0.0 => {
+            Ok(*value as u32)
+        }
+        other => Err(mlua::Error::RuntimeError(format!(
+            "{member} expects a slot index, got {}",
+            datatypes::describe(other)
+        ))),
+    }
 }
 
 fn region_int16_value(value: &Value, member: &str) -> mlua::Result<Region3int16> {
