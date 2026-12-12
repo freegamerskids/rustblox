@@ -1346,3 +1346,33 @@ The minimum a client must do to advance past the current wall:
    gate (§5), not a replication bug.
 8. Log every failure against the §7.2 strings so a live session names the
    check that failed instead of timing out.
+
+### 8.5 Why no official-client RakNet reference capture exists (2026-12-12)
+
+We tried to force the official client onto RakNet so its sealed OCR2 could be
+diffed against the 46 silent matrix rows. It is not obtainable through any
+supported configuration, and the attempt must not be pushed further:
+
+1. **The transport flag cannot be overridden on the client.** Since
+   2025-09-29 the Player honours only an 18-flag allowlist for local
+   `ClientAppSettings.json` / Sober `fflags`; every other flag is silently
+   ignored. `UseRbxTransportClient` and `ClientRakNetDisabled` are not on the
+   allowlist. Verified live: with both names set in Sober's config and in
+   `appData/ClientSettings/ClientAppSettings.json`, the engine still logged
+   `useRbxTransportEnabled=true ... selectedTransport=RbxTransport` and
+   `nativeInitializeNativeFlags: flagCount = 0`.
+2. **Bypassing the allowlist is not a legitimate experiment.** Public
+   guidance from the client-flags community is explicit that bypassing it
+   trips Hyperion's anti-tamper and risks an account ban. We do not do that.
+3. **The join offers both transports, but nothing selects RakNet.** 22 fresh
+   joins across 8 places all carry the RakNet coordinates; the choice is the
+   client flag (§8.3), which we cannot change on an official client.
+4. **The Android build contains the code path** (`ClientRakNetDisabled`,
+   `selectedTransport=RakNet`, `Transport selection rejected:
+   rakNetDisabled=true`) but no reachable configuration exposes it.
+
+Consequence: a genuine 0.750 RakNet OCR2 cannot be captured from the official
+client, so the remaining OCR2 unknown (peer four-key material, §8.4) can only
+be settled by a server-side observation we do not have. RakNet stays supported
+for local and emulated sessions; live RakNet joins are documented as
+unobtainable rather than merely unimplemented.
