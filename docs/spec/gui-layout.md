@@ -1250,7 +1250,7 @@ clusters and each side shapes independently.
 | `ImageRectOffset` | Pixel offset into the source image. |
 | `ImageRectSize` | Pixel size of the displayed source sub-rectangle. If either component is zero, the whole image is used. |
 | `ScaleType` | `Stretch`, `Slice`, `Tile`, `Fit` or `Crop` (default `Stretch`). |
-| `SliceCenter` | `Rect` in source-image pixels; the nine-slice centre region. |
+| `SliceCenter` | `Rect` relative to the source sub-rectangle; the nine-slice centre region. |
 | `SliceScale` | Multiplier on the slice edge sizes; default `1`. |
 | `TileSize` | `UDim2` tile size, active only for `ScaleType.Tile`; default `UDim2.fromScale(1, 1)`. |
 | `ResampleMode` | `Default` (smooth) or `Pixelated` (nearest-neighbour); default `Default`. |
@@ -1294,8 +1294,13 @@ geometry or colour. Two images that are otherwise identical but differ in
 
 ### 8.3 Nine-slice (`ScaleType.Slice`)
 
-`SliceCenter = Rect(Min, Max)` is in source-image pixels. Clamp its corners to
-the source rectangle. The source is divided into three columns and three rows:
+`SliceCenter = Rect(Min, Max)` is relative to the source sub-rectangle. A
+`SliceCenter` of `Rect(8, 8, 9, 9)` on a 17x17 `ImageRectSize` therefore selects
+the 1 px centre from texture pixel
+`(ImageRectOffset.X + 8, ImageRectOffset.Y + 8)` to
+`(ImageRectOffset.X + 9, ImageRectOffset.Y + 9)`.
+Clamp its corners to the source rectangle after translating them into texture
+space. The source is divided into three columns and three rows:
 
 ```text
 left   = Min.X

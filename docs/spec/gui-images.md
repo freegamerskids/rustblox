@@ -139,8 +139,8 @@ Three independent clips apply, in this order:
 3. **`CanvasGroup`.** A `CanvasGroup` is a `GuiObject` that clips its
    descendants. The engine maps it to the frame drawing path and treats it as
    `ClipsDescendants = true`. Its `BackgroundColor3`/`BackgroundTransparency`
-   draw like a frame's. `GroupTransparency` is not yet applied to the subtree
-   (open question 2); the clips still apply.
+   draw like a frame's. `GroupTransparency` is composed down the subtree and
+   multiplies every draw's alpha (open question 2); the clips still apply.
 
 Text has its own content clip. A `TextDraw` carries the label's content
 rectangle (after padding, scrolling and alignment) as a rotated rectangle with
@@ -224,10 +224,11 @@ committed.
    order and sampling behaviour are, and they are what this document fixes.
 2. **`CanvasGroup.GroupTransparency` and render-to-texture.** A CanvasGroup
    renders its subtree through a texture with `GroupTransparency` applied to
-   the flattened result. The engine currently clips the subtree and ignores
-   `GroupTransparency`; a fading floating element therefore keeps full
-   opacity. The exact interaction of group transparency with per-child
-   transparency and `UICorner` needs a capture series.
+   the flattened result. The engine clips the subtree and composes
+   `GroupTransparency` into each descendant draw's alpha; overlapping
+   semi-transparent children therefore blend individually instead of through a
+   flattened intermediate texture. The exact interaction with `UICorner` and
+   nested groups needs a capture series.
 3. **`ResampleMode` and mip levels.** `Pixelated` is nearest on both filters.
    Whether the real client also disables mip sampling (and at which
    `ImageRectSize` magnifications) is not distinguishable in the kept

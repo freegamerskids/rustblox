@@ -134,14 +134,11 @@ destroyed through the tree even without the protection list.
 ### 4.3 Draw order
 
 `CoreGui`'s direct `ScreenGui` children are ordinary GUI layers. The player
-maps them with
-
-```text
-display_order = 1_000_000_000 + ScreenGui.DisplayOrder
-```
-
-so they paint above `PlayerGui`/`StarterGui` layers while keeping their
-relative order. The reserved band is a Decision: the public API does not assign
+gives every layer under `CoreGui` a higher cross-screen paint band than
+`PlayerGui`/`StarterGui` layers, then orders the layers inside each band by
+`ScreenGui.DisplayOrder`. Core UI therefore paints above every place layer even
+when the place sets `DisplayOrder` to `2147483647`, while the core layers keep
+their relative order. The band is a Decision: the public API does not assign
 core layers a numeric `DisplayOrder`, only the guarantee that core UI is in
 front of place layers. Core layers do not appear as children of `PlayerGui`, so
 a place script can neither enumerate nor reorder them.

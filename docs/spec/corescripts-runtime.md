@@ -948,11 +948,12 @@ core script confirmed the arithmetic: without the settings
 `FFlagTopBarRefactor=false`, `Chrome.Enabled()=false`; with the settings all
 four are `true`. The legacy bar draws in the before capture; with the settings
 the V2 tree mounts a `TopBarApp` `Folder` under `CoreGui` and draws its menu,
-unibar and popup host. Its Foundation surface and grouped-pill layout are
-still incomplete compared with `rbx-reference/114-ingame-default.png`, which
-was captured with the legacy bar; the V2 unibar row now sizes from its
-children after the GUI default and automatic-text fixes, but the pinned
-Windows layout family remains the legacy bar.
+unibar and popup host. Its Foundation image surfaces, grouped pill and
+BuilderIcons glyphs draw once the image source rectangle and slice centre are
+resolved; the chat integration carries the unread badge. The pinned desktop
+client selects the side-sheet variant (menu icon plus chat, with the drawer and
+settings pages), while `rbx-reference/114-ingame-default.png` shows the legacy
+hamburger bar on a tablet.
 
 The V2 path needed four host calls before it would require:
 `LinkingService:RegisterLuaUrl`/`RegisterLuaUrlWithPolicy`,

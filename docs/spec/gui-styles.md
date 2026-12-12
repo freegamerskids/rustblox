@@ -340,8 +340,8 @@ buttons.
 
 ## 11. Gaps
 
-- `UIShadow` is parsed and resolved but the renderer does not draw a shadow
-  yet.
+- `UIShadow` draws as concentric rounded rects that approximate the blur; the
+  falloff is a stepped approximation, not a true Gaussian.
 - Nested phantom creation (`::UIStroke > UIGradient` with no real child) is not
   materialised.
 - Property transitions (`StyleRule:SetPropertyTransitions`, default
