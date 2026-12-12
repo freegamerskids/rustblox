@@ -359,43 +359,54 @@ pub(crate) fn frame_uniforms(
                 [fog_scale, 0.0, 0.0, 0.0],
             )
         };
-    let sun_cos_radius = (SUN_ANGULAR_HALF_DEGREES.to_radians()).cos();
-    let moon_cos_radius = (MOON_ANGULAR_HALF_DEGREES.to_radians()).cos();
-    let (sky_orientation, sky_celestial) = snapshot.sky.as_ref().map_or(
-        (
-            [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-            ],
-            [3000.0, 1.0, 0.0, 0.0],
-        ),
-        |sky| {
-            let radians = Vector3::new(
-                sky.orientation.x.to_radians(),
-                sky.orientation.y.to_radians(),
-                sky.orientation.z.to_radians(),
-            );
-            let inverse = rbx_math::CFrame::angles(radians.x, radians.y, radians.z).inverse();
-            let right = inverse.right_vector();
-            let up = inverse.up_vector();
-            let back = -inverse.look_vector();
+    // The tint gradient's six components ride in `.w` slots that no shading
+    // pass reads: top `rgb` in the sun/moon radiance and sun colour `.w`, and
+    // bottom `rgb` in the colour-shift `.w` and `sky_params.z`. The sky pass
+    // reconstructs them; `sky_params.z`'s former star-fade value is not read
+    // anywhere and the shader recomputes the fade from the sun elevation.
+    let tint = crate::sky_tint(lighting.clock_time, lighting.brightness);
+    let (sky_orientation, sky_celestial, sun_cos_radius, moon_cos_radius) =
+        snapshot.sky.as_ref().map_or(
             (
                 [
-                    [right.x, right.y, right.z, 0.0],
-                    [up.x, up.y, up.z, 0.0],
-                    [back.x, back.y, back.z, 0.0],
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
                 ],
-                [
-                    sky.star_count as f32,
-                    if sky.celestial_bodies_shown { 1.0 } else { 0.0 },
-                    if sky.has_faces() { 1.0 } else { 0.0 },
-                    if sky.sun.is_some() { 1.0 } else { 0.0 }
-                        + if sky.moon.is_some() { 2.0 } else { 0.0 },
-                ],
-            )
-        },
-    );
+                [3000.0, 1.0, 0.0, 0.0],
+                (SUN_ANGULAR_HALF_DEGREES.to_radians()).cos(),
+                (MOON_ANGULAR_HALF_DEGREES.to_radians()).cos(),
+            ),
+            |sky| {
+                let radians = Vector3::new(
+                    sky.orientation.x.to_radians(),
+                    sky.orientation.y.to_radians(),
+                    sky.orientation.z.to_radians(),
+                );
+                let inverse = rbx_math::CFrame::angles(radians.x, radians.y, radians.z).inverse();
+                let right = inverse.right_vector();
+                let up = inverse.up_vector();
+                let back = -inverse.look_vector();
+                let sun_radius = finite_or(sky.sun_angular_size, 21.0).clamp(0.0, 180.0) * 0.5;
+                let moon_radius = finite_or(sky.moon_angular_size, 11.0).clamp(0.0, 180.0) * 0.5;
+                (
+                    [
+                        [right.x, right.y, right.z, 0.0],
+                        [up.x, up.y, up.z, 0.0],
+                        [back.x, back.y, back.z, 0.0],
+                    ],
+                    [
+                        sky.star_count as f32,
+                        if sky.celestial_bodies_shown { 1.0 } else { 0.0 },
+                        if sky.has_faces() { 1.0 } else { 0.0 },
+                        if sky.sun.is_some() { 1.0 } else { 0.0 }
+                            + if sky.moon.is_some() { 2.0 } else { 0.0 },
+                    ],
+                    sun_radius.to_radians().cos(),
+                    moon_radius.to_radians().cos(),
+                )
+            },
+        );
     FrameUniforms {
         view_proj: view_proj.columns,
         inv_view_proj: inv_view_proj.columns,
@@ -417,16 +428,16 @@ pub(crate) fn frame_uniforms(
             celestial.moon_direction.z,
             celestial.moon_visibility,
         ],
-        sun_radiance: color4(celestial.sun_radiance),
-        moon_radiance: color4(celestial.moon_radiance),
-        sun_color: color4(celestial.sun_color),
+        sun_radiance: color4_with(celestial.sun_radiance, tint.top.r),
+        moon_radiance: color4_with(celestial.moon_radiance, tint.top.g),
+        sun_color: color4_with(celestial.sun_color, tint.top.b),
         ambient: color4_with(lighting.ambient, lighting.ambient_occlusion_intensity),
         outdoor_ambient: color4_with(
             lighting.outdoor_ambient,
             if lighting.global_shadows { 1.0 } else { 0.0 },
         ),
-        color_shift_top: color4(lighting.color_shift_top),
-        color_shift_bottom: color4(lighting.color_shift_bottom),
+        color_shift_top: color4_with(lighting.color_shift_top, tint.bottom.r),
+        color_shift_bottom: color4_with(lighting.color_shift_bottom, tint.bottom.g),
         fog_color: color4_with(fog.color, fog_start),
         fog_params,
         atmosphere_color,
@@ -449,7 +460,7 @@ pub(crate) fn frame_uniforms(
         sky_params: [
             sun_cos_radius,
             moon_cos_radius,
-            (-celestial.sun_direction.y / 0.1).clamp(0.0, 1.0),
+            tint.bottom.b,
             if lighting.specular { 1.0 } else { 0.0 },
         ],
         water_params: [

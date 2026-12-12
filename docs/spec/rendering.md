@@ -1768,8 +1768,12 @@ skybox is a cube at infinity with six faces. The canonical face mapping is:
 `SkyboxOrientation` is a `Vector3` of degrees applied in `XYZ` Euler order;
 the sampled direction is rotated by the inverse of that rotation. A missing
 or unreadable face image is replaced by the corresponding procedural face
-colour. The sky does not receive fog or shadows; it is affected by exposure,
-tonemap, bloom, sun rays and colour correction.
+colour. Each face is multiplied by a top/bottom tint before the gamma-2
+decode: `mix(bottom, top, clamp(y, 0, 1))` in skybox space, where the two
+colours are sampled from the engine's upper/lower time-of-day sequences. The
+pinned reference's sequences and keyframes are recorded in
+`docs/spec/render.md` §2.11. The sky does not receive fog or shadows; it is
+affected by exposure, tonemap, bloom, sun rays and colour correction.
 
 Celestial bodies and stars:
 
@@ -1779,17 +1783,22 @@ Celestial bodies and stars:
   `SunAngularSize` degrees (default `21`). The moon sprite is drawn at
   `moon_direction` with `MoonAngularSize` degrees (default `11`) and phase
   `0.75`. The sun is visible when `sun_direction.y > -0.1045` (-6°); the moon
-  when `moon_direction.y > -0.1045`. Both are drawn as billboards facing the
-  camera, before the world geometry.
+  when `moon_direction.y > -0.1045`. Both are drawn as camera-facing
+  billboards before the world geometry, and their up axis follows the camera
+  rather than the skybox zenith.
 - `StarCount` (default `3000`) stars are distributed deterministically over
-  the celestial sphere using a fixed hash of the star index. **rustblox
-  choice:** the distribution is uniform in solid angle over the whole sphere,
-  and a star's visible opacity is `clamp(-sun_direction.y / 0.1, 0, 1)` so
-  stars fade in after sunset. Stars are not drawn when the sky's
+  the celestial sphere using a fixed hash of an equal-area cell. The expected
+  count is exactly `StarCount`. **rustblox choice:** each star is a
+  two-pixel camera-facing sprite whose brightness varies with its hash and a
+  slow twinkle, and its visible opacity is
+  `clamp(-sun_direction.y / 0.1, 0, 1)` so stars fade in after sunset. The
+  field rotates with `SkyboxOrientation`. Stars are not drawn when the sky's
   `CelestialBodiesShown` is false.
 - `SunTextureContent`/`SunTextureId` and `MoonTextureContent`/`MoonTextureId`
-  supply the sprite images. The default images are the host's own neutral
-  white disc and grey moon; no original asset is shipped.
+  supply the sprite images. When no image is loaded, a procedural disc of the
+  same angular size is drawn, so the sun and moon do not depend on a content
+  package. The default images are the host's own neutral white disc and grey
+  moon; no original asset is shipped.
 
 If no `Sky` exists, the renderer draws a procedural sky:
 

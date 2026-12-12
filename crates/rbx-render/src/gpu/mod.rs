@@ -2145,6 +2145,374 @@ mod tests {
         );
     }
 
+    const SKY_CAPTURE_SIZE: u32 = 128;
+
+    fn white_sky() -> crate::Sky {
+        crate::Sky {
+            faces: [
+                Some(sky_face(255, 255, 255)),
+                Some(sky_face(255, 255, 255)),
+                Some(sky_face(255, 255, 255)),
+                Some(sky_face(255, 255, 255)),
+                Some(sky_face(255, 255, 255)),
+                Some(sky_face(255, 255, 255)),
+            ],
+            celestial_bodies_shown: false,
+            ..crate::Sky::new()
+        }
+    }
+
+    fn procedural_sky(star_count: u32, clock_time: f32) -> (Option<crate::Sky>, Lighting) {
+        (
+            Some(crate::Sky {
+                faces: Default::default(),
+                star_count,
+                sun_angular_size: 0.0,
+                moon_angular_size: 0.0,
+                ..crate::Sky::new()
+            }),
+            Lighting {
+                clock_time,
+                ..Lighting::default()
+            },
+        )
+    }
+
+    fn render_sky_frame(
+        renderer: &mut GpuRenderer,
+        sky: Option<crate::Sky>,
+        lighting: Lighting,
+        direction: Vector3,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        let camera = Camera {
+            cframe: CFrame::look_at(Vector3::ZERO, direction),
+            ..Camera::with_viewport(Vector2::new(width as f32, height as f32))
+        };
+        let input = FrameInput {
+            camera: Some(camera),
+            scene: Scene {
+                sky,
+                ..Scene::default()
+            },
+            lighting,
+            ..FrameInput::default()
+        };
+        let snapshot = input.build().expect("camera present");
+        renderer
+            .render_to_rgba(&snapshot, width, height)
+            .expect("sky render succeeds")
+    }
+
+    fn sky_capture_directory() -> std::path::PathBuf {
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/headless/sky");
+        std::fs::create_dir_all(&directory).expect("sky capture directory");
+        directory
+    }
+
+    fn save_sky_capture(name: &str, pixels: &[u8], width: u32, height: u32) {
+        let path = sky_capture_directory().join(name);
+        std::fs::write(&path, encode_png(pixels, width, height)).expect("sky capture written");
+        println!("wrote {}", path.display());
+    }
+
+    fn expected_display_byte(radiance: f32) -> i32 {
+        (crate::tonemap_channel(radiance, 0.0, crate::TonemapperPreset::Default) * 255.0).round()
+            as i32
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; prints the star field cost at 1280x720"]
+    fn gpu_sky_star_field_cost() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored star cost test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 1280_u32;
+        let height = 720_u32;
+        let direction = Vector3::new(0.6, 0.6, 0.53);
+        let mut averages = [0.0_f64; 2];
+        for (index, star_count) in [0_u32, 3000].into_iter().enumerate() {
+            // Warm up the pipeline before timing.
+            for _ in 0..10 {
+                let (sky, lighting) = procedural_sky(star_count, 0.0);
+                let _ = render_sky_frame(&mut renderer, sky, lighting, direction, width, height);
+            }
+            let start = std::time::Instant::now();
+            let frames = 60;
+            for _ in 0..frames {
+                let (sky, lighting) = procedural_sky(star_count, 0.0);
+                let _ = render_sky_frame(&mut renderer, sky, lighting, direction, width, height);
+            }
+            averages[index] = start.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
+        }
+        println!(
+            "sky star field at {width}x{height}: StarCount 0 {:.2} ms, StarCount 3000 {:.2} ms, delta {:.2} ms",
+            averages[0],
+            averages[1],
+            averages[1] - averages[0],
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; writes target/headless/sky/*.png"]
+    fn gpu_sky_tint_stars_and_celestial_capture() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored sky capture test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+
+        // 0. The default procedural sky with no Sky instance.
+        let default_pixels = render_sky_frame(
+            &mut renderer,
+            None,
+            Lighting::default(),
+            Vector3::new(0.0, 0.15, 1.0),
+            SKY_CAPTURE_SIZE,
+            SKY_CAPTURE_SIZE,
+        );
+        save_sky_capture(
+            "default.png",
+            &default_pixels,
+            SKY_CAPTURE_SIZE,
+            SKY_CAPTURE_SIZE,
+        );
+        let horizon = pixel_rgba(
+            &default_pixels,
+            SKY_CAPTURE_SIZE as usize,
+            SKY_CAPTURE_SIZE as usize / 2,
+            SKY_CAPTURE_SIZE as usize / 2,
+        );
+        assert!(
+            horizon[2] > horizon[0],
+            "the default sky is not blue at the horizon: {horizon:?}"
+        );
+
+        // 1. The tint gradient on a white cubemap at three elevations. The
+        // reference tints in gamma space and squares in the fragment shader,
+        // so a white face produces `tint^2` in linear space; the display
+        // curve then maps it to the captured byte.
+        let tint = crate::sky_tint(5.5, 1.0);
+        let directions = [
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(0.0, 0.5, 0.866_025_4),
+            Vector3::new(0.0, 1.0, 0.0),
+        ];
+        let names = ["tint-horizon.png", "tint-mid.png", "tint-zenith.png"];
+        for (index, direction) in directions.iter().enumerate() {
+            let pixels = render_sky_frame(
+                &mut renderer,
+                Some(white_sky()),
+                Lighting {
+                    clock_time: 5.5,
+                    ..Lighting::default()
+                },
+                *direction,
+                SKY_CAPTURE_SIZE,
+                SKY_CAPTURE_SIZE,
+            );
+            save_sky_capture(names[index], &pixels, SKY_CAPTURE_SIZE, SKY_CAPTURE_SIZE);
+            let colour = pixel_rgba(
+                &pixels,
+                SKY_CAPTURE_SIZE as usize,
+                SKY_CAPTURE_SIZE as usize / 2,
+                SKY_CAPTURE_SIZE as usize / 2,
+            );
+            let elevation = direction.y / direction.magnitude();
+            let expected = crate::tint_at(tint.top, tint.bottom, elevation);
+            for (channel, actual) in colour[..3].iter().enumerate() {
+                let linear = match channel {
+                    0 => expected.r,
+                    1 => expected.g,
+                    _ => expected.b,
+                };
+                let wanted = expected_display_byte(linear * linear);
+                assert!(
+                    (i32::from(*actual) - wanted).abs() <= 2,
+                    "elevation {elevation}: channel {channel} is {actual}, want {wanted}"
+                );
+            }
+        }
+
+        // 2. StarCount 0 versus 3000 at night. The procedural sky is a dark
+        // gradient at midnight, so only the star sprites exceed the
+        // brightness threshold.
+        let star_direction = Vector3::new(0.6, 0.6, 0.53);
+        let mut star_counts = [0_usize; 2];
+        for (index, star_count) in [0_u32, 3000].into_iter().enumerate() {
+            let (sky, lighting) = procedural_sky(star_count, 0.0);
+            let pixels = render_sky_frame(
+                &mut renderer,
+                sky,
+                lighting,
+                star_direction,
+                SKY_CAPTURE_SIZE,
+                SKY_CAPTURE_SIZE,
+            );
+            let name = format!("night-star-{star_count}.png");
+            save_sky_capture(&name, &pixels, SKY_CAPTURE_SIZE, SKY_CAPTURE_SIZE);
+            star_counts[index] = (0..SKY_CAPTURE_SIZE as usize)
+                .flat_map(|y| (0..SKY_CAPTURE_SIZE as usize).map(move |x| (x, y)))
+                .filter(|(x, y)| pixel_luminance(&pixels, SKY_CAPTURE_SIZE as usize, *x, *y) > 0.5)
+                .count();
+        }
+        assert_eq!(star_counts[0], 0, "StarCount 0 still drew stars");
+        assert!(
+            star_counts[1] > 20,
+            "StarCount 3000 drew too few stars: {}",
+            star_counts[1]
+        );
+
+        // 3. Sun and moon sprites from the supplied textures. The sun texture
+        // is red on its left half and blue on its right, so the capture also
+        // checks the camera-aligned billboard orientation.
+        let sun_texture = Arc::new(
+            crate::TextureData::new(
+                4,
+                4,
+                (0..4)
+                    .flat_map(|_| {
+                        [255_u8, 0, 0, 255]
+                            .into_iter()
+                            .chain([255, 0, 0, 255])
+                            .chain([0_u8, 0, 255, 255])
+                            .chain([0_u8, 0, 255, 255])
+                    })
+                    .collect(),
+            )
+            .expect("sun texture"),
+        );
+        let moon_texture = Arc::new(
+            crate::TextureData::new(4, 4, [200, 200, 200, 255].repeat(16)).expect("moon texture"),
+        );
+        let sun_lighting = Lighting {
+            clock_time: 7.0,
+            ..Lighting::default()
+        };
+        let sun_direction = sun_lighting.celestial().sun_direction;
+        let sun_sky = crate::Sky {
+            faces: Default::default(),
+            sun: Some(sun_texture),
+            moon: None,
+            moon_angular_size: 0.0,
+            ..crate::Sky::new()
+        };
+        let sun_pixels = render_sky_frame(
+            &mut renderer,
+            Some(sun_sky.clone()),
+            sun_lighting,
+            sun_direction,
+            SKY_CAPTURE_SIZE,
+            SKY_CAPTURE_SIZE,
+        );
+        save_sky_capture("sun.png", &sun_pixels, SKY_CAPTURE_SIZE, SKY_CAPTURE_SIZE);
+        let centre = SKY_CAPTURE_SIZE as usize / 2;
+        let left = pixel_rgba(&sun_pixels, SKY_CAPTURE_SIZE as usize, centre - 8, centre);
+        let right = pixel_rgba(&sun_pixels, SKY_CAPTURE_SIZE as usize, centre + 8, centre);
+        assert!(
+            left[0] > left[2] && right[2] > right[0],
+            "the sun billboard is not camera-aligned: left {left:?}, right {right:?}"
+        );
+        // A frame with the sprite sized to zero isolates the disc: the sky's
+        // sun glow is unchanged, so only the sprite pixels differ.
+        let no_sprite_sky = crate::Sky {
+            sun_angular_size: 0.0,
+            ..sun_sky.clone()
+        };
+        let no_sprite_pixels = render_sky_frame(
+            &mut renderer,
+            Some(no_sprite_sky),
+            sun_lighting,
+            sun_direction,
+            SKY_CAPTURE_SIZE,
+            SKY_CAPTURE_SIZE,
+        );
+        let no_left = pixel_rgba(
+            &no_sprite_pixels,
+            SKY_CAPTURE_SIZE as usize,
+            centre - 8,
+            centre,
+        );
+        let no_right = pixel_rgba(
+            &no_sprite_pixels,
+            SKY_CAPTURE_SIZE as usize,
+            centre + 8,
+            centre,
+        );
+        assert!(
+            i32::from(left[0]) - i32::from(no_left[0]) > 20,
+            "the sun sprite is missing its red half: {left:?} vs {no_left:?}"
+        );
+        assert!(
+            i32::from(right[2]) - i32::from(no_right[2]) > 10,
+            "the sun sprite is missing its blue half: {right:?} vs {no_right:?}"
+        );
+        let sprite_corner = pixel_luminance(&sun_pixels, SKY_CAPTURE_SIZE as usize, 8, 8)
+            - pixel_luminance(&no_sprite_pixels, SKY_CAPTURE_SIZE as usize, 8, 8);
+        assert!(
+            sprite_corner.abs() < 0.01,
+            "the sun sprite covers the whole frame: corner difference {sprite_corner}"
+        );
+
+        // The same disc without a loaded SunTextureId is the procedural
+        // fallback and must remain visible.
+        let fallback_sky = crate::Sky {
+            sun: None,
+            ..sun_sky.clone()
+        };
+        let fallback_pixels = render_sky_frame(
+            &mut renderer,
+            Some(fallback_sky),
+            sun_lighting,
+            sun_direction,
+            SKY_CAPTURE_SIZE,
+            SKY_CAPTURE_SIZE,
+        );
+        save_sky_capture(
+            "sun-fallback.png",
+            &fallback_pixels,
+            SKY_CAPTURE_SIZE,
+            SKY_CAPTURE_SIZE,
+        );
+        assert!(
+            pixel_luminance(&fallback_pixels, SKY_CAPTURE_SIZE as usize, centre, centre) > 0.5,
+            "the procedural sun fallback is missing"
+        );
+
+        // The moon is opposite the sun. At midnight it is overhead.
+        let moon_lighting = Lighting {
+            clock_time: 0.0,
+            ..Lighting::default()
+        };
+        let moon_direction = moon_lighting.celestial().moon_direction;
+        let moon_sky = crate::Sky {
+            faces: Default::default(),
+            sun: None,
+            moon: Some(moon_texture),
+            sun_angular_size: 0.0,
+            ..crate::Sky::new()
+        };
+        let moon_pixels = render_sky_frame(
+            &mut renderer,
+            Some(moon_sky),
+            moon_lighting,
+            moon_direction,
+            SKY_CAPTURE_SIZE,
+            SKY_CAPTURE_SIZE,
+        );
+        save_sky_capture("moon.png", &moon_pixels, SKY_CAPTURE_SIZE, SKY_CAPTURE_SIZE);
+        assert!(
+            pixel_luminance(&moon_pixels, SKY_CAPTURE_SIZE as usize, centre, centre) > 0.3,
+            "the moon sprite is missing"
+        );
+    }
+
     #[test]
     #[ignore = "requires a GPU adapter; writes target/headless/materials/terrain-after.png"]
     fn gpu_screenshots_material_terrain_and_water() {

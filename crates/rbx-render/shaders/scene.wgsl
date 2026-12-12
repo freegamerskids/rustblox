@@ -39,7 +39,7 @@ struct FrameUniforms {
     light_view_proj: mat4x4<f32>,
     light_count: vec4<u32>,          // x local light count
     lighting_params: vec4<f32>,      // attenuation mode, brightness, technology, ambient maximum
-    sky_params: vec4<f32>,           // sun cos radius, moon cos radius, star fade, specular flag
+    sky_params: vec4<f32>,           // sun cos radius, moon cos radius, sky tint bottom blue, specular flag
     water_params: vec4<f32>,         // wave size, wave speed per minute, reflectance, time
     sky_orientation: mat3x3<f32>,    // inverse SkyboxOrientation
     sky_celestial: vec4<f32>,        // star count, celestial bodies, sky faces, sprite mask

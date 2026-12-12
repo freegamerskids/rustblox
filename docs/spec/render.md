@@ -40,8 +40,8 @@ file maps it to the reference and lists the remaining gaps.
 | `SmoothClusterFSUnified`/`VSUnified`, `SmoothClusterFS_TextureArrays`, `SmoothClusterShadowFS_` | `shaders/terrain.wgsl` solid terrain | Partial | Each terrain vertex carries its dominant material; the shader projects the material's top/side/bottom maps by the surface normal and multiplies the palette colour. No 3D lightmap, texture arrays or Wang detiling. The lighting, shadow and fog model match. |
 | `GrassVSUnified`, `GrassFSUnified`, `GrassHQVSWindDepth`, `GrassVSDepth`, `GrassShadowVS_`, `GrassShadowPS_` | `grass.rs`, `shaders/grass.wgsl`, `shaders/grass_shadow.wgsl` | Partial | Blades are generated over the existing solid terrain mesh in a bounded radius, sway with the reference wind model and cast into the sun shadow map. No per-cluster grass streaming, occlusion-cull test or frame-rate density scaling. See section 2.15. |
 | `SmoothWaterFSUnified`/`VSUnified`, `SmoothWaterFSClippedUnifiedFlow` | `shaders/terrain.wgsl` water path | Partial | Water samples two scrolling copies of the official water normal map, combines them with the analytic wave normal, and reflects the real skybox through the reference Fresnel response. Refraction and the flow-map permutation are still absent. |
-| `SkyFS`/`VS`, `SkyLinearFS`, `SkyRGBEFS`, `AdvSkyFS`/`VS`, `AdvSkyLinearFS`, `AdvSkyEnvFS`, `AdvSkyRGBEFS` | `shaders/sky.wgsl`, `gpu/sky.rs`, `common.wgsl` `sky_gradient`/`procedural_sky` | Matched model | The six `Sky` faces become a `Rgba8Unorm` cubemap in WebGPU face order and are gamma-2 decoded per the reference's `(2 * colour)^2` decode. `SkyboxOrientation` rotates the sampled direction; the atmosphere adds a horizon veil and sun glare. The reference's top/bottom gradient tint is approximated by that veil, and the procedural gradient remains the fallback when faces are missing. |
-| `AdvSunFS`/`VS`, `AdvStarsFS`/`VS` | `common.wgsl` sun/moon discs and star sheet, `shaders/sky.wgsl` textured sprites | Matched model | `SunTextureId`/`MoonTextureId` sprites are drawn in the tangent plane at `SunAngularSize`/`MoonAngularSize`; `StarCount` selects the density of the deterministic star sheet; `CelestialBodiesShown` hides all three. |
+| `SkyFS`/`VS`, `SkyLinearFS`, `SkyRGBEFS`, `AdvSkyFS`/`VS`, `AdvSkyLinearFS`, `AdvSkyEnvFS`, `AdvSkyRGBEFS` | `shaders/sky.wgsl`, `gpu/sky.rs`, `gpu/uniforms.rs`, `sky_tint.rs` | Matched model | The six `Sky` faces become a `Rgba8Unorm` cubemap in WebGPU face order, are multiplied by the reference's top/bottom tint gradient, then gamma-2 decoded per the reference's `(2 * colour)^2` decode. `SkyboxOrientation` rotates both the sampled direction and the tint's height gradient; the atmosphere adds a horizon veil and sun glare. The procedural gradient remains the fallback when faces are missing. |
+| `AdvSunFS`/`VS`, `AdvStarsFS`/`VS`, `StarsFS`/`VS` | `shaders/sky.wgsl` camera-facing sprites and procedural star field | Matched model | `SunTextureId`/`MoonTextureId` sprites are camera-facing tangent-plane quads at `SunAngularSize`/`MoonAngularSize` (procedural discs when no image is loaded). `StarCount` sets the expected density of a deterministic 2-pixel star field; `CelestialBodiesShown` hides all three. |
 | `CloudsVS`, `CloudsCompFS`, `CloudsCompSingleTapFS`, `CloudsWindFS`, `CloudsWind2dFS`, `CloudsBsmFS`, `CloudsSunCoverFS`, `CloudsDistFS`, `CloudsClearToSkyColorFS` | — | Not implemented | No volumetric cloud model or cloud shadow map. |
 | `ParticleCustomFS`/`VS`, `ParticleCustomVS_Soft`, `ParticleCurveFS`/`VS`, `ParticleCurveAddFS`, `ParticleCurveModulateFS`, `ParticleCurveCrazyFS`, `ParticleLightingFS`/`VS`, `TrailFS`, `TrailFSLight`, `TrailFSLightUnified`, `TrailVS`, `TrailVSLight`, `TrailVSLightUnified` | `shaders/effects.wgsl` | Partial | Our effects pass covers the billboard/ribbon geometry, layered textures, lighting influence and fog fade. The reference's `LightingAtlas` 3D grid, soft-particle depth fade and curve-driven blend modes are not modelled. |
 | `ImageProcessFS`, `ImageProcessBloomFS`, `ImageProcessBlurBloomFS`, `ImageProcessAlphaFS`, `ImageProcessLQNeonFS` | `shaders/tonemap.wgsl`, `shaders/bloom.wgsl`, `post.rs` | Matched display model | The reference applies its rational curve per channel, then one 3×3 colour matrix with per-channel offsets and a single clamp. We match the curve, exposure placement, the matrix position and the sRGB encode (section 2.14.5); `ColorCorrectionEffect` maps onto that matrix. The `ImageProcessAlphaFS` and `ImageProcessLQNeonFS` permutations are still not modelled. |
@@ -261,33 +261,96 @@ The reference multiplies particle colour and alpha by the fog visibility
 `gpu/sky.rs` uploads the six `Sky` face images as one `Rgba8Unorm`
 cubemap in WebGPU layer order (`+X, -X, +Y, -Y, +Z, -Z`). The shader
 reconstructs the view direction from `inv_view_proj`, applies
-`SkyboxOrientation` (degrees, `XYZ` Euler) as the inverse rotation, samples the
-cube and squares the texel:
+`SkyboxOrientation` (degrees, `XYZ` Euler) as the inverse rotation, enables
+the top/bottom tint and samples the cube:
 
 ```text
-sampled = texture(cube, inverse(orientation) * direction)
-sky = sampled.rgb^2
+sky_dir = inverse(orientation) * direction
+tint    = mix(bottom, top, clamp(sky_dir.y, 0, 1))
+sampled = texture(cube, sky_dir) * tint
+sky     = sampled.rgb^2
 ```
 
-The square is the same gamma-2 decode the reference sky fragment shader
-performs before its exposure scale. `SunTextureId`/`MoonTextureId` are drawn
-as tangent-plane sprites at `SunAngularSize`/`MoonAngularSize`; the tangent
-basis is built from the celestial direction. Stars use the deterministic
-`star_sheet` and a density threshold `1 - StarCount/45000`. When faces are
-missing the procedural gradient from `rendering.md` §3.13 stands in, with the
-same celestial rules. The default face references and sun/moon images are the
+`SkyVS`/`AdvSkyVS` multiply each face by
+`mix(color2, color1, clamp(world_y / 1700, 0, 1))` before `SkyFS`/`AdvSkyFS`
+square the texel, so the tint is applied in gamma space and the square is the
+same gamma-2 decode the reference performs before its exposure scale. The
+tint's height gradient uses the rotated (skybox-space) direction, so
+`SkyboxOrientation` turns the gradient with the sky. The procedural gradient
+from `rendering.md` §3.13 multiplies by `tint^2` and remains the fallback when
+faces are missing.
+
+The two tint colours come from the pinned client's two time-of-day colour
+sequences (recovered from the `0.750.0.7502041` binary's sky-colour compute;
+the sequences are keyframes in seconds). Every keyframe is interpolated
+linearly; the entries marked with `B` are multiplied by `Lighting.Brightness`
+(the client scales its night-ambient entries by that value), the others are
+fixed:
+
+| Clock | Top (upper sequence) | Bottom (lower sequence) |
+|:--|:--|:--|
+| 00:00 | `(0.20, 0.20, 0.20) B` | `(0.10, 0.10, 0.10) B` |
+| 03:00 | — | `(0.20, 0.20, 0.20) B` |
+| 04:00 | `(0.10, 0.10, 0.10) B` | `(0.20, 0.15, 0.28)` |
+| 05:00 | `(0.07, 0.07, 0.10) + (0.10) B` | — |
+| 05:30 | `(0.20, 0.15, 0.01) + (0.10) B` | `(0.40, 0.30, 0.30)` |
+| 06:00 | `(0.20, 0.15, 0.01) + (0.10) B` | `(0.30, 0.20, 0.30)` |
+| 06:30 | `(1, 1, 1)` | `(1, 1, 1)` |
+| 17:30 | `(1, 1, 0.40) + (0.10 blue) B` | `(1, 1, 1)` |
+| 18:00 | `(0.20, 0.05, 0.00) + (0.10) B` | `(0.40, 0.30, 0.20)` |
+| 18:20 | `(0.10, 0.10, 0.10) B` | `(0.30, 0.20, 0.30)` |
+| 20:00 | — | `(0.30, 0.20, 0.30)` |
+| 21:00 | — | `(0.20, 0.20, 0.20) B` |
+| 24:00 | `(0.20, 0.20, 0.20) B` | `(0.10, 0.10, 0.10) B` |
+
+`(0.10) B` in the top column scales all three channels; the 17:30 entry
+scales only blue. `sky_tint.rs` evaluates the sequences and
+`gpu/uniforms.rs` packs the resulting top/bottom colours into unread `.w`
+components of the frame uniforms, so the uniform layout is unchanged.
+
+`SunTextureId`/`MoonTextureId` are drawn as camera-facing tangent-plane
+sprites at `SunAngularSize`/`MoonAngularSize`; the tangent basis is built from
+the camera's world right/up axes, matching the host-built billboards the
+reference transforms in `AdvSunVS`. When no image is loaded the sprite is a
+procedural disc, so the sun and moon appear without a content package. Stars
+follow `AdvStarsFS`/`AdvStarsVS`: the reference draws two-pixel camera-facing
+sprites with a per-star colour; `sky.wgsl` derives one candidate per
+equal-area sphere cell, thresholds presence at
+`StarCount / 512^2`, draws a one-pixel-radius disc from the direction's
+screen-space derivative, and modulates it with a per-star hash brightness and
+a slow twinkle. Stars fade in by `clamp(-sun.y / 0.1, 0, 1)` and rotate with
+`SkyboxOrientation` because the field lives in skybox space. The reference's
+star opacity is carried by its per-star vertex colour, so the twinkle has no
+shader time term; our visual clock comes from the renderer's accumulated
+water animation time. The default face references and sun/moon images are the
 reflection defaults (`rbxasset://textures/sky/sky512_*.tex`,
-`rbxasset://sky/sun.jpg`, `rbxasset://sky/moon.jpg`), loaded at runtime from the
-content packages and never committed.
+`rbxasset://sky/sun.jpg`, `rbxasset://sky/moon.jpg`), loaded at runtime from
+the content packages and never committed.
 
 An `Atmosphere` veils the horizon by `Haze` (hardness from `Offset`) and adds
 `Glare * cos(sun)^32`; the fog path is unchanged. Evidence:
 `sky_cubemap_samples_the_face_for_the_view_direction` renders six solid face
-colours and checks the +Z, -Z and 180°-rotated samples, and
-`target/headless/materials/materials-after.png` shows the default skybox.
+colours and checks the +Z, -Z and 180°-rotated samples;
+`gpu_sky_tint_stars_and_celestial_capture` writes
+`target/headless/sky/{default,tint-*,night-star-0,night-star-3000,sun,sun-fallback,moon}.png`
+and checks the three-elevation tint against `tonemap_channel(tint^2)`, the
+`StarCount` 0/3000 difference, the red/blue halves of a camera-aligned sun
+texture, and the procedural sun. `material-after.png` shows the default
+skybox. At 05:30 the white-cubemap capture's centre pixel is
+`(132, 92, 92)`, `(113, 82, 52)` and `(92, 71, 15)` at elevations 0°, 30°
+and 90°; those are `tonemap(tint^2)` within two bytes per channel. The
+environment-reflection path (`scene.wgsl`/`terrain.wgsl`) still samples the
+untinted cube; only the visible sky pass applies the tint.
 
-Differs by: no top/bottom gradient tint pass and no cloud model; the procedural
-fallback's exact colours remain rustblox choices.
+Cost at 1280x720 release: the ignored `gpu_sky_star_field_cost` benchmark
+renders the full night-sky frame 60 times for `StarCount` 0 and 3000. The
+measured difference is within the ±0.7 ms run-to-run variance (several runs:
+-0.22 ms, -0.67 ms, +0.10 ms); the nine cell probes and the tint arithmetic
+stay well inside the frame budget. The renderer's per-frame profile in the
+same build keeps the steady-state render phase around 0.4-2.5 ms.
+
+Differs by: no volumetric cloud model; the procedural fallback's exact
+gradient colours remain rustblox choices.
 
 ### 2.12 Material maps and `MaterialVariant`
 
@@ -720,9 +783,9 @@ targets plus the four mip levels), a 16.0 MB reduction.
 
 ## 5. Gaps and open questions
 
-1. **Sky tint and clouds.** The reference's `SkyFS` also tints the faces by a
-   top/bottom gradient; rustblox approximates that with the atmosphere veil.
-   The reference's volumetric cloud model (`CloudsVS`/`CloudsCompFS`) is still
+1. **Clouds.** The sky tint gradient, procedural star field and
+   `SunTextureId`/`MoonTextureId` sprites are implemented (§2.11). The
+   reference's volumetric cloud model (`CloudsVS`/`CloudsCompFS`) is still
    unimplemented, although the default skybox face images themselves already
    contain the stock cloud layer.
 2. **Colour matrix — resolved, with caveats.** `ImageProcessFS`'s 3×3 matrix
