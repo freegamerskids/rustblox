@@ -1041,6 +1041,8 @@ Additional rows outside the committed matrix (throwaway probes, same
 protocol): all four built-in early keys at `kex = 0`; the percent-decoded
 base64 **text** of both join keys truncated to 32 bytes; the RUPP endpoint TLV
 set to the relay address; an unconnected ping after OCR1 (no answer). All
+silent. KDF alternatives with the document key — the opposite transcript
+(`DH ‖ peer ‖ own`), `SHA-512(DH)` only, and sealing with `K_a` — were also
 silent. Endpoint enumeration is complete: the UDMUX address on `NetStackPort`,
 the UDMUX port with `NetStackTokenValue`, and the private
 `MachineAddress:ServerPort` dialled bare all fail before Reply 1; only
