@@ -958,13 +958,18 @@ fn dispatch_event(
     match event {
         NetworkEvent::PlayerAdded(player) => {
             fire_players_signal(lua, host, "PlayerAdded", player, None)?;
-            if let Some(instance) = host.borrow().instance(player) {
+            // The lookup must not borrow while the hook runs: an `if let`
+            // over a `Ref` keeps the borrow for the whole body, and creating
+            // or destroying the chat objects inside it re-enters the host.
+            let instance = host.borrow().instance(player);
+            if let Some(instance) = instance {
                 crate::textchat::on_player_added(host, &instance);
             }
             Ok(())
         }
         NetworkEvent::PlayerRemoving { player, reason } => {
-            if let Some(instance) = host.borrow().instance(player) {
+            let instance = host.borrow().instance(player);
+            if let Some(instance) = instance {
                 crate::textchat::on_player_removing(host, &instance);
             }
             fire_players_signal(lua, host, "PlayerRemoving", player, Some(reason))
