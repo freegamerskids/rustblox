@@ -442,6 +442,7 @@ fn a_windowed_live_play_presents_frames() {
         content_dir: None,
         fetch_assets: false,
         asset_cache_dir: "rbx-assets-cache".into(),
+        user_id: None,
         content_packages: false,
         content_cache_dir: "rbx-corescripts-cache".into(),
         client_version: None,

@@ -2159,6 +2159,7 @@ dependencies = [
  "rbx-services",
  "rbx-terrain",
  "rbx-variant",
+ "serde",
  "serde_json",
  "sha2",
  "ureq",

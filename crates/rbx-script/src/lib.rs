@@ -34,6 +34,7 @@ mod frame;
 mod globals;
 mod gui_api;
 mod host;
+mod humanoid_api;
 mod input;
 mod instance_api;
 mod metadata;
@@ -71,7 +72,10 @@ pub use audio::{
 pub use camera_api::{
     CameraProjection, CameraViewport, MAX_FIELD_OF_VIEW, MIN_FIELD_OF_VIEW, ProjectedCameraPoint,
 };
-pub use character::{CharacterError, CharacterService, PropertyOutcome, PropertyWrite};
+pub use character::{
+    AvatarInfoValue, CharacterError, CharacterService, DescriptionFields, PropertyOutcome,
+    PropertyWrite,
+};
 pub use client_settings::{
     CLIENT_SETTINGS_BASE, ClientSettings, DEFAULT_SETTINGS_TTL_SECS, MAX_SETTINGS_BYTES,
     PC_DESKTOP_CLIENT, SettingEntry, SettingsError, SettingsOptions, SettingsResponse,

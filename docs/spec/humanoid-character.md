@@ -31,8 +31,10 @@ This spec covers:
 - a rustblox-original default character: primitive parts, stated sizes, stated
   joints and stated colours, used when a player has no custom character;
 - `HumanoidDescription` at the level of its stored fields, the apply/reset
-  operations, colours, scales, accessory and emote bookkeeping, and the fact
-  that rustblox never downloads a Roblox asset;
+  operations, colours, scales, accessory and emote bookkeeping;
+- real avatar loading: the public avatar API documents, the R15 and R6 rigs
+  from the runtime `content-avatar` package, body-part meshes, faces, 2D
+  clothing compositing and rigid accessories;
 - the player character lifecycle: `Players.CharacterAutoLoads`,
   `Players.RespawnTime`, `Player:LoadCharacter` / `LoadCharacterAsync`, the
   event order, character removal and respawn, `Player.Character`,
@@ -59,8 +61,10 @@ Out of scope:
   and focus policy;
 - `Terrain` water voxels beyond the `WaterAt(point)` predicate in 3.6.7, seat
   and vehicle physics beyond the `SeatPart` link, tool equipping, pathfinding,
-  avatar asset delivery, mesh deformation, facial animation, layered clothing
-  and `AnimationTrack` playback from fetched assets;
+  mesh deformation, facial animation, layered clothing and
+  `AnimationTrack` playback from fetched assets. Avatar asset delivery is
+  covered by 3.15, but only for public assets: authenticated content is a
+  typed failure;
 - `PlayerGui`, `Backpack`, `PlayerScripts` and `StarterCharacterScripts`
   content semantics except where the lifecycle explicitly clears or clones
   them.
@@ -106,6 +110,10 @@ committed and no description text is copied.
 | C7 | Developer Forum, *How to disable half stepping on part?*: <https://devforum.roblox.com/t/how-to-disable-half-stepping-on-part/4167151> | Humanoids step over small vertical obstructions |
 | C8 | Developer Forum, *After a few minutes Humanoid:ChangeState(Jumping) stops working*: <https://devforum.roblox.com/t/after-a-few-minutes-humanoidchangestateenumhumanoidstatetypejumping-stops-working/2336541> | `Jump` is a one-shot request that resets to `false` immediately after being consumed |
 | C9 | `robloxapi.github.io` reference mirror, `Humanoid` and `HumanoidDescription` pages: <https://robloxapi.github.io/ref/class/Humanoid.html>, `.../HumanoidDescription.html` | Default values that the narrative pages do not state (used as a cross-check, not as code) |
+| C10 | Public avatar web API, `GET https://avatar.roblox.com/v2/avatar/users/{userId}/avatar` and `/v1/users/{userId}/avatar`, observed 2026-12-12 | Document fields: `scales`, `playerAvatarType`, `bodyColor3s`, `bodyColors`, `assets[].assetType`, `defaultShirtApplied`, `defaultPantsApplied`, `emotes[]` |
+| C11 | Public asset delivery, `GET https://assetdelivery.roblox.com/v1/asset?id={id}` | Body-part, face, clothing-descriptor and accessory containers; an unauthenticated request for a restricted asset answers HTTP 200 with a JSON `code: 11` error body, a typed failure |
+| C12 | `content-avatar.zip` from the pinned deploy manifest (runtime package, never committed) | Rig templates `character.rbxm` / `characterR15.rbxm`, the `compositing/*.mesh` unwrap meshes, and the classic `textures/face.png` reference |
+| C13 | Roblox Creator Hub, `Players:GetCharacterAppearanceInfoAsync` and `Players:CreateHumanoidModelFromDescriptionAsync` pages: <https://create.roblox.com/docs/reference/engine/classes/Players> | The returned appearance dictionary shape and the model-creation contract |
 
 ## 3. Behaviour
 
@@ -1088,7 +1096,7 @@ from `T1`; the meanings are from `S1`/`S3`, re-expressed here.
 | `DepthScale` | `float` | `1` | R15 depth multiplier; no geometric effect on R6. |
 | `HeadScale` | `float` | `1` | Head-size multiplier; on R6 no geometric effect. |
 | `HeightScale` | `float` | `1` | R15 height multiplier; no geometric effect on R6. |
-| `ProportionScale` | `float` | `0` | Clamped to `[0,1]`; R15 only, and only when `BodyTypeScale > 0`. |
+| `ProportionScale` | `float` | `1` | Clamped to `[0,1]`; R15 only, and only when `BodyTypeScale > 0`. The dump records `1`; the older mirror lists `0`. |
 | `WidthScale` | `float` | `1` | R15 width multiplier; no geometric effect on R6. |
 | `Head`, `Torso`, `LeftArm`, `RightArm`, `LeftLeg`, `RightLeg` | `int64` | `0` | Opaque body-part asset IDs. Stored and reported; never fetched. |
 | `HeadColor`, `TorsoColor`, `LeftArmColor`, `RightArmColor`, `LeftLegColor`, `RightLegColor` | `Color3` | `(0,0,0)` | Body-part colours. 3.9.3. |
@@ -1103,9 +1111,12 @@ from `T1`; the meanings are from `S1`/`S3`, re-expressed here.
 | `ResetIncludesBodyParts` | `bool` | `false` | Hidden; exposed for serialization only. |
 | `NumberEmotesLoaded` | `int` | `0` | Hidden read-only count of non-empty emote names. |
 
-The default scale values (`0.3, 1, 1, 1, 0, 1`) come from the reference
-mirror `C9`; the narrative pages do not state them. They are the canonical
-values of this spec.
+The default scale values (`0.3, 1, 1, 1, 1, 1` in property order
+`BodyTypeScale`, `DepthScale`, `HeightScale`, `ProportionScale`,
+`WidthScale`, `HeadScale`) come from the 0.750 dump (`T1`); the reference
+mirror `C9` lists `ProportionScale = 0`. They are the canonical values of this
+spec, and 3.9.4 and 3.15.3 keep the distinction between stored and applied
+scales.
 
 #### 3.9.2 Applying a description
 
@@ -1168,23 +1179,23 @@ Scales:
   those values directly has the same geometric effect when
   `AutomaticScalingEnabled` is true.
 
-#### 3.9.4 Asset IDs and the no-download rule
+#### 3.9.4 Asset IDs and avatar content
 
-**rustblox choice.** rustblox never downloads an asset from `roblox.com`,
-`rbxassetid://`, `rbxthumb://` or any other Roblox URL. A `HumanoidDescription`
-is a data record:
+**Decision (2026-12-12, owner).** `rbx-assets` may fetch public content from
+Roblox's asset delivery service at runtime. Fetched content never enters git,
+test fixtures or a release bundle; the cache directory is gitignored. See
+3.15 for the avatar pipeline that consumes the IDs.
 
-- body-part, face, clothing, accessory and animation IDs are validated only
-  for type (`int64` or comma-separated decimal list) and stored;
-- applying a description does not create a `MeshPart`, `Decal`, `Shirt`,
-  `Pants`, `Accessory` or `Animation` for an ID;
-- the default character keeps its primitive-part geometry and its procedural
-  animation;
-- an `Accessory` instance that a place itself supplies can be attached by
-  `AddAccessory`; that is place content, not a downloaded asset.
-
-An implementation may add a local, place-supplied asset resolver later; it
-must not fall back to a Roblox CDN.
+- Body-part, face, clothing, accessory and animation IDs are typed
+  (`int64` or comma-separated decimal list) and stored on the description.
+- Applying a description resolves the body-part and face IDs through the
+  content backend when one is installed and the asset is public. A missing
+  backend, a fetch failure or a restricted asset leaves the rig's own
+  geometry and the ID fields intact: the operation is best effort.
+- The default character is built from the runtime `content-avatar` package
+  when available and from the built-in primitive rig otherwise (3.15.2).
+- An `Accessory` instance that a place itself supplies can always be attached
+  by `AddAccessory`; that is place content and needs no fetch.
 
 #### 3.9.5 Accessories and emotes
 
@@ -1237,6 +1248,153 @@ description; `GetAppliedDescription()` is `nil` before that. A
 `HumanoidDescription` with the default black colour fields therefore paints
 the character black; this is the literal application of the defaults and is
 listed in open question 13.
+
+A player character built from an avatar document starts *with* an applied
+description: the joining player's document is converted into the same fields
+and applied before the model is parented (3.15.5). `GetAppliedDescription()`
+therefore returns those fields, not `nil`.
+
+### 3.15 Real avatar loading
+
+#### 3.15.1 Avatar documents
+
+`Players:GetHumanoidDescriptionFromUserId(userId)` and its `Async` spelling
+fetch the public avatar documents and return a new `HumanoidDescription`
+instance:
+
+- `v2/avatar/users/{id}/avatar` carries `scales`
+  (`bodyType`, `head`, `height`, `proportion`, `depth`, `width`),
+  `playerAvatarType` (`"R15"` or `"R6"`), `bodyColor3s` (six `RRGGBB`
+  strings), `assets` (`id`, `name`, `assetType.id`/`name`),
+  `defaultShirtApplied`, `defaultPantsApplied` and `emotes`
+  (`name`, `assetId`, `position`).
+- `v1/users/{id}/avatar` carries the `bodyColors` BrickColor ids. It is
+  requested after the v2 document; a failure is not fatal.
+
+`assetType.id` maps to the description fields:
+
+| Asset type id | Field |
+|:--------------|:------|
+| 17 `Head`, 79 `DynamicHead` | `Head` |
+| 27 `Torso` | `Torso` |
+| 29 `LeftArm`, 28 `RightArm`, 30 `LeftLeg`, 31 `RightLeg` | the matching limb id |
+| 18 `Face` | `Face` |
+| 11 `Shirt`, 12 `Pants`, 2 `TShirt` | `Shirt`, `Pants`, `GraphicTShirt` |
+| 41 `HairAccessory`, 8 `Hat`, 46 `Back`, 45 `Front`, 47 `Waist`, 43 `Neck`, 44 `Shoulder`, 42/57/58/76/77 other accessories | the matching accessory list |
+| 55 `WalkAnimation`, 53 `Run`, 52 `Jump`, 50 `Fall`, 48 `Climb`, 51 `Idle`, 54 `Swim`, 78 `Mood` | the matching animation id |
+
+`emotes` fills `EmotesDataInternal` and `EquippedEmotesDataInternal` with the
+same records the emote methods return.
+
+`Players:GetCharacterAppearanceInfoAsync(userId)` returns the documented
+dictionary built from the same documents: `assets` (array of
+`{id, assetType = {name, id}, name}`), `bodyColors` (BrickColor ids),
+`bodyColor3s` (hex strings), `defaultShirtApplied`, `defaultPantsApplied`,
+`emotes` (`{name, assetId, position}`), `playerAvatarType` and `scales`
+(`bodyType`, `head`, `height`, `proportion`, `depth`, `width`).
+
+Both methods yield in the official engine. rustblox performs the request
+synchronously and returns the result in the same call; a failure raises an
+error, as the public pages require.
+
+#### 3.15.2 Rigs
+
+The R15 rig is `rbxasset://avatar/characterR15.rbxm` and the R6 rig is
+`rbxasset://avatar/character.rbxm`, read from the runtime `content-avatar`
+package. The R15 template is a 15-part `MeshPart` body with the standard
+`*RigAttachment` sockets and fifteen `Motor6D`s; the R6 template is the seven
+classic parts with accessory sockets, authored facing `+Z`, and rustblox
+rotates the whole model by 180 degrees so the engine's `-Z` facing convention
+holds.
+
+With no package (offline, or fetching disabled) the engine builds the same
+topology from primitives: 16 R15 parts (including `HumanoidRootPart`), the
+fifteen standard joints derived from the recorded rest pose, and the same
+attachment names; the R6 fallback is the seven classic parts with the six
+`RootJoint`/`Neck`/shoulder/hip joints.
+
+Body-part asset IDs replace the matching rig parts: `MeshId`, `TextureID`,
+`Size` and the part's attachments are copied from the asset model, then every
+joint is rebuilt from the `*RigAttachment` pairs (`Root`, `Waist`, `Neck`,
+the three joints per arm and per leg). A `Head` asset may be a `SpecialMesh`
+container (a dynamic head): its mesh, texture and attachment positions are
+applied to the head's `SpecialMesh`. A body package that cannot be fetched
+leaves the base rig in place.
+
+#### 3.15.3 Scales
+
+Applying a description writes the six scale `NumberValue`s under the
+Humanoid. On R15 with `AutomaticScalingEnabled`, `HeightScale`, `WidthScale`
+and `DepthScale` multiply the `Y`, `X` and `Z` of every body part except the
+root and head, and `HeadScale` multiplies the head uniformly. Attachment
+positions and joint `C0`/`C1` translations scale with their part, then the
+joint chain is re-laid from the root, so the rig stays connected.
+
+The base values come from the rig's recorded `OriginalSize`/`OriginalPosition`
+values, which are created on first use. Re-applying a description is
+therefore idempotent. `BodyTypeScale` and `ProportionScale` are stored and
+reported but do not change geometry (open question 14). R6 has no geometric
+scaling.
+
+#### 3.15.4 Colours, face, clothing and accessories
+
+- `HeadColor`, `TorsoColor`, `LeftArmColor`, `RightArmColor`,
+  `LeftLegColor` and `RightLegColor` set `Color` and the nearest
+  `BrickColor` on the corresponding R6 part or R15 part group. The original
+  colour is recorded once for `ApplyDescriptionReset`.
+- The head's `face` `Decal` gets the description's `Face` asset
+  (`rbxassetid://…`) or the classic `rbxasset://textures/face.png` when the
+  field is zero.
+- Each non-zero clothing id creates a `Shirt`, `Pants` or `ShirtGraphic`
+  instance under the character. The descriptor's atlas content is loaded from
+  the asset model when possible.
+- A description apply destroys and re-adds the character's `Accessory`
+  instances from the rigid accessory lists. Each accessory is welded to the
+  first same-named attachment on a character part and reports its
+  `AccessoryType`.
+
+2D clothing is drawn as follows:
+
+- **R15.** The `compositing/R15Composit{Torso,LeftArm,RightArm}Base.mesh`
+  unwraps and the shirt/pants atlases are composited on the CPU into a
+  texture per part group (torso, left arm, right arm). Legs reuse the arm
+  unwrap with the leg strips of the atlas (a 0.494 `u` shift). Unclothed
+  pixels keep the part's body colour; a `ShirtGraphic` adds the torso-front
+  T-shirt quad. The textures are cached on the model and invalidated by a
+  signature of the atlases and group colours.
+- **R6.** Each block face draws one overlay per layer from the classic atlas
+  rectangles: pants first, the shirt over them and the T-shirt last, with a
+  small depth separation. The rectangles are the front, back, top, bottom and
+  side regions of the classic templates; the left side of the atlas holds the
+  character's right limbs and vice versa.
+- The renderer draws decals as thin, alpha-blended surface overlays: the
+  texture alpha composites over the part (the classic face is a black
+  smiley on a transparent background). `Decal.Transparency`, `Color3`,
+  `ZIndex` and the UV transform still apply.
+
+Layered clothing is out of scope: `AccessoryBlob` is stored and returned by
+the description methods but never rendered.
+
+#### 3.15.5 Spawning and model creation
+
+- `Players:CreateHumanoidModelFromDescription(description, rigType)` builds a
+  detached model with the requested rig and the description applied.
+  `CreateHumanoidModelFromUserId(userId)` fetches the user's document and uses
+  its `playerAvatarType` for the rig.
+- `Player:LoadCharacterWithHumanoidDescription(description)` stores the
+  description, then runs the normal load; the character is built from the
+  description (its rig defaults to R15 unless the player's document was
+  fetched, which supplies the rig type) and the description is applied before
+  the model is parented.
+- A spawned player character uses the joining player's document when the host
+  nominated that player's public user id (`--user-id`, or the id from the
+  authenticated session). Every other in-process player is a local stand-in:
+  it keeps the built-in default rig, so an offline session never fetches an
+  unrelated public user. A `StarterCharacter` replaces the avatar entirely.
+- The avatar cache is `<asset-cache-dir>/avatar-api/v1/users/<id>.json`, with
+  a 24 hour freshness window. A cached document is used when fetching is
+  disabled; the network is only contacted when the document is stale and
+  fetching is enabled. Restricted content is a typed failure, never retried.
 
 ### 3.10 Character lifecycle
 
@@ -2173,6 +2331,23 @@ at yaw 0.
 | D11 | `SetAccessories` with a layered entry `{Order=1, AssetId=7, ...}`, `includeRigidAccessories=false` | `GetAccessories(false)` returns the layered entry; no rigid property changed |
 | D12 | `SetAccessories` with a rigid entry having no `Order`, `includeRigidAccessories=true` | the matching `*Accessory` string contains the ID |
 
+### 4.12 Avatars
+
+| ID | Setup | Expected |
+|:---|:------|:---------|
+| V1 | `GetHumanoidDescriptionFromUserId(156)` (R6, public) | `playerAvatarType` supplies R6; `TorsoColor` is the document's hex colour; the face decal exists |
+| V2 | `GetCharacterAppearanceInfoAsync(1)` | `assets` has one table per equipped asset with `assetType.name`; `scales.head == 1`; `bodyColors` and `bodyColor3s` are present |
+| V3 | `CreateHumanoidModelFromDescription(d, R15)` | detached model with `UpperTorso`/`LowerTorso`, 15 `Motor6D`s, `Humanoid.RigType == R15` |
+| V4 | `CreateHumanoidModelFromDescription(d, R6)` | seven classic parts and `RootJoint`/`Neck`/shoulder/hip joints |
+| V5 | `ApplyDescription` with `HeightScale = 2` on a native R15 rig | every body part's `Size.Y` doubles; joints stay connected; the head keeps its size |
+| V6 | Apply the same description twice | second apply changes nothing (the recorded originals are used) |
+| V7 | `ApplyDescription` with `HeadColor = (1,0,0)` | `Head.Color` red; `ApplyDescriptionReset` with the default description restores the recorded colour |
+| V8 | A native R6 rig with a shirt whose atlas is available | six clothing overlays on the torso, one per face, with the classic atlas rectangles |
+| V9 | A native R15 rig with a shirt and the compositing mesh | torso and arm part textures baked from the atlas; a re-apply rebakes only when the atlas or colours change |
+| V10 | `--user-id` names a public R15 account | the first in-process player's `UserId` is that id and the spawned character is that avatar; a second local player keeps the default rig |
+| V11 | A `StarterCharacter` in `StarterPlayer` | the avatar document is ignored and the starter model is used |
+| V12 | Restricted clothing asset | the `Shirt` descriptor is created with the raw id, no fetch is retried, and the character still spawns |
+
 ## 5. Open questions
 
 1. **Jump impulse and gravity ordering.** The public material says
@@ -2284,18 +2459,22 @@ at yaw 0.
 
 ## 6. Non-goals and compatibility notes
 
-- **No Roblox assets.** This spec defines a primitive-part character and
-  procedural poses. It does not include a Roblox mesh, texture, face,
-  clothing, accessory, sound or animation. A build with no Roblox asset
-  server still has a playable default character.
-- **No vendored Roblox scripts or assets.** The default camera, controls and
-  animation are native unless the selected runtime source provides Roblox's
-  own scripts; those are loaded from a client install or the git-ignored
-  cache, never committed. The runtime `Animate` model's animation IDs are
-  fetched through asset delivery under the normal public-asset policy.
-- **Asset fetching is runtime-only.** `HumanoidDescription` IDs and
-  `Animation` IDs are stored data; default animation content is requested only
-  when the asset-delivery host is enabled. No fetched bytes are committed.
+- **No Roblox assets in the repository.** The real avatar path reads rigs,
+  meshes, textures and clothing from the runtime `content-avatar` package and
+  asset delivery, and never commits them. A build with no cache and no
+  network still has a playable default character (the primitive rig).
+- **Roblox scripts are optional runtime content.** The default camera,
+  controls and animation are native unless the selected `--playerscripts`
+  source provides Roblox's own `PlayerScripts` and character scripts; those
+  are loaded from a client install or the git-ignored cache, never committed.
+  The runtime `Animate` model's animation IDs are fetched through asset
+  delivery under the normal public-asset policy.
+- **Best-effort fetching.** Avatar body parts, faces, clothing and
+  accessories are fetched only for public assets. A restricted or missing
+  asset is skipped; the description keeps its IDs. `HumanoidDescription` IDs
+  and `Animation` IDs are stored data; avatar and default animation content is
+  requested only when the asset-delivery host is enabled. No fetched bytes are
+  committed.
 - **Physics boundary.** The Humanoid sets velocities and consumes contacts;
   the solver remains authoritative for collisions, friction and gravity. A
   custom `Workspace.Gravity` changes the jump apex and the fall time exactly
@@ -2400,8 +2579,20 @@ consumes.
   seams they read remain `CharacterSystem::state_of`,
   `Humanoid:GetRelativeVelocityAtFloor`, the ordinary `Motor6D` instances and
   `Humanoid.CameraOffset`.
-- `HumanoidDescription` and the animation-track members remain later work; the
-  default rig carries no description and no asset reference.
+- `player::engine::avatar` owns the avatar documents, cache and network
+  transport, the R15/R6 rig builders, body-part replacement, scales and
+  accessory welding. `player::engine::avatar_clothing` owns the 2D clothing
+  bake and the R6 atlas rectangles. `rbx-script`'s `humanoid_api` owns the
+  `HumanoidDescription`, `Humanoid` appearance and `Players` avatar methods.
+- The decal renderer draws overlays as thin, alpha-blended blocks; the scene
+  mapper bakes R15 clothing lazily and caches it on the model referent, so a
+  replicated client character gets its own correct bake.
+- Known gaps: restricted assets cannot load without account authentication
+  (typed failures, no retry); layered clothing is never rendered; the R6
+  overlay rectangles are an approximation that does not rotate the atlas
+  regions for the top and bottom faces; dynamic heads only apply when their
+  mesh container is public; the avatar methods are synchronous rather than
+  yielding.
 
 ### 8.4 Additive physics hooks
 

@@ -814,7 +814,7 @@ impl GpuRenderer {
         let size = item.geometry.size();
         let corners = face_corners(decal.face, size);
         let normal = face_normal_direction(decal.face);
-        let offset = normal * 0.001;
+        let offset = normal * (0.001 + decal.depth_bias);
         let positions: Vec<_> = corners.iter().map(|corner| *corner + offset).collect();
         let normals = vec![normal; 4];
         let uvs = decal.uvs.to_vec();
@@ -903,7 +903,9 @@ impl GpuRenderer {
                 casts: false,
                 decals: Vec::new(),
             },
-            transparent: decal.alpha < 1.0,
+            // Decals are surface overlays: their texture alpha blends over the
+            // part even when the instance's own `Transparency` is zero.
+            transparent: true,
         })
     }
 
@@ -1024,9 +1026,20 @@ impl GpuRenderer {
             pass.set_bind_group(2, &*draw.texture, &[]);
             set_mesh(&mut pass, draw);
         }
-        for draw in opaque {
+        // Decals are overlays on their part, independent of which pass the
+        // part's own surface uses. A decal with texture alpha blends in the
+        // transparent phase.
+        for draw in opaque.iter().chain(transparent.iter()) {
             for decal in draw.decals.iter().filter(|decal| !decal.transparent) {
                 pass.set_pipeline(pipeline_for(&self.pipelines.scene, &decal.draw, false));
+                pass.set_bind_group(1, &decal.draw.bind_group, &[]);
+                pass.set_bind_group(2, &*decal.draw.texture, &[]);
+                set_mesh(&mut pass, &decal.draw);
+            }
+        }
+        for draw in opaque.iter().chain(transparent.iter()) {
+            for decal in draw.decals.iter().filter(|decal| decal.transparent) {
+                pass.set_pipeline(pipeline_for(&self.pipelines.scene, &decal.draw, true));
                 pass.set_bind_group(1, &decal.draw.bind_group, &[]);
                 pass.set_bind_group(2, &*decal.draw.texture, &[]);
                 set_mesh(&mut pass, &decal.draw);
@@ -1042,12 +1055,6 @@ impl GpuRenderer {
             pass.set_bind_group(1, &draw.bind_group, &[]);
             pass.set_bind_group(2, &*draw.texture, &[]);
             set_mesh(&mut pass, draw);
-            for decal in draw.decals.iter().filter(|decal| decal.transparent) {
-                pass.set_pipeline(pipeline_for(&self.pipelines.scene, &decal.draw, true));
-                pass.set_bind_group(1, &decal.draw.bind_group, &[]);
-                pass.set_bind_group(2, &*decal.draw.texture, &[]);
-                set_mesh(&mut pass, &decal.draw);
-            }
         }
         for draw in terrain.iter().filter(|draw| draw.water) {
             pass.set_pipeline(&self.pipelines.terrain_water);

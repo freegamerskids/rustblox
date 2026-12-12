@@ -16,8 +16,8 @@ use player::client::{
 };
 use player::engine::auth::{self, JobId, PlaceTarget, TicketProvider};
 use player::engine::{
-    self, ClientPackageConfig, ContentConfig, ContentHost, Engine, EngineError, RemoteConfig,
-    ServicesConfig, ServicesHost, Session,
+    self, AvatarConfig, AvatarHost, ClientPackageConfig, ContentConfig, ContentHost, Engine,
+    EngineError, RemoteConfig, ServicesConfig, ServicesHost, Session,
 };
 use rbx_assets::ClientVersion;
 use rbx_coregui::CoreScriptOrigin;
@@ -71,6 +71,7 @@ Run options:
   --content-dir <DIR>  Local content directory (default <place-directory>/content)
   --fetch-assets <on|off>  Fetch public assets from Roblox (default on for play, off otherwise)
   --asset-cache-dir <DIR>  Asset cache directory (default ./rbx-assets-cache)
+  --user-id <ID>     Public Roblox user whose avatar the first player receives
   --content-packages <on|off>  Fetch official client content packages on demand
                      (default on for play, off otherwise)
   --content-cache-dir <DIR>  Client package cache (default ./rbx-corescripts-cache)
@@ -124,6 +125,7 @@ Session options:
   --content-dir <DIR>  Local content directory (default <place-directory>/content)
   --fetch-assets <on|off>  Fetch public assets from Roblox (default on for play, off otherwise)
   --asset-cache-dir <DIR>  Asset cache directory (default ./rbx-assets-cache)
+  --user-id <ID>     Public Roblox user whose avatar the first player receives
   --content-packages <on|off>  Fetch official client content packages on demand
                      (default on for play, off otherwise)
   --content-cache-dir <DIR>  Client package cache (default ./rbx-corescripts-cache)
@@ -172,6 +174,7 @@ Play options:
   --content-dir <DIR>  Local content directory (default <place-directory>/content)
   --fetch-assets <on|off>  Fetch public assets from Roblox (default on for play, off otherwise)
   --asset-cache-dir <DIR>  Asset cache directory (default ./rbx-assets-cache)
+  --user-id <ID>     Public Roblox user whose avatar the first player receives
   --content-packages <on|off>  Fetch official client content packages on demand
                      (default on for play, off otherwise)
   --content-cache-dir <DIR>  Client package cache (default ./rbx-corescripts-cache)
@@ -363,6 +366,7 @@ struct RunOptions {
     content_dir: Option<PathBuf>,
     fetch_assets: bool,
     asset_cache_dir: PathBuf,
+    user_id: Option<i64>,
     content_packages: bool,
     content_cache_dir: PathBuf,
     client_version: Option<ClientVersion>,
@@ -448,6 +452,7 @@ struct SessionOptions {
     content_dir: Option<PathBuf>,
     fetch_assets: bool,
     asset_cache_dir: PathBuf,
+    user_id: Option<i64>,
     content_packages: bool,
     content_cache_dir: PathBuf,
     client_version: Option<ClientVersion>,
@@ -547,6 +552,13 @@ fn execute_join(
     .map_err(CliError::Engine)?;
     let mut client =
         engine::live::LiveClient::connect_with_content(&ticket, content).map_err(CliError::Live)?;
+    let live_user = client.player_id();
+    install_avatar_host(
+        client.engine_mut(),
+        true,
+        Path::new("rbx-assets-cache"),
+        Some(live_user),
+    );
     writeln!(
         stdout,
         "joined: place_id={} player_id={} peer_id={} mtu={}",
@@ -684,6 +696,18 @@ fn write_live_output(
     Ok(())
 }
 
+/// Installs the avatar fetcher on one engine.
+fn install_avatar_host(
+    engine: &mut Engine,
+    fetch_assets: bool,
+    cache_dir: &Path,
+    identity: Option<i64>,
+) {
+    let mut host = AvatarHost::new(AvatarConfig::new(fetch_assets, cache_dir.to_path_buf()));
+    host.set_identity(identity);
+    engine.set_avatar_host(host);
+}
+
 /// Loads the place, boots the chosen script context and advances its frames,
 /// streaming captured output as it is produced.
 fn execute(
@@ -733,6 +757,13 @@ fn execute(
     }
     let mut engine = Engine::with_content(loaded.dom, options.kind, Rc::clone(&content))
         .map_err(CliError::Engine)?;
+    engine.context_mut().set_local_user_id(options.user_id);
+    install_avatar_host(
+        &mut engine,
+        options.fetch_assets,
+        &options.asset_cache_dir,
+        options.user_id,
+    );
     let service_config = options.services.config();
     if options.services.data_reset {
         engine::reset_data_root(&service_config.data_dir)
@@ -927,6 +958,9 @@ fn execute_session(
         .corescripts_source
         .as_ref()
         .map(|_| engine::bytecode_cache_dir(&options.content_cache_dir, &version));
+    let avatar_fetch = options.fetch_assets;
+    let avatar_cache = options.asset_cache_dir.clone();
+    let avatar_user = options.user_id;
     let mut session = Session::with_content_and_setups(
         loaded.dom,
         options.clients,
@@ -936,6 +970,8 @@ fn execute_session(
             server.install_services(services);
             server.set_locale(locale.clone());
             server.set_core_localizations(core_localizations.clone());
+            server.context_mut().set_local_user_id(avatar_user);
+            install_avatar_host(server, avatar_fetch, &avatar_cache, avatar_user);
         },
         |client| {
             if let Some(source) = corescripts_source.clone() {
@@ -950,6 +986,7 @@ fn execute_session(
             if let Some(settings) = client_settings.as_ref() {
                 client.context_mut().apply_client_settings(settings);
             }
+            install_avatar_host(client, avatar_fetch, &avatar_cache, None);
         },
     )
     .map_err(EngineError::from)
@@ -1216,6 +1253,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut content_dir: Option<PathBuf> = None;
     let mut fetch_assets: Option<bool> = None;
     let mut asset_cache_dir: Option<PathBuf> = None;
+    let mut user_id: Option<i64> = None;
     let mut content_packages: Option<bool> = None;
     let mut content_cache_dir: Option<PathBuf> = None;
     let mut client_version: Option<ClientVersion> = None;
@@ -1608,6 +1646,16 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                         asset_cache_dir =
                             Some(path_option(&mut args, inline, "--asset-cache-dir")?);
                     }
+                    "user-id" => {
+                        let value = option_value(&mut args, inline, "--user-id")?;
+                        let id = value
+                            .parse::<i64>()
+                            .map_err(|_| "--user-id expects a positive integer".to_owned())?;
+                        if id <= 0 {
+                            return Err("--user-id expects a positive integer".to_owned());
+                        }
+                        user_id = Some(id);
+                    }
                     "content-packages" => {
                         let value = option_value(&mut args, inline, "--content-packages")?;
                         content_packages = Some(match value.to_ascii_lowercase().as_str() {
@@ -1842,6 +1890,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 fetch_assets: fetch_assets.unwrap_or(true),
                 asset_cache_dir: asset_cache_dir
                     .unwrap_or_else(|| PathBuf::from("rbx-assets-cache")),
+                user_id,
                 content_packages: content_packages.unwrap_or(command == Command::Play),
                 content_cache_dir: content_cache_dir
                     .unwrap_or_else(|| PathBuf::from("rbx-corescripts-cache")),
@@ -1957,6 +2006,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 fetch_assets: fetch_assets.unwrap_or(true),
                 asset_cache_dir: asset_cache_dir
                     .unwrap_or_else(|| PathBuf::from("rbx-assets-cache")),
+                user_id,
                 content_packages: content_packages.unwrap_or(true),
                 content_cache_dir: headless_content_cache_dir,
                 client_version,
@@ -2037,6 +2087,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             content_dir,
             fetch_assets: fetch_assets.unwrap_or(true),
             asset_cache_dir: asset_cache_dir.unwrap_or_else(|| PathBuf::from("rbx-assets-cache")),
+            user_id,
             content_packages: content_packages.unwrap_or(true),
             content_cache_dir: content_cache_dir
                 .unwrap_or_else(|| PathBuf::from("rbx-corescripts-cache")),
@@ -2095,6 +2146,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             content_dir,
             fetch_assets,
             asset_cache_dir,
+            user_id,
             content_packages,
             content_cache_dir: content_cache_dir.clone(),
             client_version: client_version.clone(),
@@ -2115,6 +2167,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             content_dir,
             fetch_assets,
             asset_cache_dir,
+            user_id,
             content_packages,
             content_cache_dir: content_cache_dir.clone(),
             client_version: client_version.clone(),
@@ -2137,6 +2190,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 content_dir,
                 fetch_assets,
                 asset_cache_dir,
+                user_id,
                 content_packages,
                 content_cache_dir,
                 client_version,

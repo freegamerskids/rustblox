@@ -21,12 +21,13 @@ use rbx_dom::{Dom, Instance};
 use rbx_math::{CFrame, Vector3};
 use rbx_physics::PartId;
 use rbx_script::{
-    CharacterError, CharacterService, EventArg, PhysicsStep, PhysicsStepOutput, PropertyOutcome,
-    PropertyWrite, QueryFilter, ScriptContextKind, SignalEmission, SignalTarget,
-    WorldRaycastResult,
+    AvatarInfoValue, CharacterError, CharacterService, DescriptionFields, EventArg, PhysicsStep,
+    PhysicsStepOutput, PropertyOutcome, PropertyWrite, QueryFilter, ScriptContextKind,
+    SignalEmission, SignalTarget, WorldRaycastResult,
 };
 use rbx_variant::{EnumValue, Ref, Variant};
 
+use super::avatar::{self, AvatarHost};
 use super::character::state;
 use super::character::{self, CharacterConfig, SpawnFrame};
 use super::physics::PhysicsWorldProvider;
@@ -266,6 +267,10 @@ pub struct CharacterSystem {
     intent_camera_relative: bool,
     intent_root_yaw: Option<f32>,
     character_scripts: Option<Rc<super::character_scripts::CharacterScriptsSource>>,
+    avatar: Option<AvatarHost>,
+    content: Option<super::assets::SharedContentHost>,
+    applied_descriptions: HashMap<Ref, DescriptionFields>,
+    pending_descriptions: HashMap<Ref, DescriptionFields>,
 }
 
 impl std::fmt::Debug for CharacterSystem {
@@ -320,7 +325,30 @@ impl CharacterSystem {
             intent_camera_relative: false,
             intent_root_yaw: None,
             character_scripts: None,
+            avatar: None,
+            content: None,
+            applied_descriptions: HashMap::new(),
+            pending_descriptions: HashMap::new(),
         }
+    }
+
+    /// Installs the avatar fetcher used for spawning players and the
+    /// `Players` avatar methods.
+    pub fn set_avatar_host(&mut self, mut host: AvatarHost) {
+        if let Some(content) = &self.content {
+            host.set_content(Rc::clone(content));
+        }
+        self.avatar = Some(host);
+    }
+
+    /// Installs the content backend used for avatar rigs and assets.
+    pub fn set_content(&mut self, content: Option<super::assets::SharedContentHost>) {
+        if let Some(host) = &mut self.avatar
+            && let Some(content) = &content
+        {
+            host.set_content(Rc::clone(content));
+        }
+        self.content = content;
     }
 
     /// Installs the terrain value used by the swimming water sensor.
@@ -2452,6 +2480,23 @@ impl CharacterSystem {
             .as_ref()
             .and_then(|starter| starter.find_first_child("StarterCharacter", false));
         let custom = starter_character.is_some();
+        // The joining player's avatar: an explicit description from
+        // `LoadCharacterWithHumanoidDescription` wins, then the description
+        // fetched for the nominated user. A `StarterCharacter` replaces both.
+        let pending = self.pending_descriptions.remove(&player.referent());
+        let appearance = if custom {
+            None
+        } else {
+            self.avatar
+                .as_mut()
+                .and_then(|host| host.appearance_for_player(player_user_id(player)))
+        };
+        let avatar_rig = appearance.as_ref().map(|appearance| appearance.rig_type);
+        let description = pending.or_else(|| {
+            appearance
+                .as_ref()
+                .map(|appearance| appearance.description())
+        });
         let model = match starter_character {
             Some(starter) => {
                 let model = starter
@@ -2463,13 +2508,28 @@ impl CharacterSystem {
                 model.set_name(&name).map_err(character::reject)?;
                 model
             }
-            None => character::build_default_character(&dom, &name)?,
+            None => match &description {
+                Some(fields) => avatar::create_character(
+                    &dom,
+                    &name,
+                    avatar_rig.unwrap_or(1),
+                    fields,
+                    self.content.as_ref(),
+                )?,
+                None => character::build_default_character(&dom, &name)?,
+            },
         };
         let humanoid = character::find_humanoid(&model).ok_or_else(|| {
             CharacterError::Rejected(
                 "StarterCharacter has no Humanoid; no character was created".to_owned(),
             )
         })?;
+        if let Some(fields) = &description
+            && !custom
+        {
+            self.applied_descriptions
+                .insert(humanoid.referent(), fields.clone());
+        }
         let root = character::find_root(&model).ok_or_else(|| {
             CharacterError::Rejected("the character has no HumanoidRootPart".to_owned())
         })?;
@@ -3180,6 +3240,186 @@ impl CharacterService for CharacterSystem {
         self.load_character_into(&instance, &mut signals)?;
         Ok(signals)
     }
+
+    fn player_load_character_with_description(
+        &mut self,
+        player: Ref,
+        fields: &DescriptionFields,
+    ) -> Result<Vec<SignalEmission>, CharacterError> {
+        let Some(instance) = self.dom.instance(player) else {
+            return Err(CharacterError::InvalidArgument(
+                "LoadCharacterWithHumanoidDescription expects a live Player".to_owned(),
+            ));
+        };
+        if !instance.is_a("Player") {
+            return Err(CharacterError::InvalidArgument(
+                "LoadCharacterWithHumanoidDescription expects a Player".to_owned(),
+            ));
+        }
+        self.pending_descriptions.insert(player, fields.clone());
+        let mut signals = Vec::new();
+        self.load_character_into(&instance, &mut signals)?;
+        Ok(signals)
+    }
+
+    fn humanoid_apply_description(
+        &mut self,
+        humanoid: Ref,
+        fields: &DescriptionFields,
+        reset: bool,
+    ) -> Result<Vec<SignalEmission>, CharacterError> {
+        let Some(instance) = self.dom.instance(humanoid) else {
+            return Err(CharacterError::InvalidArgument(
+                "ApplyDescription expects a live Humanoid".to_owned(),
+            ));
+        };
+        let Some(model) = instance.parent() else {
+            return Err(CharacterError::Rejected(
+                "ApplyDescription requires a character model".to_owned(),
+            ));
+        };
+        avatar::apply_description(&self.dom, &model, fields, reset, self.content.as_ref())?;
+        self.applied_descriptions.insert(humanoid, fields.clone());
+        Ok(Vec::new())
+    }
+
+    fn humanoid_applied_description(
+        &mut self,
+        humanoid: Ref,
+    ) -> Result<Option<DescriptionFields>, CharacterError> {
+        Ok(self.applied_descriptions.get(&humanoid).cloned())
+    }
+
+    fn humanoid_add_accessory(
+        &mut self,
+        humanoid: Ref,
+        accessory: Ref,
+    ) -> Result<Vec<SignalEmission>, CharacterError> {
+        let Some(accessory) = self.dom.instance(accessory) else {
+            return Err(CharacterError::InvalidArgument(
+                "AddAccessory expects a live Accessory".to_owned(),
+            ));
+        };
+        if !accessory.is_a("Accessory") {
+            return Err(CharacterError::InvalidArgument(
+                "AddAccessory expects an Accessory".to_owned(),
+            ));
+        }
+        let Some(model) = self
+            .dom
+            .instance(humanoid)
+            .and_then(|humanoid| humanoid.parent())
+        else {
+            return Err(CharacterError::Rejected(
+                "AddAccessory requires a character model".to_owned(),
+            ));
+        };
+        avatar::attach_accessory(&self.dom, &model, &accessory)?;
+        Ok(Vec::new())
+    }
+
+    fn humanoid_build_rig_from_attachments(
+        &mut self,
+        humanoid: Ref,
+    ) -> Result<Vec<SignalEmission>, CharacterError> {
+        let Some(model) = self
+            .dom
+            .instance(humanoid)
+            .and_then(|humanoid| humanoid.parent())
+        else {
+            return Err(CharacterError::Rejected(
+                "BuildRigFromAttachments requires a character model".to_owned(),
+            ));
+        };
+        avatar::build_rig_from_attachments(&self.dom, &model)?;
+        Ok(Vec::new())
+    }
+
+    fn humanoid_play_emote(
+        &mut self,
+        humanoid: Ref,
+        _name: &str,
+    ) -> Result<(bool, Vec<SignalEmission>), CharacterError> {
+        Ok((
+            false,
+            vec![state_signal(
+                humanoid,
+                "EmoteTriggered",
+                vec![
+                    EventArg::Value(Variant::Bool(false)),
+                    EventArg::Instance(None),
+                ],
+            )],
+        ))
+    }
+
+    fn players_description_from_user_id(
+        &mut self,
+        user_id: i64,
+    ) -> Result<Option<DescriptionFields>, CharacterError> {
+        let Some(host) = &mut self.avatar else {
+            return Err(CharacterError::Rejected(
+                "avatar fetching is not available in this host".to_owned(),
+            ));
+        };
+        let appearance = host
+            .appearance(user_id)
+            .map_err(|error| CharacterError::Rejected(error.message().to_owned()))?;
+        Ok(Some(appearance.description()))
+    }
+
+    fn players_appearance_info(
+        &mut self,
+        user_id: i64,
+    ) -> Result<Option<AvatarInfoValue>, CharacterError> {
+        let Some(host) = &mut self.avatar else {
+            return Err(CharacterError::Rejected(
+                "avatar fetching is not available in this host".to_owned(),
+            ));
+        };
+        let appearance = host
+            .appearance(user_id)
+            .map_err(|error| CharacterError::Rejected(error.message().to_owned()))?;
+        Ok(Some(appearance.info()))
+    }
+
+    fn players_create_humanoid_model(
+        &mut self,
+        fields: &DescriptionFields,
+        rig_type: u32,
+    ) -> Result<Option<Ref>, CharacterError> {
+        let model = avatar::create_character(
+            &self.dom,
+            "Character",
+            rig_type,
+            fields,
+            self.content.as_ref(),
+        )?;
+        Ok(Some(model.referent()))
+    }
+
+    fn players_create_humanoid_model_from_user_id(
+        &mut self,
+        user_id: i64,
+    ) -> Result<Option<Ref>, CharacterError> {
+        let Some(host) = &mut self.avatar else {
+            return Err(CharacterError::Rejected(
+                "avatar fetching is not available in this host".to_owned(),
+            ));
+        };
+        let appearance = host
+            .appearance(user_id)
+            .map_err(|error| CharacterError::Rejected(error.message().to_owned()))?;
+        let fields = appearance.description();
+        let model = avatar::create_character(
+            &self.dom,
+            "Character",
+            appearance.rig_type,
+            &fields,
+            self.content.as_ref(),
+        )?;
+        Ok(Some(model.referent()))
+    }
 }
 
 impl CharacterSystem {
@@ -3221,6 +3461,16 @@ fn finite_float(value: &Variant, property: &str) -> Result<f32, CharacterError> 
         _ => Err(CharacterError::InvalidArgument(format!(
             "{property} expects a finite number"
         ))),
+    }
+}
+
+/// The `UserId` of a player, or 0 when none is set.
+fn player_user_id(player: &Instance) -> i64 {
+    match player.get_property("UserId") {
+        Some(Variant::Int64(value)) => value,
+        Some(Variant::Int32(value)) => i64::from(value),
+        Some(Variant::Float64(value)) if value.is_finite() => value as i64,
+        _ => 0,
     }
 }
 

@@ -174,6 +174,9 @@ fn member_value(lua: &Lua, this: &InstanceData, key: &str) -> mlua::Result<Value
     if let Some(function) = crate::character_api::member_function(&this.host, &this.instance, key) {
         return Ok(Value::Function(function));
     }
+    if let Some(function) = crate::humanoid_api::member_function(&this.host, &this.instance, key) {
+        return Ok(Value::Function(function));
+    }
     if let Some(function) = crate::terrain_api::member_function(&this.host, &this.instance, key) {
         return Ok(Value::Function(function));
     }

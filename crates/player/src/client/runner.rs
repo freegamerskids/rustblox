@@ -199,6 +199,8 @@ pub struct PlayOptions {
     pub fetch_assets: bool,
     /// On-disk cache directory for fetched assets.
     pub asset_cache_dir: PathBuf,
+    /// Public Roblox user whose avatar the first in-process player receives.
+    pub user_id: Option<i64>,
     /// Whether official client content packages may be fetched on demand.
     pub content_packages: bool,
     /// Root that holds one directory per client version's packages.
@@ -515,6 +517,13 @@ pub(crate) fn build_play_session_profiled(
             server.set_locale(locale.clone());
             server.set_core_localizations(core_localizations.clone());
             server.set_character_scripts(character_scripts.clone());
+            server.context_mut().set_local_user_id(options.user_id);
+            let mut host = crate::engine::AvatarHost::new(crate::engine::AvatarConfig::new(
+                options.fetch_assets,
+                options.asset_cache_dir.clone(),
+            ));
+            host.set_identity(options.user_id);
+            server.set_avatar_host(host);
         },
         |client| {
             if let Some(source) = corescripts_source.clone() {
@@ -532,6 +541,12 @@ pub(crate) fn build_play_session_profiled(
             client.set_player_scripts_source(player_scripts.clone());
             client.set_character_scripts(character_scripts.clone());
             client.set_touchscreen_capability(options.touch);
+            let mut host = crate::engine::AvatarHost::new(crate::engine::AvatarConfig::new(
+                options.fetch_assets,
+                options.asset_cache_dir.clone(),
+            ));
+            host.set_identity(None);
+            client.set_avatar_host(host);
         },
         boot.as_deref_mut().map(|boot| &mut boot.session_detail),
     )?;
@@ -613,7 +628,16 @@ pub fn run_play_with_image_resolver(
         options.session_clients,
         SESSION_DELTA,
         content,
-        |server| server.set_character_scripts(character_scripts.clone()),
+        |server| {
+            server.set_character_scripts(character_scripts.clone());
+            server.context_mut().set_local_user_id(options.user_id);
+            let mut host = crate::engine::AvatarHost::new(crate::engine::AvatarConfig::new(
+                options.fetch_assets,
+                options.asset_cache_dir.clone(),
+            ));
+            host.set_identity(options.user_id);
+            server.set_avatar_host(host);
+        },
         |client| {
             if let Some(source) = corescripts_source.clone() {
                 client.set_core_scripts_source(Some(source));
@@ -630,6 +654,12 @@ pub fn run_play_with_image_resolver(
             client.set_player_scripts_source(player_scripts.clone());
             client.set_character_scripts(character_scripts.clone());
             client.set_touchscreen_capability(options.touch);
+            let mut host = crate::engine::AvatarHost::new(crate::engine::AvatarConfig::new(
+                options.fetch_assets,
+                options.asset_cache_dir.clone(),
+            ));
+            host.set_identity(None);
+            client.set_avatar_host(host);
         },
     )?;
     if let Some(client) = session.client_mut(0) {
@@ -1947,6 +1977,7 @@ mod tests {
             content_dir: None,
             fetch_assets: false,
             asset_cache_dir: "rbx-assets-cache".into(),
+            user_id: None,
             content_packages: false,
             content_cache_dir: "rbx-corescripts-cache".into(),
             client_version: None,
@@ -2004,6 +2035,7 @@ mod tests {
             content_dir: None,
             fetch_assets: false,
             asset_cache_dir: "rbx-assets-cache".into(),
+            user_id: None,
             content_packages: false,
             content_cache_dir: "rbx-corescripts-cache".into(),
             client_version: None,

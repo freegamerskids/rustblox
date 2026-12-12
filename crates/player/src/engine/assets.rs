@@ -42,7 +42,7 @@ use rbx_render::{Material, MaterialTextures, MeshData, TextureData};
 use rbx_script::{
     ContentEvent, ContentKind, ContentService, ContentStatus, SoundAsset, SoundAssetResolver,
 };
-use rbx_variant::{Content, Variant};
+use rbx_variant::{Content, Ref, Variant};
 
 use crate::engine::PlaceFormat;
 use crate::engine::audio::SoundAssetProbe;
@@ -712,6 +712,9 @@ impl PackageTransport for UreqPackageTransport {
 /// observed by every context. The host publishes each provider event with a
 /// global sequence number; each [`ContextContentService`] reads from its own
 /// cursor, so no context consumes another context's events.
+/// The baked clothing textures of one character model, by part name.
+pub type ModelTextureMap = HashMap<String, Arc<TextureData>>;
+
 pub struct ContentHost {
     provider: ContentProvider,
     /// Provider events published so far, with their global sequence numbers.
@@ -725,6 +728,7 @@ pub struct ContentHost {
     mesh_collisions: HashMap<String, Arc<PartCollision>>,
     textures: HashMap<String, Arc<TextureData>>,
     material_textures: Option<Arc<MaterialTextures>>,
+    model_textures: HashMap<Ref, (u64, Arc<ModelTextureMap>)>,
     warnings: Vec<String>,
 }
 
@@ -806,6 +810,7 @@ impl ContentHost {
             mesh_collisions: HashMap::new(),
             textures: HashMap::new(),
             material_textures: None,
+            model_textures: HashMap::new(),
             warnings,
         })
     }
@@ -1018,6 +1023,20 @@ impl ContentHost {
         if self.provider.status(content) == rbx_assets::AssetFetchStatus::None {
             self.provider.request(content, kind);
         }
+    }
+
+    /// Loads an image synchronously without joining the frame's request queue.
+    ///
+    /// The avatar clothing compositor needs the atlas in the same call that
+    /// bakes the part textures; a queued request would only decode on a later
+    /// frame and the bake would see an empty atlas.
+    pub fn load_image_rgba_sync(&mut self, content: &str) -> Option<(u32, u32, Vec<u8>)> {
+        let artifact = self
+            .provider
+            .load_untracked(content, AssetKind::Image)
+            .ok()?;
+        let image = artifact.as_image()?;
+        Some((image.width(), image.height(), image.rgba().to_vec()))
     }
 
     /// Requests an image if needed, then returns its decoded pixels.
@@ -1285,6 +1304,89 @@ impl ContentHost {
             .as_container()
             .cloned()
             .ok_or_else(|| LoadError::new(LoadErrorKind::KindMismatch, "not a container"))
+    }
+
+    /// Parses a model container addressed by any content reference and
+    /// imports its roots into `dom` detached.
+    ///
+    /// `rbxasset://` paths resolve through the client packages (fetching the
+    /// package that contains the path when the fetch settings allow it), and
+    /// `rbxassetid://` references go through the asset delivery pipeline.
+    /// This is the seam the avatar loader uses for rig templates, body parts,
+    /// accessories and clothing descriptors.
+    pub fn load_model_reference(&mut self, content: &str, dom: &Dom) -> Result<Instance, String> {
+        let artifact = self
+            .provider
+            .load_untracked(content, AssetKind::Model)
+            .map_err(|error| error.to_string())?;
+        let container = artifact
+            .as_container()
+            .ok_or_else(|| format!("{content} is not a model container"))?;
+        let tree = container_tree(container)?;
+        let wrapper = dom
+            .new_instance("Model")
+            .map_err(|error| error.to_string())?;
+        wrapper
+            .set_property("Name", Variant::String(format!("Asset{content}")))
+            .map_err(|error| error.to_string())?;
+        tree_to_dom(&tree, dom, Some(&wrapper));
+        let children = wrapper.children();
+        if children.len() == 1 && children[0].class_name() == "Model" {
+            let model = children[0].clone();
+            model.set_parent(None).map_err(|error| error.to_string())?;
+            wrapper.destroy().map_err(|error| error.to_string())?;
+            return Ok(model);
+        }
+        if children.len() == 1 {
+            let model = children[0].clone();
+            model.set_parent(None).map_err(|error| error.to_string())?;
+            wrapper.destroy().map_err(|error| error.to_string())?;
+            return Ok(model);
+        }
+        if children.is_empty() {
+            let _ = wrapper.destroy();
+            return Err(format!("{content} imported no instances"));
+        }
+        Ok(wrapper)
+    }
+
+    /// Requests a mesh by content reference and returns its decoded geometry.
+    ///
+    /// The avatar clothing compositor uses this for the `content-avatar`
+    /// package's compositing meshes, which are `rbxasset://` files rather than
+    /// `MeshPart` properties.
+    pub fn ensure_raw_mesh(&mut self, content: &str) -> Option<Arc<rbx_assets::Mesh>> {
+        let artifact = self
+            .provider
+            .load_untracked(content, AssetKind::Mesh)
+            .ok()?;
+        artifact.as_mesh().cloned().map(Arc::new)
+    }
+
+    /// The baked clothing textures of one character model.
+    ///
+    /// `signature` changes when the model's clothing or the group's body
+    /// colours change, so a stale bake is discarded. The renderer's scene
+    /// mapper reads the map for the model it is drawing; keying by the model
+    /// referent keeps the server-side bake out of the client replica, whose
+    /// instances are replicated copies.
+    pub fn cached_model_textures(
+        &mut self,
+        model: Ref,
+        signature: u64,
+    ) -> Option<Arc<ModelTextureMap>> {
+        let (stored, textures) = self.model_textures.get(&model)?;
+        (*stored == signature).then(|| Arc::clone(textures))
+    }
+
+    /// Stores one model's baked clothing textures.
+    pub fn store_model_textures(
+        &mut self,
+        model: Ref,
+        signature: u64,
+        textures: Arc<ModelTextureMap>,
+    ) {
+        self.model_textures.insert(model, (signature, textures));
     }
 
     /// Parses a model container and imports its roots into `dom` detached.

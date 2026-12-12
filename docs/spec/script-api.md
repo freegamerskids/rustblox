@@ -436,9 +436,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | Callbacks | 21 |
 | Events | 11133 |
 | Reflected function/callback members | 44573 |
-| Members with dedicated behaviour | 30137 |
-| Members with the not-implemented placeholder | 14436 |
-| Distinct implemented member names | 2066 |
+| Members with dedicated behaviour | 30165 |
+| Members with the not-implemented placeholder | 14408 |
+| Distinct implemented member names | 2093 |
 
 
 | Class | Properties | Readable | Gated | Refused | Functions | Callbacks | Events | Implemented |
@@ -834,9 +834,9 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `HttpRbxApiService` | 23 | 8 | 15 | 0 | 48 | 0 | 10 | 34 |
 | `HttpRequest` | 23 | 8 | 15 | 0 | 44 | 0 | 10 | 31 |
 | `HttpService` | 24 | 9 | 15 | 0 | 59 | 0 | 10 | 43 |
-| `Humanoid` | 83 | 46 | 37 | 0 | 88 | 0 | 39 | 50 |
+| `Humanoid` | 83 | 46 | 37 | 0 | 88 | 0 | 39 | 61 |
 | `HumanoidController` | 23 | 8 | 15 | 0 | 47 | 0 | 11 | 29 |
-| `HumanoidDescription` | 68 | 48 | 20 | 0 | 50 | 0 | 12 | 29 |
+| `HumanoidDescription` | 68 | 48 | 20 | 0 | 50 | 0 | 12 | 37 |
 | `HumanoidRigDescription` | 134 | 119 | 15 | 0 | 62 | 0 | 10 | 41 |
 | `IKControl` | 34 | 19 | 15 | 0 | 49 | 0 | 10 | 30 |
 | `ILegacyStudioBridge` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 29 |
@@ -1025,7 +1025,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `PlatformCloudStorageService` | 23 | 8 | 15 | 0 | 45 | 0 | 10 | 32 |
 | `PlatformFriendsService` | 23 | 8 | 15 | 0 | 47 | 0 | 10 | 34 |
 | `PlatformLibraries` | 23 | 8 | 15 | 0 | 42 | 0 | 12 | 29 |
-| `Player` | 98 | 47 | 51 | 0 | 134 | 0 | 51 | 71 |
+| `Player` | 98 | 47 | 51 | 0 | 134 | 0 | 51 | 73 |
 | `PlayerData` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 29 |
 | `PlayerDataService` | 23 | 8 | 15 | 0 | 42 | 0 | 10 | 29 |
 | `PlayerEmulatorService` | 31 | 8 | 23 | 0 | 45 | 0 | 10 | 32 |
@@ -1035,7 +1035,7 @@ Generated from `crates/rbx-reflection/data/reflection.bin` (4b5c98b994505976bace
 | `PlayerMouse` | 37 | 22 | 15 | 0 | 42 | 0 | 21 | 29 |
 | `PlayerScripts` | 23 | 8 | 15 | 0 | 54 | 0 | 14 | 37 |
 | `PlayerViewService` | 23 | 8 | 15 | 0 | 46 | 0 | 10 | 32 |
-| `Players` | 39 | 20 | 19 | 0 | 79 | 0 | 29 | 46 |
+| `Players` | 39 | 20 | 19 | 0 | 79 | 0 | 29 | 53 |
 | `Plugin` | 31 | 10 | 21 | 0 | 92 | 2 | 16 | 81 |
 | `PluginAction` | 31 | 12 | 19 | 0 | 42 | 0 | 11 | 29 |
 | `PluginCapabilities` | 24 | 8 | 16 | 0 | 42 | 0 | 10 | 29 |

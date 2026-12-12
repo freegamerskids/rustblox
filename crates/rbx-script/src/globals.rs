@@ -165,6 +165,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     crate::terrain_api::install(lua, host)?;
     crate::anim_api::install(lua, host)?;
     crate::character_api::install(lua, host)?;
+    crate::humanoid_api::install(lua, host)?;
     crate::tool_api::install(lua, host)?;
     crate::textchat::install(lua, host)?;
     signal_api::install(lua, host)?;

@@ -18,7 +18,7 @@
 use std::error::Error;
 use std::fmt;
 
-use rbx_math::Vector3;
+use rbx_math::{Color3, Vector3};
 use rbx_variant::{Ref, Variant};
 
 use crate::world::SignalEmission;
@@ -158,4 +158,159 @@ pub trait CharacterService {
     /// `Player:LoadCharacter` and `Player:LoadCharacterAsync`.
     fn player_load_character(&mut self, player: Ref)
     -> Result<Vec<SignalEmission>, CharacterError>;
+
+    /// `Player:LoadCharacterWithHumanoidDescription` and its async spelling.
+    ///
+    /// The description is applied to the new character before it is parented
+    /// at the spawn, then the ordinary load lifecycle runs.
+    fn player_load_character_with_description(
+        &mut self,
+        player: Ref,
+        fields: &DescriptionFields,
+    ) -> Result<Vec<SignalEmission>, CharacterError>;
+
+    /// Applies a description to an existing character.
+    ///
+    /// With `reset`, the rig's recorded original colours, sizes and
+    /// attachments are restored before the description is applied.
+    fn humanoid_apply_description(
+        &mut self,
+        humanoid: Ref,
+        fields: &DescriptionFields,
+        reset: bool,
+    ) -> Result<Vec<SignalEmission>, CharacterError>;
+
+    /// Creates a copy of the description last applied to `humanoid`.
+    fn humanoid_applied_description(
+        &mut self,
+        humanoid: Ref,
+    ) -> Result<Option<DescriptionFields>, CharacterError>;
+
+    /// `Humanoid:AddAccessory`, including the attachment weld.
+    fn humanoid_add_accessory(
+        &mut self,
+        humanoid: Ref,
+        accessory: Ref,
+    ) -> Result<Vec<SignalEmission>, CharacterError>;
+
+    /// `Humanoid:BuildRigFromAttachments`.
+    fn humanoid_build_rig_from_attachments(
+        &mut self,
+        humanoid: Ref,
+    ) -> Result<Vec<SignalEmission>, CharacterError>;
+
+    /// `Humanoid:PlayEmote`. Returns whether the emote could be played.
+    fn humanoid_play_emote(
+        &mut self,
+        humanoid: Ref,
+        name: &str,
+    ) -> Result<(bool, Vec<SignalEmission>), CharacterError>;
+
+    /// `Players:GetHumanoidDescriptionFromUserId` and its async spelling.
+    fn players_description_from_user_id(
+        &mut self,
+        user_id: i64,
+    ) -> Result<Option<DescriptionFields>, CharacterError>;
+
+    /// `Players:GetCharacterAppearanceInfoAsync`.
+    fn players_appearance_info(
+        &mut self,
+        user_id: i64,
+    ) -> Result<Option<AvatarInfoValue>, CharacterError>;
+
+    /// `Players:CreateHumanoidModelFromDescription` and its async spelling.
+    fn players_create_humanoid_model(
+        &mut self,
+        fields: &DescriptionFields,
+        rig_type: u32,
+    ) -> Result<Option<Ref>, CharacterError>;
+
+    /// `Players:CreateHumanoidModelFromUserId` and its async spelling.
+    ///
+    /// The avatar's own `playerAvatarType` selects the rig.
+    fn players_create_humanoid_model_from_user_id(
+        &mut self,
+        user_id: i64,
+    ) -> Result<Option<Ref>, CharacterError>;
+}
+
+/// Every stored field of a `HumanoidDescription`, independent of the tree.
+///
+/// The field set and the meaning of each entry follow
+/// `docs/spec/humanoid-character.md` section 3.9. Body-part and clothing IDs
+/// are opaque asset IDs; the engine stores them and may resolve them through
+/// `rbx-assets` when the content backend is available.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DescriptionFields {
+    /// `BodyTypeScale`, `DepthScale`, `HeightScale`, `ProportionScale`,
+    /// `WidthScale`, `HeadScale`, in that order.
+    pub scales: [f32; 6],
+    /// `Head`, `Torso`, `LeftArm`, `RightArm`, `LeftLeg`, `RightLeg` IDs.
+    pub body_parts: [i64; 6],
+    /// `HeadColor`, `TorsoColor`, `LeftArmColor`, `RightArmColor`,
+    /// `LeftLegColor`, `RightLegColor`.
+    pub colors: [Color3; 6],
+    /// `Face` asset ID.
+    pub face: i64,
+    /// `Shirt`, `Pants`, `GraphicTShirt` IDs.
+    pub clothing: [i64; 3],
+    /// `HairAccessory`, `HatAccessory`, `BackAccessory`, `FrontAccessory`,
+    /// `WaistAccessory`, `NeckAccessory`, `ShouldersAccessory`,
+    /// `FaceAccessory`, each a comma-separated decimal ID list.
+    pub accessories: [String; 8],
+    /// `WalkAnimation`, `RunAnimation`, `JumpAnimation`, `FallAnimation`,
+    /// `ClimbAnimation`, `IdleAnimation`, `SwimAnimation`, `MoodAnimation`.
+    pub animations: [i64; 8],
+    /// `EmotesDataInternal`.
+    pub emotes: String,
+    /// `EquippedEmotesDataInternal`.
+    pub equipped_emotes: String,
+    /// `AccessoryBlob`.
+    pub accessory_blob: String,
+    /// `StaticFacialAnimation`.
+    pub static_facial_animation: bool,
+    /// `UseAvatarSettings`.
+    pub use_avatar_settings: bool,
+}
+
+impl Default for DescriptionFields {
+    /// The reflected new-instance defaults: the `Default` rig scale table and
+    /// black body colours, with every asset ID zero or empty.
+    fn default() -> Self {
+        Self {
+            scales: [0.3, 1.0, 1.0, 1.0, 1.0, 1.0],
+            body_parts: [0; 6],
+            colors: [Color3::new(0.0, 0.0, 0.0); 6],
+            face: 0,
+            clothing: [0; 3],
+            accessories: std::array::from_fn(|_| String::new()),
+            animations: [0; 8],
+            emotes: String::new(),
+            equipped_emotes: String::new(),
+            accessory_blob: String::new(),
+            static_facial_animation: false,
+            use_avatar_settings: false,
+        }
+    }
+}
+
+/// One script-visible dictionary value.
+///
+/// The avatar appearance document is a nested table of strings, numbers,
+/// booleans and arrays; this representation keeps the exact shape without
+/// pulling a serialization dependency into the script host.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AvatarInfoValue {
+    /// A string value.
+    String(String),
+    /// A boolean value.
+    Bool(bool),
+    /// A number with no fractional part.
+    Int(i64),
+    /// A floating-point number.
+    Float(f64),
+    /// An ordered array.
+    Array(Vec<AvatarInfoValue>),
+    /// A keyed table with stable key order.
+    Table(Vec<(String, AvatarInfoValue)>),
 }

@@ -38,6 +38,7 @@
 
 use std::cell::RefMut;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use rbx_dom::{Dom, Instance};
 use rbx_math::{CFrame, Color3, NormalId, Vector2, Vector3};
@@ -47,8 +48,8 @@ use rbx_render::{
     HighlightDepthMode, HighlightTargets, LightAttenuationMode, Lighting, LightingStyle,
     LocalLight, LocalLightKind, Material, MaterialMaps, OrthographicMode, OverlayPlacement,
     PartShape, PostEffect, ProjectionType, QualityLevel, RenderId, RenderSnapshot, ResampleMode,
-    Scene, ScenePart, Sky, SkyFace, SunRays, SurfaceAlphaMode, SurfaceMaps, Technology, TextureUv,
-    TonemapperPreset, Viewport, WaterAppearance,
+    Scene, ScenePart, Sky, SkyFace, SunRays, SurfaceAlphaMode, SurfaceMaps, Technology,
+    TextureData, TextureUv, TonemapperPreset, Viewport, WaterAppearance,
 };
 use rbx_variant::{EnumValue, Variant};
 
@@ -334,11 +335,16 @@ fn part_from(
     } else {
         None
     };
-    let base_texture = texture_reference(instance, class).and_then(|asset| {
-        content
-            .as_mut()
-            .and_then(|content| content.ensure_texture(&asset))
-    });
+    // A texture the avatar clothing compositor baked for this part wins over
+    // the part's own content reference and avoids requesting that reference.
+    let base_texture = match r15_part_texture(instance, content) {
+        Some(texture) => Some(texture),
+        None => texture_reference(instance, class).and_then(|asset| {
+            content
+                .as_mut()
+                .and_then(|content| content.ensure_texture(&asset))
+        }),
+    };
     let mut geometry = Geometry::Primitive { shape, size };
     if class == "MeshPart"
         && let Some(mesh_ref) = effective_ref(instance, &["MeshContent", "MeshId"])
@@ -366,7 +372,11 @@ fn part_from(
         material_maps: variants
             .variant_for(instance, material)
             .and_then(|variant| material_maps_from(&variant, content)),
-        decals: decals_for(instance, content),
+        decals: {
+            let mut decals = clothing_decals(instance, content);
+            decals.extend(decals_for(instance, content));
+            decals
+        },
     }
 }
 
@@ -560,6 +570,139 @@ fn sky_from(dom: &Dom, content: &mut Option<RefMut<'_, ContentHost>>) -> Sky {
     sky
 }
 
+/// The baked R15 clothing texture of one body part.
+///
+/// The bake runs once per character model and is cached on the model
+/// referent; the signature covers the clothing atlases and the group colours,
+/// so a description change rebakes. A model with no clothing produces an
+/// empty map and this returns `None`.
+fn r15_part_texture(
+    part: &Instance,
+    content: &mut Option<RefMut<'_, ContentHost>>,
+) -> Option<Arc<TextureData>> {
+    if !matches!(
+        part.name().as_str(),
+        "UpperTorso"
+            | "LowerTorso"
+            | "LeftUpperArm"
+            | "LeftLowerArm"
+            | "LeftHand"
+            | "RightUpperArm"
+            | "RightLowerArm"
+            | "RightHand"
+            | "LeftUpperLeg"
+            | "LeftLowerLeg"
+            | "LeftFoot"
+            | "RightUpperLeg"
+            | "RightLowerLeg"
+            | "RightFoot"
+    ) {
+        return None;
+    }
+    let model = character_model(part)?;
+    let humanoid = model.find_first_child_of_class("Humanoid")?;
+    if !matches!(
+        humanoid.get_property("RigType"),
+        Some(Variant::Enum(value)) if value.0 == 1
+    ) {
+        return None;
+    }
+    let content = content.as_mut()?;
+    let signature = crate::engine::avatar_clothing::texture_signature(&model);
+    if let Some(textures) = content.cached_model_textures(model.referent(), signature) {
+        return textures.get(&part.name()).cloned();
+    }
+    let textures = Arc::new(crate::engine::avatar_clothing::bake_model(&model, content));
+    let value = textures.get(&part.name()).cloned();
+    content.store_model_textures(model.referent(), signature, textures);
+    value
+}
+
+/// The classic 2D clothing overlays of one R6 body part.
+///
+/// The character model's `Shirt`, `Pants` and `ShirtGraphic` instances are
+/// 2D atlases; each block face samples one atlas rectangle. Pants draw first,
+/// the shirt over them and a T-shirt last, with a small depth separation so
+/// the layers survive the depth test.
+fn clothing_decals(
+    part: &Instance,
+    content: &mut Option<RefMut<'_, ContentHost>>,
+) -> Vec<rbx_render::DecalPlacement> {
+    if part.class_name() != "Part" {
+        return Vec::new();
+    }
+    if !matches!(
+        part.name().as_str(),
+        "Torso" | "Left Arm" | "Right Arm" | "Left Leg" | "Right Leg"
+    ) {
+        return Vec::new();
+    }
+    let Some(model) = character_model(part) else {
+        return Vec::new();
+    };
+    let Some(humanoid) = model.find_first_child_of_class("Humanoid") else {
+        return Vec::new();
+    };
+    if !matches!(
+        humanoid.get_property("RigType"),
+        Some(Variant::Enum(value)) if value.0 == 0
+    ) {
+        return Vec::new();
+    }
+    let Some(content) = content.as_mut() else {
+        return Vec::new();
+    };
+    let mut decals = Vec::new();
+    for (layer, class) in [(0usize, "Pants"), (1, "Shirt")] {
+        let Some(descriptor) = model
+            .children()
+            .into_iter()
+            .find(|child| child.class_name() == class)
+        else {
+            continue;
+        };
+        let template = effective_content_reference(
+            &descriptor,
+            if layer == 0 {
+                &["PantsTemplateContent", "PantsTemplate"]
+            } else {
+                &["ShirtTemplateContent", "ShirtTemplate"]
+            },
+        );
+        let texture = template.and_then(|template| content.ensure_texture(&template));
+        decals.extend(crate::engine::avatar_clothing::r6_overlays(
+            part,
+            layer,
+            texture,
+            0.0015 * layer as f32,
+        ));
+    }
+    if let Some(descriptor) = model
+        .children()
+        .into_iter()
+        .find(|child| child.class_name() == "ShirtGraphic")
+    {
+        let template = effective_content_reference(&descriptor, &["TextureContent", "Graphic"]);
+        let texture = template.and_then(|template| content.ensure_texture(&template));
+        if let Some(overlay) = crate::engine::avatar_clothing::r6_tshirt_overlay(part, texture) {
+            decals.push(overlay);
+        }
+    }
+    decals
+}
+
+/// The `Model` ancestor that owns a character part.
+fn character_model(part: &Instance) -> Option<Instance> {
+    let mut current = part.parent();
+    while let Some(instance) = current {
+        if instance.class_name() == "Model" {
+            return Some(instance);
+        }
+        current = instance.parent();
+    }
+    None
+}
+
 /// The decoded `SurfaceAppearance` of a `MeshPart`, when one is present.
 ///
 /// Every non-empty map role is requested and used when it resolves; a role
@@ -635,6 +778,14 @@ fn special_mesh_geometry(
         return Some(Geometry::Mesh { mesh, size });
     }
     None
+}
+
+/// The first non-empty `Content` or `ContentId` alias of `instance`.
+pub(crate) fn effective_content_reference(
+    instance: &Instance,
+    properties: &[&str],
+) -> Option<String> {
+    effective_ref(instance, properties)
 }
 
 /// The first non-empty `Content` or `ContentId` alias of `instance`.
@@ -776,6 +927,7 @@ fn decals_for(
             resample_mode,
             texture_id: None,
             texture,
+            depth_bias: 0.0,
         });
     }
     decals

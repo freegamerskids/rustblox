@@ -398,9 +398,13 @@ fn joint(
 }
 
 /// Translates every `BasePart` below `model` by `delta`.
+///
+/// `BasePart` includes `MeshPart`, which a real avatar rig renders with. The
+/// primitive default rig only has `Part` and `WedgePart` parts, so this is a
+/// strict superset of the old filter.
 fn transform_parts(model: &Instance, delta: CFrame) -> Result<(), CharacterError> {
     for descendant in model.descendants() {
-        if descendant.class_name() != "Part" && descendant.class_name() != "WedgePart" {
+        if !descendant.is_a("BasePart") {
             continue;
         }
         if let Some(Variant::CFrame(cframe)) = descendant.get_property("CFrame") {

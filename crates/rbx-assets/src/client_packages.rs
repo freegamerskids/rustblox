@@ -89,6 +89,11 @@ pub struct ClientPackage {
 /// `extracontent-*` packages hold entries below `ExtraContent/`.
 pub const CLIENT_PACKAGES: &[ClientPackage] = &[
     ClientPackage {
+        name: "content-avatar.zip",
+        root: PackageRoot::Content,
+        directory: "content/avatar",
+    },
+    ClientPackage {
         name: "content-configs.zip",
         root: PackageRoot::Content,
         directory: "content/configs",
@@ -950,6 +955,8 @@ pub fn candidate_packages(relative: &str) -> Vec<&'static ClientPackage> {
         &["content-sounds.zip"]
     } else if first.eq_ignore_ascii_case("sky") {
         &["content-sky.zip"]
+    } else if first.eq_ignore_ascii_case("avatar") {
+        &["content-avatar.zip"]
     } else if first.eq_ignore_ascii_case("configs") {
         &["content-configs.zip"]
     } else if first.eq_ignore_ascii_case("models") {

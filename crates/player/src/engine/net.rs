@@ -368,8 +368,9 @@ impl Session {
         let mut now_ms = 0u64;
         let globals = build_globals(&server_dom, &schema, &identity)?;
         let mut joins = Vec::with_capacity(clients);
+        let claimed_user_id = server.context().local_user_id();
         for index in 0..clients {
-            let player = create_player(&server_dom, &players, index)?;
+            let player = create_player(&server_dom, &players, index, claimed_user_id)?;
             let player_id = player_id_of(index);
             let (mut server_session, mut client_session) =
                 connect_peer(&schema_bytes, &globals, player_id, index, &mut now_ms)?;
@@ -775,12 +776,28 @@ fn seed_player_defaults(player: &Instance) -> Result<(), SessionError> {
 }
 
 /// Creates one player on the server and parents it to `Players`.
-fn create_player(dom: &Dom, players: &Instance, index: usize) -> Result<Instance, SessionError> {
+///
+/// `claimed_user_id` names the public Roblox user behind the first player when
+/// the host nominated one (`--user-id`); every other in-process player is a
+/// local stand-in with a synthetic id.
+fn create_player(
+    dom: &Dom,
+    players: &Instance,
+    index: usize,
+    claimed_user_id: Option<i64>,
+) -> Result<Instance, SessionError> {
     let player = dom.create_for_load("Player")?;
     let name = format!("Player{}", index + 1);
     player.load_property("Name", Variant::String(name.clone()))?;
     player.load_property("DisplayName", Variant::String(name))?;
-    player.load_property("UserId", Variant::Int64(player_id_of(index)))?;
+    let user_id = if index == 0 {
+        claimed_user_id
+            .filter(|id| *id > 0)
+            .unwrap_or(player_id_of(index))
+    } else {
+        player_id_of(index)
+    };
+    player.load_property("UserId", Variant::Int64(user_id))?;
     player.load_property("Neutral", Variant::Bool(true))?;
     player.load_property(
         "TeamColor",

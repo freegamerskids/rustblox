@@ -13,6 +13,8 @@ mod anim;
 mod assets;
 mod audio;
 pub mod auth;
+pub mod avatar;
+mod avatar_clothing;
 mod camera;
 mod character;
 mod character_scripts;
@@ -42,6 +44,11 @@ pub use assets::{
 pub use audio::{
     AudioHost, CHANNELS as AUDIO_CHANNELS, SAMPLE_RATE as AUDIO_SAMPLE_RATE,
     STEREO_CHANNELS as AUDIO_STEREO_CHANNELS, SoundAssetProbe,
+};
+pub use avatar::{
+    AVATAR_API_BASE, AVATAR_PACKAGE, AvatarApi, AvatarAppearance, AvatarAsset, AvatarConfig,
+    AvatarError, AvatarHost, R6_RIG_PATH, R15_RIG_PATH, UreqAvatarApi, asset_reference,
+    native_r6_rig, native_r15_rig, parse_appearance, rewrite_asset_references,
 };
 pub use camera::{CameraBounds, CameraConfig, CameraController};
 pub use character::{CharacterConfig, build_default_character, build_default_character_at};
@@ -829,6 +836,7 @@ impl Engine {
         context.set_world_provider(world);
         let mut characters = CharacterSystem::new(context.dom(), Rc::clone(&physics), kind);
         characters.set_terrain(Rc::clone(&terrain));
+        characters.set_content(content.clone());
         let characters = Rc::new(RefCell::new(characters));
         let service: Rc<RefCell<dyn rbx_script::CharacterService>> = characters.clone();
         context.set_character_service(service);
@@ -1822,6 +1830,12 @@ impl Engine {
     /// automatically; an embedding host running an offline world may nominate
     /// one explicitly. The camera, controls and procedural animation only run
     /// while a local player is present.
+    /// Installs the avatar fetcher used for spawning players and the
+    /// `Players` avatar methods.
+    pub fn set_avatar_host(&mut self, host: AvatarHost) {
+        self.characters.borrow_mut().set_avatar_host(host);
+    }
+
     pub fn set_local_player(&mut self, player: Option<Ref>) {
         self.local_player = player;
         if player.is_some() && self.controller.is_none() {

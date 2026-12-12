@@ -326,6 +326,14 @@ impl App {
         warnings.extend(launcher::install(&mut engine, &options.version(), &patch)?);
         let player = install_local_player(engine.context().dom().as_ref(), &user)?;
         engine.context_mut().set_local_user_id(Some(user.id));
+        // The app can ask the avatar API for the local user's or any public
+        // user's description (the avatar editor's read path).
+        let mut avatar = engine::AvatarHost::new(engine::AvatarConfig::new(
+            options.fetch_assets,
+            options.asset_cache_dir.clone(),
+        ));
+        avatar.set_identity(Some(user.id));
+        engine.set_avatar_host(avatar);
         // The native shell seeds the home-page session's OmniSessionId before
         // the shell's first feed request; without it the app sends an empty
         // sessionId, which discovery rejects.

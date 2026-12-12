@@ -471,6 +471,11 @@ pub struct DecalPlacement {
     pub texture_id: Option<u64>,
     /// Decoded albedo pixels, when the host resolved them.
     pub texture: Option<Arc<TextureData>>,
+    /// Extra offset along the face normal, in studs.
+    ///
+    /// Engine-generated overlays that share a face (the two classic clothing
+    /// layers) need a stable depth separation; a script `Decal` keeps zero.
+    pub depth_bias: f32,
 }
 
 impl Default for DecalPlacement {
@@ -488,6 +493,7 @@ impl Default for DecalPlacement {
             resample_mode: ResampleMode::Default,
             texture_id: None,
             texture: None,
+            depth_bias: 0.0,
         }
     }
 }
@@ -787,6 +793,8 @@ pub struct DecalDraw {
     pub effective_transparency: f32,
     /// Opacity `1 - effective_transparency`.
     pub alpha: f32,
+    /// Extra offset along the face normal, in studs.
+    pub depth_bias: f32,
 }
 
 /// One part surface and its overlays in a sorted pass.
@@ -916,6 +924,7 @@ impl FrameInput {
                         uvs: decal.corner_uvs(part.geometry.size()),
                         effective_transparency: transparency,
                         alpha: 1.0 - transparency,
+                        depth_bias: decal.depth_bias,
                     })
                 })
                 .collect();
