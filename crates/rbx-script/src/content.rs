@@ -431,18 +431,22 @@ fn asset_id_argument(value: &Value, member: &str) -> mlua::Result<i64> {
             "ContentProvider:{member} expects valid ContentId"
         ))
     };
-    match value {
-        Value::Integer(id) => Ok(*id),
-        Value::Number(id) if id.is_finite() && *id >= 0.0 && id.fract() == 0.0 => Ok(*id as i64),
+    let id = match value {
+        Value::Integer(id) => *id,
+        Value::Number(id) if id.is_finite() && id.fract() == 0.0 => *id as i64,
         Value::String(text) => {
             let text = text.to_str()?.to_string();
             let digits = text
                 .strip_prefix("rbxassetid://")
                 .unwrap_or(text.as_str());
-            digits.parse::<i64>().map_err(|_| invalid())
+            digits.parse::<i64>().map_err(|_| invalid())?
         }
-        _ => Err(invalid()),
+        _ => return Err(invalid()),
+    };
+    if id <= 0 {
+        return Err(invalid());
     }
+    Ok(id)
 }
 
 /// Returns the Luau function for a content method of `key` on `instance`.
