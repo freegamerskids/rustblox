@@ -332,6 +332,11 @@ mod tests {
 
     #[test]
     fn decorator_rewrites_only_ocr2_and_keeps_total_length() {
+        // The live client pads its OCR2 to the negotiated MTU, measured as the
+        // UDP payload: MTU minus the IPv4 header. A 1200-byte MTU therefore
+        // gives a 1172-byte datagram, of which 17 are the id and magic.
+        let payload_len = usize::from(rbx_raknet::offline::payload_limit(fields().mtu, false));
+        assert_eq!(payload_len, 1172);
         let (client, server) = MemoryTransport::pair_with(
             3,
             Impairment {
@@ -341,7 +346,9 @@ mod tests {
         );
         let mut client = Ocr2TailTransport::new(
             Box::new(client),
-            Box::new(PaddedPlaintext { tail_len: 1183 }),
+            Box::new(PaddedPlaintext {
+                tail_len: payload_len - 17,
+            }),
         );
         let mut server = server;
         let keepalive = [0x80u8, 0x01, 0x02];
@@ -357,7 +364,7 @@ mod tests {
             .expect("OCR2 send");
         assert_eq!(client.rewrites(), 1);
         let received = server.receive(1).expect("receive").expect("datagram");
-        assert_eq!(received.bytes.len(), 17 + 1183);
+        assert_eq!(received.bytes.len(), payload_len);
         assert_eq!(received.bytes[0], ID_OCR2);
         assert_eq!(&received.bytes[1..17], &MAGIC);
         assert_eq!(&received.bytes[17..46], &plaintext()[17..]);
