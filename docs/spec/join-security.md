@@ -800,9 +800,11 @@ Do not send the place id in `0x92`.
 
 The client ships two transports: RakNet over UDP and `RbxTransport`, a
 QUIC + HTTP/3 + WebTransport stack (`N3RBX12RbxTransport...` classes,
-`WebTransport`/`HTTP/3` strings, `RtcIo WebTransport`). Selection is by the
-join script: `NetStackTokenValue` (16 bytes) and `NetStackPort` select
-RbxTransport; `TokenValue` selects RakNet (S1 §5.6a, S2 §2878). Both
+`WebTransport`/`HTTP/3` strings, `RtcIo WebTransport`). The join script makes
+RbxTransport *usable* (`NetStackPort`, `GameFqdn`, `NetStackConfig.pubKey` and
+`NetStackTokenValue`) and RakNet usable (`TokenValue`, `UdmuxEndpoints`,
+`MachineAddress:ServerPort`); the transport *choice* is the client flag
+`UseRbxTransportClient` (N1 HIGH; §8.3), not a join field. Both
 transports then put `TokenValue` in the RUPP envelope; `NetStackTokenValue`
 is the RbxTransport SNI/selection value (`quic-transport.md` §7.3). The relay
 target is `UdmuxEndpoints[0]` with `NetStackPort`; the inner endpoint is
@@ -878,7 +880,8 @@ the fallback that still needs the owner-supplied `PreAuthKey`.
 | Claim | Confidence |
 |-------|------------|
 | `RbxTransport` is QUIC + HTTP/3 + WebTransport | HIGH (N1 classes/strings) |
-| Selection by `NetStackTokenValue`/`NetStackPort` | HIGH (S1 live probe + N1 field names) |
+| RbxTransport availability from the join's `NetStack*` fields | HIGH (S1 live probe + N1 0x1057be164) |
+| Transport choice is the client flag `UseRbxTransportClient` | HIGH (N1 0x104d8e40c, 0x107754830; §8.3) |
 | qdmux SNI grammar | HIGH (live DNS + SNI handshake) |
 | Post-Retry silence cause | RESOLVED: probe lacked QUIC timers; handshake completes |
 | Standard QUIC/TLS transport path | HIGH (live handshake, certificate pin) |
@@ -938,6 +941,9 @@ the fallback that still needs the owner-supplied `PreAuthKey`.
 | Live transport probe (S1 §5.6a.1, prior work) | Reply 1 reached; plaintext OCR2 dropped; QUIC Retry only |
 | Full live join with our client | blocked at OCR2; no 0x9B or spawn traffic observed |
 | OCR2 variant matrix (§8.2, 2026-12-12) | 13 variants, all silent after Reply 1 |
+| Game Join request-shape matrix (§8.3, 2026-12-12) | 22 shapes, seven places and the instance endpoint: identical dual-transport join, no request-controlled transport or gate field |
+| Legacy place launcher (§8.3, 2026-12-12) | HTTP 404 on `www.roblox.com` and `gamejoin.roblox.com`; route retired |
+| Official client transport flag (§8.3, 2026-12-12) | selected RbxTransport because `UseRbxTransportClient` is on; the join still carries the RakNet coordinates |
 | Official-client log on this host (2026-12-12) | joined the same RCC build over RbxTransport (QUIC), not RakNet |
 
 ## 8. Open questions and judgement calls
@@ -1077,6 +1083,96 @@ OCR2, so it provides no counter-example; the 0.745 capture used RakNet with a
 33/32 chain. Conclusion: the remaining candidate is a valid preauth chain
 minted with the issuer's KeyRing `PreAuthKey`; the harness supports that test
 via `--preauth-key` and `--pepper` without carrying keys in the tree.
+
+### 8.3 The Game Join transport contract (live, 2026-12-12)
+
+Question: can *Game Join* be asked to return a RakNet-only or a gate-off join
+so that the RakNet edge is exercised without preauth? Answer: no. Transport
+selection is not a request property; every request shape returns the same
+dual-transport join, and the preauth selectors are server deployment policy
+that no request field changes.
+
+**Request schema (N1 HIGH).** The standard `POST /v1/join-game` body builder
+(N1 0x105568202) writes `placeId` and `gameJoinAttemptId` unconditionally and
+copies the remaining join parameters when set: `browserTrackerId`,
+`joinOrigin`, `eventId`, `gamerTag`, `isoContext`, `gameIdToExclude`,
+`partyId`, `squadId`, `dataModelRecording`, `networkDatareport`,
+`popUdpProbeReport` and `forcedPop`. The body contains **no** `clientVersion`,
+`deviceProfile`, `transport`, capability list or RbxTransport flag;
+`isTeleport` is not in the standard body at all. The teleport builders add
+`isTeleport = true`, `isTrustedTeleport`, `isImmersiveAdsTeleport`,
+`gameId`/`instanceId` (`0x105566e91`), `accessCode`/
+`reservedServerAccessCode` (`0x1055675ee`), `gameIdToExclude`/
+`gameIdsToExclude` (`0x105565b90`) and a fixed `browserTrackerId` +
+`gameJoinAttemptId`; the instance (`0x1055687d2`), play-together
+(`0x105568ccd`), follow-user (`0x105569186`), party (`0x1055695ab`),
+private-party (`0x1055699b1`), private-server (`0x10556a648`), reserved
+(`0x10556ab00`) and party-voice (`0x10556af6e`) builders add only identity
+fields (`gameId`, `conversationId`, `userIdToFollow`, `isPartyLeader`,
+`partyId`, `accessCode`, `linkCode`, `cid`, `callId`). The client sends
+`User-Agent: Roblox/WinInet`, `Content-Type: application/json`, the cookie
+and no client-version header; the transport-relevant inputs are response
+fields only.
+
+**Matrix (22 rows, one fresh join each, place 920587237).** Rows: baseline;
+`gameJoinAttemptId`; `joinAttemptOrigin`; `joinOrigin`; `isPlayTogetherGame`;
+`channelName`; a `Roblox-Client-Version: 0.750.0.7502041` header; WinInet and
+`Roblox/Android/2.748.0.1527` user agents; `forcedPop`; an empty
+`popUdpProbeReport`; `gameJoinContext`; `isTeamTest`; `isolationContext`;
+`isTeleport = true`; `browserTrackerId = 1234567890`; `browserTrackerId`
+absent; `isTeleport` absent; both absent; `clientVersion = 0.745.0.7451137`
+plus `deviceProfile = "PC"`; and speculative `supportsRbxTransport = false`,
+`rbxTransportEnabled = false`, `useRbxTransportEnabled = false`,
+`transport = "RakNet"`, `supportedTransports = ["raknet"]`. Every row returned
+the identical join shape:
+
+| Join field | Every row |
+|:-----------|:----------|
+| `NetStackPort` | present, same value within a run |
+| `NetStackTokenValue` | 16 bytes |
+| `NetStackConfig` | percent-encoded JSON, 214-220 B: `caps`, `certHashes`, `port`, `pubKey` |
+| `GameFqdn` | present |
+| `UdmuxEndpoints` | one entry |
+| `TokenValue` | 16 bytes |
+| `EphemeralEarlyPubKey` | present (48-52 encoded chars) |
+| `ClientPublicKeyData` | 188 B, only `applications.RakNetEarlyPublicKey` (`send=5`, `receive` absent, version `id=5, allowed=true`) |
+| `TokenGenAlgorithm` | `1` |
+| `PepperId` | present, per join |
+| `RccVersion` | `0.750.0.7502040` |
+| `PreAuthKey` application | never |
+
+The same shape held for seven further places (all `RccVersion`
+0.750.0.7502040) and for `POST /v1/join-game-instance` with a fresh `gameId`
+(identical fields, ports and `PepperId` as the standard join that produced
+it).
+
+**The legacy place launcher is retired.** `GET
+www.roblox.com/game/PlaceLauncher.ashx?request=RequestGame&placeId=...`
+(and the `Game` spelling) answers HTTP 404
+`{"isValid":false,"data":null,"error":""}`; `gamejoin.roblox.com` answers
+`{"errors":[{"code":0,"message":""}]}`. No launcher request can produce a
+join script either. N1 still carries the builder (0x1014d5090) and its
+templates, but the service no longer serves the route.
+
+**Why the boolean looked like a server field.** `useRbxTransportEnabled` is
+the client fast flag `UseRbxTransportClient`. The log site 0x1057be251 calls
+the getter 0x104d8e40c with 0; the getter ORs that argument with the cached
+byte at 0x107754830, whose flag-table entry (file 0x75df8f0, name at
+0x106ca3eb6) is `UseRbxTransportClient` with default 1. The three validity
+bits computed at 0x1057be183, 0x1057be191 and 0x1057be1b0 read the join's
+`NetStackPort` (integer), an address string (`GameFqdn`, `[INFERENCE]`), and
+a non-empty key container (`NetStackConfig.pubKey`); `canUseRbxTransport` is
+a client capability optional. A join can only make RbxTransport *unusable* by
+dropping those fields, and the live service never does.
+
+**Verdict.** The RakNet endpoint is offered on every join and the edge
+answers OCR1, so the earlier silence was not transport selection. A gate-off
+join is not obtainable: `TokenGenAlgorithm = 1` and
+`ClientPublicKeyData.send = 5` are set by the deployment, no request field
+changes either, and no `PreAuthKey` is ever supplied. A live rerun of
+`join_probe --variant baseline-ephemeral` on a fresh join again received
+Reply 1 (`rupp4/1243`) and no datagram after OCR2. The harness for this
+matrix is `crates/player/examples/join_matrix.rs`.
 
 ## 9. Implementation hand-off checklist
 

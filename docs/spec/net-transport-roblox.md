@@ -525,6 +525,88 @@ The official client's RakNet application handshake (same capture) reaches
 transport handshake. The server-side reason is not public; `[INFERENCE]`
 it is a session/attestation verdict rather than a transport failure.
 
+### 5.6b Game Join transport contract (live, 2026-12-12)
+
+Which transport a live session uses is decided by two independent inputs:
+what the join script makes *usable*, and a client fast flag. The Game Join
+request itself has no transport capability field, so no request shape can
+ask the service for RakNet-only, RbxTransport-only or a preauth-disabled
+join.
+
+#### Request schema (N1 HIGH)
+
+The 0.750 client's request builders were read from `RobloxPlayer`
+0.750.0.7502041 (addresses below). Every gamejoin route is
+`POST https://gamejoin.roblox.com<path>` with
+`User-Agent: Roblox/WinInet`, `Content-Type: application/json`, the session
+cookie and no client-version header.
+
+| Route | Builder | Body fields (all optional unless noted) |
+|:------|:--------|:----------------------------------------|
+| `/v1/join-game` | 0x105568202 | `placeId` (always), `gameJoinAttemptId` (always), `browserTrackerId`, `joinOrigin`, `eventId`, `gamerTag`, `isoContext`, `gameIdToExclude`, `partyId`, `squadId`, `dataModelRecording`, `networkDatareport`, `popUdpProbeReport`, `forcedPop` |
+| `/v1/join-game-instance` | 0x1055687d2 | `placeId`, `gameId`, `isPlayTogetherGame`, `gameJoinAttemptId`, `joinOrigin`, `callId`, `cid`, `gamerTag`, `browserTrackerId` |
+| `/v1/join-play-together-game` | 0x105568ccd | `placeId`, `gameJoinAttemptId`, `joinOrigin`, `conversationId`, `gamerTag`, `browserTrackerId`, `isPlayTogetherGame` |
+| `/v1/play-with-user` | 0x105569186 | `userIdToFollow`, `gamerTag`, `browserTrackerId`, `placeId`, `gameJoinAttemptId`, `joinOrigin` |
+| `/v1/play-with-party` | 0x1055695ab | `placeId`, `gameJoinAttemptId`, `joinOrigin`, `isPartyLeader`, `gameId`, `browserTrackerId` |
+| `/v1/join-private-party` | 0x1055699b1 | `placeId`, `gameJoinAttemptId`, `joinOrigin`, `browserTrackerId` |
+| `/v1/join-private-game` | 0x10556a648 | `placeId`, `gameJoinAttemptId`, `joinOrigin`, `linkCode`, `accessCode`, `gamerTag`, `browserTrackerId` |
+| `/v1/join-reserved-game` | 0x10556ab00 | `placeId`, `accessCode`, `cid`, `callId`, `gameJoinAttemptId`, `joinOrigin`, `browserTrackerId` |
+| `/v1/join-party-voice` | 0x10556af6e | `placeId`, `gameJoinAttemptId`, `joinOrigin`, `partyId` |
+| Teleport to place (`/v1/join-game`) | 0x105565b90 | `placeId`, `isTeleport = true`, `isTrustedTeleport`, `isImmersiveAdsTeleport`, `gameIdToExclude`/`gameIdsToExclude`, `browserTrackerId`, `gameJoinAttemptId` |
+| Teleport to instance (`/v1/join-game-instance`) | 0x105566e91 | `instanceId`, `placeId`, `isTeleport = true`, `gameId`, `isTrustedTeleport`, `isImmersiveAdsTeleport`, `browserTrackerId`, `gameJoinAttemptId` |
+| Teleport to reserved (`/v1/join-reserved-game`) | 0x1055675ee | `placeId`, `isTeleport = true`, `reservedServerAccessCode`/`accessCode`, `isTrustedTeleport`, `isImmersiveAdsTeleport`, `browserTrackerId`, `gameJoinAttemptId` |
+
+No builder in that table references `clientVersion`, `deviceProfile`,
+`transport`, a capability list, `supportsRbxTransport` or any
+RbxTransport flag; the strings do not occur in this region of the image. The
+place launcher is a separate builder (0x1014d5090) that appends
+`&isPlayTogetherGame=true`, `&referredByPlayerId=`, `&joinAttemptOrigin=`,
+`&accessCode=`, `&linkCode=`, `&gameId=`, `&launchData=`, `&eventId=` and
+`&joinAttemptId=` to `/Game/PlaceLauncher.ashx?request=` with `RequestGame`,
+`RequestGameJob` or `RequestPrivateGame`, plus `&browserTrackerId=%s`. The
+route is **retired**: live `www.roblox.com` answers HTTP 404
+(`{"isValid":false,"data":null,"error":""}`) and `gamejoin.roblox.com`
+answers `{"errors":[{"code":0,"message":""}]}` for every spelling, so it
+cannot produce a join script.
+
+#### Join response fields that decide transport (N1 HIGH, live)
+
+- `NetStackPort` (integer), `GameFqdn` (address string) and a non-empty key
+  container from `NetStackConfig.pubKey` feed the three
+  `rbxTransportHasValid*` bits (0x1057be183, 0x1057be191, 0x1057be1b0).
+- `NetStackTokenValue` is the RbxTransport selection/SNI value;
+  `NetStackConfig` is percent-encoded JSON with `caps`, `certHashes`, `port`
+  and `pubKey`.
+- `TokenValue`, `UdmuxEndpoints[0]` and `MachineAddress:ServerPort` are the
+  RakNet coordinates.
+- The *choice* is the client flag `UseRbxTransportClient`: log site
+  0x1057be251 calls getter 0x104d8e40c(0), which ORs the argument with the
+  cached flag byte at 0x107754830 (flag-table entry file 0x75df8f0, name at
+  0x106ca3eb6, default 1). The join script has no `useRbxTransportEnabled`
+  field; the name occurs only in log formats. `canUseRbxTransport` is a
+  client capability optional.
+
+#### Request-shape matrix (live, 2026-12-12)
+
+`crates/player/examples/join_matrix.rs` made a fresh join per row. Rows were
+the baseline `{placeId, isTeleport, browserTrackerId}`; each missing client
+field alone; every optional field the standard builder can add; `isTeleport`;
+`browserTrackerId` absent and nonzero; `clientVersion`/`deviceProfile` in the
+body; a `Roblox-Client-Version` header; WinInet and Android user agents; and
+speculative `supportsRbxTransport`, `rbxTransportEnabled`,
+`useRbxTransportEnabled`, `transport: "RakNet"` and
+`supportedTransports: ["raknet"]`. All 22 shapes returned the identical join
+shape: `NetStackPort`, `NetStackTokenValue` (16 B), `NetStackConfig`
+(214-220 B), `GameFqdn`, one `UdmuxEndpoints` entry, `TokenValue` (16 B),
+`EphemeralEarlyPubKey`, `ClientPublicKeyData` (188 B, only
+`RakNetEarlyPublicKey` with `send = 5`, no `receive`, no `PreAuthKey`),
+`TokenGenAlgorithm = 1`, a per-join `PepperId` and
+`RccVersion = 0.750.0.7502040`. Seven further places and
+`/v1/join-game-instance` with a fresh `gameId` produced the same pattern.
+A live `join_probe` OCR2 on a fresh join still got Reply 1
+(`rupp4/1243`) and silence, so the RakNet coordinates are offered on every
+join and the earlier silence is not transport selection.
+
 ### 5.7 Connection Request
 
 `0x09`, client to server:
