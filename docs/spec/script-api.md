@@ -176,7 +176,10 @@ Every reflected event name resolves to an `RBXScriptSignal` whose `Connect`,
 `Once`, `Wait` and `Disconnect` behave as `script-host.md` defines. An event
 without dedicated firing behaviour never fires; it still connects and waits.
 `GetPropertyChangedSignal(name)` exists and returns a signal for every
-reflected property name, including access-gated ones.
+reflected property name, including access-gated ones. `Instance.Changed` passes
+the changed property name, except for `ValueBase` classes (`IntValue`,
+`StringValue`, `ObjectValue` and so on): those fire only for `Value` and pass
+the new value.
 
 ## 6. Functions and callbacks
 
@@ -334,7 +337,7 @@ rewritten, so a steady frame emits no change events.
 | `getfenv` / `setfenv` | Luau's own implementation, including functions the host created |
 | `settings()` | minimal settings object; `GetService(name)` returns a stable writable table per service name |
 | `UserSettings()` | the same minimal settings shape |
-| `os.clock()` | simulated seconds since boot |
+| `os.clock()` | monotonic simulated seconds since boot; every read advances by a deterministic microsecond so events in one frame have distinct versions |
 | `os.time([table])` | fixed epoch plus the simulated clock; a table is converted with the usual calendar fields |
 | `os.date(format, time)` | UTC formatting on the same fixed epoch; `"*t"` returns the fields table |
 | `debug.traceback` | Luau's own implementation (also used by the host's error reporting) |

@@ -292,6 +292,10 @@ pub(crate) struct HostState {
     pub(crate) workspace: Option<Instance>,
     pub(crate) metadata: Rc<dyn ScriptMetadata>,
     pub(crate) time: f64,
+    /// The monotonic `os.clock` value. It tracks `time` but advances by a
+    /// deterministic step on every read so two events in one frame still get
+    /// distinct versions; dependency-tracking code compares those versions.
+    pub(crate) clock: f64,
     pub(crate) sim_time: f64,
     pub(crate) booted: bool,
     pub(crate) next_seq: u64,
@@ -511,6 +515,7 @@ impl HostState {
             workspace,
             metadata,
             time: 0.0,
+            clock: 0.0,
             sim_time: 0.0,
             booted: false,
             next_seq: 0,
@@ -2889,8 +2894,16 @@ pub(crate) fn flush(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Scri
     if dom.event_observer().is_some() {
         // A replication server drains the queue at its send point so it can
         // observe the same occurrences. Leave them queued for it.
-        if service.is_some_and(|service| service.borrow().consumes_dom_events()) {
-            return Ok(());
+        if let Some(service) = service {
+            // A flush can run from inside a network callback while the
+            // service is mutably borrowed; never re-borrow it there.
+            let consumes = service
+                .try_borrow()
+                .map(|service| service.consumes_dom_events())
+                .unwrap_or(true);
+            if consumes {
+                return Ok(());
+            }
         }
         dom.drain_events();
         return Ok(());

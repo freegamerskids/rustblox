@@ -505,9 +505,11 @@ pub(crate) fn dispatch_dom_event(
     host: &Rc<RefCell<HostState>>,
     event: &Event,
 ) -> Result<(), ScriptError> {
-    let args = event_args(lua, host, event.args())?;
-    let signal = HostSignal::Dom(event.signal().clone());
-    fire_signal(lua, host, signal, args)?;
+    let (deliver, args) = occurrence_args(lua, host, event)?;
+    if deliver {
+        let signal = HostSignal::Dom(event.signal().clone());
+        fire_signal(lua, host, signal, args)?;
+    }
     crate::tool_api::dispatch_dom_event(lua, host, event)?;
     host::wake_child_waits(lua, host, event)?;
     if matches!(event.signal().kind(), SignalKind::Destroying)
@@ -523,6 +525,50 @@ pub(crate) fn dispatch_dom_event(
         crate::require::destroy_module(lua, host, referent)?;
     }
     Ok(())
+}
+
+/// Returns whether the script signal fires and its arguments.
+///
+/// `ValueBase.Changed` is the one occurrence whose arguments differ from the
+/// tree event: it fires only for `Value` and carries the new value instead of
+/// the property name (Creator Hub, `Object.Changed` and `ValueBase` pages).
+fn occurrence_args(
+    lua: &Lua,
+    host: &Rc<RefCell<HostState>>,
+    event: &Event,
+) -> Result<(bool, Vec<Value>), ScriptError> {
+    let SignalTarget::Instance { referent, .. } = event.signal().target() else {
+        return Ok((true, event_args(lua, host, event.args())?));
+    };
+    if !matches!(event.signal().kind(), SignalKind::Changed) {
+        return Ok((true, event_args(lua, host, event.args())?));
+    }
+    let Some(instance) = host.borrow().instance(*referent) else {
+        return Ok((true, event_args(lua, host, event.args())?));
+    };
+    let (is_value_base, default) = {
+        let state = host.borrow();
+        (
+            state.metadata.inherits(instance.class_name(), "ValueBase"),
+            state
+                .metadata
+                .default_property(instance.class_name(), "Value"),
+        )
+    };
+    if !is_value_base {
+        return Ok((true, event_args(lua, host, event.args())?));
+    }
+    let EventArgs::Changed(name) = event.args() else {
+        return Ok((true, event_args(lua, host, event.args())?));
+    };
+    if name != "Value" {
+        return Ok((false, Vec::new()));
+    }
+    let Some(value) = instance.get_property("Value").or(default) else {
+        return Ok((false, Vec::new()));
+    };
+    let value = crate::convert::variant_to_lua(lua, host, &value)?;
+    Ok((true, vec![value]))
 }
 
 fn event_args(

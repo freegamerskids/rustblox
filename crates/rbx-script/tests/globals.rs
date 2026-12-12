@@ -40,6 +40,9 @@ print("version", type(version()) == "string", #version() > 0)
 print("tick", tick() >= 1796947200, tick() < 1796947300)
 print("ypcall", ypcall(function() return 1, 2, 3 end))
 local clock = os.clock()
+local clock_first = os.clock()
+local clock_second = os.clock()
+print("clock-step", clock_second > clock_first)
 local stamp = os.time()
 task.wait(1)
 print("clock", os.clock() >= clock + 1 - 1e-9)
@@ -66,6 +69,7 @@ setfenv(task.wait, wait_environment)
             "version true true",
             "tick true true",
             "ypcall true 1 2 3",
+            "clock-step true",
             "clock true",
             "elapsed true",
             "os.time true",

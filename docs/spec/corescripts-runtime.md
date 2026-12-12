@@ -1124,10 +1124,16 @@ snapshot, so per-player state created by the official join handlers (such as
 `leaderstats`) is present in the snapshot; a synthetic `leaderstats` folder
 created later still reaches the client with both values
 (`session::later_server_leaderstats_replicate_incrementally_to_the_client`).
-The modern PlayerList's `LeaderboardStore` sees the values, but its reskinned
-Tab panel still renders an empty zero-height `LegacyTwoTabsTabsRow` instead of
-the People/Leaderboard tabs, so the stat columns are not visible. A
-non-two-tab render creates the stat labels; that layout path remains open.
+The modern PlayerList's `LeaderboardStore` now shows the stat columns in the
+Tab panel: `Money` and `Speed` appear with their values as soon as the panel
+opens, and a later `Third` stat joins them. The cause was the simulated
+`os.clock()` returning one value per frame: the core Signals computed treated
+every change in the same frame as the same version, so the aggregated
+`GameStatsList` stayed cached at its empty initial value. `os.clock()` now
+advances by a deterministic microsecond per read, which also keeps elapsed-time
+reads monotonic. `ValueBase.Changed` now carries the new value and fires only
+for `Value`, matching the object API; before the fix the stat cells displayed
+the property name (`Value`/`Parent`) that the store's `Changed` filter read.
 
 ## 12. Open questions
 

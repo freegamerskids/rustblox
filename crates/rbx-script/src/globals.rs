@@ -453,7 +453,15 @@ fn install_clock_globals(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(),
     let globals = lua.globals();
     let os: Table = globals.get("os")?;
     let clock_host = Rc::clone(host);
-    let clock = lua.create_function(move |_, ()| Ok(clock_host.borrow().time))?;
+    let clock = lua.create_function(move |_, ()| {
+        let mut host = clock_host.borrow_mut();
+        // `os.clock` is CPU time, not the frame clock. Keeping a strictly
+        // increasing value is observable: the signal scheduler stamps every
+        // change with `os.clock()` and only recomputes when the stamp grows,
+        // so a repeated frame value would strand computeds for a frame.
+        host.clock = host.time.max(host.clock + 1e-6);
+        Ok(host.clock)
+    })?;
     os.set("clock", clock)?;
     let time_host = Rc::clone(host);
     os.set(

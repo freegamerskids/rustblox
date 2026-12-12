@@ -26,6 +26,8 @@ impl ClassRegistry for ApiMetadata {
         match class {
             "Script" => matches!(base, "BaseScript" | "LuaSourceContainer" | "Instance"),
             "BaseScript" | "ModuleScript" => matches!(base, "LuaSourceContainer" | "Instance"),
+            "ValueBase" => base == "Instance",
+            "IntValue" | "StringValue" => matches!(base, "ValueBase" | "Instance"),
             _ => false,
         }
     }
@@ -73,6 +75,8 @@ impl ScriptMetadata for ApiMetadata {
             ("Script", "Source") => Some(Variant::ProtectedString(rbx_variant::ProtectedString(
                 String::new(),
             ))),
+            ("IntValue", "Value") => Some(Variant::Int32(0)),
+            ("StringValue", "Value") => Some(Variant::String(String::new())),
             _ => None,
         }
     }
@@ -89,6 +93,8 @@ impl ScriptMetadata for ApiMetadata {
             ("Widget", "HiddenThing") => Some(spec(false, true, false, VariantType::Vector3)),
             ("Widget", "Packed") => Some(spec(true, true, false, VariantType::Color3uint8)),
             ("Widget", "Metadata") => Some(spec(true, false, false, VariantType::Attributes)),
+            ("IntValue", "Value") => Some(spec(true, true, false, VariantType::Int32)),
+            ("StringValue", "Value") => Some(spec(true, true, false, VariantType::String)),
             ("Widget", "TagList") => Some(spec(true, false, false, VariantType::Tags)),
             ("Script", "Source") => Some(spec(true, false, false, VariantType::ProtectedString)),
             _ => None,
@@ -264,6 +270,27 @@ print("ref-nil", w.Target == nil)
             "ref-nil true",
         ],
     );
+}
+
+#[test]
+fn value_base_changed_carries_the_value_and_ignores_other_properties() {
+    let lines = run(r#"
+local value = Instance.new("IntValue")
+local seen = {}
+value.Changed:Connect(function(changed)
+    table.insert(seen, typeof(changed) .. ":" .. tostring(changed))
+end)
+value.Value = 5
+value.Name = "renamed"
+value.Value = 9
+print("int", table.concat(seen, ","))
+local text = Instance.new("StringValue")
+text.Changed:Connect(function(changed)
+    print("string", typeof(changed), changed)
+end)
+text.Value = "hello"
+"#);
+    expect(&lines, &["int number:5,number:9", "string string hello"]);
 }
 
 #[test]
