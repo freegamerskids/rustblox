@@ -615,9 +615,17 @@ async fn read_stream(
 ) {
     let mut framer = MessageFramer::new();
     let mut chunk = vec![0u8; READ_CHUNK];
+    let mut first_chunk = true;
     loop {
         match recv.read(&mut chunk).await {
             Ok(Some(count)) if count > 0 => {
+                if first_chunk {
+                    log::debug!(
+                        "rbx-rtcio: reliable stream app={app} channel=0x{channel:08x} first bytes={}",
+                        hex(&chunk[..count])
+                    );
+                    first_chunk = false;
+                }
                 framer.push(&chunk[..count]);
                 while let Some(message) = framer.next_message() {
                     let data = message.to_vec();

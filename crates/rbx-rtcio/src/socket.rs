@@ -6,9 +6,11 @@
 //! datagram it was given, so the inner QUIC packet is already inside the
 //! buffer and only needs to move to its front.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -23,6 +25,22 @@ pub(crate) struct EnvelopeSocket {
     envelope: Arc<dyn EdgeEnvelope>,
     /// Scratch buffer reused for outbound wrapping on the single driver task.
     send_scratch: Mutex<Vec<u8>>,
+    /// Unwrapped datagrams waiting for delivery, in arrival order.
+    pending: Mutex<VecDeque<PendingDatagram>>,
+    /// Forces one scheduler turn between inbound datagrams.
+    yield_once: AtomicBool,
+    /// Whether the scheduler turn waits briefly for the stream tasks.
+    ///
+    /// `RUSTBLOX_RTCIO_DRAIN=1` makes the probe hand the stream readers a
+    /// millisecond before quinn sees the next datagram, so a control message
+    /// followed by `CONNECTION_CLOSE` in the same batch is not discarded.
+    drain: bool,
+}
+
+/// One unwrapped inbound datagram waiting for quinn.
+struct PendingDatagram {
+    data: Vec<u8>,
+    meta: RecvMeta,
 }
 
 impl EnvelopeSocket {
@@ -33,7 +51,36 @@ impl EnvelopeSocket {
             inner,
             envelope,
             send_scratch: Mutex::new(Vec::with_capacity(1500)),
+            pending: Mutex::new(VecDeque::new()),
+            yield_once: AtomicBool::new(false),
+            drain: std::env::var_os("RUSTBLOX_RTCIO_DRAIN").is_some(),
         }
+    }
+
+    fn deliver(
+        &self,
+        datagram: &PendingDatagram,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> usize {
+        let buffer: &mut [u8] = &mut bufs[0];
+        let len = datagram.data.len().min(buffer.len());
+        if len < datagram.data.len() {
+            log::debug!(
+                "rbx-rtcio: truncating a {} byte datagram to the {}-byte receive buffer",
+                datagram.data.len(),
+                buffer.len()
+            );
+        }
+        log::debug!("rbx-rtcio: rx datagram len={len}");
+        buffer[..len].copy_from_slice(&datagram.data[..len]);
+        meta[0] = RecvMeta {
+            len,
+            stride: len,
+            ..datagram.meta
+        };
+        self.yield_once.store(true, Ordering::Release);
+        1
     }
 }
 
@@ -86,54 +133,103 @@ impl AsyncUdpSocket for EnvelopeSocket {
         }
     }
 
+    /// Delivers inbound datagrams one at a time, with one scheduler turn
+    /// between them.
+    ///
+    /// The live edge can send a control message and a QUIC
+    /// `CONNECTION_CLOSE` in the same receive batch. If the close is handed to
+    /// quinn before the stream tasks run, quinn discards the buffered stream
+    /// data and the peer's message is lost. Yielding between datagrams lets
+    /// the accept/read tasks drain each stream before the close is processed.
     fn poll_recv(
         &self,
         cx: &mut Context<'_>,
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
+        if bufs.is_empty() || meta.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.yield_once.swap(false, Ordering::AcqRel) && self.drain {
+            let waker = cx.waker().clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                waker.wake();
+            });
+            return Poll::Pending;
+        }
+        let next = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front();
+        if let Some(datagram) = next {
+            return Poll::Ready(Ok(self.deliver(&datagram, bufs, meta)));
+        }
         let received = match self.inner.poll_recv(cx, bufs, meta) {
             Poll::Ready(Ok(received)) => received,
             other => return other,
         };
+        let mut queued = VecDeque::new();
         for index in 0..received.min(bufs.len()).min(meta.len()) {
-            let meta = &mut meta[index];
-            if meta.len == 0 {
+            let datagram_meta = meta[index];
+            if datagram_meta.len == 0 {
                 continue;
             }
-            let buffer: &mut [u8] = &mut bufs[index];
-            let mut len = meta.len.min(buffer.len());
-            if meta.stride != 0 && meta.stride < len {
-                // The Tokio socket never coalesces datagrams, so this only
-                // guards against an inner socket that does: keep the first
-                // datagram and let QUIC recover the rest.
-                log::debug!("rbt-rtcio: dropping coalesced UDP segments beyond the first");
-                len = meta.stride;
-                meta.len = len;
+            let buffer: &[u8] = &bufs[index];
+            let total = datagram_meta.len.min(buffer.len());
+            // Quinn's inner socket may use GRO and return several datagrams
+            // in one buffer, separated by `stride`. Every segment is a QUIC
+            // datagram of its own and must be unwrapped separately; dropping
+            // the tail loses frames the edge coalesced into the same read.
+            let stride = match datagram_meta.stride {
+                stride if stride != 0 && stride < total => stride,
+                _ => total,
+            };
+            let mut start = 0;
+            while start < total {
+                let end = (start + stride).min(total);
+                let segment = &buffer[start..end];
+                let base = segment.as_ptr() as usize;
+                let (offset, inner_len) = match self.envelope.unwrap(segment) {
+                    Some(inner) => (inner.as_ptr() as usize)
+                        .checked_sub(base)
+                        .map(|offset| (offset, inner.len())),
+                    // No envelope: bare QUIC is accepted defensively (spec §3).
+                    None => None,
+                }
+                .unwrap_or((0, segment.len()));
+                let fits = offset
+                    .checked_add(inner_len)
+                    .is_some_and(|end| end <= segment.len());
+                if !fits {
+                    log::debug!("rbx-rtcio: envelope returned bytes outside the datagram");
+                    start = end;
+                    continue;
+                }
+                queued.push_back(PendingDatagram {
+                    data: segment[offset..offset + inner_len].to_vec(),
+                    meta: RecvMeta {
+                        len: inner_len,
+                        stride: inner_len,
+                        ..datagram_meta
+                    },
+                });
+                start = end;
             }
-
-            let base = buffer.as_ptr() as usize;
-            let (offset, inner_len) = match self.envelope.unwrap(&buffer[..len]) {
-                Some(inner) => (inner.as_ptr() as usize)
-                    .checked_sub(base)
-                    .map(|o| (o, inner.len())),
-                // No envelope: bare QUIC is accepted defensively (spec §3).
-                None => None,
-            }
-            .unwrap_or((0, len));
-
-            let fits = offset.checked_add(inner_len).is_some_and(|end| end <= len);
-            if fits && offset != 0 {
-                buffer.copy_within(offset..offset + inner_len, 0);
-                meta.len = inner_len;
-            } else if fits {
-                meta.len = inner_len;
-            } else {
-                log::debug!("rbx-rtcio: envelope returned bytes outside the datagram");
-            }
-            meta.stride = meta.len;
         }
-        Poll::Ready(Ok(received))
+        let first = queued.pop_front();
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending.extend(queued);
+        }
+        match first {
+            Some(datagram) => Poll::Ready(Ok(self.deliver(&datagram, bufs, meta))),
+            None => Poll::Ready(Ok(0)),
+        }
     }
 
     fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
@@ -154,10 +250,12 @@ mod tests {
 
     use super::*;
 
-    /// Canned single-datagram socket plus a record of what was sent.
+    /// Canned one-shot socket plus a record of what was sent.
     #[derive(Debug)]
     struct FakeSocket {
         inbound: Vec<u8>,
+        stride: usize,
+        consumed: Mutex<bool>,
         sent: Mutex<Vec<Vec<u8>>>,
     }
 
@@ -165,6 +263,17 @@ mod tests {
         fn new(inbound: &[u8]) -> Arc<Self> {
             Arc::new(Self {
                 inbound: inbound.to_vec(),
+                stride: inbound.len(),
+                consumed: Mutex::new(false),
+                sent: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn with_stride(inbound: &[u8], stride: usize) -> Arc<Self> {
+            Arc::new(Self {
+                inbound: inbound.to_vec(),
+                stride,
+                consumed: Mutex::new(false),
                 sent: Mutex::new(Vec::new()),
             })
         }
@@ -199,10 +308,18 @@ mod tests {
             bufs: &mut [IoSliceMut<'_>],
             meta: &mut [RecvMeta],
         ) -> Poll<io::Result<usize>> {
+            let mut consumed = self
+                .consumed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *consumed {
+                return Poll::Pending;
+            }
+            *consumed = true;
             let len = self.inbound.len();
             bufs[0][..len].copy_from_slice(&self.inbound);
             meta[0].len = len;
-            meta[0].stride = len;
+            meta[0].stride = self.stride;
             meta[0].addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
             Poll::Ready(Ok(1))
         }
@@ -293,6 +410,32 @@ mod tests {
     #[test]
     fn unwraps_inbound_datagrams_in_place() {
         assert_eq!(receive(b"\xffquic"), b"quic");
+    }
+
+    #[test]
+    fn unwraps_every_segment_of_a_coalesced_receive() {
+        // One recv buffer with three 3-byte datagrams: each must be
+        // unwrapped and delivered separately (a dropped tail loses frames).
+        let inner = FakeSocket::with_stride(b"\xffaa\xffbb\xffcc", 3);
+        let adapter = EnvelopeSocket::new(inner, Arc::new(Prefix));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut segments = Vec::new();
+        loop {
+            let mut buffer = [0u8; 32];
+            let mut bufs = [IoSliceMut::new(&mut buffer)];
+            let mut meta = [RecvMeta::default()];
+            match adapter.poll_recv(&mut cx, &mut bufs, &mut meta) {
+                Poll::Ready(Ok(1)) => {
+                    segments.push(buffer[..meta[0].len].to_vec());
+                }
+                _ => break,
+            }
+        }
+        assert_eq!(
+            segments,
+            vec![b"aa".to_vec(), b"bb".to_vec(), b"cc".to_vec()]
+        );
     }
 
     #[test]
