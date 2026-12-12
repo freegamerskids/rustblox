@@ -317,13 +317,16 @@ render step before `RenderStepped`, then `PreRender`
 `BindToRenderStep` and never dispatches the render events.
 
 **GUI computed geometry.** `GuiObject.AbsolutePosition`, `AbsoluteSize`,
-`AbsoluteRotation`, text objects' `TextBounds` and `ScrollingFrame`'s
-`AbsoluteCanvasSize` are read-only stored values written from the GUI layout
-(`gui-layout.md` sections 4.2, 7.2 and 10). The windowed client writes them in
-`GuiFrame::build`; a headless client `Engine` refreshes them with the
-deterministic monospace font at the end of every frame, so a script reads the
-previous frame's final geometry. A value equal to the stored one is not
-rewritten, so a steady frame emits no change events.
+`AbsoluteRotation` and `ScrollingFrame`'s `AbsoluteCanvasSize` are read-only
+stored values written from the GUI layout (`gui-layout.md` sections 4.2 and
+10). The windowed client writes them in `GuiFrame::build`; a headless client
+`Engine` refreshes them with the deterministic monospace font at the end of
+every frame, so a script reads the previous frame's final geometry. A value
+equal to the stored one is not rewritten, so a steady frame emits no change
+events. `TextBounds` is different: it is computed on read with the current
+text and width constraint (`gui-layout.md` section 7.2), so a script that
+creates a label and reads `TextBounds` in the same execution sees the complete
+extent rather than the previous frame's stored value.
 
 ## 7. Globals
 

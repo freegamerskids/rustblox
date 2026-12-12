@@ -463,10 +463,10 @@ are never committed.
    texture-backed world layer always clips at the canvas rectangle. A future
    implementation can expand the offscreen texture and world quad to the union
    of the canvas and its descendants.
-8. **`TextBounds` of the legacy bubble sizing label.** The bubble's authored
-   size depends on the sizing label's `TextBounds`; the current capture shows a
-   small bubble because that measurement returns one stable line. This is a
-   text-layout fidelity question tracked separately from world placement.
+8. **`TextBounds` of the legacy bubble sizing label.** Resolved: the sizing
+   label lives in an `Enabled = false` ScreenGui and reads `TextBounds`
+   synchronously, so the property is now computed on read (`gui-layout.md`
+   section 7.2). The bubble capture shows the full message.
 
 ## 9. Implementation notes
 

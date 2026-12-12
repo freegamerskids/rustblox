@@ -1069,6 +1069,15 @@ For a text object with content rectangle `C` (its `AbsoluteSize` inset by
   it are not rendered.
 - `TextBounds` is the glyph layout extent; it is not moved by `TextXAlignment`
   or `TextYAlignment` and does not include `UIPadding`.
+- `TextBounds` is computed **when read** from the label's current text and
+  width constraint, not from the previous frame's stored value. A widget may
+  create a label, assign `Text`/`TextWrapped`/`RichText` and read `TextBounds`
+  in the same execution. The measurement uses the whole text block: a wrapped
+  label wraps at its resolved content width (including a wrapped zero-width
+  label's `UISizeConstraint.MaxSize.X`), and the current box height never drops
+  lines from the measured extent. Without wrapping, the full shaped line
+  extent is reported even when the label is narrower. Disabled layers do not
+  suppress `TextBounds`.
 - `TextFits` is `true` only when the text is rendered without clipping,
   ellipsis truncation, or down-scaling below the requested `TextSize`. A
   `TextScaled` label whose chosen size is smaller than `TextSize` reports
@@ -1703,10 +1712,13 @@ what rustblox implements; the original may differ.
 
 14. **Text metrics and `TextBounds`.** Canonical structure: line height is
     `TextSize * LineHeight`, `TextBounds` is the maximum line advance by the
-    line count, and glyph advances come from the chosen font. The bundled font
-    set, shaping engine, fallback chain and exact metrics are implementation
-    data. Tests assert the structural relation and use a font-metric provider
-    that returns known advances for synthetic tests.
+    line count, and glyph advances come from the chosen font. `TextBounds` is
+    computed on read with an unbounded height so the current box height does not
+    truncate the measured text; the width is the wrapped content width when
+    `TextWrapped` is true and unbounded when it is false. The bundled font set,
+    shaping engine, fallback chain and exact metrics are implementation data.
+    Tests assert the structural relation and use a font-metric provider that
+    returns known advances for synthetic tests.
 
 15. **`TextScaled` size selection.** Canonical: the largest integer size in the
     constraint range that fits both axes, with a default maximum of `100` and

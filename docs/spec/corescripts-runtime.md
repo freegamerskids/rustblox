@@ -1109,8 +1109,9 @@ Bubble chat's `BillboardGui` is a world-space layer: the player GUI host maps
 `Workspace`, projects them into the 3D scene and composites them after the
 display transform, so the bubble now draws over the avatar in the headless
 capture. The capture sends `/`, the text and `Return` through the input
-timeline; the bubble's small authored size is a legacy `TextBounds` sizing
-issue tracked in `docs/spec/world-gui.md` §8, not a placement failure.
+timeline; the bubble sizes to its full text because `TextBounds` is computed
+on read (`docs/spec/gui-layout.md` §7.2), matching the sizing label ExpChat
+creates in a disabled `ScreenGui`.
 
 **Backpack and tools.** The backpack CoreScript mounts the hotbar from
 `Backpack` and shows the tool's `TextureId` in each slot; the engine's
