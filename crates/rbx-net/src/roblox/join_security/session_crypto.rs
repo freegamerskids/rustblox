@@ -25,7 +25,7 @@ use crate::roblox::join_security::{SecurityError, ocr2::Ocr2Fields};
 /// The base of the handshake nonce counter, `"UniqueNu"` read little-endian.
 pub const NONCE_BASE: u64 = 0x754E_6575_7169_6E55;
 /// The four ASCII bytes that follow the counter in the 12-byte handshake nonce.
-pub const NONCE_SUFFIX: [u8; 4] = *b"mbeR";
+pub const NONCE_SUFFIX: [u8; 4] = *b"mber";
 /// The handshake/box version byte in an OCR2 or Reply 2 header.
 pub const BOX_VERSION: u8 = 3;
 /// The OCR2 box version byte.
@@ -43,6 +43,34 @@ pub const REPLY2_HEADER_LEN: usize = 21;
 
 /// The capability bitmap the handshake starts with (`[cfg]` word A).
 pub const HANDSHAKE_CAPABILITIES: u64 = 0x4000_B80880;
+
+/// The preauthentication token chain carried by the handshake.
+///
+/// The header carries `tag ‖ len(header) ‖ header`; the box carries
+/// `len(header) ‖ header ‖ len(paired) ‖ paired`. The capture's records are a
+/// 33-byte header chain (16-byte token, algorithm byte, 16-byte token) and a
+/// 32-byte paired value; the tokens are generated from the join's Rupp token
+/// material.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Preauthentication {
+    /// The header's algorithm/tag byte.
+    pub tag: u8,
+    /// The header payload (33 bytes in the capture).
+    pub header: Vec<u8>,
+    /// The box's paired payload (32 bytes in the capture).
+    pub paired: Vec<u8>,
+}
+
+impl std::fmt::Debug for Preauthentication {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Preauthentication")
+            .field("tag", &self.tag)
+            .field("header_len", &self.header.len())
+            .field("paired_len", &self.paired.len())
+            .finish()
+    }
+}
 
 /// The ciphertext-only length of the OCR2 box plaintext without a preauth
 /// record: capability bitmap, client GUID, MTU, format, box version, two
@@ -83,7 +111,7 @@ pub struct LiveSessionCrypto {
     peer_public: [u8; 32],
     format: u8,
     kex_version: u16,
-    preauth: Option<(u8, Vec<u8>)>,
+    preauth: Option<Preauthentication>,
     pad_overhead: u16,
 }
 
@@ -170,8 +198,12 @@ impl LiveSessionCrypto {
     ///
     /// The value is the record string (`Preauth-Pass`, `Preauth-Fail`,
     /// `Preauth-Failover`, `Preauth-Dupe`); `tag` is the record's 8-bit tag.
-    pub fn set_preauthentication(&mut self, tag: u8, value: Vec<u8>) {
-        self.preauth = Some((tag, value));
+    pub fn set_preauthentication(&mut self, tag: u8, header: Vec<u8>, paired: Vec<u8>) {
+        self.preauth = Some(Preauthentication {
+            tag,
+            header,
+            paired,
+        });
     }
 
     /// The client's ephemeral public key.
@@ -205,10 +237,10 @@ impl LiveSessionCrypto {
         header.extend_from_slice(&self.kex_version.to_be_bytes());
         header.extend_from_slice(self.keypair.public());
         match &self.preauth {
-            Some((tag, value)) => {
-                header.push(*tag);
-                header.push(value.len() as u8);
-                header.extend_from_slice(value);
+            Some(record) => {
+                header.push(record.tag);
+                header.push(record.header.len() as u8);
+                header.extend_from_slice(&record.header);
             }
             None => header.extend_from_slice(&[0, 0]),
         }
@@ -223,11 +255,13 @@ impl LiveSessionCrypto {
         plaintext.push(OCR2_BOX_VERSION);
         plaintext.extend_from_slice(&self.addr_complement.to_be_bytes());
         plaintext.extend_from_slice(&self.addr_word.to_be_bytes());
-        // The box echo carries the length and bytes only, not the header tag.
+        // The box echoes both records, length-prefixed and without the tag.
         match &self.preauth {
-            Some((_, value)) => {
-                plaintext.push(value.len() as u8);
-                plaintext.extend_from_slice(value);
+            Some(record) => {
+                plaintext.push(record.header.len() as u8);
+                plaintext.extend_from_slice(&record.header);
+                plaintext.push(record.paired.len() as u8);
+                plaintext.extend_from_slice(&record.paired);
             }
             None => plaintext.push(0),
         }
@@ -487,7 +521,7 @@ mod tests {
         let expected_wire = hex("78 00ffff00fefefefefdfdfdfd12345678 03 39 001b 0005
              358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254 0000
              f825f57af68a6ac94cbf4a240dd505a059dd45c46f3eeac2144586
-             556e697175654e756d626552
+             556e697175654e756d626572
              0ec5c38f4a446085a12037a360f2afe9");
         assert_eq!(&datagram[..expected_wire.len()], expected_wire.as_slice());
         assert_eq!(datagram[18], 57);
@@ -564,7 +598,7 @@ mod tests {
         let mut client =
             LiveSessionCrypto::with_secret(client_secret, *server.public(), [192, 0, 2, 1], 53640)
                 .expect("client");
-        client.set_preauthentication(1, b"Preauth-Pass".to_vec());
+        client.set_preauthentication(0x12, vec![0xAA; 33], vec![0xBB; 32]);
         let fields = Ocr2Fields::new(
             rbx_raknet::Address::V4 {
                 address: [0; 4],
@@ -578,8 +612,8 @@ mod tests {
         let datagram = client.seal_ocr2(&fields).expect("seal");
         let aad_len = datagram[18] as usize;
         let box_len = usize::from(u16::from_be_bytes([datagram[19], datagram[20]]));
-        assert_eq!(aad_len, 69, "header includes the 12-byte preauth string");
-        assert_eq!(box_len, 39, "box echoes the preauth string");
+        assert_eq!(aad_len, 90, "header includes the 35-byte preauth block");
+        assert_eq!(box_len, 93, "box echoes both preauth records");
         let true_len = aad_len + box_len + 28;
         assert!(true_len <= datagram.len());
         let nonce: [u8; 12] = datagram[aad_len + box_len..aad_len + box_len + 12]
@@ -596,7 +630,7 @@ mod tests {
             &datagram[aad_len + box_len + 12..true_len],
         )
         .expect("server opens");
-        assert_eq!(plaintext.len(), 39);
+        assert_eq!(plaintext.len(), 93);
         assert_eq!(&plaintext[..8], &HANDSHAKE_CAPABILITIES.to_be_bytes());
         assert_eq!(&plaintext[8..16], &0x1122_3344_5566_7788u64.to_be_bytes());
         assert_eq!(&plaintext[16..18], &1200u16.to_be_bytes());
@@ -604,8 +638,10 @@ mod tests {
         assert_eq!(plaintext[19], OCR2_BOX_VERSION);
         assert_eq!(&plaintext[20..24], &0xFEFDFF3Fu32.to_be_bytes());
         assert_eq!(&plaintext[24..26], &0x88D1u16.to_be_bytes());
-        assert_eq!(plaintext[26], 12);
-        assert_eq!(&plaintext[27..39], b"Preauth-Pass");
+        assert_eq!(plaintext[26], 33);
+        assert_eq!(&plaintext[27..60], &[0xAA; 33]);
+        assert_eq!(plaintext[60], 32);
+        assert_eq!(&plaintext[61..93], &[0xBB; 32]);
     }
 
     #[test]

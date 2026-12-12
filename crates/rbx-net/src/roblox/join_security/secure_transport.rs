@@ -104,8 +104,8 @@ impl SecureTransport {
 
     /// Sets the preauthorization verdict carried in the header and echoed in
     /// the box.
-    pub fn set_preauthentication(&mut self, tag: u8, value: Vec<u8>) {
-        self.crypto.set_preauthentication(tag, value);
+    pub fn set_preauthentication(&mut self, tag: u8, header: Vec<u8>, paired: Vec<u8>) {
+        self.crypto.set_preauthentication(tag, header, paired);
     }
 
     fn relay_words(to: Address) -> Result<([u8; 4], u16), SecurityError> {

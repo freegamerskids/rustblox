@@ -300,9 +300,7 @@ impl PendingJoin {
                 ));
             }
         };
-        let server_public = join.server_early_public_key().ok_or_else(|| {
-            LiveError::Config("the join script carries no RakNet early public key".to_owned())
-        })?;
+        let server_public = join.server_early_public_key();
         let bind = match server {
             Address::V4 { .. } => "0.0.0.0:0",
             Address::V6 { .. } => "[::]:0",
@@ -319,17 +317,25 @@ impl PendingJoin {
             Some((token, endpoint)) => Box::new(RuppTransport::new(udp, token, endpoint)),
             None => udp,
         };
-        let mut secure = SecureTransport::generate(framed, server_public, relay, relay_port)
-            .map_err(LiveError::Security)?;
-        // The official client's 1160-byte UDP OCR2 is a 1129-byte inner
-        // message plus the 31-byte RUPP header, i.e. the whole datagram is
-        // padded to mtu-40. The sealed layer pads before RUPP, so it reserves
-        // both the native 40 and the RUPP header.
-        secure.set_ocr2_overhead(40 + 31);
-        if let Some(version) = join.client_key_exchange_version() {
-            secure.set_kex_version(version);
-        }
-        let transport: Box<dyn Transport> = Box::new(secure);
+        let transport: Box<dyn Transport> = match server_public {
+            Some(server_public) => {
+                let mut secure =
+                    SecureTransport::generate(framed, server_public, relay, relay_port)
+                        .map_err(LiveError::Security)?;
+                // The official client's 1160-byte UDP OCR2 is a 1129-byte
+                // inner message plus the 31-byte RUPP header, i.e. the whole
+                // datagram is padded to mtu-40. The sealed layer pads before
+                // RUPP, so it reserves both the native 40 and the header.
+                secure.set_ocr2_overhead(40 + 31);
+                if let Some(version) = join.client_key_exchange_version() {
+                    secure.set_kex_version(version);
+                }
+                Box::new(secure)
+            }
+            // A synthetic or local join script has no early key; keep the
+            // plaintext profile for those sessions.
+            None => framed,
+        };
         let mut session = ClientSession::new(transport, server, client_guid(), config);
         let payloads = Rc::new(RefCell::new(Vec::new()));
         let queue = Rc::clone(&payloads);
