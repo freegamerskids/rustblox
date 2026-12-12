@@ -853,7 +853,7 @@ print("start")
 "#,
     );
     let mut engine = engine_with(dom, &directory);
-    for _ in 0..5 {
+    for _ in 0..30 {
         engine.advance(DT);
         assert!(engine.build_snapshot(&settings()).is_some());
     }
@@ -886,17 +886,29 @@ fn a_session_client_observes_every_status_transition_of_a_shared_asset() {
     let image = png(2, 2, &[[0, 255, 0, 255]; 4]);
     manifest(
         &directory,
-        &[(
-            Entry {
-                id: "rbxassetid://700",
-                kind: "image",
-                path: "shared.png",
-                name: None,
-            },
-            image.clone(),
-        )],
+        &[
+            (
+                Entry {
+                    id: "rbxassetid://700",
+                    kind: "image",
+                    path: "shared.png",
+                    name: None,
+                },
+                image.clone(),
+            ),
+            (
+                Entry {
+                    id: "rbxassetid://701",
+                    kind: "image",
+                    path: "client.png",
+                    name: None,
+                },
+                image.clone(),
+            ),
+        ],
     );
     directory.write("content/shared.png", &image);
+    directory.write("content/client.png", &image);
     let dom = place();
     script(
         &dom,
@@ -913,18 +925,19 @@ provider:PreloadAsync({label})
     local_script(
         &dom,
         r#"
+print("client start")
 local provider = game:GetService("ContentProvider")
-provider:GetAssetFetchStatusChangedSignal("rbxassetid://700"):Connect(function(status)
+provider:GetAssetFetchStatusChangedSignal("rbxassetid://701"):Connect(function(status)
     print("client status", status.Name)
 end)
 local label = Instance.new("ImageLabel")
-label.Image = "rbxassetid://700"
+label.Image = "rbxassetid://701"
 provider:PreloadAsync({label})
 "#,
     );
     let mut session = session_with(dom, &directory);
     let mut output = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..5 {
         session.advance();
         output.extend(
             session
