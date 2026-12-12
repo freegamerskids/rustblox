@@ -48,8 +48,9 @@ use rbx_render::{
     HighlightDepthMode, HighlightTargets, LightAttenuationMode, Lighting, LightingStyle,
     LocalLight, LocalLightKind, Material, MaterialMaps, OrthographicMode, OverlayPlacement,
     PartShape, PostEffect, ProjectionType, QualityLevel, RenderId, RenderSnapshot, ResampleMode,
-    Scene, ScenePart, Sky, SkyFace, SunRays, SurfaceAlphaMode, SurfaceMaps, Technology,
-    TextureData, TextureUv, TonemapperPreset, Viewport, WaterAppearance,
+    Scene, ScenePart, Sky, SkyFace, SpecialMeshShape, SunRays, SurfaceAlphaMode, SurfaceMaps,
+    Technology, TextureData, TextureUv, TonemapperPreset, Viewport, WaterAppearance,
+    special_mesh_unit,
 };
 use rbx_variant::{EnumValue, Variant};
 
@@ -771,9 +772,13 @@ struct SpecialMeshDraw {
 /// A `SpecialMesh` child replaces the parent primitive geometry.
 ///
 /// `docs/spec/rendering.md` 3.6.2 maps every `MeshType` to either the loaded
-/// file mesh or a scaled primitive; a `FileMesh` without a loadable asset
-/// falls back to the parent's primitive shape and its own texture is not
-/// used.
+/// file mesh or a generated shape. `Head` and `Torso` are canonical unit
+/// meshes scaled only by `Scale` (the parent's `Size` does not affect a
+/// `SpecialMesh`, and the non-standard head scaling in particular must not use
+/// the 2×1×1 head part); `Brick`, `Wedge` and `Sphere` scale with the parent's
+/// `Size`; `Cylinder` keeps a circular cross-section. A `FileMesh` without a
+/// loadable asset falls back to the parent's primitive shape and its own
+/// texture is not used.
 fn special_mesh_draw(
     part: &Instance,
     parent_size: Vector3,
@@ -814,29 +819,40 @@ fn special_mesh_draw(
         parent_size.y * scale.y,
         parent_size.z * scale.z,
     );
-    let (shape, size) = match mesh_type {
-        // `Head` is the canonical head mesh normalised to a 1x1x1 box; our
-        // documented replacement is an ellipsoid.
-        0 => (PartShape::Ball, scaled),
-        // `Torso`: the documented replacement is a bevelled block; the
-        // primitive block is the closest available shape.
-        1 => (PartShape::Block, scaled),
-        2 => (PartShape::Wedge, scaled),
-        3 => (PartShape::Ball, scaled),
-        4 => {
-            let diameter = scaled.y.min(scaled.z);
-            (
-                PartShape::Cylinder,
-                Vector3::new(scaled.x, diameter, diameter),
-            )
+    // `Head` and `Torso` are canonical unit meshes scaled only by `Scale`;
+    // the legacy `Prism`, `Pyramid` and `ParallelRamp` meshes scale with the
+    // parent's `Size` like `Brick`, `Wedge` and `Sphere`, and the remaining
+    // types are `PartShape` primitives.
+    let geometry = match SpecialMeshShape::from_mesh_type(mesh_type) {
+        Some(shape) => Geometry::Mesh {
+            mesh: special_mesh_unit(shape),
+            size: match shape {
+                SpecialMeshShape::Head | SpecialMeshShape::Torso => scale,
+                SpecialMeshShape::Prism
+                | SpecialMeshShape::Pyramid
+                | SpecialMeshShape::ParallelRamp => scaled,
+            },
+        },
+        None => {
+            let (shape, size) = match mesh_type {
+                2 | 10 => (PartShape::Wedge, scaled),
+                3 => (PartShape::Ball, scaled),
+                4 => {
+                    let diameter = scaled.y.min(scaled.z);
+                    (
+                        PartShape::Cylinder,
+                        Vector3::new(scaled.x, diameter, diameter),
+                    )
+                }
+                6 => (PartShape::Block, scaled),
+                11 => (PartShape::CornerWedge, scaled),
+                _ => return None,
+            };
+            Geometry::Primitive { shape, size }
         }
-        6 => (PartShape::Block, scaled),
-        7 | 9 => (PartShape::Wedge, scaled),
-        8 | 10 | 11 => (PartShape::CornerWedge, scaled),
-        _ => return None,
     };
     Some(SpecialMeshDraw {
-        geometry: Geometry::Primitive { shape, size },
+        geometry,
         offset,
         texture: None,
     })

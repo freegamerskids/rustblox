@@ -301,8 +301,11 @@ fn special_mesh_types_replace_and_scale_the_part_geometry() {
         .get_service("Workspace")
         .unwrap()
         .unwrap();
-    // `Head` (0) is the documented ellipsoid replacement.
+    // `Head` (0) is the canonical rounded block scaled only by `Scale`, so
+    // the 2×1×1 parent part must not stretch it to 2.5 studs.
     add_special_mesh(&fixture.dom, &workspace, "HeadProbe", 0, 1.25, None, None);
+    // The deprecated `Torso` (1) scales the same way.
+    add_special_mesh(&fixture.dom, &workspace, "TorsoProbe", 1, 1.0, None, None);
     // `Cylinder` (4) keeps its cross-section circular.
     add_special_mesh(
         &fixture.dom,
@@ -313,8 +316,20 @@ fn special_mesh_types_replace_and_scale_the_part_geometry() {
         None,
         None,
     );
-    // `Wedge` (2) maps to the wedge primitive.
+    // `Wedge` (2) maps to the wedge primitive; `RightAngleRamp` (10) is the
+    // deprecated name for the same silhouette.
     add_special_mesh(&fixture.dom, &workspace, "WedgeProbe", 2, 1.0, None, None);
+    add_special_mesh(
+        &fixture.dom,
+        &workspace,
+        "RightRampProbe",
+        10,
+        1.0,
+        None,
+        None,
+    );
+    // `Prism` (7) is a generated unit mesh scaled by the part's `Size`.
+    add_special_mesh(&fixture.dom, &workspace, "PrismProbe", 7, 2.0, None, None);
     let mut engine = fixture.finish();
     let input = engine.build_frame_input(&Default::default());
     let part = |name: &str| {
@@ -325,14 +340,20 @@ fn special_mesh_types_replace_and_scale_the_part_geometry() {
             .find(|part| part.path.ends_with(name))
             .unwrap_or_else(|| panic!("{name} reaches the scene"))
     };
-    use rbx_render::{Geometry, PartShape};
+    use rbx_render::{Bounds, Geometry, PartShape};
+    let Geometry::Mesh { mesh, size } = part("HeadProbe").geometry.clone() else {
+        panic!("the head is a generated mesh");
+    };
+    assert_eq!(size, rbx_math::Vector3::new(1.25, 1.25, 1.25));
     assert_eq!(
-        part("HeadProbe").geometry,
-        Geometry::Primitive {
-            shape: PartShape::Ball,
-            size: rbx_math::Vector3::new(2.5, 1.25, 1.25),
-        }
+        mesh.bounds,
+        Bounds::from_center_size(rbx_math::Vector3::ZERO, rbx_math::Vector3::ONE)
     );
+    assert!(mesh.triangle_count() > 300);
+    let Geometry::Mesh { size, .. } = part("TorsoProbe").geometry.clone() else {
+        panic!("the torso is a generated mesh");
+    };
+    assert_eq!(size, rbx_math::Vector3::ONE);
     assert_eq!(
         part("CylinderProbe").geometry,
         Geometry::Primitive {
@@ -347,6 +368,17 @@ fn special_mesh_types_replace_and_scale_the_part_geometry() {
             size: rbx_math::Vector3::new(2.0, 1.0, 1.0),
         }
     );
+    assert_eq!(
+        part("RightRampProbe").geometry,
+        Geometry::Primitive {
+            shape: PartShape::Wedge,
+            size: rbx_math::Vector3::new(2.0, 1.0, 1.0),
+        }
+    );
+    let Geometry::Mesh { size, .. } = part("PrismProbe").geometry.clone() else {
+        panic!("the prism is a generated mesh");
+    };
+    assert_eq!(size, rbx_math::Vector3::new(4.0, 2.0, 2.0));
 }
 
 #[test]

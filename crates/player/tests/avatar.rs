@@ -669,3 +669,82 @@ fn a_spawned_avatar_receives_the_default_character_scripts() {
     assert_eq!(health.class_name(), "Script");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn head_scale_scales_the_head_mesh_not_just_the_part() {
+    let dom = Dom::new(engine::PlaceClasses::default());
+    let model = engine::avatar::native_r15_rig(&dom, "Rig").unwrap();
+    let head = part(&model, "Head");
+    let mesh = head
+        .children()
+        .into_iter()
+        .find(|child| child.class_name() == "SpecialMesh")
+        .expect("the R15 head has a SpecialMesh");
+    assert_eq!(get_vec(&mesh, "Scale"), vec(1.25, 1.25, 1.25));
+    engine::avatar::rescale_rig(&dom, &model, &[0.0, 1.0, 1.0, 0.0, 1.0, 2.0]).unwrap();
+    assert_eq!(get_vec(&mesh, "Scale"), vec(2.5, 2.5, 2.5));
+    assert_eq!(get_vec(&head, "Size"), vec(4.0, 2.0, 2.0));
+    engine::avatar::rescale_rig(&dom, &model, &[0.0, 1.0, 1.0, 0.0, 1.0, 1.0]).unwrap();
+    assert_eq!(get_vec(&mesh, "Scale"), vec(1.25, 1.25, 1.25));
+    assert_eq!(get_vec(&head, "Size"), vec(2.0, 1.0, 1.0));
+}
+
+#[test]
+fn accessory_weld_aligns_the_handle_attachment_with_the_head_socket() {
+    let dom = Dom::new(engine::PlaceClasses::default());
+    let model = engine::avatar::native_r6_rig(&dom, "Rig").unwrap();
+    let head = part(&model, "Head");
+    let socket = head
+        .children()
+        .into_iter()
+        .find(|child| child.class_name() == "Attachment" && child.name() == "HatAttachment")
+        .expect("the head has a HatAttachment socket");
+    let socket_world = get_cframe(&head) * get_cframe(&socket);
+
+    let accessory = dom.create_for_load("Accessory").unwrap();
+    set(
+        &accessory,
+        "Name",
+        Variant::String("SyntheticHat".to_owned()),
+    );
+    accessory.set_parent(Some(&model)).unwrap();
+    let handle = dom.create_for_load("Part").unwrap();
+    set(&handle, "Name", Variant::String("Handle".to_owned()));
+    set(&handle, "Size", Variant::Vector3(vec(1.0, 0.8, 1.0)));
+    handle.set_parent(Some(&accessory)).unwrap();
+    let attachment = dom.create_for_load("Attachment").unwrap();
+    set(
+        &attachment,
+        "Name",
+        Variant::String("HatAttachment".to_owned()),
+    );
+    set(
+        &attachment,
+        "CFrame",
+        Variant::CFrame(CFrame::from_position(vec(0.0, -0.15, 0.15))),
+    );
+    attachment.set_parent(Some(&handle)).unwrap();
+
+    engine::avatar::attach_accessory(&dom, &model, &accessory).unwrap();
+    let handle_world = get_cframe(&handle);
+    assert!(
+        (handle_world.position() - vec(0.0, 2.25, -0.15)).magnitude() < EPS,
+        "handle at {:?}",
+        handle_world.position()
+    );
+    let aligned = handle_world * get_cframe(&attachment);
+    assert!(
+        (aligned.position() - socket_world.position()).magnitude() < EPS,
+        "handle attachment at {:?}, socket at {:?}",
+        aligned.position(),
+        socket_world.position()
+    );
+    for axis in [vec(1.0, 0.0, 0.0), vec(0.0, 1.0, 0.0), vec(0.0, 0.0, 1.0)] {
+        let a = aligned.rotation() * axis;
+        let b = socket_world.rotation() * axis;
+        assert!(
+            (a - b).magnitude() < EPS,
+            "rotated {axis:?} to {a:?} vs {b:?}"
+        );
+    }
+}

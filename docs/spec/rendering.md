@@ -697,9 +697,16 @@ studs, then scaled as follows:
 | `Sphere` (3) | The part's `Size` | `Size * Scale`, component-wise; ellipsoid |
 | `Cylinder` (4) | The part's `Size` | Axis along local X. Length is `Size.X * Scale.X`. The circular cross-section diameter is `min(Size.Y * Scale.Y, Size.Z * Scale.Z)`, so the mesh stays circular [S11] |
 | `FileMesh` (5) | The uploaded mesh's bounding box | `bounds * Scale`, component-wise; the parent's `Size` does not scale it [S11] |
-| `Head` (0) | A canonical head mesh normalised to a 1×1×1 box | `Size * Scale`, component-wise. **rustblox choice:** the legacy head mesh is an ellipsoid with semi-axes `(Sx/2, Sy/2, Sz/2)`; the original's exact head mesh is out of scope |
-| `Torso` (1) | A canonical torso mesh normalised to a 1×1×1 box | `Size * Scale`, component-wise. **rustblox choice:** a block with its vertical edges bevelled by 0.1 studs |
-| `Prism` (7), `Pyramid` (8), `ParallelRamp` (9), `RightAngleRamp` (10), `CornerWedge` (11) | Deprecated enum values [T1] | **rustblox choice:** draw the closest primitive from §3.5.2 (`Prism`/`ParallelRamp`/`RightAngleRamp` as `Wedge`, `Pyramid`/`CornerWedge` as `CornerWedge`) scaled by `Size * Scale`; if `MeshId` is non-empty and the mesh loads, use the file mesh instead |
+| `Head` (0) | A canonical rounded block normalised to a 1×1×1 box. The front face is flat over 42% of the width and 69% of the height; the vertical edges are rounded by 0.288 of the box size and the top and bottom edges by 0.153 | `Scale` only, component-wise; the parent's `Size` does not scale a `SpecialMesh` [S11][S12]. The classic R6 and R15 rigs both use this mesh with `Scale = 1.25`, so the drawn head is 1.25 studs on every axis while the head part stays 2×1×1 for collision. The silhouette is measured from the pinned client's default head mesh (`content/avatar/heads/head.mesh`, runtime content, not vendored) |
+| `Torso` (1) | A canonical block with bevelled vertical edges normalised to a 1×1×1 box | `Scale` only, component-wise [S11][S12]; deprecated |
+| `Prism` (7), `Pyramid` (8), `ParallelRamp` (9), `RightAngleRamp` (10), `CornerWedge` (11) | Deprecated enum values [T1] | **rustblox choice:** generated unit-box meshes for `Prism` (a ridge prism), `Pyramid` (a square pyramid) and `ParallelRamp` (a sheared block), and the matching §3.5.2 primitive for `RightAngleRamp` (`Wedge`) and `CornerWedge`, each scaled by `Size * Scale`; if `MeshId` is non-empty and the mesh loads, use the file mesh instead |
+
+The public reference states that the mesh of a `SpecialMesh` does not scale
+with the parent's `Size`, unlike a `MeshPart` [S12], and gives the per-type
+`Scale` rules above [S11]. `Head` and `Torso` are the two non-standard types
+that `Scale` alone sizes. A character head therefore looks the same whatever
+the head part's collision `Size` is; the classic 2×1×1 head part exists for
+collision, the neck joint and the hat attachment, not for the drawn head.
 
 `Offset` is in part-local studs and is applied after scaling. `VertexColor` is
 a per-mesh tint in `[0, 1]` that multiplies the sampled texture RGB. The
@@ -2244,8 +2251,11 @@ transmittance is `0.673680`.
     measured from the camera to the bounding-box centre; the asset decides
     how many LODs exist.
 22. **`SpecialMesh` scaling for `Head` and `Torso`.** The reference calls
-    these non-standard and subject to change [S11]. Canonical: the
-    approximations in §3.6.2.
+    these non-standard and subject to change [S11]. Canonical: both are
+    canonical unit meshes sized by `Scale` alone, as the public
+    "does not scale with `Size`" rule implies [S12]; the head's rounded-block
+    proportions in §3.6.2 are measured from the pinned client's default head
+    mesh.
 23. **Light falloff.** The original falloff is shader-defined. Canonical:
     the two `LightAttenuationMode` formulas in §3.9.3, with `Legacy` as the
     default. `LightAttenuationMode` is a newer enum in the tracker [T1]; its

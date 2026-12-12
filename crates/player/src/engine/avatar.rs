@@ -1983,6 +1983,50 @@ pub fn rescale_rig(dom: &Dom, model: &Instance, scales: &[f32; 6]) -> Result<(),
             Variant::CFrame(CFrame::from_position(position)),
         )?;
     }
+    // The head's `SpecialMesh` is drawn from its own `Scale` (the rig's head
+    // part is a 2×1×1 block whose `Size` does not stretch the mesh), so an
+    // R15 `HeadScale` must scale the mesh itself.
+    for mesh in model
+        .descendants()
+        .into_iter()
+        .filter(|descendant| descendant.class_name() == "SpecialMesh")
+    {
+        let Some(parent) = mesh.parent() else {
+            continue;
+        };
+        if parent.name() != "Head" {
+            continue;
+        }
+        let factor = scale_factor("Head", scales);
+        let original = match vector_value(&mesh, "OriginalMeshScale") {
+            Some(scale) => scale,
+            None => {
+                let Some(Variant::Vector3(scale)) = mesh.get_property("Scale") else {
+                    continue;
+                };
+                let recorded = create(dom, "Vector3Value")?;
+                set(
+                    &recorded,
+                    "Name",
+                    Variant::String("OriginalMeshScale".to_owned()),
+                )?;
+                set(&recorded, "Value", Variant::Vector3(scale))?;
+                recorded
+                    .set_parent(Some(&mesh))
+                    .map_err(character::reject)?;
+                scale
+            }
+        };
+        set(
+            &mesh,
+            "Scale",
+            Variant::Vector3(Vector3::new(
+                original.x * factor.x,
+                original.y * factor.y,
+                original.z * factor.z,
+            )),
+        )?;
+    }
     build_rig_from_attachments(dom, model)?;
     layout_from_joints(model)?;
     Ok(())
@@ -2186,6 +2230,10 @@ fn restore_originals(dom: &Dom, model: &Instance) -> Result<(), CharacterError> 
                 "CFrame",
                 Variant::CFrame(CFrame::from_position(position)),
             )?;
+        } else if descendant.class_name() == "SpecialMesh"
+            && let Some(scale) = vector_value(&descendant, "OriginalMeshScale")
+        {
+            set(&descendant, "Scale", Variant::Vector3(scale))?;
         }
     }
     let _ = dom;
@@ -2398,6 +2446,11 @@ fn apply_head_mesh(dom: &Dom, model: &Instance, mesh: &Instance) -> Result<(), C
                 add_attachment(dom, &head, &name, position)?;
             }
         }
+    }
+    // A replacement mesh has its own authored `Scale`; a later R15 head
+    // rescale must record that value rather than the previous mesh's.
+    if let Some(recorded) = special.find_first_child("OriginalMeshScale", false) {
+        let _ = recorded.destroy();
     }
     Ok(())
 }
