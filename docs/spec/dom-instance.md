@@ -78,6 +78,7 @@ or explicitly says the order is unspecified. They are not treated as guarantees:
 | C14 | Community confirmation that `GetPropertyChangedSignal("Parent")` fires on reparenting: <https://devforum.roblox.com/t/getpropertychangedsignal-is-not-firing-at-all/3060727> |
 | C15 | Community follow-up on the tag-signal double-fire report: <https://devforum.roblox.com/t/double-firing-of-collectionservicegetinstanceaddedsignal-when-applying-tag-in-same-frame-that-object-is-added-to-datamodel/244235> |
 | C16 | Community observation that `ChildAdded` fires before the new child's `AncestryChanged`: <https://devforum.roblox.com/t/ancestrychanged-fires-when-instance-is-replicated-to-client-on-client/186784> |
+| C17 | Roblox staff reply that a comma-separated `QueryDescendants` selector returns an instance once per matching selector: <https://devforum.roblox.com/t/querydescendants-selector-list-matches-an-instance-more-than-once/4281581> |
 
 Where this document says **Decision**, the sources do not define the behaviour,
 or define it only as "unspecified". The decision is the canonical rustblox
@@ -547,9 +548,10 @@ All lookups are case-sensitive and compare exact names or exact class names. [S1
   community analysis describes the recursive search as checking the current
   level's children before recursing [C3]. `GetDescendants`, in contrast, is
   preorder; this difference is intentional in the canonical model.
-- The disabled `FindFirstDescendant` method is not part of the implementation.
-  The reference says it is disabled and recommends the recursive
-  `FindFirstChild` instead. [S1] If exposed at all, it must not be relied on.
+- `FindFirstDescendant` is exposed and always raises
+  `FindFirstDescendant is disabled and cannot be used`; it never searches. The
+  reference says the method is disabled and recommends the recursive
+  `FindFirstChild` instead. [S1]
 - Duplicate sibling names are allowed. `FindFirstChild` returns the first sibling
   in child order; which one the engine returns is explicitly described as "not
   always the desired object" in the reference. [S1]
@@ -596,6 +598,69 @@ receiver, separated by `.`. The `DataModel` is not included in the string. [S1]
   `Workspace.Model.Hello, world.Fire`. [S1]
 - The result is informational; it is not a path parser and can be ambiguous when
   names contain dots. [S1]
+
+### 5.5 `QueryDescendants`
+
+`Instance:QueryDescendants(selector)` returns the descendants of the receiver
+that match a selector string, in depth-first tree order. The receiver itself is
+never matched. [S1] The grammar is the subset of the `StyleRule` selector
+language the `Instance` page documents:
+
+| Form | Match |
+|---|---|
+| `ClassName` | `IsA(ClassName)`, so subclasses match |
+| `.Tag` | the instance carries the `CollectionService` tag |
+| `#Name` | `Name` is exactly `Name` |
+| `[property = value]` | the property exists and equals a boolean, number or string |
+| `[$attribute]` | the attribute is set |
+| `[$attribute = value]` | the attribute is set and equals the literal |
+
+- Simple selectors in one compound all apply to the same instance.
+- `>` requires a direct child of the previous match; `>>` (the default, also
+  the default before the first compound) requires a descendant. Whitespace
+  between compounds means `>>` (**Decision**: the page shows no whitespace
+  combinator, but does not reject it).
+- `,` starts an independent selector. The results are concatenated in
+  selector order, so an instance matching two selectors appears twice; the
+  reference engine behaves the same way [C17].
+- `:not(list)` excludes matches of the inner list; `:has(list)` requires a
+  descendant matching the inner list; `:in-radius(studs, list)` requires a
+  match of the inner list within `studs` of the instance's position. Positions
+  come from `CFrame`, then `Position`, then `WorldPivot`; an instance without
+  one never matches `:in-radius`.
+- Comparing an enumeration-valued property is the published error
+  `Property <name> of type Enum is not supported for comparison`; the grammar
+  supports only boolean, number and string values.
+- A syntactically invalid selector raises an error beginning
+  `Unexpected trailing character: '<c>'`; no partial result is returned.
+- No match is an empty array, not `nil`.
+- Result order is unspecified in the reference; depth-first tree order is a
+  **Decision** for determinism.
+
+### 5.6 Deprecated aliases and `IsPropertyModified`
+
+Each deprecated alias is documented as a variant of a canonical member [S1],
+so the canonical implementation answers it:
+
+| Alias | Canonical member |
+|---|---|
+| `children()`, `getChildren()` | `GetChildren` |
+| `clone()` | `Clone` |
+| `destroy()` | `Destroy` |
+| `findFirstChild(name, recursive?)` | `FindFirstChild` |
+| `isDescendantOf(ancestor)` | `IsDescendantOf` |
+| `isA(className)` | `IsA` |
+| `Remove()`, `remove()` | clears `Parent` (and with it the subtree); unlike `Destroy` it does not lock the instance |
+
+`GetActor()` returns the receiver when it is an `Actor`, otherwise its nearest
+`Actor` ancestor, otherwise `nil`. [S1]
+
+`IsPropertyModified(property)` compares the stored value with the declared
+default: a value equal to the default reads `false`, any other stored value
+reads `true`. A newly created instance therefore reads `false`. The reference
+also keeps a modification flag that survives writing a value equal to the
+default; this revision does not store that flag (**Decision**). An unknown
+property name raises the standard invalid-member error.
 
 ## 6. Attributes
 

@@ -93,6 +93,10 @@ rendition, `last_updated` 2026-12-10.
 | S23 | Roblox Creator Hub, `MeshPart`, `TriangleMeshPart` and `PartOperation` classes: <https://create.roblox.com/docs/reference/engine/classes/MeshPart>, <https://create.roblox.com/docs/reference/engine/classes/TriangleMeshPart>, <https://create.roblox.com/docs/reference/engine/classes/PartOperation> | The classes the fidelity applies to, `RenderFidelity`, `CollisionPrecision` and the runtime immutability of mesh geometry |
 | S24 | Roblox Creator Hub, `RenderFidelity` enum: <https://create.roblox.com/docs/reference/engine/enums/RenderFidelity> | Detail-level values and the camera distance table |
 | S25 | Roblox Creator Hub, *Collisions*, "Mesh and solid model collisions": <https://create.roblox.com/docs/workspace/collisions> | Fidelity ordering from lowest to highest precision and the shape each option produces |
+| S26 | Roblox Creator Hub, `WorldRoot` legacy members: <https://create.roblox.com/docs/reference/engine/classes/WorldRoot#FindPartsInRegion3>, `#FindPartsInRegion3WithIgnoreList`, `#FindPartsInRegion3WithWhiteList`, `#IsRegion3Empty`, `#IsRegion3EmptyWithIgnoreList`, `#FindPartOnRay`, `#FindPartOnRayWithIgnoreList`, `#FindPartOnRayWithWhitelist`, `#BulkMoveTo` | Region3 query defaults, ignore/whitelist rules, the ray tuple and its miss values, `BulkMoveTo` signature and default event mode |
+| S27 | Roblox Creator Hub, `BulkMoveMode` enum: <https://create.roblox.com/docs/reference/engine/enums/BulkMoveMode> | `FireAllEvents` and `FireCFrameChanged` meanings |
+| S28 | Roblox Creator Hub, `WorldRoot` collision-group members: <https://create.roblox.com/docs/reference/engine/classes/WorldRoot#RegisterCollisionGroup>, `#UnregisterCollisionGroup`, `#RenameCollisionGroup`, `#GetRegisteredCollisionGroups`, `#IsCollisionGroupRegistered`, `#GetMaxCollisionGroups`, `#CollisionGroupsAreCollidable`, `#CollisionGroupSetCollidable`; *Collisions*: <https://create.roblox.com/docs/workspace/collisions> | Registry errors, the 32-group maximum, the unregistered-collides rule and the server-only restriction |
+| S29 | Roblox Creator Hub, `Model` class legacy members: <https://create.roblox.com/docs/reference/engine/classes/Model>; `BasePart` legacy members: <https://create.roblox.com/docs/reference/engine/classes/BasePart> | `GetModelCFrame`, `GetModelSize`, `GetPrimaryPartCFrame`, `SetPrimaryPartCFrame`, the documented no-op orientation setters, `move`/`moveTo`, persistent players, surface-joint rules, `CanCollideWith`, `GetJoints`, `GetNoCollisionConstraints`, `IsGrounded`, the inertia conversions, `Resize`, `GetRenderCFrame`, `GetClosestPointOnSurface` |
 
 CC BY 4.0 applies to the prose and tables of the Creator Documentation
 (<https://creativecommons.org/licenses/by/4.0/>). The material table in
@@ -1281,6 +1285,145 @@ fields are invalid. `Margin < 0` and `SizeGradient < -1` are invalid.
 | Non-finite or invalid filter contents | Script-layer type error before the query. |
 | Query called with an instance from another world in its filter | Allowed; that instance simply filters whatever it names. |
 
+#### 3.11.7 Legacy Region3 queries
+
+`WorldRoot:FindPartsInRegion3(region, ignoreDescendantsInstance?, maxParts?)`,
+`FindPartsInRegion3WithIgnoreList`, `FindPartsInRegion3WithWhiteList` and the
+lowercase `findPartsInRegion3` are deprecated [S26]. Each is the bounds query
+of 3.11.4 with an axis-aligned query volume:
+
+- the query volume is the region itself: `Min`/`Max` corners, no rotation;
+- `ignoreDescendantsInstance` and the ignore list exclude descendant-or-self
+  roots; the whitelist includes descendant-or-self roots (3.11.1);
+- `maxParts` defaults to `20` and is clamped to at least `0`; a cap of `0`
+  returns no parts because the search stops immediately. The documentation
+  states no upper bound, so none is imposed;
+- candidate eligibility is the 3.11.1 pipeline with `CanQuery`, the default
+  collision group and `RespectCanCollide = false`. The candidate rules are
+  **Decision**: the legacy page is silent, and the replacement is documented
+  as a bounds query;
+- results are returned in ascending part-id order, the provider's stable
+  order. The page gives no ordering guarantee; a stable order is a
+  **Decision** for determinism;
+- an empty result is an empty array, and `IsRegion3Empty` /
+  `IsRegion3EmptyWithIgnoreList` answer `true` exactly when the same query
+  returns no part. The page describes a voxel broadphase for the empty test
+  [S26]; this revision uses the exact part bounds, a **Decision**.
+
+`FindPartOnRay(ray, ignoreDescendantsInstance?, terrainCellsAreCubes?,
+ignoreWater?)`, `FindPartOnRayWithIgnoreList(ray, ignoreDescendantsTable,
+terrainCellsAreCubes?, ignoreWater?)`, `FindPartOnRayWithWhitelist(ray,
+whitelistDescendantsTable, ignoreWater?)` and the lowercase `findPartOnRay`
+are the deprecated raycast [S26]:
+
+- the ray's direction length is the maximum travel (clamped to 15000 studs);
+- the return tuple is `(hit, position, normal, material)`; a miss reads as
+  `nil`, the ray's end point `origin + direction`, and two `nil` values (the
+  page states only the first two, **Decision** for the latter two);
+- collision groups follow 3.11.1: a part whose group does not collide with
+  `Default` is not hit;
+- `ignoreWater` keeps water voxels out of the hit set and
+  `terrainCellsAreCubes` is accepted and has no effect on our terrain
+  (**Decision**: smooth terrain has no cube mode).
+
+#### 3.11.8 `BulkMoveTo`
+
+`WorldRoot:BulkMoveTo(partList, cframeList, eventMode?)` writes each part's
+`CFrame` from the parallel CFrame array [S26][S27]. Both arguments must be
+sequences of the same length; a length mismatch is a script error. Every
+entry of `partList` must be a `BasePart`.
+
+`eventMode` is `Enum.BulkMoveMode` and defaults to `FireAllEvents`:
+
+| Item | Behaviour here |
+|:-----|:---------------|
+| `FireAllEvents = 0` | The `CFrame` write fires, then the `Position`, `Orientation` and `Rotation` property-changed signals fire for each part, matching the documented list. |
+| `FireCFrameChanged = 1` | Only the `CFrame` property-changed signal fires; the derived-property signals are suppressed. |
+
+The writes happen in `partList` order and are not atomic with respect to
+observers: a handler sees earlier parts already moved. The documentation is
+silent on welded and anchored parts; each listed part's `CFrame` is written
+directly, so an assembly is not moved as a unit (**Decision**).
+
+#### 3.11.9 Collision-group script API
+
+The per-world registry of 3.7 gains the `WorldRoot` member set [S28]:
+
+- `RegisterCollisionGroup(name)`: `"Default"`, an empty name, a duplicate and
+  a full registry (32 groups including `Default`) are errors.
+- `UnregisterCollisionGroup(name)`: `"Default"` is an error; an unknown name
+  is a no-op. Parts holding the removed name behave as `Default` (3.7).
+- `RenameCollisionGroup(from, to)`: the names must not be empty; `"Default"`
+  on either side and a duplicate destination are errors; an unknown source is
+  a no-op. Parts keep the old name string.
+- `GetRegisteredCollisionGroups()` returns the names in registration-slot
+  order, starting with `"Default"`.
+- `IsCollisionGroupRegistered(name)`, `GetMaxCollisionGroups()` (32) and
+  `CollisionGroupsAreCollidable(name1, name2)` (an unregistered name collides
+  with every group).
+- `CollisionGroupSetCollidable(name1, name2, collidable)`: either name being
+  unregistered is an error; the pair is symmetric and may name one group
+  twice.
+
+The four mutators are server-only [S28]: a client or plugin call raises an
+error, while the readers work everywhere.
+
+This revision keeps a single registry per physics world. A `WorldModel`'s
+script-visible registry therefore shares the workspace's matrix (**Decision**;
+see open question 34).
+
+#### 3.11.10 Deprecated part, model and joint members
+
+The dump declares a family of deprecated members that the public pages keep
+for compatibility [S1][S26][S29]. Their behaviour here:
+
+| Member | Behaviour |
+|:-------|:----------|
+| `BasePart:CanCollideWith(part)` | The 3.7.1 predicate without the geometry step; a non-`BasePart` argument is an error. |
+| `BasePart:GetJoints()` | The active rigid joints and attachment-driven constraints whose endpoints include the part, in id order. |
+| `BasePart:GetNoCollisionConstraints()` | The enabled `NoCollisionConstraint` instances that name the part. |
+| `BasePart:IsGrounded()` | `true` when the part's assembly contains an anchored part (the documented "connected to something that holds it"). |
+| `BasePart:AngularAccelerationToTorque(a, w?)` | `I·α + ω × (I·ω)` with the assembly's world inertia. A part outside the world or in an anchored assembly reads as an infinite vector. |
+| `BasePart:TorqueToAngularAcceleration(τ, w?)` | `I⁻¹·(τ − ω × (I·ω))`; the same two failure cases read as the zero vector. |
+| `BasePart:Resize(normalId, delta)` / `resize` | Grow or shrink one face; the opposite face stays fixed. `false` when the resulting size is not positive. |
+| `BasePart:GetRenderCFrame()` | The part's `CFrame` (interpolation now applies to `CFrame` directly). |
+| `BasePart:GetClosestPointOnSurface(p)` | A ball uses the inscribed sphere, a cylinder uses the capped cylinder, other shapes use the oriented box; a point inside the shape is returned unchanged. |
+| `BasePart:getMass()` | `BasePart:GetMass()`. |
+| `Model:GetModelCFrame()` | The model pivot of 3.2. The page gives no current algorithm (**Decision**). |
+| `Model:GetModelSize()` | The bounding-box size (`GetExtentsSize`). |
+| `Model:GetPrimaryPartCFrame()` / `SetPrimaryPartCFrame(cframe)` | The primary part's `CFrame`; both error when the model has no `PrimaryPart`, and the setter keeps every other part's offset and orientation. |
+| `Model:ResetOrientationToIdentity()` / `SetIdentityOrientation()` | Documented no-ops. |
+| `Model:move(p)` / `moveTo(p)` | `Model:MoveTo(p)`. |
+| `Model:AddPersistentPlayer(player?)` / `RemovePersistentPlayer(player?)` / `GetPersistentPlayers()` | A per-model set of `Player` references; nil adds/removes nothing. Streaming's `PersistentPerPlayer` behaviour is out of scope. |
+| `MakeJoints` / `makeJoints`, `BreakJoints` / `breakJoints` | See below. |
+| `Workspace:JoinToOutsiders(objects, mode)` / `UnjoinFromOutsiders(objects)` | Surface joints between listed and unlisted touching parts; `UnjoinFromOutsiders` breaks only joints that cross the list. |
+
+`MakeJoints` creates a rigid joint for each touching part pair (the provider's
+`GetTouchingParts` set) whose facing surfaces produce one [S29]:
+
+| Facing surfaces | Joint |
+|:----------------|:------|
+| `Smooth` + `Smooth` | none |
+| either is `Glue` | `Glue` |
+| either is `Weld` | `Weld` |
+| `Studs`/`Inlet`/`Universal` pair | `Snap` |
+| either is `Hinge` | `Rotate` |
+| either is `Motor`/`SteppingMotor` | `RotateV` |
+
+The facing faces are the dominant relative direction in the first part's frame
+(**Decision**: surface normals are not available from the contact data). A
+created joint stores `C0 = P0⁻¹·P1` and `C1 = I`, so both parts keep their
+world poses. An existing joint between a pair is not duplicated. `BreakJoints`
+destroys the `JointInstance`/`WeldConstraint` instances connected to the
+operation's parts.
+
+Two documented members are capability gaps in this revision: the solver
+exposes touch transitions but not the per-frame contact patches
+`BasePart:BindToCollisionSummaries` describes, and no CSG kernel exists for
+`UnionAsync`/`SubtractAsync`/`IntersectAsync`. Both answer with a dedicated
+typed error after their documented preconditions are checked; they are
+recorded as open question 35.
+
 ## 4. Test vectors
 
 Unless a vector says otherwise, `Part` means a `Part` with `Shape = Block`,
@@ -1722,6 +1865,17 @@ missing corner `(2,2)` is not a mesh vertex and is not part of the hull.
     imported by this project. Canonical: a `PartOperation` with a mesh
     reference behaves as a `MeshPart`; otherwise it is a `Box` of `Size`.
     `ExtentsSize` and mass therefore use the box for imported unions.
+34. **WorldModel collision-group registry.** 3.7.1 describes one registry per
+    `WorldRoot`. Canonical for this revision: the physics provider owns a
+    single matrix shared by the workspace and every `WorldModel`, because only
+    the workspace has a simulated world. The original keeps a separate matrix
+    per world; a `WorldModel` implementation must split it.
+35. **Collision summaries and CSG.** `BasePart:BindToCollisionSummaries` and
+    `UnionAsync`/`SubtractAsync`/`IntersectAsync` are declared but have no
+    implementation: the solver does not expose per-frame contact patches, and
+    there is no CSG kernel. Their documented preconditions are checked and the
+    call raises a dedicated typed error. Implementing either requires a new
+    physics/geometry subsystem, not a script-layer change.
 
 ## 6. Non-goals and compatibility notes
 

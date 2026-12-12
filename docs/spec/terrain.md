@@ -82,6 +82,7 @@ rendition, `last_updated` 2026-12-10.
 | S10 | Roblox Creator Hub, `BasePart`: <https://create.roblox.com/docs/reference/engine/classes/BasePart> | `CanCollide`, `CanQuery`, `CanTouch`, `CollisionGroup`, `Material`, `Touched`/`TouchEnded` |
 | S11 | Roblox Creator Hub, *Custom terrain materials*: <https://create.roblox.com/docs/parts/custom-terrain-materials> | The Expanded Terrain switch, slots, invalid-slot rendering and the limited public storage description |
 | S12 | Roblox Creator Hub, `Material` enum: <https://create.roblox.com/docs/reference/engine/enums/Material> | Numeric enum values and which materials are terrain materials |
+| S13 | Roblox Creator Hub, `CellMaterial`, `CellBlock`, `CellOrientation`, `WaterForce` and `WaterDirection` enums: <https://create.roblox.com/docs/reference/engine/enums/CellMaterial>, <https://create.roblox.com/docs/reference/engine/enums/CellBlock>, <https://create.roblox.com/docs/reference/engine/enums/CellOrientation>, <https://create.roblox.com/docs/reference/engine/enums/WaterForce>, <https://create.roblox.com/docs/reference/engine/enums/WaterDirection> | Enum items, values, the legacy-to-smooth `CellMaterial` conversion table and the "no longer does anything" wording |
 
 CC BY 4.0 applies to the prose and tables of the Creator Documentation
 (<https://creativecommons.org/licenses/by/4.0/>). The material colour table of
@@ -482,6 +483,15 @@ baseMaterial, materialVariant, color)`, `GetMaterialSlot(slotIndex)` and
   its variant/colour for appearance. A voxel referencing a cleared slot
   renders with the invalid-material indicator (magenta in Studio) until
   repainted [S11].
+- `GetMaterialSlot(0)` and `GetMaterialSlot(1)` return `nil`: the reserved
+  slots are not configuration entries.
+- A non-empty `materialVariant` is accepted only when a `MaterialVariant`
+  instance with that name and a matching `BaseMaterial` exists in the tree;
+  otherwise the call is an invalid argument.
+- Slot configurations live in the running terrain engine and are **not**
+  serialized into the place in this revision, so they do not survive a
+  save/load. **Decision**; the storage format is part of Expanded Terrain,
+  which is otherwise out of scope.
 
 The `SolidMaterialIndex` channel of 3.6.5 reads and writes the slot index.
 `ReadVoxels` and `WriteVoxels` expose the base material only; a slot identity
@@ -691,18 +701,36 @@ legacy shapes. For compatibility:
   and `CellOrientation.NegZ` for a cell with solid occupancy greater than
   zero; for an empty or water-only cell it returns `CellMaterial.Empty`,
   `CellBlock.Solid` and `CellOrientation.NegZ`. **Decision.**
-- `SetCell` and `SetCells` set the cells to full occupancy with the closest
-  palette material, ignoring the block and orientation arguments. The
-  compatibility mapping is: `Empty → Air`, `Water → Water`, `Grass → Grass`,
-  `Sand → Sand`, `Brick → Brick`, `Granite → Granite`, `Asphalt → Asphalt`,
-  `Iron/Aluminum/Gold → Metal`, `WoodPlank/WoodLog → WoodPlanks`,
-  `Gravel → Cobblestone`, `CinderBlock → Concrete`, `MossyStone → Ground`,
-  `Cement → Concrete`, `RedPlastic/BluePlastic → Plastic`. **Decision; the
-  deprecated mapping is compatibility-only.**
+- `SetCell` and `SetCells` set the cells to full occupancy with the
+  documented `CellMaterial` conversion, ignoring the block and orientation
+  arguments. The conversion published on the `CellMaterial` enum page [S13]
+  is: `Empty → Air`, `Grass → Grass`, `Sand → Sand`, `Brick → Brick`,
+  `Granite → Slate`, `Asphalt → Asphalt`, `Iron/Aluminum/Gold → Concrete`,
+  `WoodPlank/WoodLog → WoodPlanks`, `Gravel → Asphalt`,
+  `CinderBlock/Cement → Concrete`, `MossyStone → Pavement`,
+  `RedPlastic → Sandstone`, `BluePlastic → Ice`, `Water → Water`. The page
+  describes the conversion for loading legacy places; `SetCell` uses the same
+  table because no separate mapping is published.
+- `GetCell` has no published inverse. It returns the first `CellMaterial` in
+  enum order whose conversion names the stored solid material, so `Slate`
+  reads `Granite`, `Concrete` reads `Iron`, `WoodPlanks` reads `WoodPlank`,
+  `Pavement` reads `MossyStone`, `Sandstone` reads `RedPlastic`, and `Ice`
+  reads `BluePlastic`. A solid material with no legacy equivalent reads
+  `Empty`. **Decision.**
+- `SetCells` treats the region as half-open: `Min` inclusive, `Max`
+  exclusive, the same convention as `MaxExtents` (3.2.2). An unordered
+  region and a region above the 4,194,304-cell limit are invalid arguments.
+  **Decision.**
 - `SetWaterCell` selects the cell and writes water at occupancy 1; the force
   and direction arguments are ignored.
 - `GetWaterCell` returns `(liquid_occupancy > 0, WaterForce.None,
   WaterDirection.NegX)`. **Decision.**
+- The streamed members `ReadVoxelsAsync_beta`, `WriteVoxelsAsync_beta`,
+  `ModifyVoxelsAsync_beta`, `IterateVoxelsAsync_beta` and
+  `ClearVoxelsAsync_beta` would return `Terrain*Operation` instances, whose
+  behaviour is not documented publicly. This revision exposes each as a
+  dedicated typed error (`streamed voxel operations are not available in this
+  engine`); they are an explicit capability gap, not a silent no-op.
 
 ### 3.6 Region reads and writes
 
