@@ -824,7 +824,36 @@ pub(crate) fn write_property(
             "property {name} has no script value type"
         )));
     };
-    let variant = lua_to_variant(lua, host, value, Some(expected))?;
+    let metadata = host.borrow().metadata.clone();
+    let variant = if expected == VariantType::Enum
+        && let Value::String(text) = value
+        && let Some(enum_name) = metadata.property_enum(class, name)
+        && let Ok(item) = text.to_str().map(|text| text.to_string())
+    {
+        // Roblox's property setter accepts an enum item's name for a declared
+        // enum property. A style rule folds the property's own name into the
+        // value for a field it leaves at its default; that assignment keeps
+        // the current item rather than failing the whole mount.
+        match metadata
+            .enum_items(&enum_name)
+            .and_then(|items| items.into_iter().find(|(item_name, _)| item_name == &item))
+        {
+            Some((_, item_value)) => Variant::Enum(EnumValue(item_value)),
+            None if item == name => return Ok(true),
+            None => {
+                return Err(ScriptError::UnsupportedValue(format!(
+                    "string {item:?} for an enum"
+                )));
+            }
+        }
+    } else {
+        match lua_to_variant(lua, host, value, Some(expected)) {
+            Ok(variant) => variant,
+            Err(error) => {
+                return Err(error);
+            }
+        }
+    };
     let variant = crate::camera_api::clamp_property_write(host, class, name, variant)?;
     let variant = crate::terrain_api::clamp_property_write(class, name, variant)?;
     validate_enum_value(host, class, name, &variant)?;

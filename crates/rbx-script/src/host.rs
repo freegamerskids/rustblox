@@ -335,6 +335,8 @@ pub(crate) struct HostState {
     pub(crate) effects: Option<Rc<RefCell<dyn crate::EffectService>>>,
     /// The content service installed by the integration layer.
     pub(crate) content: Option<Rc<RefCell<dyn crate::ContentService>>>,
+    /// The app shell's engine-only web transport, when a host installed one.
+    pub(crate) web_api: Option<Rc<dyn crate::web_api::WebApi>>,
     /// Calls parked until their content phase snapshot is terminal.
     pub(crate) content_waits: Vec<crate::content::ContentWait>,
     /// Remote-function callbacks assigned on the server.
@@ -386,6 +388,8 @@ pub(crate) struct HostState {
     pub(crate) pending_core_starts: Vec<Ref>,
     /// SessionService sessions, keyed by structural identifier name.
     pub(crate) sessions: HashMap<String, HashMap<String, String>>,
+    /// The app DataModel's local user id, when the host nominated one.
+    pub(crate) local_user_id: Option<i64>,
     /// The SessionService root session id.
     pub(crate) session_root: String,
     /// The SessionService session tag.
@@ -494,6 +498,7 @@ impl HostState {
             audio: None,
             effects: None,
             content: None,
+            web_api: None,
             content_waits: Vec::new(),
             on_server_invoke: HashMap::new(),
             on_client_invoke: HashMap::new(),
@@ -519,6 +524,7 @@ impl HostState {
             module_bytecode: HashMap::new(),
             pending_core_starts: Vec::new(),
             sessions: HashMap::new(),
+            local_user_id: None,
             session_root: "RustbloxSession".to_owned(),
             session_tag: "RustbloxSessionTag".to_owned(),
             linking_urls: Vec::new(),
@@ -547,6 +553,33 @@ impl HostState {
                 // what makes the player list start hidden and Tab toggle it,
                 // as the official desktop client does.
                 flags.set_engine_feature("AddPlayerListVisibleSettings".to_owned(), true);
+                // The UniversalApp error reporter reads these engine
+                // variables through `settings():GetFVariable` and parses the
+                // two limits with `tonumber`. An empty string parses as nil
+                // and the app's token-bucket constructor multiplies it, so the
+                // host supplies the documented default shape of each value:
+                // two numeric limits and three metric names.
+                for (name, value) in [
+                    ("LuaAppErrorReporterRateLimitThreshold", "10"),
+                    ("LuaAppErrorReporterRateLimitIntervalInSec", "60"),
+                    ("LuaAppsDiagErrorCounter", "LuaAppErrorCounter"),
+                    (
+                        "LuaAppsDiagRateLimitedErrorsCounter",
+                        "LuaAppRateLimitedErrorCounter",
+                    ),
+                    ("LuaErrorsInfluxSeries", "LuaErrors"),
+                    ("LuaAppThumbnailsApiRetryTimeMultiplier", "2"),
+                    ("LuaAppGameDetailsRefreshIntervalInSeconds", "60"),
+                    ("LuaAppsDiagPageLoadTimeGames", "LuaAppPageLoadGames"),
+                    ("LuaAppsDiagPageLoadTimeHome", "LuaAppPageLoadHome"),
+                    ("ErrorUploadToBacktraceLuaAppToken", ""),
+                    ("ErrorUploadToBacktraceBaseUrl", ""),
+                ] {
+                    flags.define(
+                        name.to_owned(),
+                        crate::flags::FlagValue::String(value.to_owned()),
+                    );
+                }
                 flags
             },
             gui_focused: false,
@@ -1058,6 +1091,24 @@ impl ScriptContext {
         self.state.borrow_mut().text_measure = None;
     }
 
+    /// Installs the app shell's engine-only web transport.
+    ///
+    /// The player app host supplies it; a game client leaves it unset and the
+    /// app-core web members keep their typed offline answer.
+    pub fn set_web_api(&mut self, api: Rc<dyn crate::web_api::WebApi>) {
+        self.state.borrow_mut().web_api = Some(api);
+    }
+
+    /// Removes the app web transport, restoring the typed offline answers.
+    pub fn clear_web_api(&mut self) {
+        self.state.borrow_mut().web_api = None;
+    }
+
+    /// The installed app web transport, when any.
+    pub fn web_api(&self) -> Option<Rc<dyn crate::web_api::WebApi>> {
+        self.state.borrow().web_api.clone()
+    }
+
     /// Installs the client core UI registry behind `GuiService` and
     /// `StarterGui`'s core members.
     pub fn set_core_gui_service(&mut self, provider: Rc<dyn crate::CoreGuiService>) {
@@ -1200,6 +1251,36 @@ impl ScriptContext {
     /// the `IsSFFlagsLoaded` answer for this context.
     pub fn apply_client_settings(&mut self, settings: &crate::client_settings::ClientSettings) {
         settings.apply_to(&mut self.state.borrow_mut().flags);
+    }
+
+    /// Nominates the local app user and records its Level-1 session.
+    ///
+    /// The app's `LocalPlayerManager` reads the user id back through
+    /// `SessionService`; the native client seeds that session before the app
+    /// starts. An embedding host that creates its own local player uses this
+    /// to keep the two identities in sync.
+    pub fn set_local_user_id(&mut self, user_id: Option<i64>) {
+        let mut state = self.state.borrow_mut();
+        state.local_user_id = user_id;
+        state.sessions.clear();
+        state.session_tag = "L1".to_owned();
+        if let Some(user_id) = user_id {
+            let mut metadata = std::collections::HashMap::new();
+            metadata.insert("userId".to_owned(), user_id.to_string());
+            metadata.insert("userid".to_owned(), user_id.to_string());
+            metadata.insert("level".to_owned(), "1".to_owned());
+            metadata.insert("tagName".to_owned(), "L1".to_owned());
+            metadata.insert("SessionType".to_owned(), "L1".to_owned());
+            metadata.insert("timestamp".to_owned(), "0".to_owned());
+            let root = state.session_root.clone();
+            state.sessions.insert(root, metadata.clone());
+            state.sessions.insert("L1".to_owned(), metadata);
+        }
+    }
+
+    /// The host's local user id, when one was nominated.
+    pub fn local_user_id(&self) -> Option<i64> {
+        self.state.borrow().local_user_id
     }
 
     /// The URL patterns registered through `LinkingService`.

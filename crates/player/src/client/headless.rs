@@ -232,7 +232,7 @@ pub fn run_play_headless(
 }
 
 /// Opens the display-free wgpu adapter and device.
-fn open_headless_renderer() -> Result<GpuRenderer, PlayError> {
+pub(crate) fn open_headless_renderer() -> Result<GpuRenderer, PlayError> {
     let (device, queue) = open_default_device(&GpuOptions {
         label: "rustblox player headless".to_owned(),
         ..GpuOptions::default()

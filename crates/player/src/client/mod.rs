@@ -30,7 +30,7 @@ pub mod host;
 pub mod input;
 mod input_script;
 pub mod overlay;
-mod runner;
+pub(crate) mod runner;
 pub mod timing;
 
 pub use frame::{DrivenFrame, FrameDriver, GuiFrameDraws};

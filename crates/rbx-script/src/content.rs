@@ -777,14 +777,22 @@ fn begin_preload(
         ));
     };
     let callback = expect_callback(&callback)?;
-    let mut instances = Vec::new();
-    for value in list.sequence_values::<Value>() {
-        instances.push(expect_instance(&value?, "PreloadAsync")?);
-    }
     let metadata = host.borrow().metadata.clone();
     let mut collected = Vec::new();
-    for instance in &instances {
-        collect_keys(&metadata, instance, &mut collected);
+    for value in list.sequence_values::<Value>() {
+        let value = value?;
+        if let Value::String(text) = &value {
+            // Roblox accepts a content string in the same list as instances;
+            // the app shell preloads thumbnail references this way.
+            let asset = text
+                .to_str()
+                .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?
+                .to_string();
+            collected.push((asset, ContentKind::Image));
+            continue;
+        }
+        let instance = expect_instance(&value, "PreloadAsync")?;
+        collect_keys(&metadata, &instance, &mut collected);
     }
     let Some(service) = content_service(host) else {
         run_callbacks(lua, host, &[], &callback)?;

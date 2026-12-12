@@ -1006,6 +1006,22 @@ impl Engine {
         }
     }
 
+    /// Installs Roblox's `UniversalApp` patch as this client's core UI.
+    ///
+    /// The patch is parsed and translated by the caller with
+    /// [`rbx_coregui::app::load`]; installation creates `CoreGui.RobloxGui`,
+    /// `CorePackages` and the engine-held `CoreScripts` registry, and queues
+    /// `LuaAppStarterScript` for the next [`Self::boot`]. An installed app
+    /// patch replaces the normal core-script selection for this host.
+    pub fn install_app_core_gui(
+        &mut self,
+        patch: &rbx_coregui::app::AppPatch,
+    ) -> Result<(), EngineError> {
+        let core = rbx_coregui::app::install(&mut self.context, patch)?;
+        self.core_gui = Some(core);
+        Ok(())
+    }
+
     /// Replaces the core script set for the next boot.
     ///
     /// `None` restores the embedded original modules. The directory is read

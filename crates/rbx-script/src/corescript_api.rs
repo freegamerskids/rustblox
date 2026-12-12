@@ -68,6 +68,32 @@ fn feature_bit(value: &Value, enum_name: &str, member: &str) -> mlua::Result<u32
     Ok(item.value)
 }
 
+/// Performs an app-shell web request and returns the response body.
+///
+/// A non-2xx status or a transport failure raises the script-visible error;
+/// the message never contains the URL's query or the request headers.
+fn web_request(
+    host: &Rc<RefCell<HostState>>,
+    request: crate::WebRequest,
+    member: &str,
+) -> Result<Vec<u8>, ScriptError> {
+    let api = host.borrow().web_api.clone().ok_or_else(|| {
+        ScriptError::Lua(format!(
+            "HttpRbxApiService:{member} needs the app web transport"
+        ))
+    })?;
+    let response = api
+        .request(request)
+        .map_err(|message| ScriptError::Lua(format!("HttpRbxApiService:{member}: {message}")))?;
+    if !response.success {
+        return Err(ScriptError::Lua(format!(
+            "HttpRbxApiService:{member}: HTTP {}",
+            response.status
+        )));
+    }
+    Ok(response.body)
+}
+
 /// The wrapped Luau function for a core-script member of `instance`.
 pub(crate) fn member_function(
     lua: &Lua,
@@ -178,7 +204,12 @@ pub(crate) fn member_function(
                 move |_, (_, key, default): (AnyUserData, String, Option<String>)| {
                     require_core(&host, "GetItem")?;
                     let state = host.borrow();
-                    Ok(state.local_storage.get(&key).cloned().or(default))
+                    Ok(state
+                        .local_storage
+                        .get(&key)
+                        .cloned()
+                        .or(default)
+                        .unwrap_or_default())
                 },
             )
             .ok()
@@ -682,9 +713,217 @@ pub(crate) fn member_function(
             let host = Rc::clone(host);
             lua.create_function(move |_, _: AnyUserData| {
                 require_core(&host, "GetUserAgent")?;
+                if let Some(api) = host.borrow().web_api.clone() {
+                    return Ok(api.user_agent());
+                }
                 // The user agent the error reporter and analytics attach to
                 // outbound requests. No request leaves the offline host.
-                Ok("Roblox/WinInet")
+                Ok("Roblox/WinInet".to_owned())
+            })
+            .ok()
+        }
+        ("UserService", "GetUserInfosByUserIdsAsync") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |lua, args: mlua::Variadic<Value>| {
+                require_core(&host, "GetUserInfosByUserIdsAsync")?;
+                let Some(Value::Table(ids)) = args.get(1).or_else(|| args.first()) else {
+                    return Err(mlua::Error::RuntimeError(
+                        "invalid argument #1 to 'GetUserInfosByUserIdsAsync' (table expected)"
+                            .to_owned(),
+                    ));
+                };
+                let local_id = host.borrow().local_user_id;
+                let local_name = host
+                    .borrow()
+                    .dom
+                    .root()
+                    .find_first_child_which_is_a("Player", true)
+                    .map(|player| player.name())
+                    .unwrap_or_default();
+                let result = lua.create_table()?;
+                let mut index = 1;
+                for id in ids.sequence_values::<Value>() {
+                    let id = match id? {
+                        Value::Integer(id) => Some(id),
+                        Value::Number(number) if number.is_finite() => Some(number as i64),
+                        _ => None,
+                    };
+                    let Some(id) = id else { continue };
+                    if Some(id) != local_id {
+                        continue;
+                    }
+                    let info = lua.create_table()?;
+                    info.set("Id", id)?;
+                    info.set("Username", lua.create_string(&local_name)?)?;
+                    info.set("DisplayName", lua.create_string(&local_name)?)?;
+                    info.set("HasVerifiedBadge", false)?;
+                    result.set(index, info)?;
+                    index += 1;
+                }
+                Ok(Value::Table(result))
+            })
+            .ok()
+        }
+        ("DeviceIdService", "GetDeviceId" | "GetDeviceIdAsync") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |lua, _: AnyUserData| {
+                require_core(&host, "GetDeviceId")?;
+                // A stable synthetic device id in GUID form; the real id is
+                // platform-assigned and never leaves the device.
+                Ok(Value::String(
+                    lua.create_string("00000000-0000-0000-0000-000000000000")?,
+                ))
+            })
+            .ok()
+        }
+        ("NotificationService", "SwitchedToAppShellFeature") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
+                require_core(&host, "SwitchedToAppShellFeature")?;
+                Ok(())
+            })
+            .ok()
+        }
+        ("RbxAnalyticsService", "ReleaseRBXEventStream" | "StartRBXEventStream") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
+                require_core(&host, "ReleaseRBXEventStream")?;
+                Ok(())
+            })
+            .ok()
+        }
+        (
+            "EventIngestService",
+            "SetRBXEventStream" | "SetRBXEventStreamAsync" | "SendEventImmediately",
+        ) => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
+                require_core(&host, "SetRBXEventStream")?;
+                Ok(())
+            })
+            .ok()
+        }
+        (
+            "RunService",
+            "setThrottleFramerateEnabled" | "setFrameRateLimit" | "SetFrameRateLimit",
+        ) => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
+                require_core(&host, "setThrottleFramerateEnabled")?;
+                Ok(())
+            })
+            .ok()
+        }
+        ("LinkingService", "StopLuaUrlDelivery") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
+                require_core(&host, "StopLuaUrlDelivery")?;
+                Ok(())
+            })
+            .ok()
+        }
+        ("ExperienceService", "RegisterForExperienceJoin") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
+                require_core(&host, "RegisterForExperienceJoin")?;
+                // The app host has no experience-join transition to notify;
+                // the callback is accepted and never fired.
+                Ok(())
+            })
+            .ok()
+        }
+        ("LinkingService", "StartLuaUrlDelivery") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _args: mlua::Variadic<Value>| {
+                require_core(&host, "StartLuaUrlDelivery")?;
+                Ok(())
+            })
+            .ok()
+        }
+        ("StartupMessageService", "getStartupMessage" | "getStartupMessageAsync") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _: AnyUserData| {
+                require_core(&host, "getStartupMessage")?;
+                // No platform startup message is queued on this host.
+                Ok(Value::Nil)
+            })
+            .ok()
+        }
+        ("SystemThemeService", "isSystemThemeAvailable") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |_, _: AnyUserData| {
+                require_core(&host, "isSystemThemeAvailable")?;
+                // The desktop host has no OS theme bridge; the app's own
+                // theme is selected by its settings.
+                Ok(false)
+            })
+            .ok()
+        }
+        ("SystemThemeService", "getSystemTheme" | "getSystemThemeAsync") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |lua, _: AnyUserData| {
+                require_core(&host, "getSystemTheme")?;
+                Ok(crate::input::enum_item_value(
+                    lua,
+                    &host,
+                    "SystemThemeValue",
+                    0,
+                )?)
+            })
+            .ok()
+        }
+        ("HttpRbxApiService", "GetAsyncFullUrl") => {
+            let host = Rc::clone(host);
+            lua.create_function(
+                move |lua, (_this, url, _priority): (AnyUserData, String, Value)| {
+                    require_core(&host, "GetAsyncFullUrl")?;
+                    let response =
+                        web_request(&host, crate::WebRequest::get(&url), "GetAsyncFullUrl")?;
+                    lua.create_string(&response)
+                },
+            )
+            .ok()
+        }
+        ("HttpRbxApiService", "PostAsyncFullUrl") => {
+            let host = Rc::clone(host);
+            lua.create_function(move |lua, args: mlua::Variadic<Value>| {
+                require_core(&host, "PostAsyncFullUrl")?;
+                let Some(Value::String(url)) = args.first() else {
+                    return Err(mlua::Error::RuntimeError(
+                        "invalid argument #1 to 'PostAsyncFullUrl' (string expected)".to_owned(),
+                    ));
+                };
+                let body = match args.get(1) {
+                    Some(Value::String(body)) => body.as_bytes().to_vec(),
+                    Some(Value::Buffer(body)) => body.to_vec(),
+                    _ => Vec::new(),
+                };
+                let mut headers = Vec::new();
+                if let Some(Value::UserData(content_type)) = args.get(3)
+                    && let Ok(item) = content_type.borrow::<crate::enum_api::EnumItemData>()
+                    && item.enum_name == "HttpContentType"
+                {
+                    headers.push((
+                        "Content-Type".to_owned(),
+                        match item.item_name.as_str() {
+                            "ApplicationJson" => "application/json".to_owned(),
+                            "ApplicationXml" => "application/xml".to_owned(),
+                            "TextPlain" => "text/plain".to_owned(),
+                            other => format!("application/{other}"),
+                        },
+                    ));
+                }
+                if headers.is_empty() {
+                    headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
+                }
+                let request = crate::WebRequest {
+                    method: "POST".to_owned(),
+                    url: url.to_str()?.to_string(),
+                    headers,
+                    body,
+                };
+                let response = web_request(&host, request, "PostAsyncFullUrl")?;
+                lua.create_string(&response)
             })
             .ok()
         }

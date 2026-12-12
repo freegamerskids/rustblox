@@ -50,6 +50,7 @@ Usage:
   player join <PLACE_ID> [--credential-file <FILE>] [--job <ID>] [--teleport]
               [--frames N]
   player join --place <ID> [options]   (equivalent)
+  player app [--headless]
   player corescripts list --from <FILE|DIR> [--packages <FILE|DIR>]
   player corescripts extract --from <FILE|DIR> [--out <DIR>]
   player corescripts fetch-source [--version <V>] [--cache-dir <DIR>]
@@ -234,6 +235,10 @@ fn main() -> ExitCode {
             let _ = writeln!(stderr, "error: {error}");
             ExitCode::from(1)
         }
+        Err(CliError::App(error)) => {
+            let _ = writeln!(stderr, "error: {error}");
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -256,6 +261,8 @@ enum CliError {
     Output(io::Error),
     /// Reading or writing a CoreScripts pack failed.
     Corescripts(String),
+    /// The Lua app shell failed.
+    App(String),
 }
 
 /// A parsed invocation.
@@ -421,6 +428,13 @@ fn dispatch(
         .is_some_and(|command| command == "corescripts")
     {
         return corescripts::run(&args[1..], stdout);
+    }
+    if args
+        .first()
+        .and_then(|argument| argument.to_str())
+        .is_some_and(|command| command == "app")
+    {
+        return player::app::cli::run(&args[1..], stdout, stderr).map_err(CliError::App);
     }
     match parse(args).map_err(CliError::Usage)? {
         Invocation::Help => {

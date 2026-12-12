@@ -37,6 +37,7 @@ use rbx_math::{Rect, Vector2};
 use rbx_script::{CoreGuiService, CoreGuiType, CoreNotification, ScriptContext, ScriptContextKind};
 use rbx_variant::{ProtectedString, Variant};
 
+pub mod app;
 pub mod source;
 
 /// The `DisplayOrder` offset applied to every `ScreenGui` under `CoreGui`.
@@ -157,6 +158,8 @@ pub enum CoreGuiError {
     Unavailable,
     /// Creating the service, folder or script instances failed.
     Dom(DomError),
+    /// The `UniversalApp` patch could not be read or installed.
+    App(String),
 }
 
 impl fmt::Display for CoreGuiError {
@@ -167,6 +170,7 @@ impl fmt::Display for CoreGuiError {
             Self::AlreadyInstalled => formatter.write_str("CoreGui is already installed"),
             Self::Unavailable => formatter.write_str("the CoreGui service is unavailable"),
             Self::Dom(error) => write!(formatter, "CoreGui instance error: {error}"),
+            Self::App(message) => formatter.write_str(message),
         }
     }
 }
@@ -176,7 +180,7 @@ impl std::error::Error for CoreGuiError {
         match self {
             Self::Dom(error) => Some(error),
             Self::Source(error) => Some(error),
-            Self::NotClient | Self::AlreadyInstalled | Self::Unavailable => None,
+            Self::NotClient | Self::AlreadyInstalled | Self::Unavailable | Self::App(_) => None,
         }
     }
 }
@@ -233,6 +237,21 @@ impl CoreGui {
     pub fn attribute(&self, name: &str) -> Option<Variant> {
         self.root.get_attribute(name)
     }
+
+    /// Wraps an app-patch installation.
+    pub(crate) fn from_app(root: Instance, state: Rc<CoreGuiState>, warnings: Vec<String>) -> Self {
+        Self {
+            root,
+            state,
+            warnings,
+            source: None,
+        }
+    }
+}
+
+/// Creates the registry behind `StarterGui` for an app-patch installation.
+pub(crate) fn new_core_gui_state() -> Rc<CoreGuiState> {
+    Rc::new(CoreGuiState::new())
 }
 
 /// The `CoreGui` service in `dom`, if it has been created.

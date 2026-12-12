@@ -322,9 +322,12 @@ end
 "#,
     )
     .exec()?;
-    if std::env::var_os("RUSTBLOX_NO_SANDBOX").is_none() {
-        let _ = lua.sandbox(true);
-    }
+    // The official client's core chunks write globals: the LuaApp bootstrap
+    // stores its build path in `_` and the LuauForge loader installs a shared
+    // `_G`. Luau's C sandbox makes the *global* table read-only, which rejects
+    // that first assignment before any script line runs. Roblox gives each
+    // script its own environment table (installed per chunk below) and keeps
+    // `_G` writable, so the host does not use the C sandbox.
     Ok(())
 }
 
@@ -813,6 +816,10 @@ fn fill_game_settings(
     service.set("FullscreenChanged", fullscreen_event)?;
     service.set(
         "InFullScreen",
+        lua.create_function(|_, _: Value| Ok(false))?,
+    )?;
+    service.set(
+        "InStudioMode",
         lua.create_function(|_, _: Value| Ok(false))?,
     )?;
     let signal = lua.create_table()?;

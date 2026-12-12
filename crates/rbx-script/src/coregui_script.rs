@@ -209,12 +209,14 @@ pub(crate) fn member_function(
         ("GuiService", "GetSafeZoneOffsets") => lua
             .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<Value> {
                 let (this, _) = self_args(args, "GetSafeZoneOffsets")?;
-                let host = instance_host(&this, "GuiService")?;
-                let size = screen_size(&host);
-                Ok(Value::UserData(crate::datatypes::create_userdata(
-                    lua,
-                    Rect::new(Vector2::ZERO, size),
-                )?))
+                let _ = instance_host(&this, "GuiService")?;
+                // The documented shape is a dictionary of pixel insets, not a
+                // `Rect`; Foundation reads `safeZone.bottom` directly.
+                let offsets = lua.create_table()?;
+                for key in ["left", "top", "right", "bottom"] {
+                    offsets.set(key, 0.0)?;
+                }
+                Ok(Value::Table(offsets))
             })
             .ok(),
         ("GuiService", "GetInsetArea") => lua

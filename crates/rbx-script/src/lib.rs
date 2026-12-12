@@ -49,6 +49,7 @@ mod task;
 mod terrain;
 mod terrain_api;
 mod text;
+mod web_api;
 mod world;
 mod world_api;
 
@@ -110,6 +111,7 @@ pub use terrain::{
     TerrainRegionCell, TerrainRegionSnapshot, TerrainVoxels,
 };
 pub use text::{MeasuredText, TextMeasure};
+pub use web_api::{WebApi, WebRequest, WebResponse};
 pub use world::{
     AssemblyVelocity, EventArg, NetworkOwnershipCheck, OverlapQuery, PhysicsStep,
     PhysicsStepOutput, PhysicsWrite, QueryFilter, RaycastQuery, SignalEmission, SignalTarget,

@@ -745,7 +745,18 @@ fn write_fallback(
             member: name.to_owned(),
         });
     }
-    let variant = lua_to_variant(lua, host, &value, expected)?;
+    let variant = match lua_to_variant(lua, host, &value, expected) {
+        Ok(variant) => variant,
+        Err(error) => {
+            if std::env::var_os("RUSTBLOX_DEBUG_WRITE").is_some() {
+                eprintln!(
+                    "[write-fail] {class}.{name} value={} expected={expected:?}",
+                    value.type_name()
+                );
+            }
+            return Err(error);
+        }
+    };
     let variant = crate::terrain_api::clamp_property_write(class, name, variant)?;
     instance.set_property(name, variant)?;
     flush(lua, host)?;
@@ -1314,6 +1325,21 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
     method!(state, "GetFullName", |_, this: AnyUserData| {
         let (instance, _) = instance_self(&this)?;
         Ok(instance.get_full_name())
+    });
+    method!(state, "ResetPropertyToDefault", |lua,
+                                              (this, name): (
+        AnyUserData,
+        String
+    )| {
+        let (instance, host) = instance_self(&this)?;
+        let class = instance.class_name();
+        let default = host.borrow().metadata.default_property(class, &name);
+        let Some(default) = default else {
+            return Ok(Value::Nil);
+        };
+        let value = variant_to_lua(lua, &host, &default)?;
+        write_property(lua, &host, &instance, &name, value, false)?;
+        Ok(Value::Nil)
     });
     method!(state, "GetService", |lua,
                                   (this, class): (

@@ -7,5 +7,6 @@
 //! `play` front end in [`client`] reuses the same session module; the `player`
 //! binary is a thin CLI over both.
 
+pub mod app;
 pub mod client;
 pub mod engine;

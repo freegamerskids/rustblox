@@ -605,3 +605,57 @@ Roblox files.
 - Which of the startup requests are required before the home feed can render,
   and which are fire-and-forget? The log shows aborts for all of them when the
   window is not ready, with no visible failure.
+
+## 12. Host implementation status
+
+`player app` implements the host side of this spec:
+
+- **App DataModel.** `Mobile.rbxl` is read from the client package
+  `extracontent-places.zip` (or an explicit `--place`), loaded into a local
+  client `DataModel`, and given its own `Players.LocalPlayer`. A `Players`
+  event stream, camera and input runtime exist; the DataModel is not connected
+  to a server.
+- **Patch.** `UniversalApp.rbxm` is read from `extracontent-models.zip` (or an
+  explicit `--patch`), flattened with `rbx-clientpack`, translated with
+  `rbx-bytecode`, and installed as `CoreGui/CoreScripts/LuaAppStarterScript`,
+  `CoreGui/RobloxGui` and `CorePackages`. The starter is queued as an
+  engine-owned core script and starts from `ScriptContext::boot`.
+- **Engine surface.** The app-only members the starter and bundle call are
+  implemented: the `DataModel` fast flags, `settings()`/`FVariable` lookup,
+  `AppStorageService`/`LocalStorageService` (an absent item reads `""`),
+  `LinkingService`, `ExperienceService`, `EventIngestService`,
+  `RbxAnalyticsService` event streams, `SystemThemeService`,
+  `StartupMessageService`, `DeviceIdService`, `HttpRbxApiService` and
+  `HttpService:RequestInternal`. `Instance:ResetPropertyToDefault` restores the
+  reflected class default; a declared enum property accepts an item name.
+- **Web data.** `HttpService:RequestInternal` returns a request object whose
+  callback receives `(success, response)`; the response carries `StatusCode`,
+  `StatusMessage`, `Body`, `Headers` and the per-phase `Stats` table the app's
+  network layer reads. The player transport allows only `https` URLs on
+  Roblox-owned hosts, attaches the caller's `.ROBLOSECURITY` only to those
+  hosts, follows at most three redirects, bounds the body and never logs a
+  query, header or credential. Offline, every request is a typed failure and
+  the app renders its own error and empty states.
+- **Headless.** The app is driven through the same `PlayHost`/`FrameDriver`
+  path as `player play`; `--capture`, `--capture-every`, `--capture-dir`,
+  `--input-script` and `--size` produce PNG captures in
+  `target/headless/luaapp` (for example
+  `player app --headless --frames 300 --capture 280:target/headless/luaapp/home.png`).
+
+Tests:
+
+- `crates/player/src/app/mod.rs` boots a synthetic place and text app patch:
+  the starter runs, the local player exists and no script error is raised.
+- `crates/player/tests/luaapp.rs` (ignored, `needs Roblox UniversalApp
+  content`) boots the real cached patch, drives 180 frames and asserts the
+  `LuaAppScreenGui` root mounts with zero uncaught script errors.
+
+**Current gap.** With a valid credential the app's `/v1/users/authenticated`
+and `/v1/users/authenticated/app-launch-info` requests complete successfully
+and both `Player.UserId` and the authenticated id match, but the shell still
+selects its `LandingPageContents` route instead of the home feed; the native
+login handshake that sets the app's own user store is not reproduced yet. The
+captures that can be produced today therefore show the app's landing surface,
+not `rbx-reference/01-luapp-home.png`; charts and game-details captures wait
+for that handshake. The boot itself (starter, CorePackages, RobloxGui, React
+root, Foundation styles and localization) is error-free.

@@ -1046,7 +1046,7 @@ fn client_flag_options(options: &PlayOptions) -> engine::ClientFlagOptions {
 }
 
 /// Builds a window, drains boot output and lets the loop run.
-fn run_host(
+pub(crate) fn run_host(
     options: PlayOptions,
     host: Box<dyn PlayHost>,
     image_resolver: Option<Box<dyn ImageAssetResolver>>,

@@ -2479,6 +2479,33 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
         ("TextService".to_owned(), "GetTextBoundsAsync".to_owned()),
         text_bounds,
     ));
+    // The offset form returns the top-left adjustment used when a label's
+    // text is vertically centred. The renderer's own layout applies the same
+    // line metric, so the host reports a zero adjustment for a single line.
+    let text_size_offset = {
+        let host = Rc::clone(host);
+        lua.create_function(
+            move |lua,
+                  (_this, text, size, font, frame): (AnyUserData, String, Value, Value, Value)|
+                  -> mlua::Result<Value> {
+                let size = text_size_argument(&size, "GetTextSizeOffsetAsync")?;
+                let font = text_font_argument(&font, "GetTextSizeOffsetAsync")?;
+                let frame = frame_argument(&frame, "GetTextSizeOffsetAsync")?.x;
+                let _ = crate::text::measure(&host, &text, size, font, frame);
+                Ok(Value::UserData(crate::datatypes::create_userdata(
+                    lua,
+                    rbx_math::Vector2::ZERO,
+                )?))
+            },
+        )?
+    };
+    methods.push((
+        (
+            "TextService".to_owned(),
+            "GetTextSizeOffsetAsync".to_owned(),
+        ),
+        text_size_offset,
+    ));
     // PolicyService answers geolocation and platform policy for one player.
     // The desktop client without an account has no regional policy document,
     // so these are the values the official client uses for a normal
@@ -4922,7 +4949,9 @@ fn session_methods(lua: &Lua) -> mlua::Result<Vec<(String, Function)>> {
         let host = service_instance_host(&this)?;
         Ok(host.borrow().session_root.clone())
     })?;
-    methods.push(("GetRootSID".to_owned(), get_root));
+    methods.push(("GetRootSID".to_owned(), get_root.clone()));
+    methods.push(("GetSessionID".to_owned(), get_root.clone()));
+    methods.push(("GetSessionId".to_owned(), get_root));
     let get_tag = lua.create_function(|_, args: MultiValue| {
         let (this, _) = split_self(args)?;
         let host = service_instance_host(&this)?;
@@ -4932,9 +4961,24 @@ fn session_methods(lua: &Lua) -> mlua::Result<Vec<(String, Function)>> {
     let set_session = lua.create_function(|_, args: MultiValue| {
         let (this, values) = split_self(args)?;
         let host = service_instance_host(&this)?;
-        let name = session_string(&values, 1, "SetSession")?;
-        host.borrow_mut().sessions.entry(name.clone()).or_default();
-        Ok(name)
+        // `SetSession` takes a structural identifier and a tag; the app's
+        // sessionization layer also passes the root session id. Accept every
+        // string in the call and create a session for each, keeping any
+        // metadata already recorded for it.
+        let mut first = None;
+        let mut state = host.borrow_mut();
+        for value in &values {
+            if let Value::String(text) = value
+                && let Ok(text) = text.to_str()
+            {
+                let text = text.to_string();
+                if first.is_none() {
+                    first = Some(text.clone());
+                }
+                state.sessions.entry(text).or_default();
+            }
+        }
+        Ok(first.unwrap_or_else(|| state.session_root.clone()))
     })?;
     methods.push(("SetSession".to_owned(), set_session.clone()));
     methods.push(("ReplaceSession".to_owned(), set_session));
@@ -4959,12 +5003,27 @@ fn session_methods(lua: &Lua) -> mlua::Result<Vec<(String, Function)>> {
         let name = session_string(&values, 0, "GetMetadata")?;
         let key = session_string(&values, 1, "GetMetadata")?;
         let state = host.borrow();
-        Ok(state
-            .sessions
-            .get(&name)
-            .and_then(|metadata| metadata.get(&key))
+        let metadata = state.sessions.get(&name);
+        let value = metadata.and_then(|metadata| {
+            metadata
+                .get(&key)
+                .or_else(|| {
+                    let leaf = key.rsplit('.').next().unwrap_or(&key);
+                    metadata.get(leaf)
+                })
+                .or_else(|| {
+                    // The native client stores the user id under the nested
+                    // `Metadata.User.UserId` path; the app reads that path.
+                    if key == "Metadata.User.UserId" || key.ends_with(".UserId") {
+                        metadata.get("userId").or_else(|| metadata.get("userid"))
+                    } else {
+                        None
+                    }
+                })
+        });
+        Ok(value
             .cloned()
-            .map_or(Value::Nil, |text| match lua.create_string(text) {
+            .map_or(Value::Nil, |text| match lua.create_string(&text) {
                 Ok(text) => Value::String(text),
                 Err(_) => Value::Nil,
             }))
@@ -5020,10 +5079,11 @@ fn session_methods(lua: &Lua) -> mlua::Result<Vec<(String, Function)>> {
 
 /// `HttpService:RequestInternal(options)` as the in-experience scripts use it.
 ///
-/// The return is an object with `Start(callback)`. A client cannot use the
-/// server HTTP provider, and this host never reaches the network from a core
-/// script, so `Start` reports a typed failure with an empty response. The
-/// callback still runs, which settles the promise the caller built around it.
+/// The return is an object with `Start(callback)`. When a host installed a
+/// [`crate::WebApi`], the request goes through it with the client's web
+/// session; otherwise `Start` reports a typed failure with an empty response.
+/// The callback runs either way, which settles the promise the caller built
+/// around it.
 fn begin_request_internal(
     lua: &Lua,
     host: &Rc<RefCell<HostState>>,
@@ -5035,29 +5095,123 @@ fn begin_request_internal(
         ));
     };
     let url = options.get::<Option<String>>("Url")?.unwrap_or_default();
+    let method = options
+        .get::<Option<String>>("Method")?
+        .unwrap_or_else(|| "GET".to_owned())
+        .to_ascii_uppercase();
+    let mut headers = Vec::new();
+    if let Some(table) = options.get::<Option<Table>>("Headers")? {
+        for pair in table.pairs::<Value, Value>() {
+            let (name, value) = pair?;
+            let name = match name {
+                Value::String(name) => name.to_str()?.to_string(),
+                _ => continue,
+            };
+            let value = match value {
+                Value::String(value) => value.to_str()?.to_string(),
+                Value::Integer(value) => value.to_string(),
+                Value::Number(value) => value.to_string(),
+                Value::Boolean(value) => value.to_string(),
+                _ => continue,
+            };
+            headers.push((name, value));
+        }
+    }
+    let body = match options.get::<Option<Value>>("Body")? {
+        Some(Value::String(body)) => body.as_bytes().to_vec(),
+        Some(Value::Buffer(body)) => body.to_vec(),
+        _ => Vec::new(),
+    };
+    let web_api = host.borrow().web_api.clone();
+    let web_response = web_api.and_then(|api| {
+        if url.is_empty() {
+            return None;
+        }
+        let request = crate::WebRequest {
+            method,
+            url: url.clone(),
+            headers,
+            body,
+        };
+        Some(
+            api.request(request)
+                .unwrap_or_else(crate::WebResponse::failure),
+        )
+    });
     let enabled = runtime(host)
         .and_then(|runtime| runtime.http())
         .is_some_and(|http| http.http_enabled());
-    let message = if url.is_empty() && !enabled {
-        "HttpService: RequestInternal requires an options table with Url".to_owned()
-    } else if enabled {
-        "HttpService: RequestInternal is not available in this host".to_owned()
-    } else {
-        "Http requests are not enabled".to_owned()
+    let message = match &web_response {
+        Some(response) => response.status_message.clone(),
+        None if url.is_empty() => {
+            "HttpService: RequestInternal requires an options table with Url".to_owned()
+        }
+        None if enabled => "HttpService: RequestInternal is not available in this host".to_owned(),
+        None => "Http requests are not enabled".to_owned(),
     };
     let headers = lua.create_table()?;
     let response = lua.create_table()?;
-    response.set("Success", false)?;
-    response.set("StatusCode", 0i64)?;
+    let success = web_response
+        .as_ref()
+        .is_some_and(|response| response.success);
+    let status = web_response.as_ref().map_or(0, |response| response.status);
+    let mut body_bytes = web_response
+        .as_ref()
+        .map(|response| response.body.as_slice())
+        .unwrap_or_default();
+    // The app's HTTP layer JSON-decodes every successful body. The web
+    // attribution endpoint replies 200 with no body; give the decoder an
+    // empty object so the request settles instead of rejecting.
+    if success && body_bytes.is_empty() {
+        body_bytes = b"{}";
+    }
+    if let Some(response) = &web_response {
+        for (name, value) in &response.headers {
+            headers.set(lua.create_string(name)?, lua.create_string(value)?)?;
+        }
+    }
+    response.set("Success", success)?;
+    response.set("StatusCode", i64::from(status))?;
     response.set("StatusMessage", message.clone())?;
-    response.set("Body", "")?;
+    response.set("Body", lua.create_string(body_bytes)?)?;
     response.set("Headers", headers)?;
+    // The engine response carries per-phase transport statistics; the app's
+    // network layer reads `Stats.<phase>.Duration*` for its request counters.
+    let stats = lua.create_table()?;
+    for duration in [
+        "DurationInQueue",
+        "DurationNameLookup",
+        "DurationConnect",
+        "DurationSSLHandshake",
+        "DurationMakeRequest",
+        "DurationReceiveResponse",
+        "RoundTripTime",
+    ] {
+        stats.set(duration, 0.0)?;
+    }
+    for (phase, duration) in [
+        ("queued", "DurationInQueue"),
+        ("nameLookup", "DurationNameLookup"),
+        ("connect", "DurationConnect"),
+        ("sslHandshake", "DurationSSLHandshake"),
+        ("makeRequest", "DurationMakeRequest"),
+        ("receiveResponse", "DurationReceiveResponse"),
+    ] {
+        let entry = lua.create_table()?;
+        entry.set(duration, 0.0)?;
+        stats.set(phase, entry)?;
+    }
+    response.set("Stats", stats)?;
     let request = lua.create_table()?;
     let callback_response = response.clone();
     request.set(
         "Start",
         lua.create_function(move |_, (_this, callback): (Value, Function)| {
-            callback.call::<()>((false, callback_response.clone()))?;
+            // The engine request object hands the callback a response table.
+            // The app's network layer reads the first value as the response
+            // while older core packages read `(success, response)`; a table is
+            // truthy and carries the fields, so both read the same object.
+            callback.call::<()>((success, Value::Table(callback_response.clone())))?;
             Ok(())
         })?,
     )?;
