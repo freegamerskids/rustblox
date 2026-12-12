@@ -1066,17 +1066,39 @@ impl GpuRenderer {
             return None;
         }
         let mesh = self.meshes.get(&self.device, &item.geometry)?;
+        // A SurfaceAppearance owns the map roles when present; otherwise a
+        // MaterialVariant's maps override the part's texture per channel,
+        // falling back to it where the variant has no map of its own.
         let surface = item.surface.as_ref();
+        let variant = item
+            .material_maps
+            .as_ref()
+            .filter(|_| item.surface.is_none());
+        let base = variant
+            .and_then(|maps| maps.color.as_ref())
+            .or(item.texture.as_ref());
+        let normal = surface
+            .and_then(|surface| surface.normal.as_ref())
+            .or_else(|| variant.and_then(|maps| maps.normal.as_ref()));
+        let roughness = surface
+            .and_then(|surface| surface.roughness.as_ref())
+            .or_else(|| variant.and_then(|maps| maps.roughness.as_ref()));
+        let metalness = surface
+            .and_then(|surface| surface.metalness.as_ref())
+            .or_else(|| variant.and_then(|maps| maps.metalness.as_ref()));
+        let emissive = surface
+            .and_then(|surface| surface.emissive.as_ref())
+            .or_else(|| variant.and_then(|maps| maps.emissive.as_ref()));
         let texture = self.textures.material_bind_group(
             &self.device,
             &self.queue,
             &self.layouts.scene_texture,
             &self.samplers.color,
-            item.texture.as_ref(),
-            surface.and_then(|surface| surface.normal.as_ref()),
-            surface.and_then(|surface| surface.roughness.as_ref()),
-            surface.and_then(|surface| surface.metalness.as_ref()),
-            surface.and_then(|surface| surface.emissive.as_ref()),
+            base,
+            normal,
+            roughness,
+            metalness,
+            emissive,
         );
         let uniforms = uniforms::draw_uniforms(item);
         let buffer = self

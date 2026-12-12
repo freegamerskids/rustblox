@@ -2020,6 +2020,150 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a GPU adapter; writes target/headless/glass/variant-override-after.png"]
+    fn material_variant_maps_override_the_part_texture() {
+        let _guard = super::test_guard();
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored variant test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 128_usize;
+        let height = 128_usize;
+        // Straight down, so the whole frame is the part's top face.
+        let mut camera = Camera {
+            cframe: CFrame::look_at(Vector3::new(0.0, 40.0, 0.0), Vector3::ZERO),
+            ..Camera::with_viewport(Vector2::new(128.0, 128.0))
+        };
+        camera.projection_type = crate::ProjectionType::Orthographic;
+        camera.orthographic_size = 40.0;
+        camera.orthographic_mode = crate::OrthographicMode::Vertical;
+        // A neutral grey stripe texture on the part itself: if the variant's
+        // colour map were ignored, the render would stay colourless.
+        let mut stripes = Vec::with_capacity(64 * 64 * 4);
+        for _y in 0..64 {
+            for x in 0..64 {
+                let value = if (x / 4) % 2 == 0 { 210 } else { 90 };
+                stripes.extend_from_slice(&[value, value, value, 255]);
+            }
+        }
+        let part_texture = Arc::new(crate::TextureData::new(64, 64, stripes).expect("stripe map"));
+        // A red/green checker as the variant's colour map.
+        let mut checker = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                let red = (x / 2 + y / 2) % 2 == 0;
+                let pixel = if red {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 255, 0, 255]
+                };
+                checker.extend_from_slice(&pixel);
+            }
+        }
+        let variant_color = Arc::new(crate::TextureData::new(4, 4, checker).expect("checker map"));
+        let floor = |color: Option<Arc<crate::TextureData>>| ScenePart {
+            id: RenderId(1),
+            path: "Workspace.Variant".to_owned(),
+            cframe: CFrame::new(0.0, -0.5, 0.0),
+            geometry: Geometry::Primitive {
+                shape: PartShape::Block,
+                size: Vector3::new(40.0, 1.0, 40.0),
+            },
+            texture: Some(Arc::clone(&part_texture)),
+            appearance: crate::Appearance {
+                material: crate::Material::SmoothPlastic,
+                color: Color3::new(1.0, 1.0, 1.0),
+                ..crate::Appearance::default()
+            },
+            material_maps: Some(crate::MaterialMaps {
+                color,
+                studs_per_tile: 4.0,
+                ..crate::MaterialMaps::default()
+            }),
+            ..ScenePart::default()
+        };
+        let render = |renderer: &mut GpuRenderer, part: ScenePart| {
+            let input = FrameInput {
+                camera: Some(camera),
+                scene: Scene {
+                    parts: vec![part],
+                    ..Scene::default()
+                },
+                lighting: Lighting {
+                    technology: Technology::ShadowMap,
+                    ..Lighting::default()
+                },
+                quality: QualityLevel(21),
+                ..FrameInput::default()
+            };
+            let snapshot = input.build().expect("camera present");
+            renderer
+                .render_to_rgba(&snapshot, 128, 128)
+                .expect("variant render succeeds")
+        };
+        let override_pixels = render(&mut renderer, floor(Some(Arc::clone(&variant_color))));
+        let fallback_pixels = render(&mut renderer, floor(None));
+        let captures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/headless/glass");
+        std::fs::create_dir_all(&captures).expect("glass capture directory");
+        let path = captures.join("variant-override-after.png");
+        std::fs::write(
+            &path,
+            encode_png(&override_pixels, width as u32, height as u32),
+        )
+        .expect("variant capture written");
+        println!("wrote {}", path.display());
+        let coloured = |pixels: &[u8]| {
+            let mut red = 0;
+            let mut green = 0;
+            for pixel in pixels.as_chunks::<4>().0 {
+                let (red_channel, green_channel) = (i16::from(pixel[0]), i16::from(pixel[1]));
+                if red_channel > 120 && red_channel > green_channel + 40 {
+                    red += 1;
+                }
+                if green_channel > 120 && green_channel > red_channel + 40 {
+                    green += 1;
+                }
+            }
+            (red, green)
+        };
+        let (override_red, override_green) = coloured(&override_pixels);
+        let (fallback_red, fallback_green) = coloured(&fallback_pixels);
+        assert!(
+            override_red > 500 && override_green > 500,
+            "the variant colour map is not visible: {override_red} red, {override_green} green"
+        );
+        assert!(
+            fallback_red < 50 && fallback_green < 50,
+            "the grey part texture must take over without a variant colour map: {fallback_red} red, {fallback_green} green"
+        );
+        let luminance = |pixels: &[u8], x: usize, y: usize| {
+            let index = (y * width + x) * 4;
+            0.2126 * f32::from(pixels[index]) / 255.0
+                + 0.7152 * f32::from(pixels[index + 1]) / 255.0
+                + 0.0722 * f32::from(pixels[index + 2]) / 255.0
+        };
+        let mut darkest = 1.0_f32;
+        let mut brightest = 0.0_f32;
+        for y in 4..height - 4 {
+            for x in 4..width - 4 {
+                let value = luminance(&fallback_pixels, x, y);
+                darkest = darkest.min(value);
+                brightest = brightest.max(value);
+            }
+        }
+        assert!(
+            brightest - darkest > 0.1,
+            "the part texture's stripes are missing in the fallback: {darkest}..{brightest}"
+        );
+        println!(
+            "variant override: {override_red} red, {override_green} green; fallback {fallback_red} red, {fallback_green} green, contrast {:.3}",
+            brightest - darkest
+        );
+    }
+
+    #[test]
     #[ignore = "requires a GPU adapter; writes the demo screenshot to the temp directory"]
     fn gpu_screenshots_demo_neon_and_highlight() {
         let _guard = super::test_guard();

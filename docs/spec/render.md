@@ -445,8 +445,12 @@ in order:
 select a `MaterialVariant` whose `BaseMaterial` matches; its `ColorMap`,
 `NormalMap`, `RoughnessMap`, `MetalnessMap`, `EmissiveMask`, `EmissiveTint`,
 `EmissiveStrength` and `StudsPerTile` replace the generated tile for that part.
-`Texture`/`Decal` children keep their own face UVs and are drawn after the
-base surface.
+The renderer binds those maps per channel: the variant's colour map replaces
+the part's own `Texture`, its normal, roughness, metalness and emissive maps
+fill those roles, and a role the variant leaves empty stays empty (the colour
+role alone falls back to the part texture). A `SurfaceAppearance` on the same
+part keeps its own maps and wins over the variant. `Texture`/`Decal` children
+keep their own face UVs and are drawn after the base surface.
 
 Surface maps use a planar projection chosen by the dominant world normal:
 
@@ -468,6 +472,11 @@ Evidence: `material_texture` tests check determinism, per-material coverage,
 non-flat patterns and one-tile override; the ignored
 `gpu_screenshots_material_terrain_and_water` checks textured grass, brick and a
 reflecting water surface and writes `target/headless/materials/terrain-after.png`.
+The ignored `material_variant_maps_override_the_part_texture` renders a part
+that carries a neutral grey stripe texture and a red/green variant colour map:
+the frame is red/green (7658 and 7408 pixels) and falls back to the grey
+stripes with no variant colour map, writing
+`target/headless/glass/variant-override-after.png`.
 
 Differs by: the reference's Wang tiling, dithered LOD and far-tiling
 cross-fade; detiling is implemented with the reference's eight-level cell
