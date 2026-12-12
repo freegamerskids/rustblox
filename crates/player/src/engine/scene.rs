@@ -49,8 +49,8 @@ use rbx_render::{
     LocalLight, LocalLightKind, Material, MaterialMaps, OrthographicMode, OverlayPlacement,
     PartShape, PostEffect, ProjectionType, QualityLevel, RenderId, RenderSnapshot, ResampleMode,
     Scene, ScenePart, Sky, SkyFace, SpecialMeshShape, SunRays, SurfaceAlphaMode, SurfaceMaps,
-    Technology, TextureData, TextureUv, TonemapperPreset, Viewport, WaterAppearance,
-    special_mesh_unit,
+    Technology, TerrainDecoration, TextureData, TextureUv, TonemapperPreset, Viewport,
+    WaterAppearance, special_mesh_unit,
 };
 use rbx_variant::{EnumValue, Variant};
 
@@ -177,6 +177,7 @@ pub fn build_frame_input_with_content_terrain_effects(
         camera,
         scene,
         water: water_from(workspace.as_ref()),
+        decoration: decoration_from(workspace.as_ref()),
         lighting: lighting_from(lighting_instance.as_ref()),
         quality: settings.quality,
         post_effects,
@@ -201,6 +202,30 @@ fn water_from(workspace: Option<&Instance>) -> WaterAppearance {
         reflectance: f32_property(&terrain, "WaterReflectance").unwrap_or(default.reflectance),
         wave_size: f32_property(&terrain, "WaterWaveSize").unwrap_or(default.wave_size),
         wave_speed: f32_property(&terrain, "WaterWaveSpeed").unwrap_or(default.wave_speed),
+    }
+}
+
+/// The animated-grass settings of the `Terrain` instance below `Workspace`.
+///
+/// `Decoration` gates the blades, `GrassLength` scales them, and
+/// `Workspace.GlobalWind` supplies the wind vector. A zero wind keeps the
+/// renderer's default breeze.
+fn decoration_from(workspace: Option<&Instance>) -> TerrainDecoration {
+    let default = TerrainDecoration::default();
+    let Some(workspace) = workspace else {
+        return default;
+    };
+    let Some(terrain) = workspace
+        .children()
+        .into_iter()
+        .find(|child| child.class_name() == "Terrain")
+    else {
+        return default;
+    };
+    TerrainDecoration {
+        enabled: bool_property(&terrain, "Decoration").unwrap_or(default.enabled),
+        grass_length: f32_property(&terrain, "GrassLength").unwrap_or(default.grass_length),
+        wind: vector3_property(workspace, "GlobalWind").unwrap_or(Vector3::ZERO),
     }
 }
 

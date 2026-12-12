@@ -39,7 +39,9 @@ use rbx_formats::dom::tree_to_dom;
 use rbx_formats::xml::XmlReader;
 use rbx_math::{Vector2, Vector3};
 use rbx_physics::{CollisionFidelity, PartCollision};
-use rbx_render::{Material, MaterialTextures, MeshData, TextureData};
+use rbx_render::{
+    Material, MaterialTextures, MeshData, TERRAIN_MATERIALS, TerrainAxis, TextureData,
+};
 use rbx_script::{
     ContentEvent, ContentKind, ContentService, ContentStatus, SoundAsset, SoundAssetResolver,
 };
@@ -1597,6 +1599,25 @@ impl ContentHost {
         if let Some(normal) = self.load_texture_untracked("rbxasset://textures/water/normal_01.dds")
         {
             textures.set_tile(Material::Water, None, Some(&normal), None, None, None);
+        }
+        // Terrain detail maps. The reference's terrain manifests give each
+        // material a top, side and bottom map; a content directory that ships
+        // them under `textures/terrain/<material>_<axis>.dds` replaces the
+        // projection for that axis, and every missing axis keeps the part
+        // material's tile. See docs/spec/render.md section 2.15.
+        for material in TERRAIN_MATERIALS {
+            let Some(slug) = material.texture_slug() else {
+                continue;
+            };
+            for axis in [TerrainAxis::Top, TerrainAxis::Side, TerrainAxis::Bottom] {
+                let content = format!("rbxasset://textures/terrain/{slug}_{}.dds", axis.suffix());
+                let Some(map) = self.load_texture_untracked(&content) else {
+                    continue;
+                };
+                if map.width == map.height {
+                    textures.set_terrain_tile(*material, axis, &map);
+                }
+            }
         }
 
         let mut pending = Vec::new();
