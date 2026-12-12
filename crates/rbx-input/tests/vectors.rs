@@ -727,6 +727,51 @@ fn v4_cancellation_of_an_in_progress_action() {
 }
 
 #[test]
+fn core_binding_is_removed_only_by_unbind_core_action() {
+    let log = Log::new();
+    let world: World = Rc::new(RefCell::new(Vec::new()));
+    let mut service = client(&log, &world, DeviceCapabilities::default());
+    service.context_action().bind_core_action(
+        "core",
+        cas_identity_handler(&log, "core"),
+        false,
+        0,
+        [ActionInput::key(KeyCode::Tab)],
+    );
+    // A place-facing unbind never removes a protected core binding...
+    service.context_action().unbind_action("core");
+    service
+        .dispatch_batch(0.0, &[key(HostKey::Tab, true)])
+        .unwrap();
+    drain_simple(&mut service, &log);
+    assert!(
+        log.lines()
+            .iter()
+            .any(|line| line.starts_with("core:Begin")),
+        "the core binding still dispatches: {:?}",
+        log.lines()
+    );
+    service
+        .dispatch_batch(100.0, &[key(HostKey::Tab, false)])
+        .unwrap();
+    drain_simple(&mut service, &log);
+
+    // ...but the core script's own UnbindCoreAction does.
+    service.context_action().unbind_core_action("core");
+    let lines = log.lines().len();
+    service
+        .dispatch_batch(200.0, &[key(HostKey::Tab, true)])
+        .unwrap();
+    drain_simple(&mut service, &log);
+    assert!(
+        !log.lines()[lines..]
+            .iter()
+            .any(|line| line.starts_with("core:")),
+        "the removed core binding no longer dispatches"
+    );
+}
+
+#[test]
 fn v5_text_box_focus_consumes_keyboard_input() {
     let log = Log::new();
     let world: World = Rc::new(RefCell::new(Vec::new()));

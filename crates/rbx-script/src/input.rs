@@ -487,8 +487,10 @@ pub trait InputProvider {
         priority: i32,
         inputs: Vec<ActionInputView>,
     ) -> Result<(), InputProviderError>;
-    /// Removes a binding; an unused name is a no-op.
+    /// Removes a non-core binding; an unused name is a no-op.
     fn unbind_action(&self, name: &str);
+    /// Removes one core UI binding; the counterpart of `bind_core_action`.
+    fn unbind_core_action(&self, name: &str);
     /// Removes every binding and cancels owned inputs.
     fn unbind_all_actions(&self);
     /// The binding named `name`, in inspection order.
@@ -514,8 +516,13 @@ pub(crate) enum PendingInputOp {
         /// Whether this is a protected core UI binding.
         core: bool,
     },
-    /// Remove one binding.
+    /// Remove one non-core binding.
     Unbind {
+        /// The action name.
+        name: String,
+    },
+    /// Remove one core UI binding.
+    UnbindCore {
         /// The action name.
         name: String,
     },
@@ -854,7 +861,7 @@ pub(crate) fn install(lua: &Lua, host: &Rc<RefCell<HostState>>) -> Result<(), Sc
                 ));
             }
             let name = string_arg(&args, 0, "UnbindCoreAction")?;
-            queue_or_apply(&host, PendingInputOp::Unbind { name })
+            queue_or_apply(&host, PendingInputOp::UnbindCore { name })
         })?,
     );
     methods.insert(
@@ -1171,6 +1178,7 @@ fn apply_ops(host: &Rc<RefCell<HostState>>, ops: Vec<PendingInputOp>) -> Result<
                 .map_err(|error| ScriptError::Lua(error.to_string()))?;
             }
             PendingInputOp::Unbind { name } => provider.unbind_action(&name),
+            PendingInputOp::UnbindCore { name } => provider.unbind_core_action(&name),
             PendingInputOp::UnbindAll => provider.unbind_all_actions(),
         }
     }

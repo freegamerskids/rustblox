@@ -290,6 +290,8 @@ Core bindings are **protected**:
 - `GetBoundActionInfo` and `GetAllBoundActionInfo` omit them, and stack-order
   numbers count only place bindings;
 - `UnbindAction` on a core name is a no-op;
+- `UnbindCoreAction` by the core script that owns the binding removes it;
+  place scripts cannot call it, and `UnbindAction` never reaches it;
 - `UnbindAllActions` removes only place bindings and preserves core bindings
   and their in-progress claims.
 

@@ -226,7 +226,8 @@ Serialized unless marked runtime.
 | `ChatTranslationFTUXShown` | bool | `true` |
 | `ChatTranslationToggleEnabled` | bool | `false` |
 | `ChatTranslationLocale` | string | `en_us` |
-| `PlayerListVisible`, `PlayerNamesEnabled`, `BadgeVisible` | bool | `true` |
+| `PlayerListVisible` | bool | `false` |
+| `PlayerNamesEnabled`, `BadgeVisible` | bool | `true` |
 | `AllTutorialsDisabled`, `ReadAloud` | bool | `false` |
 | `CompletedTutorials`, `OnboardingsCompleted`, `DefaultCameraID`, `gaID` | string | empty |
 | `UsedCoreGuiIsVisibleToggle`, `UsedCustomGuiIsVisibleToggle`, `UsedHideHudShortcut` | bool | `false` |

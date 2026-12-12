@@ -707,6 +707,22 @@ impl HostState {
                 // what makes the player list start hidden and Tab toggle it,
                 // as the official desktop client does.
                 flags.set_engine_feature("AddPlayerListVisibleSettings".to_owned(), true);
+                // The production client serves the new leaderboard UI
+                // (`PlayerListReskin4`) even though the local desktop bucket
+                // carries no value for it; the old compact card is not the V2
+                // presentation. The engine default selects the new tree, and
+                // `--fflag` still overrides it.
+                flags.set_override(
+                    "PlayerListReskin4".to_owned(),
+                    crate::flags::FlagValue::Bool(true),
+                );
+                // The reskin tree asserts this precondition. The desktop
+                // bucket carries it as true; the engine default keeps the
+                // reskin valid in sessions that boot without a settings file.
+                flags.set_override(
+                    "PlayerListContrastingTeamText".to_owned(),
+                    crate::flags::FlagValue::Bool(true),
+                );
                 // The UniversalApp error reporter reads these engine
                 // variables through `settings():GetFVariable` and parses the
                 // two limits with `tonumber`. An empty string parses as nil

@@ -1142,6 +1142,14 @@ impl InputProvider for InputRuntime {
         self.refresh();
     }
 
+    fn unbind_core_action(&self, name: &str) {
+        self.service
+            .borrow_mut()
+            .context_action()
+            .unbind_core_action(name);
+        self.refresh();
+    }
+
     fn unbind_all_actions(&self) {
         self.service
             .borrow_mut()

@@ -3278,9 +3278,11 @@ are descriptive, not additional behaviour.
   script passed. Core bindings take part in the ordinary traversal, are omitted
   from `GetBoundActionInfo`/`GetAllBoundActionInfo` and their stack ordering,
   survive `UnbindAction`/`UnbindAllActions`, and cannot be created by a place
-  script. Place-script priorities are clamped to
-  `ContextActionPriority.High` (3000), so a core binding always runs first on a
-  shared input. The player input runtime's built-in tester lays the GUI out
+  script. A core script removes its own binding through
+  `ContextActionService:UnbindCoreAction`, the counterpart of
+  `BindCoreAction`; place scripts cannot call it. Place-script priorities are
+  clamped to `ContextActionPriority.High` (3000), so a core binding always
+  runs first on a shared input. The player input runtime's built-in tester lays the GUI out
   with the top-left inset stored by `Engine::set_gui_inset` and gives
   `PlayerGuiHitTest` the same inset; a core layer that sets `IgnoreGuiInset`
   therefore hit-tests in window coordinates. `docs/spec/coregui.md` is

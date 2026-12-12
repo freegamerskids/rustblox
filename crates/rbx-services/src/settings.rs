@@ -508,7 +508,7 @@ pub static PROPERTIES: &[SettingsProperty] = &[
     SettingsProperty {
         name: "PlayerListVisible",
         kind: SettingsValueKind::Bool,
-        default: SettingsValue::Bool(true),
+        default: SettingsValue::Bool(false),
         serialized: true,
         enum_name: None,
     },
@@ -1484,7 +1484,7 @@ mod tests {
         assert_eq!(store.get_int("SavedQualityLevel"), Some(0));
         assert_eq!(store.get_int("ControlMode"), Some(1));
         assert_eq!(store.get_bool("ChatVisible"), Some(true));
-        assert_eq!(store.get_bool("PlayerListVisible"), Some(true));
+        assert_eq!(store.get_bool("PlayerListVisible"), Some(false));
         assert_eq!(store.get_int("PreferredTextSize"), Some(1));
         assert_eq!(store.get_float("PreferredTransparency"), Some(1.0));
         assert_eq!(store.get_bool("ReducedMotion"), Some(false));

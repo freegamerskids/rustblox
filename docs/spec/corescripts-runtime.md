@@ -872,12 +872,15 @@ sheet from opening):
 - ~~The profile/leaderboard PlayerList mounts visible at join.~~ Resolved: the
   desktop client enables the `AddPlayerListVisibleSettings` engine feature,
   which turns `FFlagPlayerListPersistVisibility` on and reads the persisted
-  `UserSettings().GameSettings.PlayerListVisible`, whose default is on. The
-  compact card therefore mounts visible at join; the core
-  `RbxPlayerListToggle` action bound through
-  `ContextActionService:BindCoreAction` toggles the same panel on Tab (closing
-  it first, opening the overlay on the next press). `BindCoreActionAtPriority`
-  is also present for the virtual-cursor module.
+  `UserSettings().GameSettings.PlayerListVisible`, whose default is off. The
+  player list therefore starts hidden; the core `RbxPlayerListToggle` action
+  bound through `ContextActionService:BindCoreAction` opens the leaderboard on
+  the first Tab and closes it on the next. The engine selects the production
+  new leaderboard tree (`PlayerListReskin4`, which the local desktop bucket
+  does not carry), so the opened panel is the V2 leaderboard: "Leaderboard"
+  header with its close control, `People` and stat column headers, and the
+  player rows. `BindCoreActionAtPriority` is also present for the
+  virtual-cursor module.
 - The topbar's grouped-pill layout is present in the source tree but the
   pinned Windows layout in this build is the legacy bar. Images and icon-font
   glyphs now draw; the remaining visible difference from the reference
@@ -1051,23 +1054,21 @@ resolves and the scripts' `LoadableImage` fallback draws its silhouette.
 image is already loaded.
 
 **Capture status at the end of this burn-down.** With the desktop settings,
-`114`-style join capture shows no Luobu warning toast and no Cloud Play
-snackbar, and the compact player card (`PlayerList.PlayerScrollList`) is on
-screen at the top right. The persisted `PlayerListVisible` default is on, so
-the card mounts visible at join instead of starting hidden; the core
-`RbxPlayerListToggle` action bound through `ContextActionService:BindCoreAction`
-toggles that same panel, so the first Tab unmounts the card and the next Tab
-opens the leaderboard overlay. Its header and row are laid out from the
-leaderstats count (the panel widens by the stat columns and the row's name
-frame grows with them). The overlay now draws the authored surface colours, so
-the row is the dark `BackgroundSurface` surface rather than a grey bar, and the
-display name and `@username` are both present and fully measured. With a server
-that creates `Wins`/`Coins` leaderstats before the join snapshot, the reopened
-overlay is the full leaderboard: the `People` header and the stat column
-headers and values are on screen (`target/headless/coreui3/leaderboard.png`).
-The session dispatches the server's `PlayerAdded` before the join snapshot, so
-a handler that creates `leaderstats` there reaches the client with the
-snapshot and the store's player records carry the columns.
+`114`-style join capture shows no Luobu warning toast, no Cloud Play snackbar
+and no compact player card: `PlayerListVisible` defaults off. The first Tab
+opens the V2 leaderboard — `CoreGui.PlayerListReskin.Container.PlayerListPanel`
+at 249x179 at (1027,62) on a 1280x720 viewport — with the `Leaderboard` header
+and its close control, the `People`/`Coins`/`Wins` column headers and the
+`Player1 | 42 | 7` row; the second Tab closes it. The panel body keeps the
+authored five-row minimum (`DESKTOP_MIN_VISIBLE_ROWS`), so a short list leaves
+the lower body empty, as in the production new leaderboard. The legacy compact
+card (`CoreGui.PlayerList.PlayerScrollList`, a 165x312 container with a 63 px
+visible card) is not mounted on desktop. The row is the dark
+`BackgroundSurface` surface rather than a grey bar, and the display name and
+`@username` are both present and fully measured. The session dispatches the
+server's `PlayerAdded` before the join snapshot, so a handler that creates
+`leaderstats` there reaches the client with the snapshot and the store's
+player records carry the columns.
 The modern escape menu's People, Settings and Help pages are reachable by
 clicking their rail entries in an input script; the rail rows are at
 `People y=152`, `Settings y=200`, `Leaderboard y=248`, `Inventory y=296`,

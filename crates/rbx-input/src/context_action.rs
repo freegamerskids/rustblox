@@ -313,6 +313,14 @@ impl ContextActionService {
         self.remove_binding(action_name, false);
     }
 
+    /// Removes one core UI binding and its touch button.
+    ///
+    /// Only `ContextActionService:UnbindCoreAction` reaches this method; a
+    /// place script's `UnbindAction` must not remove a protected core binding.
+    pub fn unbind_core_action(&mut self, action_name: &str) {
+        self.remove_binding(action_name, true);
+    }
+
     /// Cancels every owned in-progress input in creation order, then removes
     /// every non-core binding and touch button. Core UI bindings survive.
     pub fn unbind_all_actions(&mut self) {

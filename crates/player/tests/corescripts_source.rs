@@ -182,44 +182,36 @@ fn boots_roblox_core_scripts_without_errors() {
     assert!(errors.is_empty(), "boot errors: {errors:?}");
 }
 
-/// The pinned desktop profile persists `PlayerListVisible` and its default is
-/// on, so the compact player card is on screen at join instead of starting
-/// hidden. The CoreScripts' `RbxPlayerListToggle` action then toggles the very
-/// same `PlayerScrollList` panel: the first Tab closes the card and the second
-/// Tab opens the full leaderboard overlay.
+/// The pinned client starts with the player list hidden: `PlayerListVisible`
+/// defaults off and the production new leaderboard tree (`PlayerListReskin4`)
+/// is selected. The first Tab opens the V2 panel — "Leaderboard" header,
+/// People/stat columns and rows — and the second Tab closes it; there is no
+/// compact card to close first.
 #[test]
 #[ignore = "needs Roblox CoreScripts in rbx-corescripts-cache"]
-fn player_list_card_is_visible_on_join_and_tab_toggles_the_leaderboard() {
+fn player_list_starts_hidden_and_the_first_tab_opens_the_v2_leaderboard() {
     let mut session = desktop_session_with_leaderstats();
     for _ in 0..200 {
         session.advance();
     }
-    let width = 1280.0;
-    let card = |session: &Session| {
+    let panel = |session: &Session| -> Option<(rbx_math::Vector2, rbx_math::Vector2)> {
         let core = core_gui(session.client(0).expect("client"));
-        let screen = core.find_first_child("PlayerList", false)?;
-        let list = find(&screen, "PlayerScrollList")?;
-        let visible = matches!(list.get_property("Visible"), Some(Variant::Bool(true)));
-        let position = match list.get_property("AbsolutePosition") {
-            Some(Variant::Vector2(value)) => value,
-            _ => return None,
-        };
-        let size = match list.get_property("AbsoluteSize") {
-            Some(Variant::Vector2(value)) => value,
-            _ => return None,
-        };
-        visible.then_some((position, size))
+        let screen = core.find_first_child("PlayerListReskin", false)?;
+        let panel = find(&screen, "PlayerListPanel")?;
+        if !matches!(panel.get_property("Visible"), Some(Variant::Bool(true))) {
+            return None;
+        }
+        Some((position_of(&panel)?, size_of(&panel)?))
     };
-    let (position, size) = card(&session).expect("the compact card is present on join");
     assert!(
-        position.x < width && size.x > 0.0 && size.y > 0.0,
-        "the compact card is on screen, position={position:?} size={size:?}"
+        panel(&session).is_none(),
+        "the player list is hidden at join"
     );
     let core = core_gui(session.client(0).expect("client"));
     let screen = core
-        .find_first_child("PlayerList", false)
-        .expect("PlayerList ScreenGui");
-    let stat_texts = |screen: &Instance| -> Vec<String> {
+        .find_first_child("PlayerListReskin", false)
+        .expect("the V2 player list screen mounts");
+    let texts = |screen: &Instance| -> Vec<String> {
         screen
             .descendants()
             .into_iter()
@@ -229,44 +221,47 @@ fn player_list_card_is_visible_on_join_and_tab_toggles_the_leaderboard() {
             })
             .collect()
     };
-    let header = stat_texts(&screen);
     assert!(
-        header.iter().any(|text| text == "Coins") && header.iter().any(|text| text == "Wins"),
-        "the leaderstats columns are laid out: {header:?}"
-    );
-    assert!(
-        header.iter().any(|text| text == "42"),
-        "the stat values are present: {header:?}"
+        !texts(&screen).iter().any(|text| text == "Leaderboard"),
+        "no leaderboard panel is painted at join"
     );
 
     press(session.client_mut(0).expect("client"), HostKey::Tab);
     for _ in 0..40 {
         session.advance();
     }
+    let (position, size) = panel(&session).expect("the first Tab opens the V2 leaderboard panel");
     assert!(
-        card(&session).is_none(),
-        "Tab hides the compact card (the panel unmounts)"
-    );
-
-    press(session.client_mut(0).expect("client"), HostKey::Tab);
-    for _ in 0..40 {
-        session.advance();
-    }
-    let (position, size) = card(&session).expect("Tab opens the leaderboard overlay");
-    assert!(
-        position.x < width && size.x > 0.0 && size.y > 0.0,
-        "the leaderboard overlay is on screen, position={position:?} size={size:?}"
+        position.x > 900.0 && position.y >= 0.0 && size.x > 200.0 && size.y > 60.0,
+        "the V2 panel is on screen at the top right, position={position:?} size={size:?}"
     );
     let core = core_gui(session.client(0).expect("client"));
     let screen = core
-        .find_first_child("PlayerList", false)
-        .expect("PlayerList ScreenGui");
-    let texts = stat_texts(&screen);
+        .find_first_child("PlayerListReskin", false)
+        .expect("the V2 player list screen");
+    let text_list = texts(&screen);
+    for expected in [
+        "Leaderboard",
+        "People",
+        "Coins",
+        "Wins",
+        "Player1",
+        "42",
+        "7",
+    ] {
+        assert!(
+            text_list.iter().any(|text| text == expected),
+            "the V2 panel shows {expected}: {text_list:?}"
+        );
+    }
+
+    press(session.client_mut(0).expect("client"), HostKey::Tab);
+    for _ in 0..40 {
+        session.advance();
+    }
     assert!(
-        texts.iter().any(|text| text == "Coins")
-            && texts.iter().any(|text| text == "Wins")
-            && texts.iter().any(|text| text == "42"),
-        "the reopened overlay keeps the stat columns: {texts:?}"
+        panel(&session).is_none(),
+        "the second Tab hides the leaderboard panel"
     );
     for error in session.take_errors() {
         assert!(
@@ -854,15 +849,12 @@ fn people_rows_mount_once_the_side_sheet_settles() {
     );
 }
 
-/// The compact player card is on screen at join because the pinned desktop
-/// profile persists `PlayerListVisible` on. Tab through the window input path
-/// unmounts it (the card disappears from the paint list) and the next Tab
-/// mounts it again. The Escape sheet closes with a 0.4 s tween, and
-/// `GuiService.MenuIsOpen` stays true until it finishes, so the test waits for
-/// the close before pressing Tab — exactly what a real player's timing does.
+/// Tab through the window input path. The player list starts hidden; after
+/// the Escape sheet answers and its close tween releases `MenuIsOpen`, the
+/// first Tab paints the V2 leaderboard panel and the second clears it.
 #[test]
 #[ignore = "needs Roblox CoreScripts in rbx-corescripts-cache"]
-fn tab_through_the_input_path_unmounts_and_remounts_the_painted_card() {
+fn tab_through_the_input_path_opens_and_closes_the_v2_leaderboard() {
     use player::client::FrameDriver;
     use player::client::host::{PlayHost, SessionClientView};
     use player::engine::{GuiScene, MonospaceFontMetrics};
@@ -879,11 +871,11 @@ fn tab_through_the_input_path_unmounts_and_remounts_the_painted_card() {
         step(&mut view, Vec::new());
     }
 
-    let painted_card = |view: &SessionClientView| -> bool {
+    let painted_panel = |view: &SessionClientView| -> bool {
         let client = view.engine();
         let dom = client.context().dom();
         let core = core_gui(client);
-        let Some(screen) = core.find_first_child("PlayerList", false) else {
+        let Some(screen) = core.find_first_child("PlayerListReskin", false) else {
             return false;
         };
         let roots = player::engine::player_gui_roots(&dom);
@@ -896,11 +888,7 @@ fn tab_through_the_input_path_unmounts_and_remounts_the_painted_card() {
         };
         layer.paint.iter().any(|&index| {
             let node = &layout.nodes[index];
-            node.absolute_size.x > 0.0
-                && node.absolute_size.y > 0.0
-                && node.background.as_ref().is_some_and(|background| {
-                    background.transparency < 1.0 && background.color.r < 0.2
-                })
+            node.absolute_size.x > 0.0 && node.absolute_size.y > 0.0
         })
     };
     let menu_open = |view: &SessionClientView| {
@@ -910,7 +898,10 @@ fn tab_through_the_input_path_unmounts_and_remounts_the_painted_card() {
             .is_some_and(|service| service.menu_is_open())
     };
 
-    assert!(painted_card(&view), "the compact card paints at join");
+    assert!(
+        !painted_panel(&view),
+        "the player list paints nothing at join"
+    );
 
     step(&mut view, vec![key(HostKey::Escape, true)]);
     step(&mut view, vec![key(HostKey::Escape, false)]);
@@ -928,20 +919,31 @@ fn tab_through_the_input_path_unmounts_and_remounts_the_painted_card() {
         }
     }
     assert!(!menu_open(&view), "the close tween releases MenuIsOpen");
+    // Give the close path's React visibility effects a few frames to settle
+    // before driving the next input.
+    for _ in 0..30 {
+        step(&mut view, Vec::new());
+    }
 
     step(&mut view, vec![key(HostKey::Tab, true)]);
     step(&mut view, vec![key(HostKey::Tab, false)]);
     for _ in 0..40 {
         step(&mut view, Vec::new());
     }
-    assert!(!painted_card(&view), "the first Tab unmounts the card");
+    assert!(
+        painted_panel(&view),
+        "the first Tab paints the V2 leaderboard panel"
+    );
 
     step(&mut view, vec![key(HostKey::Tab, true)]);
     step(&mut view, vec![key(HostKey::Tab, false)]);
     for _ in 0..40 {
         step(&mut view, Vec::new());
     }
-    assert!(painted_card(&view), "the second Tab mounts the leaderboard");
+    assert!(
+        !painted_panel(&view),
+        "the second Tab clears the leaderboard panel"
+    );
 
     let engine = view.session_mut().client_mut(0).expect("client");
     for error in engine.take_errors() {
