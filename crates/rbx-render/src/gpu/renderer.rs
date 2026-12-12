@@ -24,6 +24,7 @@ use super::uniforms::{
     HighlightCompositeUniforms, HighlightDilateUniforms, LightUniform, MAX_LIGHTS, ShadowUniforms,
     SunRaysUniforms,
 };
+use super::world_gui::{WorldGuiPass, WorldGuiSubmission};
 
 const BLACK: wgpu::Color = wgpu::Color {
     r: 0.0,
@@ -96,6 +97,7 @@ pub struct GpuRenderer {
     elapsed_time: f32,
     targets: Option<Targets>,
     overlay: OverlayPass,
+    world_gui: WorldGuiPass,
 }
 
 impl GpuRenderer {
@@ -118,6 +120,7 @@ impl GpuRenderer {
         });
         let shadow = placeholder_shadow(&device);
         let overlay = OverlayPass::new(&device, &queue);
+        let world_gui = WorldGuiPass::new(&device);
         let frame_bind_group = create_frame_bind_group(
             &device,
             &layouts,
@@ -144,6 +147,7 @@ impl GpuRenderer {
             elapsed_time: 0.0,
             targets: None,
             overlay,
+            world_gui,
         }
     }
 
@@ -210,7 +214,19 @@ impl GpuRenderer {
         height: u32,
         overlay: Option<OverlaySubmission<'_>>,
     ) -> Result<Vec<u8>, GpuError> {
-        self.render_frame(snapshot, width, height, None, overlay)?;
+        self.render_to_rgba_with_overlay_and_world(snapshot, width, height, overlay, None)
+    }
+
+    /// Renders one frame with a 2D overlay and world-space GUI canvases.
+    pub fn render_to_rgba_with_overlay_and_world(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        width: u32,
+        height: u32,
+        overlay: Option<OverlaySubmission<'_>>,
+        world: Option<&WorldGuiSubmission<'_>>,
+    ) -> Result<Vec<u8>, GpuError> {
+        self.render_frame(snapshot, width, height, None, overlay, world)?;
         self.read_final_rgba(width, height)
     }
 
@@ -238,7 +254,19 @@ impl GpuRenderer {
         height: u32,
         overlay: Option<OverlaySubmission<'_>>,
     ) -> Result<(), GpuError> {
-        self.render_frame(snapshot, width, height, None, overlay)
+        self.render_to_offscreen_with_overlay_and_world(snapshot, width, height, overlay, None)
+    }
+
+    /// Renders one frame offscreen with a 2D overlay and world GUI canvases.
+    pub fn render_to_offscreen_with_overlay_and_world(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        width: u32,
+        height: u32,
+        overlay: Option<OverlaySubmission<'_>>,
+        world: Option<&WorldGuiSubmission<'_>>,
+    ) -> Result<(), GpuError> {
+        self.render_frame(snapshot, width, height, None, overlay, world)
     }
 
     /// Renders one frame into a host texture view.
@@ -267,7 +295,29 @@ impl GpuRenderer {
         height: u32,
         overlay: Option<OverlaySubmission<'_>>,
     ) -> Result<(), GpuError> {
-        self.render_frame(snapshot, width, height, Some((view, format)), overlay)
+        self.render_frame(snapshot, width, height, Some((view, format)), overlay, None)
+    }
+
+    /// Renders one frame with an overlay and world GUI canvases into a view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_view_with_overlay_and_world(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        overlay: Option<OverlaySubmission<'_>>,
+        world: Option<&WorldGuiSubmission<'_>>,
+    ) -> Result<(), GpuError> {
+        self.render_frame(
+            snapshot,
+            width,
+            height,
+            Some((view, format)),
+            overlay,
+            world,
+        )
     }
 
     /// Renders one frame into a configured surface and presents it.
@@ -289,6 +339,18 @@ impl GpuRenderer {
         config: &wgpu::SurfaceConfiguration,
         overlay: Option<OverlaySubmission<'_>>,
     ) -> Result<(), GpuError> {
+        self.render_to_surface_with_overlay_and_world(snapshot, surface, config, overlay, None)
+    }
+
+    /// Renders one frame with an overlay and world GUI canvases, then presents.
+    pub fn render_to_surface_with_overlay_and_world(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        surface: &wgpu::Surface<'_>,
+        config: &wgpu::SurfaceConfiguration,
+        overlay: Option<OverlaySubmission<'_>>,
+        world: Option<&WorldGuiSubmission<'_>>,
+    ) -> Result<(), GpuError> {
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
@@ -307,6 +369,7 @@ impl GpuRenderer {
             config.height,
             Some((&view, config.format)),
             overlay,
+            world,
         )?;
         self.queue.present(frame);
         Ok(())
@@ -319,6 +382,7 @@ impl GpuRenderer {
         height: u32,
         target: Option<(&wgpu::TextureView, wgpu::TextureFormat)>,
         overlay: Option<OverlaySubmission<'_>>,
+        world: Option<&WorldGuiSubmission<'_>>,
     ) -> Result<(), GpuError> {
         if width == 0 || height == 0 {
             return Err(GpuError::InvalidSize { width, height });
@@ -404,6 +468,24 @@ impl GpuRenderer {
         // composite into the encoded display target after the tonemap; post
         // effects and the tone curve do not shift their authored colours.
         self.encode_highlights(&mut encoder, snapshot, targets, &opaque, &transparent);
+        if let Some(submission) = world {
+            self.world_gui.prepare_canvases(
+                &self.device,
+                &self.queue,
+                &mut self.overlay,
+                submission,
+            )?;
+            self.world_gui.encode(
+                &self.device,
+                &mut encoder,
+                &targets.final_color.view,
+                &targets.depth.view,
+                width,
+                height,
+                frame.view_proj,
+                submission,
+            );
+        }
         if let Some(submission) = overlay
             && !submission.frame.is_empty()
         {

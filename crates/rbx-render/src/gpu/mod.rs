@@ -24,6 +24,7 @@ mod shaders;
 mod targets;
 mod texture_cache;
 mod uniforms;
+mod world_gui;
 
 pub use overlay::{
     ImageHandle, OverlayBorderStrokePosition, OverlayClip, OverlayClipCommand, OverlayClipId,
@@ -34,6 +35,7 @@ pub use overlay::{
     OverlayTextRun, OverlayTextStroke, OverlayTextStyle, OverlayTextures, OverlayTileMode,
 };
 pub use renderer::GpuRenderer;
+pub use world_gui::{WorldGuiContent, WorldGuiItem, WorldGuiSubmission};
 
 /// Why a GPU setup or render operation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1035,6 +1037,273 @@ mod tests {
             "wrote {} (outline pixels {}, saturated neon pixels {saturated_neon})",
             path.display(),
             outline_pixels.count
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; renders a world GUI canvas quad"]
+    fn world_gui_quad_renders_at_its_projected_rect() {
+        use rbx_math::{CFrame, Color3, Vector2};
+
+        use crate::gpu::{
+            OverlayCommand, OverlayCornerRadii, OverlayDrawList, OverlayFrame, OverlayRect,
+            OverlayRotatedRect, WorldGuiContent, WorldGuiItem, WorldGuiSubmission,
+            open_default_device,
+        };
+        use crate::text::{
+            FontFace, FontSizeKey, GlyphAtlas, GlyphCache, GlyphProvider, RasterGlyph, TextError,
+        };
+        use crate::{Camera, FrameInput, Lighting, QualityLevel, Scene};
+
+        #[derive(Debug)]
+        struct EmptyGlyphs;
+
+        impl GlyphProvider for EmptyGlyphs {
+            fn advance_char(&self, _character: char, _face: &FontFace, size: FontSizeKey) -> f32 {
+                size.to_px() * 0.5
+            }
+
+            fn ascent(&self, _face: &FontFace, size: FontSizeKey) -> f32 {
+                size.to_px() * 0.8
+            }
+
+            fn rasterize(
+                &self,
+                _face: &FontFace,
+                _size: FontSizeKey,
+                _character: char,
+            ) -> Result<Option<RasterGlyph>, TextError> {
+                Ok(None)
+            }
+        }
+
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored world GUI test");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(device, queue);
+        let width = 200_u32;
+        let height = 200_u32;
+        let camera = Camera {
+            cframe: CFrame::new(0.0, 0.0, 10.0),
+            ..Camera::with_viewport(Vector2::new(width as f32, height as f32))
+        };
+        let input = FrameInput {
+            camera: Some(camera),
+            scene: Scene::default(),
+            lighting: Lighting::default(),
+            quality: QualityLevel::AUTOMATIC,
+            ..FrameInput::default()
+        };
+        let snapshot = input.build().expect("camera present");
+        let atlas = GlyphAtlas::new(64, 64, 1).expect("atlas");
+        let mut glyphs = GlyphCache::new(Box::new(EmptyGlyphs), atlas);
+        let mut frame = OverlayFrame::new();
+        let draw_list = OverlayDrawList {
+            commands: vec![
+                OverlayCommand::Clip(crate::gpu::OverlayClipCommand(crate::gpu::OverlayClipId(0))),
+                OverlayCommand::Rect(OverlayRect {
+                    rect: OverlayRotatedRect {
+                        center: Vector2::new(50.0, 50.0),
+                        half_size: Vector2::new(50.0, 50.0),
+                        rotation: 0.0,
+                    },
+                    color: Color3::new(1.0, 0.0, 0.0),
+                    transparency: 0.0,
+                    corner: OverlayCornerRadii::default(),
+                    z_index: 1,
+                }),
+            ],
+            clips: vec![crate::gpu::OverlayClip { shapes: Vec::new() }],
+        };
+        frame
+            .prepare(&draw_list, &mut glyphs, Vector2::new(100.0, 100.0))
+            .expect("frame prepared");
+        // At depth 10 with a 90-degree vertical FOV, one stud is one tenth of
+        // the half-viewport: +/-5 studs maps to the middle 100x100 pixels.
+        let items = vec![WorldGuiItem {
+            key: 1,
+            canvas_size: [100, 100],
+            corners: [
+                [-5.0, 5.0, 0.0],
+                [5.0, 5.0, 0.0],
+                [5.0, -5.0, 0.0],
+                [-5.0, -5.0, 0.0],
+            ],
+            always_on_top: true,
+            brightness: 1.0,
+            light_influence: 0.0,
+            light: [1.0; 3],
+            distance: 10.0,
+            max_distance: 0.0,
+            content: Some(WorldGuiContent { frame: &frame }),
+        }];
+        let submission = WorldGuiSubmission {
+            items,
+            glyphs: &glyphs,
+        };
+        let pixels = renderer
+            .render_to_rgba_with_overlay_and_world(
+                &snapshot,
+                width,
+                height,
+                None,
+                Some(&submission),
+            )
+            .expect("render succeeds");
+        let pixel = |x: u32, y: u32| {
+            let index = ((y * width + x) * 4) as usize;
+            [pixels[index], pixels[index + 1], pixels[index + 2]]
+        };
+        let centre = pixel(100, 100);
+        println!(
+            "centre {centre:?} edge {:?} outside {:?}",
+            pixel(60, 60),
+            pixel(10, 100)
+        );
+        assert!(
+            centre[0] > 200 && centre[1] < 40 && centre[2] < 40,
+            "centre is not red: {centre:?}"
+        );
+        let inside = pixel(60, 60);
+        assert!(inside[0] > 200 && inside[1] < 40 && inside[2] < 40);
+        let outside = pixel(10, 100);
+        assert!(outside[0] < 200 || outside[1] > 60 || outside[2] > 60);
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter; checks world GUI depth against a part"]
+    fn world_gui_depth_test_hides_quads_behind_parts() {
+        use rbx_math::{CFrame, Color3, Vector2};
+
+        use crate::gpu::{
+            OverlayCommand, OverlayCornerRadii, OverlayDrawList, OverlayFrame, OverlayRect,
+            OverlayRotatedRect, WorldGuiContent, WorldGuiItem, WorldGuiSubmission,
+            open_default_device,
+        };
+        use crate::text::{
+            FontFace, FontSizeKey, GlyphAtlas, GlyphCache, GlyphProvider, RasterGlyph, TextError,
+        };
+        use crate::{
+            Appearance, Camera, FrameInput, Geometry, Lighting, PartShape, QualityLevel, RenderId,
+            Scene, ScenePart,
+        };
+
+        #[derive(Debug)]
+        struct EmptyGlyphs;
+        impl GlyphProvider for EmptyGlyphs {
+            fn advance_char(&self, _character: char, _face: &FontFace, size: FontSizeKey) -> f32 {
+                size.to_px() * 0.5
+            }
+            fn ascent(&self, _face: &FontFace, size: FontSizeKey) -> f32 {
+                size.to_px() * 0.8
+            }
+            fn rasterize(
+                &self,
+                _face: &FontFace,
+                _size: FontSizeKey,
+                _character: char,
+            ) -> Result<Option<RasterGlyph>, TextError> {
+                Ok(None)
+            }
+        }
+
+        let Ok((device, queue)) = open_default_device(&GpuOptions::default()) else {
+            eprintln!("no GPU adapter available; skipping the ignored world GUI depth test");
+            return;
+        };
+        let width = 200_u32;
+        let height = 200_u32;
+        let camera = Camera {
+            cframe: CFrame::new(0.0, 0.0, 10.0),
+            ..Camera::with_viewport(Vector2::new(width as f32, height as f32))
+        };
+        let part = ScenePart {
+            id: RenderId(1),
+            path: "Workspace.Block".to_owned(),
+            cframe: CFrame::IDENTITY,
+            geometry: Geometry::Primitive {
+                shape: PartShape::Block,
+                size: rbx_math::Vector3::new(4.0, 4.0, 4.0),
+            },
+            appearance: Appearance::default(),
+            ..ScenePart::default()
+        };
+        let input = FrameInput {
+            camera: Some(camera),
+            scene: Scene {
+                parts: vec![part],
+                ..Scene::default()
+            },
+            lighting: Lighting::default(),
+            quality: QualityLevel::AUTOMATIC,
+            ..FrameInput::default()
+        };
+        let snapshot = input.build().expect("camera present");
+        let atlas = GlyphAtlas::new(64, 64, 1).expect("atlas");
+        let mut glyphs = GlyphCache::new(Box::new(EmptyGlyphs), atlas);
+        let mut frame = OverlayFrame::new();
+        let draw_list = OverlayDrawList {
+            commands: vec![OverlayCommand::Rect(OverlayRect {
+                rect: OverlayRotatedRect {
+                    center: Vector2::new(50.0, 50.0),
+                    half_size: Vector2::new(50.0, 50.0),
+                    rotation: 0.0,
+                },
+                color: Color3::new(1.0, 0.0, 0.0),
+                transparency: 0.0,
+                corner: OverlayCornerRadii::default(),
+                z_index: 1,
+            })],
+            clips: Vec::new(),
+        };
+        frame
+            .prepare(&draw_list, &mut glyphs, Vector2::new(100.0, 100.0))
+            .expect("frame prepared");
+        let mut renderer = GpuRenderer::new(device, queue);
+        let render = |renderer: &mut GpuRenderer, z: f32| {
+            let items = vec![WorldGuiItem {
+                key: 1,
+                canvas_size: [100, 100],
+                corners: [
+                    [-2.0, 2.0, z],
+                    [2.0, 2.0, z],
+                    [2.0, -2.0, z],
+                    [-2.0, -2.0, z],
+                ],
+                always_on_top: false,
+                brightness: 1.0,
+                light_influence: 0.0,
+                light: [1.0; 3],
+                distance: 10.0 - z,
+                max_distance: 0.0,
+                content: Some(WorldGuiContent { frame: &frame }),
+            }];
+            let submission = WorldGuiSubmission {
+                items,
+                glyphs: &glyphs,
+            };
+            let pixels = renderer
+                .render_to_rgba_with_overlay_and_world(
+                    &snapshot,
+                    width,
+                    height,
+                    None,
+                    Some(&submission),
+                )
+                .expect("render succeeds");
+            let index = ((100 * width + 100) * 4) as usize;
+            [pixels[index], pixels[index + 1], pixels[index + 2]]
+        };
+        let in_front = render(&mut renderer, 3.0);
+        assert!(
+            in_front[0] > 200 && in_front[1] < 50,
+            "front quad was not drawn: {in_front:?}"
+        );
+        let behind = render(&mut renderer, -3.0);
+        assert!(
+            !(behind[0] > 200 && behind[1] < 50),
+            "quad behind the part was not occluded: {behind:?}"
         );
     }
 

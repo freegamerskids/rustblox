@@ -156,6 +156,13 @@ const HIGHLIGHT_COMPOSITE_BINDINGS: &[BindingSpec] = &[
 
 const SKY_BINDINGS: &[BindingSpec] = &[binding(0, 0, BindingKind::Uniform, ShaderStages::FRAGMENT)];
 
+const WORLD_GUI_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
+    binding(1, 0, BindingKind::DepthTexture, ShaderStages::FRAGMENT),
+    binding(2, 0, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(2, 1, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+];
+
 const BLUR_BINDINGS: &[BindingSpec] = &[
     binding(0, 0, BindingKind::Uniform, ShaderStages::FRAGMENT),
     binding(0, 1, BindingKind::Texture, ShaderStages::FRAGMENT),
@@ -261,6 +268,11 @@ pub(crate) const SHADERS: &[ShaderDef] = &[
         name: "highlight_composite",
         body: include_str!("../../shaders/highlight_composite.wgsl"),
         bindings: HIGHLIGHT_COMPOSITE_BINDINGS,
+    },
+    ShaderDef {
+        name: "world_gui",
+        body: include_str!("../../shaders/world_gui.wgsl"),
+        bindings: WORLD_GUI_BINDINGS,
     },
 ];
 
