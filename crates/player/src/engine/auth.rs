@@ -29,6 +29,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rbx_net::roblox::UdpTransport;
@@ -3369,6 +3370,79 @@ impl TicketClock for FakeClock {
 // Unit tests
 // ---------------------------------------------------------------------------
 
+/// A session credential restricted to authenticated Roblox-host fetches.
+///
+/// The cookie is held in memory only. Asset, avatar and thumbnail transports
+/// attach it to `roblox.com` hosts and never to a CDN or a third-party host.
+#[derive(Clone)]
+pub struct FetchAuth {
+    credential: Arc<SessionCredential>,
+}
+
+impl FetchAuth {
+    /// Wraps a loaded session credential.
+    pub fn new(credential: SessionCredential) -> Self {
+        Self {
+            credential: Arc::new(credential),
+        }
+    }
+
+    /// The `Cookie` header value for a Roblox host.
+    ///
+    /// A credential is validated ASCII with no separators, so building the
+    /// header cannot inject another header.
+    pub fn cookie_header(&self) -> Option<String> {
+        std::str::from_utf8(self.credential.expose())
+            .ok()
+            .map(|value| format!(".ROBLOSECURITY={value}"))
+    }
+}
+
+impl fmt::Debug for FetchAuth {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("FetchAuth(<redacted>)")
+    }
+}
+
+/// The `Cookie` header value for one request URL.
+///
+/// The cookie is returned only for a `roblox.com` host and only when the run
+/// has an authenticated session; every other request is anonymous.
+pub fn request_cookie(url: &str, auth: Option<&FetchAuth>) -> Option<String> {
+    let auth = auth?;
+    if !is_roblox_host(url) {
+        return None;
+    }
+    auth.cookie_header()
+}
+
+/// Whether a URL points at `roblox.com` or one of its subdomains.
+///
+/// The credential is scoped to the registrable `roblox.com` domain: CDN hosts
+/// (`rbxcdn.com`) and look-alike hosts never receive it.
+pub fn is_roblox_host(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let Some(authority) = rest.split(['/', '?', '#']).next() else {
+        return false;
+    };
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.starts_with('[') {
+        return false;
+    }
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or(host_port)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    host == "roblox.com" || host.ends_with(".roblox.com")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3428,6 +3502,59 @@ mod tests {
             Some(MAX_RETRY_AFTER)
         );
         assert_eq!(parse_retry_after("bogus", 0), None);
+    }
+
+    #[test]
+    fn the_fetch_credential_is_scoped_to_roblox_hosts() {
+        assert!(is_roblox_host(
+            "https://assetdelivery.roblox.com/v1/asset?id=1"
+        ));
+        assert!(is_roblox_host("http://user@www.roblox.com:443/"));
+        assert!(is_roblox_host("https://roblox.com."));
+        assert!(!is_roblox_host("https://tr.rbxcdn.com/image.png"));
+        assert!(!is_roblox_host("https://evilroblox.com/asset"));
+        assert!(!is_roblox_host("https://roblox.com.evil.test/"));
+        assert!(!is_roblox_host("file:///tmp/face.png"));
+        let credential = SessionCredential::new(b"SECRET-COOKIE".to_vec()).expect("credential");
+        let auth = FetchAuth::new(credential);
+        assert_eq!(
+            auth.cookie_header().as_deref(),
+            Some(".ROBLOSECURITY=SECRET-COOKIE")
+        );
+        let debug = format!("{auth:?}");
+        assert_eq!(debug, "FetchAuth(<redacted>)");
+        assert!(!debug.contains("SECRET"));
+    }
+
+    #[test]
+    fn request_cookies_stay_on_roblox_hosts() {
+        let credential = SessionCredential::new(b"SECRET-COOKIE".to_vec()).expect("credential");
+        let auth = FetchAuth::new(credential);
+        assert_eq!(
+            request_cookie(
+                "https://avatar.roblox.com/v2/avatar/users/1/avatar",
+                Some(&auth)
+            )
+            .as_deref(),
+            Some(".ROBLOSECURITY=SECRET-COOKIE")
+        );
+        assert_eq!(
+            request_cookie(
+                "https://assetdelivery.roblox.com/v1/asset?id=1",
+                Some(&auth)
+            )
+            .as_deref(),
+            Some(".ROBLOSECURITY=SECRET-COOKIE")
+        );
+        assert_eq!(
+            request_cookie("https://tr.rbxcdn.com/image.png", Some(&auth)),
+            None
+        );
+        assert_eq!(
+            request_cookie("https://example.com/asset", Some(&auth)),
+            None
+        );
+        assert_eq!(request_cookie("https://roblox.com/x", None), None);
     }
 
     #[test]

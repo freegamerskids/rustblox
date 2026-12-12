@@ -304,6 +304,11 @@ player run|session|play --join <PLACE_ID> [options]
   `--place`; both spellings are equivalent. `--credential-file` overrides
   `RUSTBLOX_ROBLOX_COOKIE`. `--job` and `--teleport` are forwarded to the
   ticket target.
+- Local `run`, `session` and `play` also accept `--credential-file <FILE>`.
+  It authenticates the asset-delivery, thumbnail and avatar-API fetches for
+  that run: the cookie goes only to `roblox.com` hosts, is held in memory and
+  is never printed or cached. No flag means anonymous, public-only fetching;
+  `401`/`403` are typed terminal failures.
 - `--frames N` is the number of client scheduler frames advanced after the
   join, default **60**, each advancing **1/60 s**. For `player play --join`
   it instead bounds the presented window frames and defaults to "until the

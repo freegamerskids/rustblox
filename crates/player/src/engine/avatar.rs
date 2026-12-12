@@ -37,6 +37,7 @@ use rbx_script::{CharacterError, DescriptionFields};
 use rbx_variant::{EnumValue, Variant};
 
 use super::assets::SharedContentHost;
+use super::auth::FetchAuth;
 use super::character;
 
 /// The avatar API origin for the pinned client's public avatar service.
@@ -61,12 +62,14 @@ pub const AVATAR_PACKAGE: &str = "content-avatar.zip";
 const SMOOTH_PLASTIC: u32 = 272;
 
 /// The avatar fetch configuration resolved from the CLI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AvatarConfig {
     /// Whether network requests may be made at all.
     pub enabled: bool,
     /// The asset cache root (the same one `rbx-assets` uses).
     pub cache_dir: PathBuf,
+    /// The authenticated session used for Roblox-host requests.
+    pub auth: Option<FetchAuth>,
 }
 
 impl AvatarConfig {
@@ -75,7 +78,14 @@ impl AvatarConfig {
         Self {
             enabled,
             cache_dir: cache_dir.into(),
+            auth: None,
         }
+    }
+
+    /// Attaches the run's authenticated session, when one was supplied.
+    pub fn with_auth(mut self, auth: Option<FetchAuth>) -> Self {
+        self.auth = auth;
+        self
     }
 
     /// The avatar API cache directory inside the asset cache root.
@@ -106,6 +116,7 @@ pub trait AvatarApi: fmt::Debug {
 #[derive(Debug)]
 pub struct UreqAvatarApi {
     agent: ureq::Agent,
+    auth: Option<FetchAuth>,
 }
 
 impl Default for UreqAvatarApi {
@@ -117,23 +128,30 @@ impl Default for UreqAvatarApi {
 impl UreqAvatarApi {
     /// Builds the production transport.
     pub fn new() -> Self {
+        Self::with_auth(None)
+    }
+
+    /// Builds the production transport with an authenticated session.
+    pub fn with_auth(auth: Option<FetchAuth>) -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(20))
             .redirects(3)
             .build();
-        Self { agent }
+        Self { agent, auth }
     }
 }
 
 impl AvatarApi for UreqAvatarApi {
     fn get(&self, url: &str) -> Result<ApiResponse, String> {
-        match self
+        let mut call = self
             .agent
             .get(url)
             .set("User-Agent", DEFAULT_USER_AGENT)
-            .set("Accept", "application/json")
-            .call()
-        {
+            .set("Accept", "application/json");
+        if let Some(cookie) = crate::engine::auth::request_cookie(url, self.auth.as_ref()) {
+            call = call.set("Cookie", &cookie);
+        }
+        match call.call() {
             Ok(response) => {
                 let status = response.status();
                 let mut bytes = Vec::new();
@@ -437,17 +455,49 @@ pub fn asset_type_name(value: u32) -> String {
     name.to_owned()
 }
 
+/// The category of an avatar fetch or parse failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvatarErrorKind {
+    /// The HTTP transport failed.
+    Transport,
+    /// The avatar API required authentication (HTTP 401).
+    Unauthorized,
+    /// The avatar API refused the request (HTTP 403).
+    Forbidden,
+    /// The document could not be parsed.
+    Parse,
+    /// No cached avatar exists and fetching is disabled or unavailable.
+    Unavailable,
+    /// Any other failure.
+    Other,
+}
+
 /// A failure fetching or parsing an avatar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvatarError {
+    kind: AvatarErrorKind,
     message: String,
 }
 
 impl AvatarError {
     fn new(message: impl Into<String>) -> Self {
         Self {
+            kind: AvatarErrorKind::Other,
             message: message.into(),
         }
+    }
+
+    fn with_kind(kind: AvatarErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// The failure category. `401` and `403` are distinct typed failures and
+    /// are never retried.
+    pub fn kind(&self) -> AvatarErrorKind {
+        self.kind
     }
 
     /// The human-readable reason.
@@ -492,7 +542,8 @@ impl fmt::Debug for AvatarHost {
 impl AvatarHost {
     /// Builds a host with the production transport.
     pub fn new(config: AvatarConfig) -> Self {
-        Self::with_api(config, Rc::new(UreqAvatarApi::new()))
+        let api = Rc::new(UreqAvatarApi::with_auth(config.auth.clone()));
+        Self::with_api(config, api)
     }
 
     /// Builds a host with an injected transport.
@@ -607,10 +658,20 @@ impl AvatarHost {
                 .get(&format!(
                     "{AVATAR_API_BASE}/v2/avatar/users/{user_id}/avatar"
                 ))
-                .map_err(|error| AvatarError::new(format!("avatar API transport: {error}")))?;
+                .map_err(|error| {
+                    AvatarError::with_kind(
+                        AvatarErrorKind::Transport,
+                        format!("avatar API transport: {error}"),
+                    )
+                })?;
             if v2.status == 200 {
-                let document: serde_json::Value = serde_json::from_slice(&v2.bytes)
-                    .map_err(|error| AvatarError::new(format!("avatar v2 document: {error}")))?;
+                let document: serde_json::Value =
+                    serde_json::from_slice(&v2.bytes).map_err(|error| {
+                        AvatarError::with_kind(
+                            AvatarErrorKind::Parse,
+                            format!("avatar v2 document: {error}"),
+                        )
+                    })?;
                 let v1 = self
                     .api
                     .get(&format!("{AVATAR_API_BASE}/v1/users/{user_id}/avatar"))
@@ -626,21 +687,29 @@ impl AvatarHost {
                     let _ = write_cached(&path, cached);
                 }
             } else if v2.status == 401 || v2.status == 403 {
-                return Err(AvatarError::new(format!(
-                    "avatar API refused user {user_id} ({})",
-                    v2.status
-                )));
+                let kind = if v2.status == 401 {
+                    AvatarErrorKind::Unauthorized
+                } else {
+                    AvatarErrorKind::Forbidden
+                };
+                return Err(AvatarError::with_kind(
+                    kind,
+                    format!("avatar API refused user {user_id} ({})", v2.status),
+                ));
             }
         }
         let Some(cached) = cached else {
-            return Err(AvatarError::new(format!(
-                "no cached avatar for user {user_id} and fetching is {}",
-                if self.config.enabled {
-                    "unavailable"
-                } else {
-                    "off"
-                }
-            )));
+            return Err(AvatarError::with_kind(
+                AvatarErrorKind::Unavailable,
+                format!(
+                    "no cached avatar for user {user_id} and fetching is {}",
+                    if self.config.enabled {
+                        "unavailable"
+                    } else {
+                        "off"
+                    }
+                ),
+            ));
         };
         let document = cached
             .v2

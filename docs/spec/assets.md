@@ -2166,10 +2166,14 @@ different budget or attempt count uses a configured policy.
     content directory might treat cached files as authored content. Should the
     player reject an overlapping path, and should cache encryption or
     permissions be required?
-24. **Authenticated assets.** Only public assets are supported; `401`/`403`
-    are terminal. When account authentication lands (see AGENTS.md), should
-    the remote source send a session cookie or bearer token, and how should
-    cache entries be partitioned per account?
+24. **Authenticated assets.** Resolved by the 2026-12-12 header: local
+    `play`, `run` and `session` accept `--credential-file <FILE>` and send the
+    `.ROBLOSECURITY` cookie to `roblox.com` hosts only (never to `rbxcdn.com`
+    or a look-alike host); without a credential every fetch is anonymous.
+    `401`/`403` stay typed, terminal failures and are not retried. Fetched
+    bytes are cached by asset id, so the cache is not partitioned per account;
+    a restricted asset fetched with a credential stays readable from the
+    local cache. The avatar API uses the same credential and host rule.
 
 ## 15. Implementation notes (`rbx-assets`)
 

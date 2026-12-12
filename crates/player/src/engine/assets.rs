@@ -24,6 +24,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::auth::FetchAuth;
 use rbx_assets::{
     ACCEPT_ENCODING, AssetBytes, AssetContainer, AssetKind, CLIENT_PACKAGE_USER_AGENT,
     ClientPackageError, ClientPackages, ClientVersion, ContentProvider, ContentRef, ContentStore,
@@ -169,11 +170,12 @@ impl ClientPackageConfig {
 }
 
 /// Remote fetching settings for one run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct RemoteConfig {
     enabled: bool,
     cache_dir: PathBuf,
     policy: FetchPolicy,
+    auth: Option<FetchAuth>,
 }
 
 impl RemoteConfig {
@@ -183,6 +185,7 @@ impl RemoteConfig {
             enabled,
             cache_dir: cache_dir.into(),
             policy: FetchPolicy::default(),
+            auth: None,
         }
     }
 
@@ -206,10 +209,21 @@ impl RemoteConfig {
         self.policy = policy;
         self
     }
+
+    /// Attaches the run's authenticated session, when one was supplied.
+    pub fn with_auth(mut self, auth: Option<FetchAuth>) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    /// The authenticated session used for Roblox-host requests.
+    pub fn auth(&self) -> Option<&FetchAuth> {
+        self.auth.as_ref()
+    }
 }
 
 /// The resolved content directory and project root of one run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ContentConfig {
     directory: Option<PathBuf>,
     project_root: PathBuf,
@@ -365,6 +379,7 @@ impl ContentConfig {
 /// to `https` URLs on `rbxcdn.com` or its subdomains.
 pub struct UreqRemoteSource {
     agent: ureq::Agent,
+    auth: Option<FetchAuth>,
 }
 
 impl fmt::Debug for UreqRemoteSource {
@@ -389,11 +404,16 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 impl UreqRemoteSource {
     /// Builds the production transport.
     pub fn new() -> Self {
+        Self::with_auth(None)
+    }
+
+    /// Builds the production transport with an authenticated session.
+    pub fn with_auth(auth: Option<FetchAuth>) -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout(REQUEST_TIMEOUT)
             .redirects(0)
             .build();
-        Self { agent }
+        Self { agent, auth }
     }
 }
 
@@ -466,6 +486,11 @@ impl UreqRemoteSource {
                 .set("Accept-Encoding", accept_encoding);
             if let Some(etag) = etag {
                 call = call.set("If-None-Match", etag);
+            }
+            // The session cookie never leaves the roblox.com domain; a
+            // redirect to the CDN or to another host is fetched anonymously.
+            if let Some(cookie) = crate::engine::auth::request_cookie(&url, self.auth.as_ref()) {
+                call = call.set("Cookie", &cookie);
             }
             let response = match call.call() {
                 Ok(response) => response,
@@ -1092,7 +1117,9 @@ impl ContentHost {
                             reason: error.message().to_owned(),
                         }
                     })?;
-                let source = source.unwrap_or_else(|| Box::new(UreqRemoteSource::new()));
+                let source = source.unwrap_or_else(|| {
+                    Box::new(UreqRemoteSource::with_auth(remote.auth().cloned()))
+                });
                 let mut manager = match sleeper {
                     Some(sleeper) => {
                         FetchManager::with_sleeper(source, cache, remote.policy().clone(), sleeper)

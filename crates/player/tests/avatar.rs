@@ -121,6 +121,23 @@ fn avatar_host(user_id: i64) -> AvatarHost {
     host
 }
 
+/// A transport that returns one fixed status for every request.
+#[derive(Debug)]
+struct FixedStatus {
+    status: u16,
+    urls: std::cell::RefCell<Vec<String>>,
+}
+
+impl engine::AvatarApi for FixedStatus {
+    fn get(&self, url: &str) -> Result<engine::avatar::ApiResponse, String> {
+        self.urls.borrow_mut().push(url.to_owned());
+        Ok(engine::avatar::ApiResponse {
+            status: self.status,
+            bytes: Vec::new(),
+        })
+    }
+}
+
 #[derive(Debug)]
 struct NoNetwork;
 
@@ -363,6 +380,35 @@ fn the_server_spawns_the_nominated_players_avatar() {
     };
     assert_eq!(description.colors, seeded_appearance(42).colors);
     assert_eq!(description.clothing[0], 501);
+}
+
+#[test]
+fn avatar_api_refusals_are_typed() {
+    let root = std::env::temp_dir().join(format!("rbx-avatar-auth-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for (status, kind) in [
+        (401, engine::avatar::AvatarErrorKind::Unauthorized),
+        (403, engine::avatar::AvatarErrorKind::Forbidden),
+    ] {
+        let api = std::rc::Rc::new(FixedStatus {
+            status,
+            urls: std::cell::RefCell::new(Vec::new()),
+        });
+        let mut host = AvatarHost::with_api(
+            AvatarConfig::new(true, root.join(format!("cache-{status}"))),
+            api.clone(),
+        );
+        host.set_identity(Some(42));
+        let error = host.appearance(42).expect_err("a refusal is an error");
+        assert_eq!(error.kind(), kind, "status {status}");
+        assert!(error.message().contains("avatar API refused user 42"));
+        assert_eq!(
+            api.urls.borrow().as_slice(),
+            ["https://avatar.roblox.com/v2/avatar/users/42/avatar"],
+            "the fetch goes to the documented avatar host"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

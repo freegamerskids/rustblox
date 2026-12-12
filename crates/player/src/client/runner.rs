@@ -201,6 +201,9 @@ pub struct PlayOptions {
     pub asset_cache_dir: PathBuf,
     /// Public Roblox user whose avatar the first in-process player receives.
     pub user_id: Option<i64>,
+    /// A Roblox session cookie file for authenticated asset and avatar
+    /// fetches. Held in memory only and sent only to `roblox.com` hosts.
+    pub credential_file: Option<PathBuf>,
     /// Whether official client content packages may be fetched on demand.
     pub content_packages: bool,
     /// Root that holds one directory per client version's packages.
@@ -287,6 +290,8 @@ pub enum PlayError {
     Service(rbx_services::ServiceError),
     /// The scripted input timeline could not be read or parsed.
     InputScript(String),
+    /// The credential file could not be loaded.
+    Credential(String),
     /// A frame capture could not be encoded or written.
     Capture(String),
 }
@@ -311,6 +316,7 @@ impl fmt::Display for PlayError {
             Self::Content(error) => write!(formatter, "{error}"),
             Self::Service(error) => write!(formatter, "service backend error: {error}"),
             Self::InputScript(error) => write!(formatter, "scripted input: {error}"),
+            Self::Credential(error) => write!(formatter, "credential: {error}"),
             Self::Capture(error) => write!(formatter, "frame capture failed: {error}"),
         }
     }
@@ -319,7 +325,11 @@ impl fmt::Display for PlayError {
 impl std::error::Error for PlayError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Config(_) | Self::LiveClosed | Self::InputScript(_) | Self::Capture(_) => None,
+            Self::Config(_)
+            | Self::LiveClosed
+            | Self::InputScript(_)
+            | Self::Credential(_)
+            | Self::Capture(_) => None,
             Self::Engine(error) => Some(error),
             Self::Session(error) => Some(error),
             Self::Display(error) => Some(error),
@@ -431,6 +441,19 @@ pub(crate) fn build_play_session(
     build_play_session_profiled(options, services, None)
 }
 
+/// Loads the run's session credential for authenticated fetches.
+///
+/// Only an explicit `--credential-file` is used for local play; an absent
+/// file keeps every fetch anonymous.
+fn fetch_auth(options: &PlayOptions) -> Result<Option<engine::auth::FetchAuth>, PlayError> {
+    let Some(path) = options.credential_file.as_ref() else {
+        return Ok(None);
+    };
+    engine::auth::load_credential(Some(path))
+        .map(|credential| Some(engine::auth::FetchAuth::new(credential)))
+        .map_err(|error| PlayError::Credential(error.to_string()))
+}
+
 /// Builds a play session, filling optional boot phase timings.
 pub(crate) fn build_play_session_profiled(
     options: &PlayOptions,
@@ -461,11 +484,12 @@ pub(crate) fn build_play_session_profiled(
             .clone()
             .unwrap_or_else(rbx_assets::ClientVersion::pinned),
     );
+    let auth = fetch_auth(options)?;
     let config = ContentConfig::resolve(&options.place, options.content_dir.clone())?
-        .with_remote(RemoteConfig::new(
-            options.fetch_assets,
-            options.asset_cache_dir.clone(),
-        ))
+        .with_remote(
+            RemoteConfig::new(options.fetch_assets, options.asset_cache_dir.clone())
+                .with_auth(auth.clone()),
+        )
         .with_client_packages(packages);
     let content = std::rc::Rc::new(std::cell::RefCell::new(ContentHost::new(&config)?));
     if let (Some(boot), Some(start)) = (boot.as_deref_mut(), start) {
@@ -525,10 +549,13 @@ pub(crate) fn build_play_session_profiled(
             server.set_core_localizations(core_localizations.clone());
             server.set_character_scripts(character_scripts.clone());
             server.context_mut().set_local_user_id(options.user_id);
-            let mut host = crate::engine::AvatarHost::new(crate::engine::AvatarConfig::new(
-                options.fetch_assets,
-                options.asset_cache_dir.clone(),
-            ));
+            let mut host = crate::engine::AvatarHost::new(
+                crate::engine::AvatarConfig::new(
+                    options.fetch_assets,
+                    options.asset_cache_dir.clone(),
+                )
+                .with_auth(auth.clone()),
+            );
             host.set_identity(options.user_id);
             server.set_avatar_host(host);
         },
@@ -589,6 +616,7 @@ pub fn run_play_with_image_resolver(
     stderr: &mut dyn Write,
 ) -> Result<(), PlayError> {
     options.validate()?;
+    let auth = fetch_auth(&options)?;
     let loaded = engine::load_place_file(&options.place)?;
     let player_scripts = load_player_scripts(&options)?;
     engine::install_player_scripts_template(&loaded.dom, player_scripts.as_ref())?;
@@ -650,10 +678,13 @@ pub fn run_play_with_image_resolver(
         |server| {
             server.set_character_scripts(character_scripts.clone());
             server.context_mut().set_local_user_id(options.user_id);
-            let mut host = crate::engine::AvatarHost::new(crate::engine::AvatarConfig::new(
-                options.fetch_assets,
-                options.asset_cache_dir.clone(),
-            ));
+            let mut host = crate::engine::AvatarHost::new(
+                crate::engine::AvatarConfig::new(
+                    options.fetch_assets,
+                    options.asset_cache_dir.clone(),
+                )
+                .with_auth(auth.clone()),
+            );
             host.set_identity(options.user_id);
             server.set_avatar_host(host);
         },
@@ -2018,6 +2049,7 @@ mod tests {
             locale: "en-us".to_owned(),
             flag_overrides: Vec::new(),
             touch: false,
+            credential_file: None,
             max_frames: Some(1),
         };
         let session = Session::new(camera_place(), 1, 1.0 / 60.0).expect("session");
@@ -2076,6 +2108,7 @@ mod tests {
             locale: "en-us".to_owned(),
             flag_overrides: Vec::new(),
             touch: false,
+            credential_file: None,
             max_frames: None,
         };
         assert!(base.validate().is_ok());

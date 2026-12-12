@@ -741,6 +741,11 @@ those of `docs/spec/player-run.md` section 5.
   `--fps-cap`, `--mute`, `--content-dir`, `--fetch-assets` and
   `--asset-cache-dir`, plus the ticket options `--credential-file`, `--job`
   and `--teleport`. The content options select the host of section 5.4.
+- Local `play` accepts `--credential-file <FILE>` too. The session cookie is
+  sent only to `roblox.com` hosts and only for that run, so restricted
+  avatar textures and clothing fetch without touching the content cache or
+  any project file; without it the fetch is anonymous and `401`/`403` are
+  typed terminal failures.
 - `--frames N` is valid only together with `--join` for `play`. It stops the
   window after `N` presented frames; without it the window runs until the
   user closes it. `--frames 0` closes after boot without presenting a frame.

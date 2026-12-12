@@ -2002,6 +2002,7 @@ fn execute_join(
         fetch_assets: options.fetch_assets,
         asset_cache_dir: options.asset_cache_dir.clone(),
         user_id: None,
+        credential_file: None,
         content_packages: options.content_packages,
         content_cache_dir: options.content_cache_dir.clone(),
         client_version: client_version(options)?,

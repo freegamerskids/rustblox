@@ -72,6 +72,8 @@ Run options:
   --fetch-assets <on|off>  Fetch public assets from Roblox (default on for play, off otherwise)
   --asset-cache-dir <DIR>  Asset cache directory (default ./rbx-assets-cache)
   --user-id <ID>     Public Roblox user whose avatar the first player receives
+  --credential-file <FILE>  Send the session cookie to Roblox asset and avatar
+                     hosts (memory only; default anonymous)
   --content-packages <on|off>  Fetch official client content packages on demand
                      (default on for play, off otherwise)
   --content-cache-dir <DIR>  Client package cache (default ./rbx-corescripts-cache)
@@ -126,6 +128,8 @@ Session options:
   --fetch-assets <on|off>  Fetch public assets from Roblox (default on for play, off otherwise)
   --asset-cache-dir <DIR>  Asset cache directory (default ./rbx-assets-cache)
   --user-id <ID>     Public Roblox user whose avatar the first player receives
+  --credential-file <FILE>  Send the session cookie to Roblox asset and avatar
+                     hosts (memory only; default anonymous)
   --content-packages <on|off>  Fetch official client content packages on demand
                      (default on for play, off otherwise)
   --content-cache-dir <DIR>  Client package cache (default ./rbx-corescripts-cache)
@@ -175,6 +179,8 @@ Play options:
   --fetch-assets <on|off>  Fetch public assets from Roblox (default on for play, off otherwise)
   --asset-cache-dir <DIR>  Asset cache directory (default ./rbx-assets-cache)
   --user-id <ID>     Public Roblox user whose avatar the first player receives
+  --credential-file <FILE>  Send the session cookie to Roblox asset and avatar
+                     hosts (memory only; default anonymous)
   --content-packages <on|off>  Fetch official client content packages on demand
                      (default on for play, off otherwise)
   --content-cache-dir <DIR>  Client package cache (default ./rbx-corescripts-cache)
@@ -360,6 +366,7 @@ struct LiveJoinOptions {
 #[derive(Debug)]
 struct RunOptions {
     place: PathBuf,
+    credential_file: Option<PathBuf>,
     frames: u64,
     dt: f64,
     kind: ScriptContextKind,
@@ -446,6 +453,7 @@ impl ServiceOptions {
 #[derive(Debug)]
 struct SessionOptions {
     place: PathBuf,
+    credential_file: Option<PathBuf>,
     clients: usize,
     frames: u64,
     dt: f64,
@@ -558,6 +566,7 @@ fn execute_join(
         true,
         Path::new("rbx-assets-cache"),
         Some(live_user),
+        None,
     );
     writeln!(
         stdout,
@@ -697,13 +706,29 @@ fn write_live_output(
 }
 
 /// Installs the avatar fetcher on one engine.
+/// Loads the explicit session credential for authenticated fetches.
+///
+/// Only an explicit `--credential-file` is used; an absent file keeps every
+/// fetch anonymous. The value lives in memory for this run only.
+fn load_fetch_auth(path: Option<&Path>) -> Result<Option<auth::FetchAuth>, CliError> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    auth::load_credential(Some(path))
+        .map(|credential| Some(auth::FetchAuth::new(credential)))
+        .map_err(CliError::Credential)
+}
+
+/// Installs the avatar fetcher on one engine.
 fn install_avatar_host(
     engine: &mut Engine,
     fetch_assets: bool,
     cache_dir: &Path,
     identity: Option<i64>,
+    auth: Option<auth::FetchAuth>,
 ) {
-    let mut host = AvatarHost::new(AvatarConfig::new(fetch_assets, cache_dir.to_path_buf()));
+    let mut host =
+        AvatarHost::new(AvatarConfig::new(fetch_assets, cache_dir.to_path_buf()).with_auth(auth));
     host.set_identity(identity);
     engine.set_avatar_host(host);
 }
@@ -725,13 +750,14 @@ fn execute(
         }
     }
 
+    let fetch_auth = load_fetch_auth(options.credential_file.as_deref())?;
     let config = ContentConfig::resolve(&options.place, options.content_dir.clone())
         .map_err(EngineError::from)
         .map_err(CliError::Engine)?
-        .with_remote(RemoteConfig::new(
-            options.fetch_assets,
-            options.asset_cache_dir.clone(),
-        ))
+        .with_remote(
+            RemoteConfig::new(options.fetch_assets, options.asset_cache_dir.clone())
+                .with_auth(fetch_auth.clone()),
+        )
         .with_client_packages(ClientPackageConfig::new(
             options.content_packages,
             options.content_cache_dir.clone(),
@@ -763,6 +789,7 @@ fn execute(
         options.fetch_assets,
         &options.asset_cache_dir,
         options.user_id,
+        fetch_auth,
     );
     let service_config = options.services.config();
     if options.services.data_reset {
@@ -883,13 +910,14 @@ fn execute_session(
         }
     }
 
+    let fetch_auth = load_fetch_auth(options.credential_file.as_deref())?;
     let config = ContentConfig::resolve(&options.place, options.content_dir.clone())
         .map_err(EngineError::from)
         .map_err(CliError::Engine)?
-        .with_remote(RemoteConfig::new(
-            options.fetch_assets,
-            options.asset_cache_dir.clone(),
-        ))
+        .with_remote(
+            RemoteConfig::new(options.fetch_assets, options.asset_cache_dir.clone())
+                .with_auth(fetch_auth.clone()),
+        )
         .with_client_packages(ClientPackageConfig::new(
             options.content_packages,
             options.content_cache_dir.clone(),
@@ -971,7 +999,13 @@ fn execute_session(
             server.set_locale(locale.clone());
             server.set_core_localizations(core_localizations.clone());
             server.context_mut().set_local_user_id(avatar_user);
-            install_avatar_host(server, avatar_fetch, &avatar_cache, avatar_user);
+            install_avatar_host(
+                server,
+                avatar_fetch,
+                &avatar_cache,
+                avatar_user,
+                fetch_auth.clone(),
+            );
         },
         |client| {
             if let Some(source) = corescripts_source.clone() {
@@ -986,7 +1020,13 @@ fn execute_session(
             if let Some(settings) = client_settings.as_ref() {
                 client.context_mut().apply_client_settings(settings);
             }
-            install_avatar_host(client, avatar_fetch, &avatar_cache, None);
+            install_avatar_host(
+                client,
+                avatar_fetch,
+                &avatar_cache,
+                None,
+                fetch_auth.clone(),
+            );
         },
     )
     .map_err(EngineError::from)
@@ -1891,6 +1931,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 asset_cache_dir: asset_cache_dir
                     .unwrap_or_else(|| PathBuf::from("rbx-assets-cache")),
                 user_id,
+                credential_file: None,
                 content_packages: content_packages.unwrap_or(command == Command::Play),
                 content_cache_dir: content_cache_dir
                     .unwrap_or_else(|| PathBuf::from("rbx-corescripts-cache")),
@@ -2007,6 +2048,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 asset_cache_dir: asset_cache_dir
                     .unwrap_or_else(|| PathBuf::from("rbx-assets-cache")),
                 user_id,
+                credential_file: None,
                 content_packages: content_packages.unwrap_or(true),
                 content_cache_dir: headless_content_cache_dir,
                 client_version,
@@ -2031,11 +2073,16 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     if place_id.is_some() {
         return Err("--place is only valid for `auth-ticket` and `join`".to_owned());
     }
-    if credential_file.is_some() || job_id.is_some() || teleport {
+    if credential_file.is_some()
+        && !matches!(command, Command::Play | Command::Run | Command::Session)
+    {
         return Err(
-            "--credential-file, --job and --teleport require `auth-ticket`, `join` or `--join`"
+            "--credential-file requires `play`, `run`, `session`, `auth-ticket`, `join` or `--join`"
                 .to_owned(),
         );
+    }
+    if job_id.is_some() || teleport {
+        return Err("--job and --teleport require `auth-ticket`, `join` or `--join`".to_owned());
     }
     let corescripts_origin = corescripts_origin.unwrap_or_default();
     if command == Command::Play && headless {
@@ -2088,6 +2135,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             fetch_assets: fetch_assets.unwrap_or(true),
             asset_cache_dir: asset_cache_dir.unwrap_or_else(|| PathBuf::from("rbx-assets-cache")),
             user_id,
+            credential_file,
             content_packages: content_packages.unwrap_or(true),
             content_cache_dir: content_cache_dir
                 .unwrap_or_else(|| PathBuf::from("rbx-corescripts-cache")),
@@ -2140,6 +2188,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     Ok(match command {
         Command::Run => Invocation::Run(RunOptions {
             place,
+            credential_file,
             frames,
             dt,
             kind,
@@ -2161,6 +2210,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
         }),
         Command::Session => Invocation::Session(SessionOptions {
             place,
+            credential_file,
             clients,
             frames,
             dt,
@@ -2191,6 +2241,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                 fetch_assets,
                 asset_cache_dir,
                 user_id,
+                credential_file,
                 content_packages,
                 content_cache_dir,
                 client_version,
@@ -2943,6 +2994,45 @@ mod tests {
     }
 
     #[test]
+    fn local_commands_accept_the_credential_file() {
+        let Invocation::Play(options, _) =
+            parse_args(&["play", "a.rbxlx", "--credential-file", "cookie.txt"]).expect("play")
+        else {
+            panic!("expected a play invocation");
+        };
+        assert_eq!(options.credential_file, Some(PathBuf::from("cookie.txt")));
+
+        let Invocation::PlayHeadless(options, _, _) = parse_args(&[
+            "play",
+            "a.rbxlx",
+            "--headless",
+            "--credential-file",
+            "cookie.txt",
+        ])
+        .expect("play --headless") else {
+            panic!("expected a headless play invocation");
+        };
+        assert_eq!(options.credential_file, Some(PathBuf::from("cookie.txt")));
+
+        let Invocation::Run(options) =
+            parse_args(&["run", "a.rbxlx", "--credential-file", "cookie.txt"]).expect("run")
+        else {
+            panic!("expected a run invocation");
+        };
+        assert_eq!(options.credential_file, Some(PathBuf::from("cookie.txt")));
+
+        let Invocation::Session(options) =
+            parse_args(&["session", "a.rbxlx", "--credential-file", "cookie.txt"])
+                .expect("session")
+        else {
+            panic!("expected a session invocation");
+        };
+        assert_eq!(options.credential_file, Some(PathBuf::from("cookie.txt")));
+
+        assert!(parse_args(&["corescripts", "list", "--credential-file", "x"]).is_err());
+    }
+
+    #[test]
     fn service_options_reject_bad_values_and_play() {
         assert!(parse_args(&["run", "a.rbxl", "--seed", "nope"]).is_err());
         assert!(parse_args(&["run", "a.rbxl", "--clock-epoch-ms", "-1"]).is_err());
@@ -3016,7 +3106,7 @@ mod tests {
         assert!(parse_args(&["auth-ticket", "--place", "1", "place.rbxl"]).is_err());
         assert!(parse_args(&["auth-ticket", "--place", "1", "--frames", "1"]).is_err());
         assert!(parse_args(&["run", "place.rbxl", "--join", "1"]).is_err());
-        assert!(parse_args(&["run", "place.rbxl", "--credential-file", "c"]).is_err());
+        assert!(parse_args(&["run", "place.rbxl", "--credential-file", "c"]).is_ok());
     }
 
     #[test]

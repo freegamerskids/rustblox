@@ -125,6 +125,7 @@ pub fn run(
         fetch_assets: options.fetch_assets,
         asset_cache_dir: app.asset_cache_dir.clone(),
         user_id: Some(options.user_id),
+        credential_file: None,
         content_packages: options.content_packages,
         content_cache_dir: app.content_cache_dir.clone(),
         client_version: options.client_version.clone(),

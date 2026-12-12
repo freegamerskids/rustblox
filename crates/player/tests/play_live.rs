@@ -443,6 +443,7 @@ fn a_windowed_live_play_presents_frames() {
         fetch_assets: false,
         asset_cache_dir: "rbx-assets-cache".into(),
         user_id: None,
+        credential_file: None,
         content_packages: false,
         content_cache_dir: "rbx-corescripts-cache".into(),
         client_version: None,
