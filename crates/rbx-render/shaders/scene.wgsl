@@ -70,6 +70,8 @@ struct DrawUniforms {
 @group(0) @binding(11) var material_normal: texture_2d_array<f32>;
 @group(0) @binding(12) var material_specular: texture_2d_array<f32>;
 @group(0) @binding(13) var material_sampler: sampler;
+@group(0) @binding(14) var ambient_occlusion: texture_2d<f32>;
+@group(0) @binding(15) var ambient_occlusion_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: DrawUniforms;
 @group(2) @binding(0) var albedo_texture: texture_2d<f32>;
 @group(2) @binding(1) var albedo_sampler: sampler;
@@ -247,7 +249,7 @@ fn shadow_factor(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
     return visibility * clamp(transmitted_sum / 12.0, 0.0, 1.0);
 }
 
-fn ambient_irradiance(normal: vec3<f32>) -> vec3<f32> {
+fn ambient_irradiance(normal: vec3<f32>, ao: f32) -> vec3<f32> {
     let technology = i32(frame.lighting_params.z + 0.5);
     let shift = frame.lighting_params.y
         * (frame.color_shift_top.rgb * max(normal.y, 0.0)
@@ -262,7 +264,9 @@ fn ambient_irradiance(normal: vec3<f32>) -> vec3<f32> {
         frame.ambient.rgb,
         frame.outdoor_ambient.w < 0.5,
     );
-    ambient = base * frame.ambient.w;
+    // The screen-space occlusion factor scales the flat ambient only, per
+    // docs/spec/render.md §2.17; sky irradiance is added after it.
+    ambient = base * frame.ambient.w * ao;
     // EnvironmentDiffuseScale adds the sky's diffuse irradiance, as the
     // reference's ambient cube does for Future materials.
     ambient = ambient + sky_irradiance(normal) * frame.atmosphere_params.y;
@@ -495,7 +499,21 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         // The reference multiplies albedo by the accumulated diffuse light
         // without a 1/pi, and scales only the metal part away.
         let diffuse = albedo * (vec3<f32>(1.0) - vec3<f32>(metalness)) * diffuse_energy;
-        let ambient = albedo * (vec3<f32>(1.0) - vec3<f32>(metalness)) * ambient_irradiance(n);
+        // The composite writes one full-resolution openness value per pixel;
+        // a disabled frame binds a 1×1 white texture, so this multiply is
+        // exactly `ambient * 1.0` and the unoccluded image is unchanged.
+        // Only opaque draws are in the depth prepass, so transparent and
+        // alpha-tested surfaces keep their open ambient rather than borrowing
+        // the openness of whatever stands behind them.
+        let ao_sample = textureSampleLevel(
+            ambient_occlusion,
+            ambient_occlusion_sampler,
+            input.clip_position.xy / vec2<f32>(textureDimensions(ambient_occlusion)),
+            0.0,
+        ).r;
+        let in_depth_prepass = draw.albedo.w >= 1.0 && !(has_surface && alpha_mode == 1u);
+        let ao = select(1.0, ao_sample, in_depth_prepass);
+        let ambient = albedo * (vec3<f32>(1.0) - vec3<f32>(metalness)) * ambient_irradiance(n, ao);
         shaded = diffuse + specular_energy + ambient + emission;
         if specular_enabled {
             let reflected = reflect(-v, n);

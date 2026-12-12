@@ -79,7 +79,8 @@ pub use post::{
     tonemap_with_matrix,
 };
 pub use quality::{
-    LightingStyle, PostEffectSupport, QualityLevel, ResolvedQuality, Technology, resolve,
+    AmbientOcclusion, LightingStyle, PostEffectSupport, QualityLevel, ResolvedQuality, Technology,
+    resolve,
 };
 pub use scene::{
     Appearance, DecalDraw, DecalPlacement, DrawItem, FrameInput, Geometry, Highlight,

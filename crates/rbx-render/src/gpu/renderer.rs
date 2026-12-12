@@ -22,6 +22,7 @@ use super::mesh_cache::{GpuEffectVertex, GpuGrassMesh, GpuMesh, MeshCache, uploa
 use super::overlay::{ImageHandle, OverlayPass, OverlaySubmission, OverlayTextures};
 use super::pipelines::{FINAL_FORMAT, PassLayouts, Pipelines, ScenePipelines};
 use super::sky::SkyTextures;
+use super::ssao::SsaoChain;
 use super::targets::{Samplers, ShadowTargets, Targets, placeholder_shadow, shadow_texture};
 use super::texture_cache::TextureCache;
 use super::uniforms::{
@@ -53,6 +54,10 @@ struct PreparedDraw {
     double_sided: bool,
     additive: bool,
     casts: bool,
+    /// Whether the surface's `SurfaceAppearance` alpha-test can discard
+    /// fragments. The SSAO depth prepass has no texture bindings, so those
+    /// draws stay out of it rather than write depth for discarded texels.
+    alpha_tested: bool,
     decals: Vec<PreparedDecal>,
 }
 
@@ -124,7 +129,7 @@ pub struct GpuRenderer {
     sky: SkyTextures,
     materials: MaterialImages,
     default_materials: Option<Arc<MaterialTextures>>,
-    frame_key: (u32, u64, usize),
+    frame_key: (u32, u64, usize, u64),
     frame_buffer: wgpu::Buffer,
     light_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
@@ -133,6 +138,7 @@ pub struct GpuRenderer {
     elapsed_time: f32,
     grass: Option<GrassCache>,
     targets: Option<Targets>,
+    ssao: SsaoChain,
     overlay: OverlayPass,
     world_gui: WorldGuiPass,
 }
@@ -156,6 +162,7 @@ impl GpuRenderer {
             mapped_at_creation: false,
         });
         let shadow = placeholder_shadow(&device);
+        let ssao = SsaoChain::new(&device, &queue);
         let overlay = OverlayPass::new(&device, &queue);
         let world_gui = WorldGuiPass::new(&device);
         let mut textures = TextureCache::default();
@@ -186,6 +193,7 @@ impl GpuRenderer {
             &sky,
             &materials,
             &samplers.color,
+            ssao.output_view(),
         );
         Self {
             device,
@@ -198,7 +206,7 @@ impl GpuRenderer {
             sky,
             materials,
             default_materials: None,
-            frame_key: (0, 0, 0),
+            frame_key: (0, 0, 0, 0),
             frame_buffer,
             light_buffer,
             frame_bind_group,
@@ -207,9 +215,16 @@ impl GpuRenderer {
             elapsed_time: 0.0,
             grass: None,
             targets: None,
+            ssao,
             overlay,
             world_gui,
         }
+    }
+
+    /// The composite openness texture, for the SSAO acceptance test.
+    #[cfg(test)]
+    pub(crate) fn ssao_texture(&self) -> Option<&wgpu::Texture> {
+        self.ssao.composite_texture()
     }
 
     /// The device the renderer records commands on.
@@ -465,6 +480,7 @@ impl GpuRenderer {
             self.targets = Some(Targets::new(&self.device, width, height));
         }
         self.ensure_content(snapshot);
+        self.ssao.prepare(&self.device, snapshot, width, height);
         self.refresh_frame_bind_group();
         let shadow = uniforms::shadow_state(snapshot, shadow_size);
         let frame = uniforms::frame_uniforms(snapshot, shadow, self.elapsed_time);
@@ -517,6 +533,28 @@ impl GpuRenderer {
                 &transparent,
                 &terrain,
                 grass.as_ref(),
+            );
+        }
+        if self.ssao.is_active() {
+            let ssao_draws: Vec<(&GpuMesh, &wgpu::BindGroup)> = opaque
+                .iter()
+                .filter(|draw| !draw.alpha_tested)
+                .map(|draw| (&*draw.mesh, &draw.bind_group))
+                .collect();
+            let ssao_terrain: Vec<(&GpuMesh, &wgpu::BindGroup)> = terrain
+                .iter()
+                .filter(|draw| !draw.water)
+                .map(|draw| (&*draw.mesh, &draw.bind_group))
+                .collect();
+            self.ssao.encode(
+                &self.device,
+                &mut encoder,
+                &self.pipelines.ssao,
+                &self.layouts,
+                &self.samplers,
+                &self.frame_bind_group,
+                &ssao_draws,
+                &ssao_terrain,
             );
         }
         self.encode_scene(
@@ -663,10 +701,15 @@ impl GpuRenderer {
         );
     }
 
-    /// Recreates the frame bind group when the shadow map, sky or material
-    /// resources changed.
+    /// Recreates the frame bind group when the shadow map, sky, material or
+    /// SSAO output resources changed.
     fn refresh_frame_bind_group(&mut self) {
-        let key = (self.shadow_size, self.sky.generation(), self.materials.key);
+        let key = (
+            self.shadow_size,
+            self.sky.generation(),
+            self.materials.key,
+            self.ssao.generation(),
+        );
         if key == self.frame_key {
             return;
         }
@@ -683,6 +726,7 @@ impl GpuRenderer {
             &self.sky,
             &self.materials,
             &self.samplers.color,
+            self.ssao.output_view(),
         );
     }
 
@@ -939,6 +983,9 @@ impl GpuRenderer {
             double_sided: item.appearance.double_sided,
             additive,
             casts: item.appearance.casts_shadow() && item.effective_transparency < 1.0,
+            alpha_tested: item.surface.as_ref().is_some_and(|surface| {
+                surface.alpha_mode == crate::scene::SurfaceAlphaMode::Transparency
+            }),
             decals,
         })
     }
@@ -1040,6 +1087,7 @@ impl GpuRenderer {
                 double_sided: true,
                 additive: false,
                 casts: false,
+                alpha_tested: false,
                 decals: Vec::new(),
             },
             // Decals are surface overlays: their texture alpha blends over the
@@ -1667,6 +1715,7 @@ fn create_frame_bind_group(
     sky: &SkyTextures,
     materials: &MaterialImages,
     material_sampler: &wgpu::Sampler,
+    ambient_occlusion: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("rbx-render frame"),
@@ -1727,6 +1776,14 @@ fn create_frame_bind_group(
             wgpu::BindGroupEntry {
                 binding: 13,
                 resource: wgpu::BindingResource::Sampler(material_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 14,
+                resource: wgpu::BindingResource::TextureView(ambient_occlusion),
+            },
+            wgpu::BindGroupEntry {
+                binding: 15,
+                resource: wgpu::BindingResource::Sampler(color_sampler),
             },
         ],
     })
@@ -1792,7 +1849,7 @@ fn set_terrain_mesh(pass: &mut wgpu::RenderPass<'_>, draw: &PreparedTerrain) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_fullscreen(
+pub(super) fn run_fullscreen(
     encoder: &mut wgpu::CommandEncoder,
     device: &wgpu::Device,
     label: &str,
@@ -1888,6 +1945,12 @@ mod tests {
             "fullscreen",
             "sun_rays",
             "tonemap",
+            "ssao_prepass",
+            "ssao_depth",
+            "ssao_mip",
+            "ssao_occlusion",
+            "ssao_blur",
+            "ssao_composite",
         ] {
             let def = super::super::shaders::shader(name);
             assert_eq!(def.name, name);

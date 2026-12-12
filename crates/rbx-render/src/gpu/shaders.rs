@@ -22,6 +22,9 @@ pub(crate) enum BindingKind {
     StorageRead,
     /// A sampled float 2D texture.
     Texture,
+    /// A sampled float 2D texture that is not filterable (e.g. `R32Float`),
+    /// read with an explicit level of detail.
+    UnfilterableTexture,
     /// A sampled float 2D texture array.
     TextureArray,
     /// A sampled float cubemap.
@@ -92,6 +95,8 @@ const SCENE_BINDINGS: &[BindingSpec] = &[
     binding(0, 11, BindingKind::TextureArray, ShaderStages::FRAGMENT),
     binding(0, 12, BindingKind::TextureArray, ShaderStages::FRAGMENT),
     binding(0, 13, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+    binding(0, 14, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 15, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
     binding(2, 0, BindingKind::Texture, ShaderStages::FRAGMENT),
     binding(2, 1, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
@@ -120,6 +125,8 @@ const TERRAIN_BINDINGS: &[BindingSpec] = &[
     binding(0, 11, BindingKind::TextureArray, ShaderStages::FRAGMENT),
     binding(0, 12, BindingKind::TextureArray, ShaderStages::FRAGMENT),
     binding(0, 13, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+    binding(0, 14, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 15, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX_FRAGMENT),
     binding(2, 0, BindingKind::TextureArray, ShaderStages::FRAGMENT),
     binding(2, 1, BindingKind::TextureArray, ShaderStages::FRAGMENT),
@@ -145,6 +152,73 @@ const GRASS_BINDINGS: &[BindingSpec] = &[
 const GRASS_SHADOW_BINDINGS: &[BindingSpec] = &[
     binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX),
     binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX),
+];
+
+const SSAO_PREPASS_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::VERTEX),
+    binding(1, 0, BindingKind::Uniform, ShaderStages::VERTEX),
+];
+
+const SSAO_DEPTH_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::FRAGMENT),
+    binding(0, 1, BindingKind::DepthTexture, ShaderStages::FRAGMENT),
+    binding(
+        0,
+        2,
+        BindingKind::NonFilteringSampler,
+        ShaderStages::FRAGMENT,
+    ),
+];
+
+const SSAO_MIP_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::FRAGMENT),
+    binding(
+        0,
+        1,
+        BindingKind::UnfilterableTexture,
+        ShaderStages::FRAGMENT,
+    ),
+    binding(
+        0,
+        2,
+        BindingKind::NonFilteringSampler,
+        ShaderStages::FRAGMENT,
+    ),
+];
+
+const SSAO_OCCLUSION_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::FRAGMENT),
+    binding(
+        0,
+        1,
+        BindingKind::UnfilterableTexture,
+        ShaderStages::FRAGMENT,
+    ),
+    binding(
+        0,
+        2,
+        BindingKind::NonFilteringSampler,
+        ShaderStages::FRAGMENT,
+    ),
+];
+
+const SSAO_BLUR_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::FRAGMENT),
+    binding(0, 1, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 2, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+];
+
+const SSAO_COMPOSITE_BINDINGS: &[BindingSpec] = &[
+    binding(0, 0, BindingKind::Uniform, ShaderStages::FRAGMENT),
+    binding(0, 1, BindingKind::Texture, ShaderStages::FRAGMENT),
+    binding(0, 2, BindingKind::FilteringSampler, ShaderStages::FRAGMENT),
+    binding(0, 3, BindingKind::DepthTexture, ShaderStages::FRAGMENT),
+    binding(
+        0,
+        4,
+        BindingKind::NonFilteringSampler,
+        ShaderStages::FRAGMENT,
+    ),
 ];
 
 const EFFECTS_BINDINGS: &[BindingSpec] = &[
@@ -332,6 +406,36 @@ pub(crate) const SHADERS: &[ShaderDef] = &[
         body: include_str!("../../shaders/world_gui.wgsl"),
         bindings: WORLD_GUI_BINDINGS,
     },
+    ShaderDef {
+        name: "ssao_prepass",
+        body: include_str!("../../shaders/ssao_prepass.wgsl"),
+        bindings: SSAO_PREPASS_BINDINGS,
+    },
+    ShaderDef {
+        name: "ssao_depth",
+        body: include_str!("../../shaders/ssao_depth_down.wgsl"),
+        bindings: SSAO_DEPTH_BINDINGS,
+    },
+    ShaderDef {
+        name: "ssao_mip",
+        body: include_str!("../../shaders/ssao_depth_mip.wgsl"),
+        bindings: SSAO_MIP_BINDINGS,
+    },
+    ShaderDef {
+        name: "ssao_occlusion",
+        body: include_str!("../../shaders/ssao_occlusion.wgsl"),
+        bindings: SSAO_OCCLUSION_BINDINGS,
+    },
+    ShaderDef {
+        name: "ssao_blur",
+        body: include_str!("../../shaders/ssao_blur.wgsl"),
+        bindings: SSAO_BLUR_BINDINGS,
+    },
+    ShaderDef {
+        name: "ssao_composite",
+        body: include_str!("../../shaders/ssao_composite.wgsl"),
+        bindings: SSAO_COMPOSITE_BINDINGS,
+    },
 ];
 
 /// Looks up a shader definition by name.
@@ -379,6 +483,11 @@ fn binding_type(kind: BindingKind) -> wgpu::BindingType {
         },
         BindingKind::Texture => wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        BindingKind::UnfilterableTexture => wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         },
@@ -498,9 +607,10 @@ mod tests {
         match kind {
             BindingKind::Uniform => StructuralKind::Uniform,
             BindingKind::StorageRead => StructuralKind::StorageRead,
-            BindingKind::Texture | BindingKind::TextureArray | BindingKind::CubeTexture => {
-                StructuralKind::Texture
-            }
+            BindingKind::Texture
+            | BindingKind::UnfilterableTexture
+            | BindingKind::TextureArray
+            | BindingKind::CubeTexture => StructuralKind::Texture,
             BindingKind::DepthTexture => StructuralKind::DepthTexture,
             BindingKind::FilteringSampler | BindingKind::NonFilteringSampler => {
                 StructuralKind::Sampler

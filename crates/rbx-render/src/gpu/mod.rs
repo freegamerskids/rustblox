@@ -22,6 +22,7 @@ mod pipelines;
 mod renderer;
 mod shaders;
 mod sky;
+mod ssao;
 mod targets;
 mod texture_cache;
 mod uniforms;

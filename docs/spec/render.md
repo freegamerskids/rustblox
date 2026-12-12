@@ -49,7 +49,7 @@ file maps it to the reference and lists the remaining gaps.
 | `Bloom1`/`Blur1FS`, `Blur3FS`, `Blur5FS`, `Blur7FS`, `DownSample4x4AvgFS`, `DownSample4x4MaxFS`, `DownSampleGjoelFS`, `DownSampleGjoelMipFS`, `UpSampleTentFS`, `DownSampleGlowTemporal8x8FS`, `FastConvolutionPS`, `FastConvDownsamplePS` | `shaders/bloom.wgsl` | Matched bloom model | The bright pass, mip pyramid, Gaussian taps, tent upsample and stored-domain composition follow the reference (section 2.14); our four-level pyramid, per-level weight `0.5` and `Size / 3` sigma mapping are documented choices. `DownSample4x4*`, temporal glow accumulation, `FastConvolution*` and detiling are not modelled. |
 | `SunRays6FS`, `SunRays9FS`, `SunRays12FS`, `RadialBlur3FS`, `RadialBlur6FS`, `RadialBlur9FS`, `RadialBlur12FS` | `shaders/sun_rays.wgsl` | Partial | Radial march with depth occlusion; direction count and decay are our choices. |
 | `DOFDownSample*`, `DOFResolveNearFS`, `DOFResolveFarFS`, `DOFFullscreen*CoC*`, `BokehNearCoCFS`, `BokehFarCoCFS`, `CheapBokehFS` | `shaders/blur.wgsl` depth-of-field mode | Partial | We blur by the per-pixel CoC with a separable Gaussian; no bokeh disc or near/far CoC dilation. |
-| `SSAOFS`, `SSAOVS`, `SSAOCompositFS`/`VS`, `SSAOBlurXFS`, `SSAOBlurYFS`, `SSAODepthDownFS` | — | Not implemented | Ambient occlusion is fixed to `occ = 0`, `ao = 1`, so the outdoor ambient is always selected. |
+| `SSAOFS`, `SSAOVS`, `SSAOCompositFS`/`VS`, `SSAOBlurXFS`, `SSAOBlurYFS`, `SSAODepthDownFS` | `shaders/ssao_*.wgsl`, `gpu/ssao.rs` | Partial | The half-resolution minimum-depth pyramid, eight-direction pairwise kernel, separable depth-aware blur and depth-aware composite are implemented and multiply the ambient term (`§2.17`). The occlusion depth test is rustblox's plane-invariant pair mean because we have no packed geometry map; alpha-tested parts do not cast SSAO and the indoor/outdoor `occ` split is still `0`. |
 | `HighlightIdsFS_`, `HighlightDispatchIdsFS_`, `HighlightPostprocessFS_`, `HighlightInPlaceFS_`, `HighlightMarkDepthFS_`, `SelectionOutlineFS`, `SelectionOutlineHoverFS`, `SelectionOutlineNegatedFS_New`, `AdornOutlineFS`, `AdornFS` | `shaders/highlight_mask.wgsl`, `highlight_dilate.wgsl`, `highlight_composite.wgsl` | Partial | Our silhouette mask, separable maximum dilation and fill/outline composite produce the documented `Highlight` behaviour. The reference's id-mask dispatch and four-tap outline shape are not reproduced; our `LineThickness` dilation is spec-defined. |
 | `LightGridPointSplatFS`/`VS`, `LightGridAvgLightCountCS`, `SmoothClusterTileGenVS_`, `SmoothClusterTileGenFS_`, `SmoothClusterDepthVS`, `SmoothClusterVTFSUnified`, froxel upload passes | local lights in `scene.wgsl` | Not implemented | We loop over at most 32 snapshot lights per fragment; no light grid, froxel or tile culling. |
 | `UIFS`, `UIFSAdvSDBox`, `UIFSMdrSDBox`, `UIFSRRectClip`, `ImGuiFS`, `ImGui2DFS`, `ImGui3DFS`, `UIFog*FS`, `UILitFog*` | `shaders/overlay.wgsl` (our chrome) | Not matched | The 2D overlay is rustblox's own renderer for its own UI design system; reference UI shading is out of scope. |
@@ -138,8 +138,8 @@ Evidence: `renders_a_lit_cube_offscreen` (ambient-only frame), the terrain and
 normal-map tests, and the reference comparison screenshots in §4 (the grass
 surface's ambient contribution rises with the new model).
 
-Differs by: no ambient cube or 3D lightmap; `occ` is always 0 and `ao` always
-1.
+Differs by: no ambient cube or 3D lightmap; `occ` (the voxel sky-occlusion
+split) is still 0, while `ao` now comes from the screen-space chain of §2.17.
 
 ### 2.4 Diffuse and specular — `DefaultUnified*FS`
 
@@ -678,6 +678,63 @@ rises while green falls (more than 500 pixels change). It writes
 Differs by: no texture arrays, per-vertex material blending, Wang detiling or
 per-material tiling ratios.
 
+### 2.17 Ambient occlusion — `SSAOFS`, `SSAOVS`, `SSAODepthDownFS`, `SSAOBlurXFS`, `SSAOBlurYFS`, `SSAOCompositFS`/`VS`
+
+The reference builds a depth/geometry map for the visible opaque scene, runs
+a half-resolution occlusion chain over a downsampled depth pyramid, blurs it
+separably and composites it back at full resolution; the lighting pass
+multiplies its ambient term by the result. The pack defines no `SASSAO`,
+`ThinSSAO` or `HBSSAO` names; these seven shaders are the whole family.
+rustblox reproduces that structure (`gpu/ssao.rs`, `shaders/ssao_*.wgsl`): a
+depth-only prepass of the opaque parts and solid terrain, a
+half-resolution minimum-depth downsample plus two minimum mip levels, the
+occlusion kernel, a horizontal and vertical blur, and a full-resolution
+composite. The chain runs only when the resolved tier is `Future`
+(`AmbientOcclusion::enabled` in `quality.rs`); a host can override the public
+`ResolvedQuality::ambient_occlusion` fields, and an `AmbientOcclusionIntensity`
+of zero skips it.
+
+Parameters adopted from the reference, in its normalised depth units
+(`view_depth / 500`, sky `1.0`, geometry clamped to `0.998`):
+
+| Reference | Adopted |
+|:--|:--|
+| `SSAODepthDownFS`: minimum of four depth taps around the destination texel | minimum of the 2×2 full-resolution footprint into the half-resolution level |
+| `SSAOFS`: eight directions at 45° steps, two opposite taps per ring, rings at `0.1..0.8` of the radius, per-pixel rotation | same directions, ring fractions and pair structure; the rotation comes from a deterministic 4×4-pixel hash instead of a random map |
+| `SSAOFS`: radius `SSAOParams.xy * (0.004 / depth)`, clamped to `10..100` texels | `radius_studs / (2 * tan_half_fov * 500 * depth)` per axis (orthographic: `radius / (2 * half_extent)`), clamped to `10..100` texels; default `radius_studs = 2.0` |
+| `SSAOFS`: depth LOD `log2(0.1 * radius_texels) - 2` on the depth texture | same formula on the three-level pyramid, clamped to the available levels |
+| `SSAOFS`: depth score `125 / sqrt(1 - r²)` (saturating at `0.004 * sqrt(1 - r²)`, i.e. `2 * sqrt(1 - r²)` studs) | same tolerance; the pair's mean depth is compared with the centre instead of the reference's per-tap score |
+| `SSAOFS`: sky when `depth > 0.99` | same |
+| `SSAOBlurXFS`/`YFS`: seven taps, weight `exp(-2 i² / 9)`, depth gate `clamp(depth * 0.064, 0.00008, 0.008)` | same |
+| `SSAOCompositFS`: centre plus four neighbours two half-resolution texels out, match `0.0008`, centre disagreement `0.00004`, sky open | same, with the geometry depth read from the prepass |
+| `AmbientOcclusionIntensity` scales the ambient | `ambient_colour * intensity * openness`, applied before the sky-irradiance add and the `1` clamp of `rendering.md` §3.8.2 |
+
+The reference's depth score also gates each ring by the nearer tap, which
+relies on its packed geometry map carrying a mask (`geom.y` in
+`SSAOCompositFS`) to suppress grazing-angle darkening. rustblox has no packed
+G-buffer, so the depth test uses the mean of the two opposite taps: on any
+plane the pair averages back to the centre depth (linear view depth is convex
+away from the camera, so the mean is never nearer), and only a pair whose
+mean lies in front of the centre counts. This keeps the reference's kernel,
+radius projection, depth tolerance, blur and composite while leaving a flat
+plane exactly open. Direct lighting is untouched; only the ambient term is
+attenuated.
+
+Evidence: `ssao_darkens_contacts_and_disabled_is_bit_identical` renders two
+boxes on a floor block at 640×360 and 1280×720. The floor darkens at the box
+contact (mean sRGB luminance `148.2 → 102.6` at 640×360), the flat floor away
+from the boxes keeps its exact luminance, and a camera-facing box face is
+unchanged within one byte. With `enabled = false` the frame's FNV-1a hash
+equals the pre-SSAO renderer's (`0x9bd4_723f_968d_365b` at 640×360,
+`0xf15b_a9f2_c27b_872d` at 1280×720): a disabled frame binds a 1×1 white
+texture, so the shader's ambient multiply is exactly `ambient * 1.0`, and no
+SSAO pass runs.
+
+Differs by: no packed geometry/normal map, so the grazing-angle mask is
+replaced by the pair-mean test; alpha-tested parts are excluded from the
+depth prepass and cast no SSAO; `occ` (the voxel sky-occlusion split) remains
+`0`.
+
 ## 3. Reference parameters adopted
 
 | Parameter | Value | Where |
@@ -709,8 +766,24 @@ per-material tiling ratios.
 | Bloom Gaussian taps | `1.5, 3.5, ... 2N-0.5` texels, `exp(-d^2/2sigma^2)`, `N <= 7` | `bloom.wgsl` |
 | Colour matrix position | after the curve, before the sRGB encode, one clamp | `tonemap.wgsl`, `post.rs` |
 | Correction matrix luma weights | `0.2126, 0.7152, 0.0722` | `post.rs` |
+| SSAO depth scale | `view_depth / 500`, geometry clamped to `0.998`, sky `1.0` | `gpu/ssao.rs`, `ssao_depth_down.wgsl` |
+| SSAO kernel | 8 directions × 2 taps, rings `0.1..0.8`, `125 / sqrt(1 - r²)` depth scale | `ssao_occlusion.wgsl` |
+| SSAO radius | 2 studs default, clamped to `10..100` half-resolution texels | `quality.rs`, `gpu/ssao.rs` |
+| SSAO depth LOD | `log2(0.1 * radius_texels) - 2`, three pyramid levels | `ssao_occlusion.wgsl` |
+| SSAO blur | 7 taps, `exp(-2 i² / 9)`, depth gate `clamp(depth * 0.064, 0.00008, 0.008)` | `ssao_blur.wgsl` |
+| SSAO composite | ±2 half-resolution texels, match `0.0008`, disagreement `0.00004` | `ssao_composite.wgsl` |
 
 ## 4. Before/after evidence
+
+The SSAO acceptance captures are written by
+`ssao_darkens_contacts_and_disabled_is_bit_identical` to
+`target/headless/ssao/{before,after}_{640x360,1280x720}.png`. The scene is two
+boxes standing on a 40×40 floor block, rendered ambient-only (`Brightness = 0`)
+so occlusion is the only darkening. The chain adds 0.2–0.8 ms per frame at
+1280×720 (median ≈ 0.5 ms over repeated 60-frame runs on the development
+adapter, scene with 20 boxes and a floor; the frame without it measures
+≈ 0.8–1.5 ms). Those files live under the git-ignored `target/` and are never
+committed.
 
 The place `target/headless/materials/materials-demo.rbxlx` is a 220×220 grass
 terrain block with a slate outcrop and pond (serialised into the `Terrain`
@@ -730,6 +803,7 @@ Observed differences (mean of sampled regions, sRGB bytes):
 | Region | Before | After | Cause |
 |:--|--:|--:|:--|
 | Sky (horizon band, 600..900 × 250..320) | 210, 217, 226 | 163, 211, 220 | real `sky512` cubemap, gamma-2 decode |
+| SSAO acceptance scene (floor contact, 640×360) | 148.2 | 102.6 | ambient-term occlusion, `§2.17` |
 | Brick wall (100..700 × 430..520) | 119, 67, 42 | 84, 47, 30 | generated brick map multiplied into the gamma-2 albedo |
 | Slate pillar (1030..1180 × 320..480) | 71, 93, 104 | 54, 72, 82 | generated slate map and normal |
 | Terrain (GPU capture) | flat palette colour | textured grass, brick and water | material atlas, planar world mapping, water normal flow |
@@ -807,7 +881,11 @@ targets plus the four mip levels), a 16.0 MB reduction.
 5. **Light grid.** The reference's 3D lightmap, skylight volume, ambient cube
    and froxel/cluster culling have no counterpart yet; our ambient is a flat
    colour plus the procedural sky, and local lights are a capped list.
-6. **SSAO.** The reference has an SSAO chain; we hard-code `occ = 0`.
+6. **Sky-occlusion split.** The screen-space chain supplies `ao` (`§2.17`),
+   but `occ` — the sky-occlusion factor that selects the indoor `Ambient`
+   colour — is still `0`, so every fragment uses the outdoor ambient. The
+   reference derives it from its voxel/shadow-map coverage, which is part of
+   the missing light grid (§5.5).
 7. **Glass, ForceField, decals and terrain detail.** Refraction, the
    ForceField pattern and detiling remain our approximations. Terrain now
    projects top/side/bottom maps with a height blend (section 2.16) and grows

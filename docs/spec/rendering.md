@@ -954,16 +954,19 @@ ambient_irradiance = min(ambient_irradiance, 1) -- per channel, the ambient maxi
 ambient_term = base_albedo * ambient_irradiance * (1 - metalness)
 ```
 
+where `base_albedo` is the albedo after the material and texture modulation,
+`ao` is the per-fragment ambient-occlusion factor in `[0, 1]`, and the metal
+term is applied per channel. `ao` is the screen-space chain's openness on the
+`Future` tier (`render.md` §2.17) and `1` elsewhere; it does not scale direct
+light or the added sky irradiance. `GlobalShadows = false` removes the
+indoor/outdoor split entirely, so `OutdoorAmbient` has no effect [S4].
+
 The ceiling is the reference shading passes' ambient clamp (a runtime
 maximum in the original); rustblox fixes it at `1` so authored `Ambient` and
 `OutdoorAmbient` cannot add up to an over-bright surface. `EnvironmentDiffuseScale`
 only contributes on `Future`/`Unified`, where the quality resolution already
-zeroes it elsewhere.
-
-where `base_albedo` is the albedo after the material and texture modulation,
-`ao` is the per-fragment ambient-occlusion factor in `[0, 1]`, and the metal
-term is applied per channel. `GlobalShadows = false` removes the
-indoor/outdoor split entirely, so `OutdoorAmbient` has no effect [S4].
+zeroes it elsewhere. The occlusion chain's depth normalisation, kernel and
+tolerances are listed in `render.md` §2.17 and §3.
 
 `Brightness` scales the sun and moon, not the ambient terms. The colour
 shifts add a directional tint based on the surface normal's vertical
@@ -2573,10 +2576,13 @@ leaves implicit. They do not change the contract above.
   `1/pi`, the direct specular uses the reference's GGX-plus-mobile-visibility
   response, the environment probe uses the Karis environment BRDF, and the
   roughness map is remapped as `0.089 + 0.911 * g`; `render.md` maps each of
-  these to its reference shader. Ambient occlusion is not computed: `occ = 0`
-  and `ao = 1`, so the indoor/outdoor split always picks the outdoor ambient
-  (or `Ambient` when `GlobalShadows` is false) and no per-pixel occlusion
-  darkening is added; the combined ambient is clamped to `AMBIENT_MAXIMUM`.
+  these to its reference shader. On the `Future` tier a depth prepass feeds
+  the screen-space ambient-occlusion chain of `render.md` §2.17, whose
+  full-resolution openness multiplies the flat ambient term; the
+  indoor/outdoor split's `occ` is still `0`, so the split always picks the
+  outdoor ambient (or `Ambient` when `GlobalShadows` is false).
+  `AmbientOcclusionIntensity` scales the occlusion and `0` skips the chain;
+  the combined ambient is clamped to `AMBIENT_MAXIMUM`.
   Primitive and imported meshes carry a per-vertex tangent with bitangent
   handedness generated from the UV derivatives; a `SurfaceAppearance` normal
   map is decoded as `(rgb * 2 - 1)` in that tangent frame, and its roughness

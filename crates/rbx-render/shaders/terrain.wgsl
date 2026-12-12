@@ -69,6 +69,8 @@ struct DrawUniforms {
 @group(0) @binding(11) var material_normal: texture_2d_array<f32>;
 @group(0) @binding(12) var material_specular: texture_2d_array<f32>;
 @group(0) @binding(13) var material_sampler: sampler;
+@group(0) @binding(14) var ambient_occlusion: texture_2d<f32>;
+@group(0) @binding(15) var ambient_occlusion_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: DrawUniforms;
 // The side and bottom terrain projections. Until an axis map loads, the host
 // binds the diffuse atlas here, so every axis projects the same tile.
@@ -167,7 +169,7 @@ fn shadow_factor(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
     return visibility * clamp(transmitted_sum / 12.0, 0.0, 1.0);
 }
 
-fn ambient_irradiance(normal: vec3<f32>) -> vec3<f32> {
+fn ambient_irradiance(normal: vec3<f32>, ao: f32) -> vec3<f32> {
     let technology = i32(frame.lighting_params.z + 0.5);
     let shift = frame.lighting_params.y
         * (frame.color_shift_top.rgb * max(normal.y, 0.0)
@@ -180,7 +182,7 @@ fn ambient_irradiance(normal: vec3<f32>) -> vec3<f32> {
         frame.ambient.rgb,
         frame.outdoor_ambient.w < 0.5,
     );
-    ambient = base * frame.ambient.w;
+    ambient = base * frame.ambient.w * ao;
     ambient = ambient + sky_irradiance(normal) * frame.atmosphere_params.y;
     return min(ambient, vec3<f32>(frame.lighting_params.w)) + shift;
 }
@@ -381,7 +383,18 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @l
         diffuse_energy = diffuse_energy + light.color.rgb * radiance * max(dot(n, direction), 0.0);
     }
     let diffuse = albedo * (1.0 - metalness) * diffuse_energy;
-    var shaded = diffuse + albedo * (1.0 - metalness) * ambient_irradiance(n);
+    // Water is not in the depth prepass (and is transparent), so it keeps
+    // the open ambient instead of borrowing the background's openness.
+    var ao = 1.0;
+    if !water {
+        ao = textureSampleLevel(
+            ambient_occlusion,
+            ambient_occlusion_sampler,
+            input.clip_position.xy / vec2<f32>(textureDimensions(ambient_occlusion)),
+            0.0,
+        ).r;
+    }
+    var shaded = diffuse + albedo * (1.0 - metalness) * ambient_irradiance(n, ao);
     if water {
         // The reference water Fresnel: strong reflection at grazing angles,
         // about 0.3 looking straight down, scaled by WaterReflectance.

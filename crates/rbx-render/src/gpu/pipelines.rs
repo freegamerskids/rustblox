@@ -91,6 +91,11 @@ pub(crate) struct PassLayouts {
     pub effects: BindGroupLayout,
     pub grass: BindGroupLayout,
     pub terrain_detail: BindGroupLayout,
+    pub ssao_depth: BindGroupLayout,
+    pub ssao_mip: BindGroupLayout,
+    pub ssao_occlusion: BindGroupLayout,
+    pub ssao_blur: BindGroupLayout,
+    pub ssao_composite: BindGroupLayout,
 }
 
 impl PassLayouts {
@@ -142,6 +147,26 @@ impl PassLayouts {
             shaders::create_bind_group_layouts(device, shaders::shader("grass")).into_iter();
         let _grass_frame = grass.next().expect("grass shader has a frame group");
         let grass_params = grass.next().expect("grass shader has a params group");
+        let ssao_depth = only_layout(shaders::create_bind_group_layouts(
+            device,
+            shaders::shader("ssao_depth"),
+        ));
+        let ssao_mip = only_layout(shaders::create_bind_group_layouts(
+            device,
+            shaders::shader("ssao_mip"),
+        ));
+        let ssao_occlusion = only_layout(shaders::create_bind_group_layouts(
+            device,
+            shaders::shader("ssao_occlusion"),
+        ));
+        let ssao_blur = only_layout(shaders::create_bind_group_layouts(
+            device,
+            shaders::shader("ssao_blur"),
+        ));
+        let ssao_composite = only_layout(shaders::create_bind_group_layouts(
+            device,
+            shaders::shader("ssao_composite"),
+        ));
         let mut effects =
             shaders::create_bind_group_layouts(device, shaders::shader("effects")).into_iter();
         let _effects_frame = effects.next().expect("effects shader has a frame group");
@@ -163,6 +188,160 @@ impl PassLayouts {
             effects: effects_layout,
             grass: grass_params,
             terrain_detail,
+            ssao_depth,
+            ssao_mip,
+            ssao_occlusion,
+            ssao_blur,
+            ssao_composite,
+        }
+    }
+}
+
+/// The screen-space ambient-occlusion pipelines.
+///
+/// Built in the same module as the rest of the pass registry; the chain that
+/// records them lives in [`super::ssao`].
+#[derive(Debug)]
+pub(crate) struct SsaoPipelines {
+    /// Full-resolution depth prepass, meshes.
+    pub prepass: RenderPipeline,
+    /// Full-resolution depth prepass, terrain.
+    pub prepass_terrain: RenderPipeline,
+    /// Half-resolution minimum-depth downsample.
+    pub depth_down: RenderPipeline,
+    /// One level of the minimum-depth pyramid.
+    pub depth_mip: RenderPipeline,
+    /// The occlusion kernel.
+    pub occlusion: RenderPipeline,
+    /// Separable depth-aware blur; the uniform picks the axis.
+    pub blur: RenderPipeline,
+    /// Full-resolution depth-aware composite.
+    pub composite: RenderPipeline,
+}
+
+impl SsaoPipelines {
+    /// Compiles every SSAO pipeline.
+    pub fn new(device: &wgpu::Device, layouts: &PassLayouts) -> Self {
+        let prepass_module = shaders::create_module(device, shaders::shader("ssao_prepass"));
+        let depth_module = shaders::create_module(device, shaders::shader("ssao_depth"));
+        let mip_module = shaders::create_module(device, shaders::shader("ssao_mip"));
+        let occlusion_module = shaders::create_module(device, shaders::shader("ssao_occlusion"));
+        let blur_module = shaders::create_module(device, shaders::shader("ssao_blur"));
+        let composite_module = shaders::create_module(device, shaders::shader("ssao_composite"));
+        let prepass_layout = pipeline_layout(
+            device,
+            "rbx-render ssao prepass",
+            &[layouts.frame.clone(), layouts.draw.clone()],
+        );
+        let prepass = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render ssao prepass",
+                layout: &prepass_layout,
+                vertex: &prepass_module,
+                fragment: None,
+                buffers: &[Some(vertex_layout())],
+                depth: Some(depth_state(
+                    true,
+                    CompareFunction::Less,
+                    DepthBiasState::default(),
+                )),
+                blend: None,
+                format: HDR_FORMAT,
+                cull: None,
+            },
+        );
+        let prepass_terrain = create_pipeline(
+            device,
+            PipelineRequest {
+                label: "rbx-render ssao prepass terrain",
+                layout: &prepass_layout,
+                vertex: &prepass_module,
+                fragment: None,
+                buffers: &[Some(terrain_vertex_layout())],
+                depth: Some(depth_state(
+                    true,
+                    CompareFunction::Less,
+                    DepthBiasState::default(),
+                )),
+                blend: None,
+                format: HDR_FORMAT,
+                cull: None,
+            },
+        );
+        let depth_layout = pipeline_layout(
+            device,
+            "rbx-render ssao depth",
+            std::slice::from_ref(&layouts.ssao_depth),
+        );
+        let mip_layout = pipeline_layout(
+            device,
+            "rbx-render ssao mip",
+            std::slice::from_ref(&layouts.ssao_mip),
+        );
+        let occlusion_layout = pipeline_layout(
+            device,
+            "rbx-render ssao occlusion",
+            std::slice::from_ref(&layouts.ssao_occlusion),
+        );
+        let blur_layout = pipeline_layout(
+            device,
+            "rbx-render ssao blur",
+            std::slice::from_ref(&layouts.ssao_blur),
+        );
+        let composite_layout = pipeline_layout(
+            device,
+            "rbx-render ssao composite",
+            std::slice::from_ref(&layouts.ssao_composite),
+        );
+        Self {
+            prepass,
+            prepass_terrain,
+            depth_down: fullscreen_pipeline(
+                device,
+                "rbx-render ssao depth down",
+                &depth_layout,
+                &depth_module,
+                &depth_module,
+                TextureFormat::R32Float,
+                None,
+            ),
+            depth_mip: fullscreen_pipeline(
+                device,
+                "rbx-render ssao depth mip",
+                &mip_layout,
+                &mip_module,
+                &mip_module,
+                TextureFormat::R32Float,
+                None,
+            ),
+            occlusion: fullscreen_pipeline(
+                device,
+                "rbx-render ssao occlusion",
+                &occlusion_layout,
+                &occlusion_module,
+                &occlusion_module,
+                super::ssao::SSAO_FORMAT,
+                None,
+            ),
+            blur: fullscreen_pipeline(
+                device,
+                "rbx-render ssao blur",
+                &blur_layout,
+                &blur_module,
+                &blur_module,
+                super::ssao::SSAO_FORMAT,
+                None,
+            ),
+            composite: fullscreen_pipeline(
+                device,
+                "rbx-render ssao composite",
+                &composite_layout,
+                &composite_module,
+                &composite_module,
+                HIGHLIGHT_FORMAT,
+                None,
+            ),
         }
     }
 }
@@ -212,6 +391,7 @@ pub(crate) struct Pipelines {
     pub effects: RenderPipeline,
     pub grass: RenderPipeline,
     pub grass_shadow: RenderPipeline,
+    pub ssao: SsaoPipelines,
     fullscreen_layout: PipelineLayout,
     final_pipelines: HashMap<TextureFormat, RenderPipeline>,
 }
@@ -411,6 +591,7 @@ impl Pipelines {
             "rbx-render tonemap",
             std::slice::from_ref(&layouts.tonemap),
         );
+        let ssao = SsaoPipelines::new(device, layouts);
         let effects_pipeline_layout = pipeline_layout(
             device,
             "rbx-render effects",
@@ -837,6 +1018,7 @@ impl Pipelines {
             effects,
             grass,
             grass_shadow,
+            ssao,
             fullscreen_layout,
             final_pipelines,
         }

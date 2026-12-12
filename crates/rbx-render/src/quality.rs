@@ -135,8 +135,55 @@ impl PostEffectSupport {
     }
 }
 
+/// Screen-space ambient-occlusion parameters for one frame.
+///
+/// The reference chain (`SSAOFS` and friends) runs a fixed eight-direction,
+/// sixteen-tap kernel. The fields here are the public knob a host uses to
+/// scale or disable that chain, and the quality table below fills them in.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AmbientOcclusion {
+    /// Whether the renderer runs the depth prepass and the SSAO chain.
+    pub enabled: bool,
+    /// Kernel unit radius in studs. The reference projects a radius of
+    /// `2 / depth` in normalised units, about 2.8 studs at a 70° field of
+    /// view; rustblox exposes the world radius directly.
+    pub radius_studs: f32,
+    /// Number of sample directions around each pixel, clamped to `1..=8`.
+    /// The reference chain uses eight; each direction contributes two
+    /// opposite taps at one of the ring fractions `0.1..0.8`.
+    pub directions: u32,
+}
+
+impl AmbientOcclusion {
+    /// The reference chain's direction count.
+    pub const DIRECTIONS: u32 = 8;
+    /// The default kernel radius in studs.
+    pub const RADIUS_STUDS: f32 = 2.0;
+    /// Settings used when screen-space ambient occlusion is unavailable.
+    pub const DISABLED: Self = Self {
+        enabled: false,
+        radius_studs: Self::RADIUS_STUDS,
+        directions: Self::DIRECTIONS,
+    };
+
+    /// A clamped copy: the radius stays positive and the direction count in
+    /// `1..=8`.
+    pub fn clamped(self) -> Self {
+        let radius = if self.radius_studs.is_finite() {
+            self.radius_studs.clamp(0.05, 64.0)
+        } else {
+            Self::RADIUS_STUDS
+        };
+        Self {
+            enabled: self.enabled,
+            radius_studs: radius,
+            directions: self.directions.clamp(1, 8),
+        }
+    }
+}
+
 /// The resolved lighting tier and resource caps for one frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ResolvedQuality {
     /// The resolved quality level, in `1..=21`.
     pub quality_level: u8,
@@ -154,6 +201,8 @@ pub struct ResolvedQuality {
     pub local_light_shadows: bool,
     /// Post effects the host must run at this level.
     pub post_effects: PostEffectSupport,
+    /// Screen-space ambient-occlusion parameters.
+    pub ambient_occlusion: AmbientOcclusion,
 }
 
 /// Resolves the place tier and the quality level into the frame's caps.
@@ -224,6 +273,12 @@ pub fn resolve(quality: QualityLevel, place_tier: Technology) -> ResolvedQuality
     let specular = !matches!(tier, Technology::Legacy | Technology::Compatibility);
     let environment_reflections = matches!(tier, Technology::Future);
     let local_light_shadows = matches!(tier, Technology::Future) && level >= 14;
+    // §3.8.4: screen-space ambient occlusion belongs to the Future tier only;
+    // Legacy, Voxel, Compatibility and ShadowMap resolve it off.
+    let ambient_occlusion = AmbientOcclusion {
+        enabled: matches!(tier, Technology::Future),
+        ..AmbientOcclusion::DISABLED
+    };
     ResolvedQuality {
         quality_level: level,
         tier,
@@ -233,6 +288,7 @@ pub fn resolve(quality: QualityLevel, place_tier: Technology) -> ResolvedQuality
         environment_reflections,
         local_light_shadows,
         post_effects,
+        ambient_occlusion,
     }
 }
 
@@ -255,6 +311,38 @@ mod tests {
         let resolved = resolve(QualityLevel(2), Technology::Future);
         assert_eq!(resolved.tier, Technology::Legacy);
         assert_eq!(resolved.max_local_lights, 0);
+    }
+
+    #[test]
+    fn ambient_occlusion_belongs_to_the_future_tier() {
+        assert!(
+            !resolve(QualityLevel(21), Technology::Compatibility)
+                .ambient_occlusion
+                .enabled
+        );
+        assert!(
+            !resolve(QualityLevel(10), Technology::Future)
+                .ambient_occlusion
+                .enabled
+        );
+        let resolved = resolve(QualityLevel(21), Technology::Future);
+        assert!(resolved.ambient_occlusion.enabled);
+        assert_eq!(
+            resolved.ambient_occlusion.directions,
+            super::AmbientOcclusion::DIRECTIONS
+        );
+        assert_eq!(
+            resolved.ambient_occlusion.radius_studs,
+            super::AmbientOcclusion::RADIUS_STUDS
+        );
+        let clamped = super::AmbientOcclusion {
+            enabled: true,
+            radius_studs: f32::NAN,
+            directions: 99,
+        }
+        .clamped();
+        assert_eq!(clamped.directions, 8);
+        assert_eq!(clamped.radius_studs, super::AmbientOcclusion::RADIUS_STUDS);
     }
 
     #[test]
