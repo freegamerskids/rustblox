@@ -254,18 +254,15 @@ fn ambient_irradiance(normal: vec3<f32>) -> vec3<f32> {
             + frame.color_shift_bottom.rgb * max(-normal.y, 0.0))
         * 0.25;
     var ambient: vec3<f32>;
-    if technology == 0 || technology == 2 {
-        // No indoor/outdoor split: Ambient everywhere, and OutdoorAmbient has
-        // no effect.
-        ambient = frame.ambient.rgb * frame.ambient.w;
-    } else {
-        let base = select(
-            max(frame.outdoor_ambient.rgb, frame.ambient.rgb),
-            frame.ambient.rgb,
-            frame.outdoor_ambient.w < 0.5,
-        );
-        ambient = base * frame.ambient.w;
-    }
+    // The indoor/outdoor split is not a function of the lighting tier:
+    // `OutdoorAmbient` lights surfaces open to the sky in every technology,
+    // and `GlobalShadows = false` removes the split.
+    let base = select(
+        max(frame.outdoor_ambient.rgb, frame.ambient.rgb),
+        frame.ambient.rgb,
+        frame.outdoor_ambient.w < 0.5,
+    );
+    ambient = base * frame.ambient.w;
     // EnvironmentDiffuseScale adds the sky's diffuse irradiance, as the
     // reference's ambient cube does for Future materials.
     ambient = ambient + sky_irradiance(normal) * frame.atmosphere_params.y;

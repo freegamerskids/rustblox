@@ -337,7 +337,7 @@ fn part_from(
     };
     // A texture the avatar clothing compositor baked for this part wins over
     // the part's own content reference and avoids requesting that reference.
-    let base_texture = match r15_part_texture(instance, content) {
+    let mut base_texture = match r15_part_texture(instance, content) {
         Some(texture) => Some(texture),
         None => texture_reference(instance, class).and_then(|asset| {
             content
@@ -354,10 +354,13 @@ fn part_from(
     {
         geometry = Geometry::Mesh { mesh, size };
     }
-    if let Some(special) = special_mesh_geometry(instance, content) {
-        geometry = special;
-        if let Some(offset) = vector3_property(instance, "Offset") {
-            cframe = cframe * CFrame::new(offset.x, offset.y, offset.z);
+    if let Some(special) = special_mesh_draw(instance, size, content) {
+        geometry = special.geometry;
+        cframe = cframe * CFrame::new(special.offset.x, special.offset.y, special.offset.z);
+        if let Some(texture) = special.texture {
+            base_texture = content
+                .as_mut()
+                .and_then(|content| content.ensure_texture(&texture));
         }
     }
     ScenePart {
@@ -757,27 +760,86 @@ fn texture_reference(instance: &Instance, class: &str) -> Option<String> {
     }
 }
 
-/// A `FileMesh` `SpecialMesh` child replaces the parent primitive geometry.
-fn special_mesh_geometry(
+/// One `SpecialMesh` draw: the geometry, the part-local offset and, for a
+/// `FileMesh`, the mesh texture that replaces the part's own texture.
+struct SpecialMeshDraw {
+    geometry: Geometry,
+    offset: Vector3,
+    texture: Option<String>,
+}
+
+/// A `SpecialMesh` child replaces the parent primitive geometry.
+///
+/// `docs/spec/rendering.md` 3.6.2 maps every `MeshType` to either the loaded
+/// file mesh or a scaled primitive; a `FileMesh` without a loadable asset
+/// falls back to the parent's primitive shape and its own texture is not
+/// used.
+fn special_mesh_draw(
     part: &Instance,
+    parent_size: Vector3,
     content: &mut Option<RefMut<'_, ContentHost>>,
-) -> Option<Geometry> {
-    for child in part.children() {
-        if child.class_name() != "SpecialMesh" {
-            continue;
-        }
-        if enum_property(&child, "MeshType").unwrap_or(0) != 5 {
-            continue;
-        }
-        let mesh_ref = effective_ref(&child, &["MeshContent", "MeshId"])?;
-        let scale = vector3_property(&child, "Scale").unwrap_or(Vector3::ONE);
-        let mesh = content
+) -> Option<SpecialMeshDraw> {
+    let child = part
+        .children()
+        .into_iter()
+        .find(|child| child.class_name() == "SpecialMesh")?;
+    let mesh_type = enum_property(&child, "MeshType").unwrap_or(0);
+    let raw_scale = vector3_property(&child, "Scale").unwrap_or(Vector3::ONE);
+    let scale = Vector3::new(
+        raw_scale.x.max(0.001),
+        raw_scale.y.max(0.001),
+        raw_scale.z.max(0.001),
+    );
+    let offset = vector3_property(&child, "Offset").unwrap_or(Vector3::ZERO);
+    // A file mesh is used by `FileMesh` itself, and by every deprecated mesh
+    // type whose `MeshId` is set and loads.
+    let file_mesh = mesh_type == 5 || matches!(mesh_type, 7..=11);
+    if file_mesh
+        && let Some(mesh_ref) = effective_ref(&child, &["MeshContent", "MeshId"])
+        && let Some(mesh) = content
             .as_mut()
-            .and_then(|content| content.ensure_special_mesh(&mesh_ref, scale))?;
+            .and_then(|content| content.ensure_special_mesh(&mesh_ref, scale))
+    {
         let size = mesh.bounds.size();
-        return Some(Geometry::Mesh { mesh, size });
+        return Some(SpecialMeshDraw {
+            geometry: Geometry::Mesh { mesh, size },
+            offset,
+            texture: (mesh_type == 5)
+                .then(|| effective_ref(&child, &["TextureContent", "TextureId"]))
+                .flatten(),
+        });
     }
-    None
+    let scaled = Vector3::new(
+        parent_size.x * scale.x,
+        parent_size.y * scale.y,
+        parent_size.z * scale.z,
+    );
+    let (shape, size) = match mesh_type {
+        // `Head` is the canonical head mesh normalised to a 1x1x1 box; our
+        // documented replacement is an ellipsoid.
+        0 => (PartShape::Ball, scaled),
+        // `Torso`: the documented replacement is a bevelled block; the
+        // primitive block is the closest available shape.
+        1 => (PartShape::Block, scaled),
+        2 => (PartShape::Wedge, scaled),
+        3 => (PartShape::Ball, scaled),
+        4 => {
+            let diameter = scaled.y.min(scaled.z);
+            (
+                PartShape::Cylinder,
+                Vector3::new(scaled.x, diameter, diameter),
+            )
+        }
+        6 => (PartShape::Block, scaled),
+        7 | 9 => (PartShape::Wedge, scaled),
+        8 | 10 | 11 => (PartShape::CornerWedge, scaled),
+        _ => return None,
+    };
+    Some(SpecialMeshDraw {
+        geometry: Geometry::Primitive { shape, size },
+        offset,
+        texture: None,
+    })
 }
 
 /// The first non-empty `Content` or `ContentId` alias of `instance`.

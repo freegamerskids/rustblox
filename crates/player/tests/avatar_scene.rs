@@ -242,3 +242,174 @@ fn arms_and_legs_have_their_own_atlas_columns() {
     };
     assert!((right.uv_offset.x - left.uv_offset.x - 0.494).abs() < 1e-3);
 }
+
+/// A `Part` with a `SpecialMesh` child, for the mesh-type tests.
+fn add_special_mesh(
+    dom: &Dom,
+    workspace: &Instance,
+    name: &str,
+    mesh_type: u32,
+    scale: f32,
+    mesh_id: Option<&str>,
+    texture_id: Option<&str>,
+) -> Instance {
+    let part = dom.create_for_load("Part").unwrap();
+    set(&part, "Name", Variant::String(name.to_owned()));
+    set(
+        &part,
+        "Size",
+        Variant::Vector3(rbx_math::Vector3::new(2.0, 1.0, 1.0)),
+    );
+    set(
+        &part,
+        "CFrame",
+        Variant::CFrame(rbx_math::CFrame::new(0.0, 5.0, 0.0)),
+    );
+    part.set_parent(Some(workspace)).unwrap();
+    let mesh = dom.create_for_load("SpecialMesh").unwrap();
+    set(&mesh, "Name", Variant::String("Mesh".to_owned()));
+    set(&mesh, "MeshType", Variant::Enum(EnumValue(mesh_type)));
+    set(
+        &mesh,
+        "Scale",
+        Variant::Vector3(rbx_math::Vector3::new(scale, scale, scale)),
+    );
+    if let Some(mesh_id) = mesh_id {
+        set(
+            &mesh,
+            "MeshId",
+            Variant::ContentId(rbx_variant::ContentId(mesh_id.to_owned())),
+        );
+    }
+    if let Some(texture_id) = texture_id {
+        set(
+            &mesh,
+            "TextureId",
+            Variant::ContentId(rbx_variant::ContentId(texture_id.to_owned())),
+        );
+    }
+    mesh.set_parent(Some(&part)).unwrap();
+    part
+}
+
+#[test]
+fn special_mesh_types_replace_and_scale_the_part_geometry() {
+    let fixture = Fixture::new("mesh-types", false);
+    let workspace = fixture
+        .dom
+        .root()
+        .get_service("Workspace")
+        .unwrap()
+        .unwrap();
+    // `Head` (0) is the documented ellipsoid replacement.
+    add_special_mesh(&fixture.dom, &workspace, "HeadProbe", 0, 1.25, None, None);
+    // `Cylinder` (4) keeps its cross-section circular.
+    add_special_mesh(
+        &fixture.dom,
+        &workspace,
+        "CylinderProbe",
+        4,
+        2.0,
+        None,
+        None,
+    );
+    // `Wedge` (2) maps to the wedge primitive.
+    add_special_mesh(&fixture.dom, &workspace, "WedgeProbe", 2, 1.0, None, None);
+    let mut engine = fixture.finish();
+    let input = engine.build_frame_input(&Default::default());
+    let part = |name: &str| {
+        input
+            .scene
+            .parts
+            .iter()
+            .find(|part| part.path.ends_with(name))
+            .unwrap_or_else(|| panic!("{name} reaches the scene"))
+    };
+    use rbx_render::{Geometry, PartShape};
+    assert_eq!(
+        part("HeadProbe").geometry,
+        Geometry::Primitive {
+            shape: PartShape::Ball,
+            size: rbx_math::Vector3::new(2.5, 1.25, 1.25),
+        }
+    );
+    assert_eq!(
+        part("CylinderProbe").geometry,
+        Geometry::Primitive {
+            shape: PartShape::Cylinder,
+            size: rbx_math::Vector3::new(4.0, 2.0, 2.0),
+        }
+    );
+    assert_eq!(
+        part("WedgeProbe").geometry,
+        Geometry::Primitive {
+            shape: PartShape::Wedge,
+            size: rbx_math::Vector3::new(2.0, 1.0, 1.0),
+        }
+    );
+}
+
+#[test]
+fn a_file_mesh_special_mesh_uses_its_texture_and_a_missing_mesh_falls_back() {
+    let fixture = Fixture::new("file-mesh", false);
+    fs::create_dir_all(fixture.root.join("content/rbxasset/avatar")).unwrap();
+    fs::write(
+        fixture.root.join("content/rbxasset/avatar/probe.mesh"),
+        compositing_quad(),
+    )
+    .unwrap();
+    let workspace = fixture
+        .dom
+        .root()
+        .get_service("Workspace")
+        .unwrap()
+        .unwrap();
+    add_special_mesh(
+        &fixture.dom,
+        &workspace,
+        "FileMeshProbe",
+        5,
+        1.0,
+        Some("rbxasset://avatar/probe.mesh"),
+        Some("rbxasset://textures/avatar-probe.png"),
+    );
+    // A `FileMesh` with no loadable asset keeps the parent primitive shape
+    // and does not apply its texture.
+    add_special_mesh(
+        &fixture.dom,
+        &workspace,
+        "MissingMeshProbe",
+        5,
+        1.0,
+        Some("rbxasset://avatar/missing.mesh"),
+        Some("rbxasset://textures/avatar-probe.png"),
+    );
+    let mut engine = fixture.finish();
+    // The first build requests the mesh; the next content phase decodes it.
+    let _ = engine.build_frame_input(&Default::default());
+    engine.advance(1.0 / 60.0);
+    let input = engine.build_frame_input(&Default::default());
+    let part = |name: &str| {
+        input
+            .scene
+            .parts
+            .iter()
+            .find(|part| part.path.ends_with(name))
+            .unwrap_or_else(|| panic!("{name} reaches the scene"))
+    };
+    let file_mesh = part("FileMeshProbe");
+    assert!(matches!(
+        file_mesh.geometry,
+        rbx_render::Geometry::Mesh { .. }
+    ));
+    assert!(file_mesh.texture.is_some(), "the FileMesh texture loads");
+    let missing = part("MissingMeshProbe");
+    assert!(matches!(
+        missing.geometry,
+        rbx_render::Geometry::Primitive {
+            shape: rbx_render::PartShape::Block,
+            ..
+        }
+    ));
+    assert!(missing.texture.is_none(), "a missing mesh has no texture");
+}

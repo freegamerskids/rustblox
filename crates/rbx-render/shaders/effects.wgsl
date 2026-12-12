@@ -137,12 +137,8 @@ fn ambient_irradiance(normal: vec3<f32>) -> vec3<f32> {
             + frame.color_shift_bottom.rgb * max(-normal.y, 0.0))
         * 0.25;
     var ambient: vec3<f32>;
-    if technology == 0 || technology == 2 {
-        ambient = frame.ambient.rgb * frame.ambient.w;
-    } else {
-        let outdoor = max(frame.outdoor_ambient.rgb, frame.ambient.rgb);
-        ambient = select(outdoor, frame.ambient.rgb, frame.outdoor_ambient.w < 0.5) * frame.ambient.w;
-    }
+    let outdoor = max(frame.outdoor_ambient.rgb, frame.ambient.rgb);
+    ambient = select(outdoor, frame.ambient.rgb, frame.outdoor_ambient.w < 0.5) * frame.ambient.w;
     // EnvironmentDiffuseScale sky ambient, and the reference ambient cap.
     ambient = ambient + sky_irradiance(normal) * frame.atmosphere_params.y;
     return min(ambient, vec3<f32>(frame.lighting_params.w)) + shift;

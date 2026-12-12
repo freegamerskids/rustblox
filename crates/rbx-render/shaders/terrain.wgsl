@@ -170,16 +170,13 @@ fn ambient_irradiance(normal: vec3<f32>) -> vec3<f32> {
             + frame.color_shift_bottom.rgb * max(-normal.y, 0.0))
         * 0.25;
     var ambient: vec3<f32>;
-    if technology == 0 || technology == 2 {
-        ambient = frame.ambient.rgb * frame.ambient.w;
-    } else {
-        let base = select(
-            max(frame.outdoor_ambient.rgb, frame.ambient.rgb),
-            frame.ambient.rgb,
-            frame.outdoor_ambient.w < 0.5,
-        );
-        ambient = base * frame.ambient.w;
-    }
+    // Every lighting tier uses the same indoor/outdoor ambient split.
+    let base = select(
+        max(frame.outdoor_ambient.rgb, frame.ambient.rgb),
+        frame.ambient.rgb,
+        frame.outdoor_ambient.w < 0.5,
+    );
+    ambient = base * frame.ambient.w;
     ambient = ambient + sky_irradiance(normal) * frame.atmosphere_params.y;
     return min(ambient, vec3<f32>(frame.lighting_params.w)) + shift;
 }
