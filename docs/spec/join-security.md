@@ -767,6 +767,24 @@ concatenates framed messages) or log `(stream_id, offset, payload)` per QUIC
 stream frame, so the 2039-byte message is reassembled by offset rather than by
 allocation order.
 
+Two cheaper captures were tried on 2026-12-13 and are recorded so they are not
+repeated:
+
+* **Exact-size `memcpy`.** No copy of 2026, 2029, 2030, 2039 or 2040 bytes was
+  observed in any official run. The message is assembled from ~1152-byte read
+  buffers in a loop, so the program never appears as one `memcpy`.
+* **Heap memory scan.** An `LD_PRELOAD` thread scanned every read-write map
+  (up to 800 MB, eight passes at ~4 s intervals) for a framed message
+  (`80 00 len len 9b`) and for a bare `9b` body with a plausible length. The
+  framed scan found only two false positives (`len 3982`, garbage fields) and
+  never the real 2039-byte frame; the bare scan produced thousands of false
+  positives (machine code such as `9b 07 00 00 48 85 …`) and no `len == 2026`
+  candidate. The message is consumed and freed long before a coarse scan.
+
+A working capture must therefore hold the receive path: either the
+`recv_stream_data` callback (`(stream_id, offset, payload)` per frame) or the
+frame-assembly loop, sampled per message rather than per second.
+
 ### 4.2 What the program is (LOW — public reports only)
 
 Public research (S4 and the write-ups it cites) reports that the program is
