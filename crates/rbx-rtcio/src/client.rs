@@ -798,13 +798,61 @@ fn hex(bytes: &[u8]) -> String {
 
 async fn watch_closed(connection: quinn::Connection, events: InboundSender) {
     let error = connection.closed().await;
+    let application_code = match &error {
+        quinn::ConnectionError::ApplicationClosed(close) => Some(close.error_code.into_inner()),
+        _ => None,
+    };
+    let detail = describe_close(&error);
+    log::warn!("rbx-rtcio: QUIC connection closed: {detail}");
     let _ = events.send_lifecycle(RtcioEvent::ConnectionClosed {
-        application_code: match &error {
-            quinn::ConnectionError::ApplicationClosed(close) => Some(close.error_code.into_inner()),
-            _ => None,
-        },
-        reason: error.to_string(),
+        application_code,
+        reason: detail,
     });
+}
+
+/// Renders a [`quinn::ConnectionError`] with every wire field.
+///
+/// The transport form carries an error code, the frame type that tripped it and
+/// the peer's reason bytes; the application form carries the peer's
+/// application code and reason bytes. Quinn's own `Display` prints the
+/// application code, but a transport close only prints its bare number, so the
+/// code, its hexadecimal form, the frame and the reason are spelled out here.
+fn describe_close(error: &quinn::ConnectionError) -> String {
+    use quinn::ConnectionError as E;
+    match error {
+        E::ConnectionClosed(close) => format!(
+            "peer transport close code {} (0x{:x}) frame {} reason {:?}",
+            close.error_code,
+            u64::from(close.error_code),
+            close
+                .frame_type
+                .map_or_else(|| "none".to_owned(), |frame| frame.to_string()),
+            close.reason
+        ),
+        E::ApplicationClosed(close) => format!(
+            "peer application close code {} (0x{:x}) domain 0x{:x} reason-word 0x{:x} \
+             reason {:?}",
+            close.error_code,
+            close.error_code.into_inner(),
+            (close.error_code.into_inner() >> 32) as u32,
+            close.error_code.into_inner() as u32,
+            String::from_utf8_lossy(&close.reason)
+        ),
+        E::TransportError(transport) => format!(
+            "transport error code {} (0x{:x}) frame {} reason {:?}",
+            transport.code,
+            u64::from(transport.code),
+            transport
+                .frame
+                .map_or_else(|| "none".to_owned(), |frame| frame.to_string()),
+            transport.reason
+        ),
+        E::VersionMismatch => "peer does not implement a supported version".to_owned(),
+        E::Reset => "reset by peer".to_owned(),
+        E::TimedOut => "timed out".to_owned(),
+        E::LocallyClosed => "closed locally".to_owned(),
+        E::CidsExhausted => "connection ids exhausted".to_owned(),
+    }
 }
 
 #[cfg(test)]

@@ -49,6 +49,14 @@ pub(crate) struct EnvelopeSocket {
     /// millisecond before quinn sees the next datagram, so a control message
     /// followed by `CONNECTION_CLOSE` in the same batch is not discarded.
     drain: bool,
+    /// Whether every outbound datagram is logged.
+    ///
+    /// `RUSTBLOX_RTCIO_IO_LOG=1` reports the wire length and destination of
+    /// each datagram handed to the kernel, plus every send error. A datagram
+    /// that quinn reports as sent but that the edge never acknowledges is
+    /// either lost on the path or never left this process, and this knob tells
+    /// the two apart.
+    log_io: bool,
 }
 
 /// One unwrapped inbound datagram waiting for quinn.
@@ -68,6 +76,7 @@ impl EnvelopeSocket {
             pending: Mutex::new(VecDeque::new()),
             yield_once: AtomicBool::new(false),
             drain: std::env::var_os("RUSTBLOX_RTCIO_DRAIN").is_some(),
+            log_io: std::env::var_os("RUSTBLOX_RTCIO_IO_LOG").is_some(),
         }
     }
 
@@ -97,6 +106,34 @@ impl EnvelopeSocket {
         self.yield_once.store(true, Ordering::Release);
         1
     }
+
+    /// Hands one enveloped datagram to the inner socket.
+    fn send_one(&self, transmit: &Transmit<'_>, datagram: &[u8]) -> io::Result<()> {
+        if self.log_io {
+            log::debug!(
+                "rbx-rtcio: tx datagram len={} to={}",
+                datagram.len(),
+                transmit.destination
+            );
+        }
+        let result = self.inner.try_send(&Transmit {
+            destination: transmit.destination,
+            ecn: transmit.ecn,
+            contents: datagram,
+            segment_size: None,
+            src_ip: transmit.src_ip,
+        });
+        if let Err(error) = &result
+            && self.log_io
+        {
+            log::warn!(
+                "rbx-rtcio: tx datagram len={} to={} failed: {error}",
+                datagram.len(),
+                transmit.destination
+            );
+        }
+        result
+    }
 }
 
 impl fmt::Debug for EnvelopeSocket {
@@ -124,26 +161,14 @@ impl AsyncUdpSocket for EnvelopeSocket {
                 for datagram in transmit.contents.chunks(segment) {
                     scratch.clear();
                     self.envelope.wrap(datagram, &mut scratch);
-                    self.inner.try_send(&Transmit {
-                        destination: transmit.destination,
-                        ecn: transmit.ecn,
-                        contents: &scratch,
-                        segment_size: None,
-                        src_ip: transmit.src_ip,
-                    })?;
+                    self.send_one(transmit, &scratch)?;
                 }
                 Ok(())
             }
             _ => {
                 scratch.clear();
                 self.envelope.wrap(transmit.contents, &mut scratch);
-                self.inner.try_send(&Transmit {
-                    destination: transmit.destination,
-                    ecn: transmit.ecn,
-                    contents: &scratch,
-                    segment_size: None,
-                    src_ip: transmit.src_ip,
-                })
+                self.send_one(transmit, &scratch)
             }
         }
     }
