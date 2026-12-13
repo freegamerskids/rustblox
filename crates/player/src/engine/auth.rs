@@ -57,17 +57,17 @@ fn matrix_var(name: &str) -> Option<String> {
     std::env::var(format!("RUSTBLOX_MATRIX_{name}")).ok()
 }
 
-/// The platform/product pair for the `0x90` document or the `0x8A` ticket.
+/// The platform/product pair the join advertises.
 ///
-/// The default reproduces the existing fields; `RUSTBLOX_MATRIX_PLATFORM`
-/// selects the Windows, Android or rustblox spellings.
-fn matrix_platform(document: bool) -> (&'static str, &'static str) {
+/// The official desktop client reports the same pair in the `0x90` document
+/// and in the `0x8A` ticket, so one function feeds both: a mismatch between
+/// them is a fingerprint no official client produces. `PLATFORM` selects the
+/// Windows, Android or rustblox spellings for a probe.
+fn matrix_platform() -> (&'static str, &'static str) {
     match matrix_var("PLATFORM").as_deref() {
-        Some("windows") => ("Windows", "Client"),
         Some("android") => ("Android", "Client"),
         Some("rustblox") => ("rustblox", "rustblox"),
-        _ if document => ("Windows", "Client"),
-        _ => ("rustblox", "rustblox"),
+        _ => ("Windows", "Client"),
     }
 }
 
@@ -784,7 +784,7 @@ impl PlaceJoin {
             "ClientVersion".to_owned(),
             json!(matrix_client_version(self.rcc_version.as_deref())),
         );
-        let (platform, product) = matrix_platform(true);
+        let (platform, product) = matrix_platform();
         map.insert("Platform".to_owned(), json!(platform));
         map.insert("ProductName".to_owned(), json!(product));
         let join_data = {
@@ -3351,7 +3351,23 @@ fn client_config_from_ticket(ticket: &PlaceTicket) -> Result<ClientConfig, LiveJ
     {
         return Err(LiveJoinError::MissingMetadata("SessionId"));
     }
-    let (platform, product_name) = matrix_platform(false);
+    let (platform, product_name) = matrix_platform();
+    // The `0x8A` self-check pair is derived from the ticket
+    // (`mix32(XXH32(ticket, 1))` and that word plus `0xF4520FF3`). HASH=raw
+    // writes the unmixed XXH32 word instead, and HASH=seed fills the
+    // `crypto_hash` string with the recovered 32-byte mixer seed, so a live
+    // probe can tell which shape the server validates.
+    let raw_words = || {
+        let hash = u64::from(rbx_net::roblox::build_security::xxh32(ticket.as_bytes(), 1));
+        (hash, hash.wrapping_add(0xF452_0FF3))
+    };
+    let seed = || rbx_net::roblox::build_security::crypto_hash_seed(ticket.as_bytes()).to_vec();
+    let (ticket_hash_words, crypto_hash) = match matrix_var("HASH").as_deref() {
+        Some("raw") => (Some(raw_words()), None),
+        Some("seed") => (None, Some(seed())),
+        Some("seedraw") => (Some(raw_words()), Some(seed())),
+        _ => (None, None),
+    };
     let place_nonce = match matrix_var("NONCE").as_deref() {
         Some("0" | "none") => None,
         // A 6-byte varint probes whether the edge validates the nonce value
@@ -3372,6 +3388,8 @@ fn client_config_from_ticket(ticket: &PlaceTicket) -> Result<ClientConfig, LiveJ
         product_name: product_name.as_bytes().to_vec(),
         session_id,
         client_info: ClientInfo::new(join_data),
+        ticket_hash_words,
+        crypto_hash,
         place_nonce,
         spawn_before_ticket: matrix_var("ORDER").as_deref() == Some("spawn-first"),
         ..ClientConfig::default()
