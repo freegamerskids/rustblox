@@ -16,7 +16,7 @@
 
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -30,6 +30,7 @@ use crate::channel::{CHANNEL_HEADER_LEN, ChannelHeader, MessageFramer, write_mes
 use crate::config::ClientConfig;
 use crate::envelope::EdgeEnvelope;
 use crate::error::RtcioError;
+use crate::inbound::{InboundReceiver, InboundSender, RecvOutcome, TrySend, inbound_channel};
 use crate::socket::EnvelopeSocket;
 use crate::tls::PinnedServerCertVerifier;
 
@@ -346,19 +347,18 @@ impl RtcioConnection {
 
     /// Wait up to `timeout` for the next event.
     ///
-    /// Returns `Ok(None)` when the timeout elapses and an error only when the
-    /// event stream itself is gone. Only one consumer may call this at a
-    /// time; the lock is held while waiting.
+    /// Events are delivered in FIFO order from a bounded queue (rtcio-app
+    /// §16.3–§16.4). A reliable stream waits for room when the queue is full,
+    /// so a slow consumer applies backpressure to the peer; an unreliable
+    /// datagram is dropped instead. Channel and connection lifecycle events
+    /// are always queued. Returns `Ok(None)` when the timeout elapses and an
+    /// error only when the event stream itself is gone. Only one consumer may
+    /// call this at a time.
     pub fn recv(&self, timeout: Duration) -> Result<Option<RtcioEvent>, RtcioError> {
-        let events = self
-            .shared
-            .events
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match events.recv_timeout(timeout) {
-            Ok(event) => Ok(Some(event)),
-            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RtcioError::ConnectionClosed(
+        match self.shared.events.recv(timeout) {
+            RecvOutcome::Event(event) => Ok(Some(event)),
+            RecvOutcome::Timeout => Ok(None),
+            RecvOutcome::Closed => Err(RtcioError::ConnectionClosed(
                 "the transport event stream ended".to_owned(),
             )),
         }
@@ -397,6 +397,9 @@ impl RtcioConnection {
 impl Drop for RtcioConnection {
     fn drop(&mut self) {
         let _ = self.shared.commands.send(Command::Shutdown);
+        // Wake reliable readers waiting for queue room and stop new events
+        // before the transport thread is joined.
+        self.shared.events.close();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -407,7 +410,7 @@ impl Drop for RtcioConnection {
 struct Shared {
     commands: tokio_mpsc::UnboundedSender<Command>,
     connection: quinn::Connection,
-    events: Mutex<Receiver<RtcioEvent>>,
+    events: InboundReceiver,
 }
 
 /// Work for the transport thread's command loop.
@@ -467,7 +470,7 @@ fn run(
             Err(_elapsed) => return Err(RtcioError::Timeout),
         };
 
-        let (events, event_rx) = mpsc::channel();
+        let (events, event_rx) = inbound_channel();
         tokio::spawn(read_datagrams(connection.clone(), events.clone()));
         tokio::spawn(accept_streams(connection.clone(), events.clone()));
         tokio::spawn(accept_uni_streams(connection.clone(), events.clone()));
@@ -476,7 +479,7 @@ fn run(
         let shared = Arc::new(Shared {
             commands: command_sender,
             connection: connection.clone(),
-            events: Mutex::new(event_rx),
+            events: event_rx,
         });
         if ready.send(Ok(shared)).is_err() {
             return Ok(());
@@ -499,6 +502,7 @@ fn run(
                 }
             }
         }
+        drop(events);
         drop(endpoint);
         Ok(())
     })
@@ -605,7 +609,7 @@ async fn open_stream(
     connection: quinn::Connection,
     app: u8,
     channel: u32,
-    events: Sender<RtcioEvent>,
+    events: InboundSender,
 ) -> Result<tokio_mpsc::Sender<StreamMsg>, RtcioError> {
     let (mut send, recv) = connection
         .open_bi()
@@ -640,7 +644,7 @@ async fn read_stream(
     app: u8,
     channel: u32,
     stream: u64,
-    events: Sender<RtcioEvent>,
+    events: InboundSender,
 ) {
     let mut framer = MessageFramer::new();
     let mut chunk = vec![0u8; READ_CHUNK];
@@ -659,14 +663,17 @@ async fn read_stream(
                 framer.push(&chunk[..count]);
                 while let Some(message) = framer.next_message() {
                     let data = message.to_vec();
-                    if events
-                        .send(RtcioEvent::ReliableData {
+                    // Waiting here leaves the rest of the stream in QUIC's
+                    // receive window, so a slow consumer pushes back on the
+                    // peer instead of growing this queue without bound.
+                    if !events
+                        .send_payload(RtcioEvent::ReliableData {
                             app,
                             channel,
                             stream,
                             data,
                         })
-                        .is_err()
+                        .await
                     {
                         return;
                     }
@@ -681,24 +688,24 @@ async fn read_stream(
             Err(_) => break,
         }
     }
-    let _ = events.send(RtcioEvent::ReliableClosed {
+    let _ = events.send_lifecycle(RtcioEvent::ReliableClosed {
         app,
         channel,
         stream,
     });
 }
 
-async fn read_datagrams(connection: quinn::Connection, events: Sender<RtcioEvent>) {
+async fn read_datagrams(connection: quinn::Connection, events: InboundSender) {
     while let Ok(datagram) = connection.read_datagram().await {
         match ChannelHeader::decode_prefix(datagram.as_ref()) {
             Some((header, payload)) => {
-                let event = RtcioEvent::Datagram {
-                    app: header.app,
-                    channel: header.channel,
-                    payload: payload.to_vec(),
-                };
-                if events.send(event).is_err() {
-                    break;
+                let len = payload.len();
+                match events.try_send_datagram(header.app, header.channel, payload) {
+                    TrySend::Queued => {}
+                    TrySend::Full => log::debug!(
+                        "rbx-rtcio: inbound receive queue is full; dropped a {len}-byte DATAGRAM"
+                    ),
+                    TrySend::Closed => break,
                 }
             }
             None => log::debug!(
@@ -709,7 +716,7 @@ async fn read_datagrams(connection: quinn::Connection, events: Sender<RtcioEvent
     }
 }
 
-async fn accept_streams(connection: quinn::Connection, events: Sender<RtcioEvent>) {
+async fn accept_streams(connection: quinn::Connection, events: InboundSender) {
     while let Ok((send, mut recv)) = connection.accept_bi().await {
         let events = events.clone();
         let stream = recv.id().index();
@@ -722,14 +729,11 @@ async fn accept_streams(connection: quinn::Connection, events: Sender<RtcioEvent
                 log::debug!("rbx-rtcio: peer stream without a valid RtcIo channel header");
                 return;
             };
-            if events
-                .send(RtcioEvent::ChannelOpened {
-                    app: header.app,
-                    channel: header.channel,
-                    stream,
-                })
-                .is_err()
-            {
+            if !events.send_lifecycle(RtcioEvent::ChannelOpened {
+                app: header.app,
+                channel: header.channel,
+                stream,
+            }) {
                 return;
             }
             read_stream(recv, header.app, header.channel, stream, events).await;
@@ -743,7 +747,7 @@ async fn accept_streams(connection: quinn::Connection, events: Sender<RtcioEvent
 /// The live edge answers each client channel on its own unidirectional
 /// stream: the 7-byte RtcIo channel header, then size-prefixed messages. The
 /// client-initiated bidirectional stream carries only the client's direction.
-async fn accept_uni_streams(connection: quinn::Connection, events: Sender<RtcioEvent>) {
+async fn accept_uni_streams(connection: quinn::Connection, events: InboundSender) {
     log::debug!("rbx-rtcio: waiting for server uni streams");
     while let Ok(mut recv) = connection.accept_uni().await {
         log::debug!("rbx-rtcio: server uni stream opened");
@@ -768,14 +772,11 @@ async fn accept_uni_streams(connection: quinn::Connection, events: Sender<RtcioE
             header.app,
             header.channel
         );
-        if events
-            .send(RtcioEvent::ChannelOpened {
-                app: header.app,
-                channel: header.channel,
-                stream,
-            })
-            .is_err()
-        {
+        if !events.send_lifecycle(RtcioEvent::ChannelOpened {
+            app: header.app,
+            channel: header.channel,
+            stream,
+        }) {
             return;
         }
         let events = events.clone();
@@ -795,9 +796,9 @@ fn hex(bytes: &[u8]) -> String {
     text
 }
 
-async fn watch_closed(connection: quinn::Connection, events: Sender<RtcioEvent>) {
+async fn watch_closed(connection: quinn::Connection, events: InboundSender) {
     let error = connection.closed().await;
-    let _ = events.send(RtcioEvent::ConnectionClosed {
+    let _ = events.send_lifecycle(RtcioEvent::ConnectionClosed {
         application_code: match &error {
             quinn::ConnectionError::ApplicationClosed(close) => Some(close.error_code.into_inner()),
             _ => None,

@@ -69,9 +69,8 @@ const RTCIO_ERROR_CHARS: usize = 1024;
 /// mirrors the client flag `UseRbxTransportClient` (default 1,
 /// `docs/spec/net-transport-roblox.md` §5.6b). Every live Game Join carries
 /// the NetStack fields; a synthetic join without them fails `Auto` with a
-/// typed error. `RakNet` keeps the pre-RbxTransport UDP edge, and `Rtcio` is
-/// the same choice named explicitly (the `join` command uses it for the live
-/// handshake probe).
+/// typed error. `RakNet` keeps the pre-RbxTransport UDP edge, and `Rtcio`
+/// selects RbxTransport explicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TransportChoice {
     /// Prefer RbxTransport when the join advertises it.
@@ -305,7 +304,7 @@ pub struct PendingJoin {
     payloads: Rc<RefCell<Vec<LiveMessage>>>,
     join_data_end: Rc<Cell<bool>>,
     now_ms: u64,
-    failure: Option<LiveError>,
+    failed: bool,
     player_scripts: Option<rbx_coregui::player_scripts::PlayerScriptsSource>,
     character_scripts: Option<super::CharacterScriptsSource>,
 }
@@ -407,7 +406,7 @@ impl PendingJoin {
             payloads,
             join_data_end,
             now_ms: 0,
-            failure: None,
+            failed: false,
             player_scripts: None,
             character_scripts: None,
         })
@@ -415,39 +414,83 @@ impl PendingJoin {
 
     /// Advances the session by the caller's clock.
     ///
-    /// A rejection, disconnect or unsupported challenge is returned as a
-    /// typed error and remembered, so later calls keep failing instead of
-    /// looping until a timeout.
+    /// A local deadline, rejection, disconnect or unsupported challenge is
+    /// returned as a typed error and remembered, so later calls keep failing
+    /// instead of looping until a timeout.
     pub fn poll(&mut self, now_ms: u64) -> Result<Vec<ClientEvent>, LiveError> {
-        if self.failure.is_some() {
-            return Err(self.failure.take().unwrap_or(LiveError::NotJoined));
+        if self.failed {
+            return Err(LiveError::NotJoined);
         }
         self.now_ms = now_ms;
-        let events = self.session.poll(now_ms).map_err(LiveError::Session)?;
-        for event in &events {
+        let mut events = self.session.poll(now_ms).map_err(LiveError::Session)?;
+        if let Some(error) = Self::join_failure(&mut events) {
+            self.failed = true;
+            return Err(error);
+        }
+        Ok(events)
+    }
+
+    // A rejection and its transport close can arrive in the same poll. The
+    // close attributes the rejection: `rbx-net` synthesises
+    // `Rejected(Timeout)` at its own join deadline and closes locally, a peer
+    // rejects over `Remote`, and an idle transport closes as `Timeout`
+    // (`docs/spec/rtcio-app.md` §16.5). Keep the rejection and its kick text
+    // for the peer case.
+    fn join_failure(events: &mut [ClientEvent]) -> Option<LiveError> {
+        let mut disconnect = None;
+        let mut rejection = None;
+        for event in events {
             match event {
                 ClientEvent::Rejected {
-                    rejection,
+                    rejection: rejected,
                     kick_message,
                 } => {
-                    self.failure = Some(LiveError::Rejected {
-                        rejection: *rejection,
-                        kick_message: kick_message.clone(),
-                    });
+                    if rejection.is_none() {
+                        rejection = Some((*rejected, kick_message.take()));
+                    }
                 }
-                ClientEvent::Disconnected(reason) => {
-                    self.failure = Some(LiveError::Disconnected(reason.clone()));
-                }
-                ClientEvent::Challenge(_) => {
-                    self.failure = Some(LiveError::ChallengeUnsupported);
+                ClientEvent::Disconnected(reason) => disconnect = Some(reason),
+                ClientEvent::Challenge(_) => return Some(LiveError::ChallengeUnsupported),
+                _ => {}
+            }
+        }
+        if let Some((rejection, kick_message)) = rejection {
+            return Some(Self::attribute_rejection(
+                rejection,
+                kick_message,
+                disconnect.as_deref(),
+            ));
+        }
+        disconnect.map(|reason| LiveError::Disconnected(reason.clone()))
+    }
+
+    /// Attributes one [`ClientEvent::Rejected`] to the close in its batch.
+    ///
+    /// A local deadline is an orderly local close, a peer rejection closes
+    /// remotely, and an idle transport closes with
+    /// [`DisconnectReason::Timeout`]. Only the remote case carries a server
+    /// rejection, so a local deadline becomes [`LiveError::Timeout`] and an
+    /// idle transport stays [`LiveError::Disconnected`]. A kick message is
+    /// peer text, so a rejection carrying one is kept even when its close is
+    /// local.
+    fn attribute_rejection(
+        rejection: JoinRejection,
+        kick_message: Option<String>,
+        disconnect: Option<&DisconnectReason>,
+    ) -> LiveError {
+        if rejection == JoinRejection::Timeout && kick_message.is_none() {
+            match disconnect {
+                Some(DisconnectReason::Local { .. }) => return LiveError::Timeout,
+                Some(DisconnectReason::Timeout) => {
+                    return LiveError::Disconnected(DisconnectReason::Timeout);
                 }
                 _ => {}
             }
         }
-        if let Some(error) = self.failure.take() {
-            return Err(error);
+        LiveError::Rejected {
+            rejection,
+            kick_message,
         }
-        Ok(events)
     }
 
     /// Whether the application join completed.
@@ -851,6 +894,16 @@ impl LiveClient {
     /// The network receive row runs before `PreAnimation`; the send row runs
     /// after `Heartbeat`, as `docs/spec/frame-pipeline.md` requires.
     pub fn advance(&mut self, seconds: f64) {
+        self.advance_profiled(seconds, None);
+    }
+
+    /// Advances the same live clock and content queue for headless frames,
+    /// whether or not the frame driver is collecting timings.
+    pub(crate) fn advance_profiled(
+        &mut self,
+        seconds: f64,
+        phases: Option<&mut super::EngineFramePhases>,
+    ) {
         let millis = if seconds.is_finite() && seconds > 0.0 {
             (seconds * 1000.0).round().clamp(0.0, u64::MAX as f64) as u64
         } else {
@@ -862,7 +915,7 @@ impl LiveClient {
             let dom = self.engine.context().dom();
             drain_content_changes(changes, &dom, content);
         }
-        self.engine.advance(seconds);
+        self.engine.advance_profiled(seconds, phases);
     }
 
     /// Advances `frames` frames of `seconds` each.
@@ -2421,6 +2474,10 @@ impl EdgeEnvelope for TraceEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rbx_net::roblox::{
+        ClientConfig, MemoryTransport, ServerConfig, ServerSession, TicketRequest, TicketVerdict,
+        TicketVerifier, VerifiedIdentity,
+    };
 
     #[test]
     fn a_relay_and_token_select_the_udmux_endpoint() {
@@ -2453,6 +2510,208 @@ mod tests {
             }
         );
         assert!(rupp.is_none());
+    }
+
+    #[test]
+    fn a_transport_close_does_not_hide_the_join_rejection() {
+        let mut events = [
+            ClientEvent::Rejected {
+                rejection: JoinRejection::BadHash,
+                kick_message: Some("ticket rejected".into()),
+            },
+            ClientEvent::Disconnected(DisconnectReason::Remote { reason: Some(257) }),
+        ];
+        assert!(matches!(
+            PendingJoin::join_failure(&mut events),
+            Some(LiveError::Rejected {
+                rejection: JoinRejection::BadHash,
+                kick_message: Some(message),
+            }) if message == "ticket rejected"
+        ));
+        assert!(matches!(
+            PendingJoin::join_failure(&mut events[1..]),
+            Some(LiveError::Disconnected(DisconnectReason::Remote {
+                reason: Some(257)
+            }))
+        ));
+    }
+
+    #[test]
+    fn a_local_deadline_close_is_a_timeout_not_a_rejection() {
+        let mut events = [
+            ClientEvent::Rejected {
+                rejection: JoinRejection::Timeout,
+                kick_message: None,
+            },
+            ClientEvent::Disconnected(DisconnectReason::Local {
+                reason: Some(JoinRejection::Timeout.reason_code()),
+            }),
+        ];
+        assert!(matches!(
+            PendingJoin::join_failure(&mut events),
+            Some(LiveError::Timeout)
+        ));
+    }
+
+    #[test]
+    fn a_remote_timeout_code_is_still_a_server_rejection() {
+        let mut events = [
+            ClientEvent::Rejected {
+                rejection: JoinRejection::Timeout,
+                kick_message: None,
+            },
+            ClientEvent::Disconnected(DisconnectReason::Remote {
+                reason: Some(JoinRejection::Timeout.reason_code()),
+            }),
+        ];
+        assert!(matches!(
+            PendingJoin::join_failure(&mut events),
+            Some(LiveError::Rejected {
+                rejection: JoinRejection::Timeout,
+                kick_message: None,
+            })
+        ));
+    }
+
+    #[test]
+    fn a_kick_message_survives_a_local_deadline_close() {
+        let mut events = [
+            ClientEvent::Rejected {
+                rejection: JoinRejection::Timeout,
+                kick_message: Some("server says no".into()),
+            },
+            ClientEvent::Disconnected(DisconnectReason::Local {
+                reason: Some(JoinRejection::Timeout.reason_code()),
+            }),
+        ];
+        assert!(matches!(
+            PendingJoin::join_failure(&mut events),
+            Some(LiveError::Rejected {
+                rejection: JoinRejection::Timeout,
+                kick_message: Some(message),
+            }) if message == "server says no"
+        ));
+    }
+
+    /// A [`PendingJoin`] over an in-memory transport pair with the caller's
+    /// application join budget. A server session stays unpolled until the
+    /// caller polls it, so delivery and timers are fully deterministic.
+    fn pending_over_memory(
+        join_timeout_ms: u64,
+        verifier: Box<dyn TicketVerifier>,
+    ) -> (PendingJoin, ServerSession) {
+        let (client_transport, server_transport) = MemoryTransport::pair(7);
+        let session = ClientSession::new(
+            Box::new(client_transport),
+            MemoryTransport::SERVER,
+            0x0123_4567_89AB_CDEF,
+            ClientConfig {
+                ticket: b"TICKET".to_vec(),
+                player_id: 9,
+                join_timeout_ms,
+                ..ClientConfig::default()
+            },
+        );
+        let server = ServerSession::new(
+            Box::new(server_transport),
+            0x0FED_CBA9_8765_4321,
+            ServerConfig::default(),
+            verifier,
+        );
+        let pending = PendingJoin {
+            session,
+            place_id: 123,
+            player_id: 9,
+            payloads: Rc::new(RefCell::new(Vec::new())),
+            join_data_end: Rc::new(Cell::new(false)),
+            now_ms: 0,
+            failed: false,
+            player_scripts: None,
+            character_scripts: None,
+        };
+        (pending, server)
+    }
+
+    fn accepting_verifier() -> Box<dyn TicketVerifier> {
+        Box::new(|request: &TicketRequest<'_>| {
+            TicketVerdict::Accepted(VerifiedIdentity {
+                player_id: request.player_id,
+            })
+        })
+    }
+
+    fn rejecting_verifier() -> Box<dyn TicketVerifier> {
+        Box::new(|_: &TicketRequest<'_>| TicketVerdict::Rejected(JoinRejection::InvalidTicket))
+    }
+
+    /// Polls the in-memory pair one millisecond at a time until the client
+    /// reports `Connected`. The application join deadline starts that tick.
+    fn poll_until_connected(pending: &mut PendingJoin, server: &mut ServerSession) -> u64 {
+        for now in 1..=2_000 {
+            let _ = server.poll(now).expect("server poll");
+            let events = pending.poll(now).expect("client poll");
+            if events
+                .iter()
+                .any(|event| matches!(event, ClientEvent::Connected))
+            {
+                return now;
+            }
+        }
+        panic!("the client never connected");
+    }
+
+    #[test]
+    fn the_local_join_deadline_is_a_timeout_not_a_rejection() {
+        let (mut pending, mut server) = pending_over_memory(50, accepting_verifier());
+        let connected = poll_until_connected(&mut pending, &mut server);
+        let error = pending
+            .poll(connected + 50)
+            .expect_err("the local deadline must end the join");
+        assert!(matches!(error, LiveError::Timeout), "{error:?}");
+        assert_eq!(error.to_string(), "the live join timed out");
+        assert!(matches!(
+            pending.poll(connected + 51),
+            Err(LiveError::NotJoined)
+        ));
+    }
+
+    #[test]
+    fn a_remote_rejection_keeps_its_kick_text() {
+        let (mut pending, mut server) = pending_over_memory(30_000, rejecting_verifier());
+        let mut now = 0u64;
+        let error = loop {
+            now += 1;
+            let _ = server.poll(now).expect("server poll");
+            match pending.poll(now) {
+                Ok(_) => assert!(now < 2_000, "the rejection never arrived"),
+                Err(error) => break error,
+            }
+        };
+        assert!(
+            matches!(
+                &error,
+                LiveError::Rejected {
+                    rejection: JoinRejection::InvalidTicket,
+                    kick_message: Some(message),
+                } if message == "join ticket is invalid"
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_idle_transport_is_a_disconnect_not_a_server_rejection() {
+        let (mut pending, mut server) = pending_over_memory(30_000, accepting_verifier());
+        let connected = poll_until_connected(&mut pending, &mut server);
+        // Stop polling the server. RakNet's idle timer is shorter than the
+        // application join deadline and stays a transport observation.
+        let error = pending
+            .poll(connected + 10_000)
+            .expect_err("the idle transport must end the join");
+        assert!(
+            matches!(error, LiveError::Disconnected(DisconnectReason::Timeout)),
+            "{error:?}"
+        );
     }
 
     #[test]

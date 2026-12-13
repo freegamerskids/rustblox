@@ -257,8 +257,8 @@ player play <place> --headless [--size 1280x720] [--touch] \
   audio state. `--audio null` additionally renders the mix on the fixed frame
   clock, and `--audio-capture FILE.wav` records it as stereo 48 kHz PCM for
   deterministic assertions (`docs/spec/audio.md` 12.4).
-- **Live joins** are not supported headless; `--join` still opens the window
-  described in `docs/spec/player-play.md`.
+- **Live joins** use `player join <PLACE_ID> --headless` for offscreen
+  captures. `play --join` remains windowed (`docs/spec/player-play.md` §6).
 
 #### 3.6.1 Text timeline
 

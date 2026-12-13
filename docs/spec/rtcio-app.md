@@ -3,9 +3,9 @@
 Status: binary-recovered behavioural spec. Target pin: Android `libroblox.so`
 from `com.roblox.client` (`lib/x86_64/libroblox.so`, 118,268,784 bytes,
 BuildID `00ce2627eafafafe6257fdf5a544879fa2da7424`; the x86_64 split of the
-same 0.750 client family as the desktop pin `0.750.0.7502041`). Every claim
-below is either read out of that image (addresses given) or cross-checked
-against the live-proven transport facts in `docs/spec/quic-transport.md`.
+same 0.750 client family as the desktop pin `0.750.0.7502041`). Unless noted,
+addresses refer to Android. [§16](#16-macos-transport-behaviour) independently
+checks the macOS image. Live observations are identified separately.
 No pseudocode is reproduced; layouts and behaviour only.
 
 Scope: how a Rust client establishes the RtcIo application layer above
@@ -537,15 +537,10 @@ lengths are application/QUIC payload lengths, never contents.
 | 83 | server | 73-byte and 65-byte 1-RTT packets |
 | 84 | server | session event `Rejected { code: 257, reason: BadHash, kick_message: None }`, then `Disconnected` |
 
-`257` is the same `ConnectionError.DisconnectBadhash` code recorded in §8.2;
-the corrected nonce did not change it. No `0x93` feature reply, `0x81`
-globals, `0x97` schema, join data or kick text was delivered. The edge's
-application packets at 59 ms arrive after the client's join burst, so they
-are not the join reply that would have preceded it in a successful join.
-The nonce fix is therefore necessary for parity but not sufficient for
-acceptance; the rejecting check remains the join hash (BadHash) and the
-`EncryptedServerFields` session material is unavailable without the account's
-P-256 scalar (`join-ticket-encryption.md` §5.7).
+`257` is the `ConnectionError.DisconnectBadhash` code in §8.7. No feature
+reply, globals, schema, join data or kick text was delivered. The nonce
+change did not remove the rejection. Packet sizes and arrival times do not
+identify the contents of the earlier packets or the rejected field.
 
 ### 8.9 `0x90`/`0x92`/`0x8A` field provenance audit (2026-12-13)
 
@@ -589,14 +584,11 @@ derived from the mixer at `0x105aa0dc9`; the generator is `0x102e1aa90`. rustblo
 previously wrote the place id, which was synthesised; it now writes the
 official shape.
 
-**Verdict.** After the fix, every wire value on `0x90`/`0x8A` is either copied
-from the join response, a recorded build constant, or a value the client is
-supposed to generate (random nonce, platform strings). The only field still
-synthesised where the official client copies is the `SessionId` **after a
-ticket open**, and that is blocked on the P-256 scalar provenance
-(`join-ticket-encryption.md` §5.7), not on a value we could compute. The live
-`BadHash` rejection with the corrected nonce (§8.8) is therefore consistent
-with a server-side hash over the unmerged server fields.
+**Limit of this audit.** These are candidate field sources, not a comparison
+against a successful macOS game session. The presence of ticket processing
+in an image that also contains server code does not establish that the
+outbound game client runs it. In particular, the role of the session ID in
+the rejection is OPEN.
 
 ### 8.10 Live retry after the key-publication test (2026-12-13)
 
@@ -610,16 +602,11 @@ frames) were made after the join-ticket probing in
 | — | server | no 1-RTT application packet, no `0x93`/`0x81`/`0x97`, no close frame |
 | ~30,000 | client | `Disconnected(Local { reason: Some(520) })` |
 
-`520` is `JoinRejection::Timeout` (`0x0208`), i.e. the client's own join
-timeout, not an edge code; the edge never closed the connection in this run.
-The difference from the 84 ms `257` of §8.8 is environmental (the same code
-sent the same join burst) and is most likely edge-side rate limiting after the
-join probes, not a protocol change. No join data, schema or globals arrived in
-either run, so there is nothing new to decode. This does not change the
-acceptance analysis: `EncryptedServerFields` is still unopened (the account's
-ticket scalar is not available; `join-ticket-encryption.md` §5.8 keeps that
-open as issuer-provisioned material), and the `0x90` merge that would carry
-the server session id therefore does not happen.
+`520` is `JoinRejection::Timeout` (`0x0208`), the client's own deadline.
+No peer close was observed. Neither run delivered join data, schema or
+globals. This is not a second observation of the peer rejection in §8.8.
+Rate limiting is one hypothesis; the available evidence does not distinguish
+it from loss, receive-side issues or a peer waiting for more data.
 
 ## 9. Keys: exporter labels, install and use
 
@@ -841,8 +828,8 @@ A Rust client that wants to join over native `rbx-rtcio`:
 
 ## 15. Open questions
 
-1. The exact channel number the official client's first join packet uses
-   (0 or 1) — both are open before `connectionReady`.
+1. Which channel carries the official client's first game packet. The
+   two-channel readiness notification alone does not establish this (§16.1).
 2. Which validation causes the server's `DisconnectBadhash` (§8.7).
 3. Which disconnect reason values are used for each application close
    condition (the encoding itself is resolved in §5).
@@ -856,3 +843,156 @@ A Rust client that wants to join over native `rbx-rtcio`:
    deadline from other causes.
 7. Whether 0.750 wraps app-4 items in a `MegaReplicator` envelope.
    The channel-0 prefix test in §8.6 is not decisive.
+
+## 16. macOS transport behaviour
+
+Source: `RobloxPlayer` 0.750.0.7502041, Mach-O x86_64. Addresses below
+are unslid virtual addresses in that image, not offsets in the Android build.
+Evidence is from Biara call and data references, including references to
+diagnostics and the application name table. **HIGH** means the distinction is
+explicit in the image; **MED** means a supported behaviour inferred from
+related diagnostics and call sites. Neither implies a particular feature flag
+is enabled or a branch ran in a live session. No macOS packet capture was used.
+
+### 16.1 Which client is this?
+
+**HIGH.** The macOS application table at `0x1074e0950`, referenced at
+`0x1030ef47e`, `0x1030f213c` and `0x1030f22cb`, agrees with §6 on all nine
+entries, including control (0), replication (4) and the separate dummy service
+(6). The strings adjacent to the control name are *not* the enum in order:
+looking only there misses replication and security. A name in the table
+does not establish that the application is active.
+
+**HIGH.** The network client distinguishes transport selection, connection
+creation, channel availability and failure to open a send channel. The
+client connection site `0x1057bf256` refers through `0x104d8eca2` to the
+connection start at `0x104dc634c`, which references the channel opening
+operation at `0x104dc6170`. `0x104dc5a4c` and `0x104dc5c4e` distinguish a
+send attempted before channel readiness. This is separate from the server
+acceptance site `0x105972290` and dummy client sites `0x1057c0f56` and
+`0x1057c1192`.
+
+**MED.** A separate client interface supports buffering a message before
+channel open (`0x105a67964`), flushing pending messages on receive-channel
+availability (`0x105a687d4`, `0x105a69bec`), and reporting readiness of a
+pair of channels (`0x105a6901e`). A receive-open event can occur during the
+connection wait (`0x105a689b6`) or in ordinary event handling
+(`0x105a67a66`). Both flush sites refer to the same send operation as an
+immediate send. **No direct link from the replication start above to this
+two-channel policy was established.** It is not evidence that every game
+waits for two replies, that opening a channel admits a player, or that a
+particular channel carries the first game message.
+
+**HIGH for supported outcomes, OPEN for live policy.** Diagnostics distinguish
+fallback in both directions between RakNet and RbxTransport, success on the
+second transport, failure of both, and fallback unavailable. They retain the
+original failure separately from the later result (`0x1057c497a`,
+`0x1057c5004`, `0x1057c8574`, `0x1057c92a0`). Selection can also end with
+no transport (`0x1057bef13`). These are not evidence of automatic retries
+after an application rejection.
+
+### 16.2 What an acknowledgement means
+
+The macOS event catalogue (`0x10312c13a`) distinguishes handshake, stream
+acceptance, application control, flow control, acknowledgement, loss, stream
+close, application finish and connection close. These are local observations,
+not a list of messages to expect in a packet dump. §2 describes the handshake
+notification. In particular, keep the following observations separate:
+
+| Observation | What it establishes | macOS evidence |
+|---|---|---|
+| Acknowledged stream range | Transport progress for bytes at a stream offset, not application consumption | `0x103104802` (HIGH) |
+| Return data on a locally opened stream | The receive path recognises this as a channel acknowledgement; not every inbound stream is a reply of this kind | `0x1031062c8` (HIGH) |
+| Receive-channel open | A channel is available to the receiving side; this is also a client event, not proof of game acceptance | `0x105a689b6`, `0x105a67a66` (HIGH) |
+| Fragment or send completion | Per-fragment and per-send accounting are distinct. An unknown fragment, unknown send and a full completion queue have different diagnostics | `0x103166422`, `0x103107fd8` (HIGH) |
+
+In §8.7 the peer startup arrived on peer-created streams. That observation
+does not contradict the separate return-data case. Neither a stream ACK nor
+an application startup indicates that a world snapshot was delivered.
+
+### 16.3 Reliable streams and receive pressure
+
+* **HIGH:** accepting a stream is distinct from identifying a channel. A
+  receive can end with an incomplete header, a newly opened channel or a
+  graceful end (`0x10310371e`, `0x1031062c8`). A partial header is not by
+  itself a parse error. An unrecognised header, an out-of-range channel,
+  and a duplicate receive channel are distinct (`0x1031069a2`, `0x103107558`).
+* **HIGH:** send and receive registrations are directional. Duplicate opens
+  are distinguished per direction (`0x1030ff5c6`); opening on a failed
+  connection and failure of a deferred open also have distinct diagnostics
+  (`0x103111dda`, `0x103108ee4`). Send and receive close have independent
+  reasons (`0x1031018a4`, `0x103101dca`).
+* **MED:** the stream payload path distinguishes a full receive queue from a
+  stream parse failure (`0x103105aee`). A resume attempt can find the
+  channel still blocked (`0x1031057a6`, which references the same payload
+  handler). Do not count this as an unreliable packet drop. The receive
+  interface distinguishes an unknown channel from an empty queue, and
+  supports bounded reads with remaining-byte accounting (`0x1030ef81a`,
+  `0x1030effb4`).
+* **MED:** scheduling tracks priority, rescheduling and per-channel flow
+  window offsets (`0x10316011e`, `0x103160700`, `0x10316269e`,
+  `0x103162756`). These observations do not specify priority weights,
+  fairness, queue sizes or the actual window negotiated by a peer.
+
+### 16.4 Unreliable delivery and reassembly
+
+**HIGH.** An application channel and its datagram routing ID are not
+interchangeable. Both the application-level announcement handler
+(`0x1030f2f82`) and the compatibility control handler (`0x10310279c`)
+reference the same receive-registration checks (`0x1031021a0`). An
+application mismatch, an invalid channel, an already-open channel and
+reuse of an occupied routing ID are distinct failures. An announcement
+that cannot be sent has a send-channel close path (`0x1030eec0c`).
+This corroborates the *semantics* of §5, not a byte-for-byte comparison
+of the macOS and Android encodings.
+
+**HIGH.** One datagram is not necessarily one application message.
+`0x103107872` distinguishes a malformed header, unknown routing ID,
+uninitialised receive channel and delivery error. It references the
+reassembly path at `0x1031651a8`, which distinguishes expired fragments,
+invalid fragments and failed reconstruction. The reassembly byte budget
+can discard a fragment (`0x103164fac`); duplicate fragment IDs are
+recognised (`0x103166122`). Fragment acknowledgement tracking does not
+by itself prove retransmission or ordered delivery. The exact prefix,
+expiry interval and budget on a live session remain OPEN.
+
+**HIGH for distinct outcomes.** A full unreliable receive queue can drop
+one datagram. A separate aggregate receive limit accounts for both items
+and bytes across the connection and can abort it (`0x1030f1678`). A
+receive-channel count limit (`0x103160c0e`) is a third constraint. These
+are different failure scopes, not one generic packet-loss counter.
+
+### 16.5 Timers, paths and termination
+
+| Condition | Supported outcome (MED unless noted) | macOS evidence |
+|---|---|---|
+| Temporary address lookup failure | Distinguished from name not found; retry with delay is supported | `0x102bf8668` |
+| Socket buffer request fails | OS defaults can remain in use | `0x103187b2c`, `0x1031980e8` |
+| Socket cannot support path MTU discovery | A client path can disable discovery and limit payload size | `0x103187b2c`, `0x1031980e8` |
+| Oversized pending datagram | A datagram can be discarded without a stream-level success | `0x1031827c4` |
+| Path MTU exceeded or transient send failure | Connection can stay open; a transient failure can be followed by idle expiry rather than immediate close | `0x103199b2c` |
+| Candidate path incompatible with current socket resources, event loop or MTU discovery | Migration can be declined while the original path remains in use | `0x10318864e`, `0x103188e00` |
+| Connection timer expiry | Handshake timeout and idle expiry are distinct (HIGH) | `0x103183714` |
+| Channel has no application subscriber | A channel-only close is distinguished from a receive-initialisation failure that closes the connection | `0x1031069a2` |
+| Stream reset, stream close, stateless reset or connection close | Distinct notifications (HIGH); stream close alone does not establish connection close | `0x1031858d6`, `0x1031041d6`, `0x103186444`, `0x103103df0` |
+| Close completion | Synchronous, asynchronous, already closed and missing-reason cases exist; a missing reason is not a successful join | `0x1030fbf88`, `0x103110d1a`, `0x103111270`, `0x103103468`, `0x1030fbb60` |
+
+### 16.6 What can be measured
+
+**HIGH for available distinctions, not reporting cadence.** The transport
+reports separate timestamps for first queued send and receive, counts and
+bytes by priority, flow-control rejection versus messages larger than a
+window, split versus unsplit messages, resend backlog, ignored receive
+bytes, bytes in flight, smoothed RTT, RTT variation and packet loss
+(`0x102be9e96`). The network bandwidth report separately accounts for
+wire, payload, resent and ignored bytes (`0x10593a49e`). Receive-thread
+overload has separate CPU and arrival-rate indicators (`0x102bf3440`).
+Time since any received packet and time since the last *valid* received
+packet are different measurements (`0x102be463f`, `0x102be5c56`).
+
+Consequently UDP volume cannot measure replicated world size, and a quiet
+application does not establish that the socket received nothing. The
+explicit peer close in §8.7 and the local deadline in §8.10 are different
+observations. Neither identifies a failing validation field, proves rate
+limiting, or establishes a requirement for a client-held server decryption
+key.

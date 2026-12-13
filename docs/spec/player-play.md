@@ -929,10 +929,9 @@ through `client::run_join_headless`, the same `run_headless_host` loop as
 - The command prints the same `joined: place_id=… player_id=… peer_id=… mtu=…`
   line and tags output `[client1]`.
 
-The live transport now sends the sealed Open Connection Request 2, opens the
-sealed Reply 2 and switches to the steady AEAD (`join-security.md` sections
-1-2; `net-transport-roblox.md` 5.6a.1 records the capture-derived layout).
-The live edge still drops the sealed OCR2 because the official header and box
-carry a preauthentication token chain generated from the runtime Rupp token
-material and `PreAuthKey`; that generator is not specified yet. The headless path is complete and exercised by the local runner; it
-produces captures as soon as a live join completes.
+The headless client advances the network clock and processes changed content
+references on every frame, with or without `--profile-frames`. It checks that
+the session is still connected before rendering. A transport handshake alone
+does not start capture: the initial replica must be available. A local join
+deadline does not establish that the server rejected the client. See
+`rtcio-app.md` §§8.7–8.10 for the observed live outcomes.

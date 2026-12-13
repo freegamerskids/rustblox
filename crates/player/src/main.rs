@@ -116,8 +116,7 @@ Auth-ticket and join options:
                      is OPEN and this hook is for interop with supplied material
   --job <ID>         Join a specific server job
   --teleport         Mark the join as a teleport
-  --transport <MODE> auto, raknet or rtcio (default auto: RbxTransport, the
-                     client flag default; rtcio probes and reports handshake stages)
+  --transport <MODE> auto, raknet or rtcio (default auto: RbxTransport)
                      RtcIo knobs (environment): RUSTBLOX_RTCIO_ITEM_WRAPPER=1
                      (<type>:<seq>), RUSTBLOX_RTCIO_LOG_BYTES=1
   --join <ID>        Join this live place and run its client replica
@@ -556,54 +555,6 @@ fn execute_auth_ticket(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Probes the live RbxTransport edge and reports the furthest handshake stage.
-///
-/// This is what `join --transport rtcio` runs: the RtcIo application
-/// handshake is still OPEN (`docs/spec/quic-transport.md` §6.4), so the probe
-/// stops at the furthest of RUPP, QUIC Initial, Retry, TLS, ALPN, the
-/// exporter, a reliable channel and the first application bytes.
-fn execute_rtcio_probe(
-    ticket: &auth::PlaceTicket,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
-) -> Result<ExitCode, CliError> {
-    let report = engine::live::probe_rtcio(ticket, std::time::Duration::from_secs(3))
-        .map_err(CliError::Live)?;
-    write_rtcio_probe(&report, stdout, stderr)?;
-    if report.reached(engine::live::RtcioProbeStage::TlsEstablished) {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(2))
-    }
-}
-
-/// Writes the stages of one RbxTransport probe. Never writes a token or key.
-fn write_rtcio_probe(
-    report: &engine::live::RtcioProbeReport,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
-) -> Result<(), CliError> {
-    for attempt in &report.attempts {
-        writeln!(
-            stdout,
-            "rtcio: attempt sni={} token={}",
-            attempt.sni.as_str(),
-            attempt.token.as_str()
-        )
-        .map_err(CliError::Output)?;
-        for stage in &attempt.stages {
-            writeln!(stdout, "rtcio:   stage: {stage}").map_err(CliError::Output)?;
-        }
-        if let Some(error) = &attempt.error {
-            writeln!(stderr, "rtcio:   stopped: {error}").map_err(CliError::Output)?;
-        }
-    }
-    if let Some(stage) = report.furthest() {
-        writeln!(stdout, "rtcio: furthest stage: {stage}").map_err(CliError::Output)?;
-    }
-    Ok(())
-}
-
 /// Loads a caller-supplied join ticket scalar and opens the envelope.
 ///
 /// The scalar is never logged or stored beyond this call. A successful open
@@ -638,9 +589,6 @@ fn execute_join(
         .place_ticket(&credential, &options.target())
         .map_err(CliError::Auth)?;
     let ticket = apply_join_ticket_key(ticket, options.join_ticket_key.as_deref(), stdout)?;
-    if options.transport == TransportChoice::Rtcio {
-        return execute_rtcio_probe(&ticket, stdout, stderr);
-    }
     let content = live_content_host(
         None,
         true,
@@ -703,9 +651,6 @@ fn execute_join_headless(
         .place_ticket(&credential, &options.ticket.target())
         .map_err(CliError::Auth)?;
     let ticket = apply_join_ticket_key(ticket, options.ticket.join_ticket_key.as_deref(), stdout)?;
-    if options.ticket.transport == TransportChoice::Rtcio {
-        return execute_rtcio_probe(&ticket, stdout, stderr);
-    }
     let version = options
         .play
         .client_version

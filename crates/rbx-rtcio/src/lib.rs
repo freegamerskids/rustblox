@@ -31,6 +31,7 @@ pub mod config;
 pub mod envelope;
 pub mod error;
 
+mod inbound;
 mod socket;
 mod tls;
 

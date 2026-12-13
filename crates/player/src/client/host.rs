@@ -277,7 +277,7 @@ impl PlayHost for LiveClient {
         delta: f64,
         phases: Option<&mut crate::engine::EngineFramePhases>,
     ) {
-        self.engine_mut().advance_profiled(delta, phases);
+        LiveClient::advance_profiled(self, delta, phases);
     }
 
     fn health(&mut self) -> Result<(), PlayError> {

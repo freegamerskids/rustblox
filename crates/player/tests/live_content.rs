@@ -714,7 +714,8 @@ fn a_content_property_written_after_the_join_is_requested() {
         AssetFetchStatus::None,
         "the observer must not request inside the tree write"
     );
-    client.advance(DT);
+    // The headless frame driver uses this path even without a timing report.
+    player::client::PlayHost::advance_profiled(&mut client, DT, None);
     let input = client.engine_mut().build_frame_input(&settings());
     let part = input
         .scene

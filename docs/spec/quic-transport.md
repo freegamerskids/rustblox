@@ -36,12 +36,11 @@ QUIC/TLS handshake. The transport authenticates with:
 3. 32-byte directional keys exported from the TLS session
    (`EXPORTER-RBX-session-crypto-c2s` / `-s2c`) for the RtcIo layer.
 
-**Go/no-go: GO for a transport implementation, conditional on the application
-handshake.** We have not yet sent the game join (`0x8A`) over RtcIo or observed
-the first application bytes the official client sends. Everything up to and
-including the TLS handshake is proven live; the RtcIo app handshake and
-`0x8A` carriage are the remaining implementation risk. There is no evidence
-that this path needs key material we do not have.
+**Transport established; game acceptance unproven.** Subsequent runs reached
+RtcIo startup and attempted an application join. See
+[the live results](rtcio-app.md#87-corrected-startup-reliable-open-and-rejection)
+and [macOS transport behaviour](rtcio-app.md#16-macos-transport-behaviour).
+Transport readiness, channel availability and game admission are separate.
 
 | Claim | Confidence |
 |---|---|
@@ -440,10 +439,10 @@ TeamTestCoordinator
 UnknownApplication
 ```
 
-The numeric mapping is only partly known. The parser accepts app bytes 0..8.
-App 0 with channel id `0xffffffff` takes a special connection-initialisation
-path in the binary (MED). `RbxTransport_Control` is the likely control app, but
-its numeric id and the game-replication app id are OPEN.
+The list above is incomplete. The indexed macOS name table at `0x1074e0950`
+confirms the mapping in [RtcIo §6](rtcio-app.md#6-applications), including
+control (0) and replication (4). A recognised app number does not establish
+permission to open it.
 
 Control-event names (registered event names, not wire strings):
 
@@ -464,30 +463,20 @@ RbxTransport/RtcIo/Remote/AppFin
 RbxTransport/RtcIo/Remote/OpenUnreliableChannel
 ```
 
-These are application-level events/log names; their wire encoding is not yet
-captured.
+These are local event names, not a catalogue of serialised messages.
 
 ### 6.3 Unreliable channels (QUIC DATAGRAM)
 
-Unreliable channels use QUIC DATAGRAM frames. The binary parses a
-`wireChannelId` from each received datagram before dispatching to a channel;
-the exact prefix (one byte? varint?) and the `OpenUnreliableChannel` control
-payload are not yet captured. OPEN.
+Unreliable channels use QUIC DATAGRAM frames. The channel announcement
+is documented in `rtcio-app.md` §5. The separate per-datagram prefix is
+still OPEN. See §16.4 there for routing, fragmentation and queue limits.
 
 ### 6.4 Application handshake
 
-`Remote/Handshake` is the first application event. The binary flag
-`RtcIoTransportConnApi` and its `HandshakeCIDDiagnostics` variant indicate the
-handshake carries the QUIC connection identifiers / connection metadata. The
-transport is already authenticated by TLS and the RUPP token; no ticket or
-preauth record is visible in the TLS/QUIC handshake. The exact first payload,
-which app/channel carries it, and whether it carries the join ticket are OPEN.
-A live capture of the official client's first RtcIo bytes is the single most
-valuable missing experiment.
-
-Ordering: QUIC handshake → TLS 1.3 → RtcIo channel/handshake → application
-join. The `0x8A` join message is not part of the QUIC/TLS handshake and must
-not be sent before the RtcIo connection is established. MED.
+`Remote/Handshake` is a local notification of QUIC/TLS completion, not a
+separate RtcIo handshake packet. Its connection identifiers are diagnostic
+metadata. Application startup, channel acknowledgement and game admission
+are separate observations (`rtcio-app.md` §§2, 5, 16.2).
 
 ## 7. Authentication and the join message
 
@@ -581,7 +570,7 @@ required (PTO occurs on lossy flights). Immediate server-token adoption
 2. `join-security.md` §6.2 says the QUIC path is standard only up to HTTP/3
    and that a generic client cannot pass. For the native `rbx-rtcio` path, a
    stock QUIC/TLS client does complete the TLS handshake and receives 1-RTT
-   traffic; the unknown is the RtcIo application handshake, not the TLS edge.
+   traffic; this does not establish game admission.
 3. The certificate policy is a SHA-256 DER pin from `certHashes`, not a
    standard PKI/SAN check. `pubKey` is a separate 32-byte RPK-mode pin.
 4. The join token selection rule is transport-specific: RUPP uses
@@ -609,14 +598,12 @@ Start here; the first seven items are proven enough to implement today.
       against `certHashes` and ignores SAN/PKI; no client certificate.
 - [ ] Derive c2s/s2c 32-byte keys with the two exporter labels; install them
       as the RtcIo session crypto.
-- [ ] Capture the official client's first RtcIo stream/datagram and the
-      `Remote/Handshake` payload; then open the control app channel
-      (`06 01 <app> <channelId be32>`) and reproduce it.
+- [ ] Compare the official client's first stream and datagram with the
+      observed startup in `rtcio-app.md` §8.7.
 - [ ] Determine the app id/channel that carries the game join and send the
       existing `0x8A` builder output over it; test whether the server accepts
       it before any ticket-specific RtcIo message.
-- [ ] Determine unreliable-channel DATAGRAM prefix and `OpenUnreliableChannel`
-      payload.
+- [ ] Determine the unreliable-channel DATAGRAM prefix.
 - [ ] Optional WebTransport mode: exact CONNECT `caps` encoding, response
       session-metadata header/value, and `X-Rbx-Close-Reason` capsule handling.
       Do not block native `rbx-rtcio` on it.
@@ -627,9 +614,8 @@ Start here; the first seven items are proven enough to implement today.
 
 1. First bytes the official client sends on the first RtcIo stream (channel
    header, app id, channel id) and its first datagram.
-2. `Remote/Handshake` wire payload and whether it includes the QUIC CID,
-   the join ticket, or only session metadata.
-3. The app/channel mapping for game replication and the carriage of `0x8A`.
+2. Which channel readiness events occur in the official game session.
+3. Which replication channel carries the first game message.
 4. Whether a server accepts a synthetic `0x8A` over RtcIo (the go/no-go
    milestone for a real join).
 5. WebTransport CONNECT response headers/body (`session metadata`, valid

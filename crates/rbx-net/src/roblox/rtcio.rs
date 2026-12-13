@@ -923,10 +923,21 @@ impl RtcioTransport {
     ///
     /// Both peer control headers and startup messages gate the data channel.
     pub fn receive_message(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
+        let mut remaining = usize::MAX;
+        Ok(self.receive_channel(&mut remaining)?.map(|(_, data)| data))
+    }
+
+    // Count control and ignored events too: even a busy link with no game
+    // payloads must yield to the session clock.
+    fn receive_channel(
+        &mut self,
+        remaining: &mut usize,
+    ) -> Result<Option<(u8, Vec<u8>)>, TransportError> {
         if self.closed {
             return Ok(None);
         }
-        loop {
+        while *remaining > 0 {
+            *remaining -= 1;
             match self.link.recv(Duration::ZERO) {
                 Ok(Some(RtcioEvent::ChannelOpened {
                     app,
@@ -966,7 +977,8 @@ impl RtcioTransport {
                         && channel != rbx_rtcio::channel::CONTROL_CHANNEL_SLOT
                         && channel <= REPLICATION_MAX_CHANNEL
                     {
-                        return Ok(Some(data));
+                        // REPLICATION_MAX_CHANNEL fits the session channel type.
+                        return Ok(Some((channel as u8, data)));
                     }
                     if channel == rbx_rtcio::channel::CONTROL_CHANNEL_SLOT
                         && (app == APP_CONTROL || app == self.app)
@@ -1021,6 +1033,7 @@ impl RtcioTransport {
                 Err(error) => return Err(TransportError::Rtcio(error.to_string())),
             }
         }
+        Ok(None)
     }
 
     fn record_close(&mut self, domain: u32, reason: u32) {
@@ -1130,19 +1143,28 @@ impl RtcioClientWire {
         self.pending.push_back(RakNetEvent::Connected);
     }
 
-    /// Reads every buffered channel message into `Message` events.
+    const EVENT_BATCH: usize = 1024;
+    const BYTE_BATCH: usize = 4 * 1024 * 1024;
+
+    /// Reads a bounded batch of channel events, preserving channel identity.
+    ///
+    /// The byte budget is soft: a complete message is never split or dropped.
+    /// These are local scheduling limits, not peer-negotiated protocol values.
     pub fn receive(&mut self) -> Result<(), TransportError> {
         if self.closing {
             return Ok(());
         }
-        loop {
-            match self.transport.receive_message() {
-                Ok(Some(payload)) => {
+        let mut remaining = Self::EVENT_BATCH;
+        let mut bytes = 0;
+        while remaining > 0 && bytes < Self::BYTE_BATCH {
+            match self.transport.receive_channel(&mut remaining) {
+                Ok(Some((channel, payload))) => {
                     log_packet("rx", &payload);
+                    bytes += payload.len();
                     self.received = self.received.saturating_add(1);
                     self.pending.push_back(RakNetEvent::Message {
                         reliability: Reliability::ReliableOrdered,
-                        channel: 0,
+                        channel,
                         payload,
                     });
                 }
@@ -1158,6 +1180,7 @@ impl RtcioClientWire {
                 Err(error) => return Err(error),
             }
         }
+        Ok(())
     }
 
     /// RtcIo has no RakNet timers.
@@ -1933,6 +1956,79 @@ mod tests {
     }
 
     #[test]
+    fn stream_fin_and_busy_control_traffic_do_not_lose_other_channels() {
+        let link = FakeLink::default();
+        let state = Rc::clone(&link.state);
+        let mut wire = RtcioClientWire::new(open_test(link));
+        wire.start();
+        wire.take_events();
+        let mut events = state.events.borrow_mut();
+        events.push_back(RtcioEvent::ReliableClosed {
+            app: APP_REPLICATION,
+            channel: GAME_CHANNEL,
+            stream: 7,
+        });
+        for _ in 1..RtcioClientWire::EVENT_BATCH {
+            events.push_back(RtcioEvent::ReliableData {
+                app: APP_CONTROL,
+                channel: rbx_rtcio::channel::CONTROL_CHANNEL_SLOT,
+                stream: 9,
+                data: vec![0, 0],
+            });
+        }
+        events.push_back(RtcioEvent::ReliableData {
+            app: APP_REPLICATION,
+            channel: 13,
+            stream: 2058,
+            data: vec![42],
+        });
+        drop(events);
+        wire.receive().expect("bounded first poll");
+        assert!(wire.take_events().is_empty());
+        assert_eq!(wire.state(), State::Connected);
+        wire.receive().expect("resume");
+        assert_eq!(
+            wire.take_events(),
+            vec![RakNetEvent::Message {
+                reliability: Reliability::ReliableOrdered,
+                channel: 13,
+                payload: vec![42],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_large_message_is_delivered_whole_before_yielding() {
+        let link = FakeLink::default();
+        let state = Rc::clone(&link.state);
+        let mut wire = RtcioClientWire::new(open_test(link));
+        wire.start();
+        wire.take_events();
+        let size = RtcioClientWire::BYTE_BATCH + 1;
+        for data in [vec![1; size], vec![2]] {
+            state
+                .events
+                .borrow_mut()
+                .push_back(RtcioEvent::ReliableData {
+                    app: APP_REPLICATION,
+                    channel: 0,
+                    stream: 1,
+                    data,
+                });
+        }
+        wire.receive().expect("first batch");
+        assert!(matches!(
+            wire.take_events().as_slice(),
+            [RakNetEvent::Message { payload, .. }] if payload.len() == size
+        ));
+        wire.receive().expect("second batch");
+        assert!(matches!(
+            wire.take_events().as_slice(),
+            [RakNetEvent::Message { payload, .. }] if payload == &[2]
+        ));
+    }
+
+    #[test]
     fn the_client_wire_emits_connected_then_messages() {
         let link = FakeLink::default();
         let state = Rc::clone(&link.state);
@@ -1957,7 +2053,7 @@ mod tests {
                 RakNetEvent::Connected,
                 RakNetEvent::Message {
                     reliability: Reliability::ReliableOrdered,
-                    channel: 0,
+                    channel: GAME_CHANNEL as u8,
                     payload: vec![0x8a, 0x01],
                 }
             ]
