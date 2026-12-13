@@ -1468,6 +1468,7 @@ fn rtcio_transport(
         Some("keep") => TokenAdoption::KeepJoinToken,
         Some("adopt") => TokenAdoption::AdoptServerTokenAfterFirstServerPacket,
         Some("immediate") => TokenAdoption::AdoptServerToken,
+        Some("1rtt" | "one-rtt") => TokenAdoption::AdoptServerTokenForOneRtt,
         _ => TokenAdoption::default(),
     };
     let envelope = Arc::new(RuppEnvelope::from_join_with(rtcio, adoption));

@@ -402,6 +402,18 @@ pub enum TokenAdoption {
     /// Initial retransmissions and never reaches 1-RTT, so it is no longer the
     /// default.
     AdoptServerTokenAfterFirstServerPacket,
+    /// Keep the join token for every long-header packet (Initial, Retry
+    /// handling and Handshake) and echo the server's kind-`0x02` token once
+    /// 1-RTT packets begin.
+    ///
+    /// The edge issues the token on its Retry, which is also the first
+    /// server datagram, so adopting it before the handshake finishes silences
+    /// the edge (the two modes above). A short-header packet can only be sent
+    /// once the handshake is complete, where the official client is observed
+    /// carrying the kind-`0x02` token (`rtcio-prefix.md` §6), so the mode
+    /// keeps the join token for everything the recovery/handshake needs and
+    /// hands the post-handshake flow the token the edge issued for it.
+    AdoptServerTokenForOneRtt,
 }
 
 impl TokenAdoption {
@@ -411,6 +423,7 @@ impl TokenAdoption {
             Self::KeepJoinToken => "keep-join-token",
             Self::AdoptServerToken => "adopt-server-token",
             Self::AdoptServerTokenAfterFirstServerPacket => "adopt-after-first-server-packet",
+            Self::AdoptServerTokenForOneRtt => "adopt-for-one-rtt",
         }
     }
 
@@ -418,8 +431,15 @@ impl TokenAdoption {
     const fn adopts(self) -> bool {
         matches!(
             self,
-            Self::AdoptServerToken | Self::AdoptServerTokenAfterFirstServerPacket
+            Self::AdoptServerToken
+                | Self::AdoptServerTokenAfterFirstServerPacket
+                | Self::AdoptServerTokenForOneRtt
         )
+    }
+
+    /// Whether the policy echoes the server token only for 1-RTT packets.
+    const fn one_rtt_only(self) -> bool {
+        matches!(self, Self::AdoptServerTokenForOneRtt)
     }
 }
 
@@ -505,8 +525,12 @@ impl RuppEnvelope {
     }
 
     /// The token and kind byte the next outbound datagram carries.
-    fn outbound_token(&self) -> ([u8; 16], u8) {
+    ///
+    /// `one_rtt` says whether the inner QUIC packet is a short-header (1-RTT)
+    /// packet; only [`TokenAdoption::AdoptServerTokenForOneRtt`] consults it.
+    fn outbound_token(&self, one_rtt: bool) -> ([u8; 16], u8) {
         if self.adoption.adopts()
+            && (!self.adoption.one_rtt_only() || one_rtt)
             && let Some(token) = *self
                 .adopted
                 .lock()
@@ -567,7 +591,9 @@ fn server_token(datagram: &[u8], declared: usize) -> Option<[u8; 16]> {
 impl EdgeEnvelope for RuppEnvelope {
     fn wrap(&self, inner: &[u8], out: &mut Vec<u8>) {
         debug_assert_eq!(RUPP_HEADER_BYTES, 31);
-        let (token, kind) = self.outbound_token();
+        // A long header sets bit 0x80; a 1-RTT (short-header) packet clears it.
+        let one_rtt = inner.first().is_some_and(|first| first & 0x80 == 0);
+        let (token, kind) = self.outbound_token(one_rtt);
         out.reserve(RUPP_HEADER_BYTES + inner.len());
         out.extend_from_slice(&RUPP_MARKER);
         out.extend_from_slice(&(RUPP_HEADER_BYTES as u16).to_be_bytes());
@@ -1005,8 +1031,10 @@ impl RtcioTransport {
                                 self.advance_handshake()?;
                             }
                             Some(ControlMessage::Close { domain, reason }) => {
-                                log::debug!(
-                                    "rbx-net: rtcio app={app} close domain={domain} reason={reason}"
+                                log::warn!(
+                                    "rbx-net: rtcio app={app} control close domain={domain} \
+                                     (0x{domain:x}) reason={reason} (0x{reason:x}) is_disconnect={}",
+                                    (0x100..=0x13f).contains(&domain)
                                 );
                                 self.record_close(domain, reason);
                                 self.close();
@@ -1036,9 +1064,8 @@ impl RtcioTransport {
                     if let Some(code) = application_code {
                         self.record_close((code >> 32) as u32, code as u32);
                     }
-                    log::debug!(
-                        "rbx-net: rtcio connection closed reason={reason} after {} ms \
-                         stage={}",
+                    log::warn!(
+                        "rbx-net: rtcio connection closed after {} ms stage={} reason={reason}",
                         self.opened_at.elapsed().as_millis(),
                         self.handshake_stage().as_str()
                     );
@@ -1624,6 +1651,52 @@ mod tests {
         assert!(envelope.unwrap(&initial).is_some());
         let mut out = Vec::new();
         envelope.wrap(b"x", &mut out);
+        assert_eq!(out[6], 1);
+        assert_eq!(&out[7..23], &[0x11; 16]);
+
+
+    }
+
+    #[test]
+    fn the_one_rtt_policy_keeps_the_join_token_until_the_handshake_ends() {
+        let endpoint = [10, 0, 0, 1, 0, 80];
+        let envelope = RuppEnvelope::with_adoption(
+            [0x11; 16],
+            endpoint,
+            TokenAdoption::AdoptServerTokenForOneRtt,
+        );
+        // The Retry issues the server token; it is recorded but not used yet.
+        let mut retry = vec![0x01, 0x00, 0x00, 0x17, 0x01, 0x11, 0x02];
+        retry.extend_from_slice(&[0x77; 16]);
+        retry.push(0x00);
+        assert_eq!(envelope.unwrap(&retry), Some(&[0x00][..]));
+
+        // Long-header packets (Initial 0xc0, Handshake 0xe0) keep the join
+        // token, which is what lets the handshake complete.
+        for first in [0xc0u8, 0xe0u8] {
+            let mut out = Vec::new();
+            envelope.wrap(&[first, 0x00, 0x00, 0x00], &mut out);
+            assert_eq!(out[6], 1, "long header 0x{first:02x} adopted too early");
+            assert_eq!(&out[7..23], &[0x11; 16]);
+        }
+
+        // A short-header (1-RTT) packet carries the server token.
+        let mut out = Vec::new();
+        envelope.wrap(&[0x40, 0x00, 0x00, 0x00], &mut out);
+        assert_eq!(out[6], 2);
+        assert_eq!(&out[7..23], &[0x77; 16]);
+
+    }
+
+    #[test]
+    fn the_one_rtt_policy_falls_back_to_the_join_token_without_a_server_token() {
+        let envelope = RuppEnvelope::with_adoption(
+            [0x11; 16],
+            [10, 0, 0, 1, 0, 80],
+            TokenAdoption::AdoptServerTokenForOneRtt,
+        );
+        let mut out = Vec::new();
+        envelope.wrap(&[0x40, 0x00, 0x00, 0x00], &mut out);
         assert_eq!(out[6], 1);
         assert_eq!(&out[7..23], &[0x11; 16]);
     }
