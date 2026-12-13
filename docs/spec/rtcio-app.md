@@ -671,6 +671,37 @@ fast rejection to a 10.6 s wait, whether it carries the serialized fields, the
 encrypted fields, or both. So the server consumes the echo and then waits for
 something our client does not send; the wait is not a missing-ticket failure.
 
+### 8.13 Message size decides whether the join is parsed at all
+
+Measured with the echo probe on one place and one edge, sizes taken at the
+framed message:
+
+| `0x90` frame | Echo content | Server behaviour |
+|---:|---|---|
+| 2,663 B | none | `BadHash` at 1.17 s |
+| **3,769 B** | the ticket's plaintext fields merged, no blob | **`BadHash` at 1.06 s** |
+| 6,370–6,424 B | one base64 blob | silent until the 10.6 s deadline |
+| 10,095 B | both blobs (default) | silent until the 10.6 s deadline |
+
+So there is a threshold between 3.8 KB and 6.4 KB: below it the server reads
+and answers the `0x90`, above it the join is never processed and the only
+outcome is the deadline close. Every earlier "silent" run used a ≥6 KB
+document, which is why it looked like a missing-message problem.
+
+All four join messages are written in microseconds per chunk (the 10 KB message
+takes 211 ms total at the pacer's rate, under 30 µs per chunk), so the size
+effect is server-side, not a client stall or drop.
+
+The merged document is built from the `SerializedClientFields` JSON, which is
+plaintext (§4.4b), and it is the first shape that gets our join *validated*:
+`BadHash` now arrives in about one second, giving a **1-second live iteration
+loop** (ticket 0.4 s, QUIC 0.4 s, verdict 1.0 s) instead of a 10.6-second one.
+
+Hash-shape probes on that loop, all rejected: default `mix32(XXH32(ticket,1))`,
+`HASH=raw` (unmixed word), `HASH=seed` and `HASH=seedraw` (`crypto_hash` filled
+with the 32-byte mixer seed). The rejected value is therefore not any of those
+four encodings of the ticket.
+
 That reframes the next step: find what the server waits for *after* a
 well-formed echo. Candidates are an item-envelope response, a second message on
 the control channel, or a value it expects inside the echoed fields.

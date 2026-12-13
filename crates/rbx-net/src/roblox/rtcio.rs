@@ -1099,7 +1099,17 @@ impl Transport for RtcioTransport {
     }
 
     fn receive(&mut self, _now_ms: u64) -> Result<Option<ReceivedDatagram>, TransportError> {
-        Ok(self.receive_message()?.map(|bytes| ReceivedDatagram {
+        let message = self.receive_message()?;
+        if std::env::var_os("RUSTBLOX_MATRIX_TXFRAME").is_some()
+            && let Some(bytes) = message.as_deref()
+        {
+            eprintln!(
+                "rxmsg id=0x{:02x} len={}",
+                bytes.first().copied().unwrap_or(0),
+                bytes.len()
+            );
+        }
+        Ok(message.map(|bytes| ReceivedDatagram {
             from: self.peer,
             bytes,
         }))

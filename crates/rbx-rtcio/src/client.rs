@@ -634,8 +634,12 @@ async fn write_stream(mut send: quinn::SendStream, mut payloads: tokio_mpsc::Rec
                     if pacer.rate() > 0 {
                         pacer.wait(chunk.len()).await;
                     }
+                    let started = std::time::Instant::now();
                     if send.write_all(chunk).await.is_err() {
                         return;
+                    }
+                    if std::env::var_os("RUSTBLOX_MATRIX_TXFRAME").is_some() {
+                        eprintln!("chunk end={} took={:?}", data.len(), started.elapsed());
                     }
                 }
             }

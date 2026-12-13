@@ -859,6 +859,39 @@ impl PlaceJoin {
             Some("empty") => {
                 map.insert("__joinTicket".to_owned(), Value::Object(Map::new()));
             }
+            Some("merge") => {
+                // The official client merges the ticket's plaintext fields into
+                // the join data and does not echo the base64 blobs.
+                if let Some(text) = self.join_ticket.as_deref()
+                    && let Ok(Value::Object(ticket)) = serde_json::from_str::<Value>(text)
+                    && let Some(scf) = ticket.get("SerializedClientFields").and_then(Value::as_str)
+                    && let Some(raw) = decode_base64(scf.trim())
+                    && let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(&raw)
+                {
+                    for (key, value) in fields {
+                        map.entry(key).or_insert(value);
+                    }
+                }
+            }
+            Some("string" | "scfstring") => {
+                if let Some(text) = self.join_ticket.as_deref()
+                    && let Ok(Value::Object(ticket)) = serde_json::from_str::<Value>(text)
+                {
+                    let payload = if std::env::var("RUSTBLOX_MATRIX_JOINTICKET").as_deref()
+                        == Ok("scfstring")
+                    {
+                        ticket
+                            .get("SerializedClientFields")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    } else {
+                        Some(text.to_owned())
+                    };
+                    if let Some(payload) = payload {
+                        map.insert("__joinTicket".to_owned(), Value::String(payload));
+                    }
+                }
+            }
             Some("scf" | "esf") => {
                 if let Some(text) = self.join_ticket.as_deref()
                     && let Ok(Value::Object(mut ticket)) = serde_json::from_str::<Value>(text)
