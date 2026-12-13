@@ -78,12 +78,22 @@ pub const SECURITY_MIX_1: u32 = 0xB76A_7F4F;
 /// 0x763A05DD`.
 pub const SECURITY_MIX_2: u32 = 0x0BD2_C540;
 
-/// The 58-byte `security_key` sent by build `0.750.0.7502041`.
+/// The mixed bytes that the `security_key` renders as 32 hex digits.
 ///
-/// Equals [`SECURITY_KEY_BASE`], then `b'!'`, then four rounds of four bytes
-/// (see the module docs), then `b'.'`.
-pub const SECURITY_KEY: &[u8; 58] =
-    b"p85ns4s719soo715rr06p50s11nq32628rq3pp91!\xB3\xBEO@\xF7T\x7F\xC5\xFD\xFFj\xD2\xC2\xEB\xB7\x0B.";
+/// Measured on the live RtcIo `0x8A` (rtcio-app.md §17): the field is the build
+/// base, `b'!'`, then these bytes written as **lowercase hex text** by a
+/// `std::hex`/width-2/fill-`'0'` stream, then `b'.'` — 74 bytes, not the 58 raw
+/// bytes an earlier reading assumed.
+pub const SECURITY_MIX_BYTES: [u8; 16] = [
+    0xB3, 0xBE, 0x4F, 0x40, 0xF7, 0x54, 0x7F, 0xC5, 0xFD, 0xFF, 0x6A, 0xD2, 0xC2, 0xEB, 0xB7, 0x0B,
+];
+
+/// The 74-byte `security_key` sent by build `0.750.0.7502041`.
+///
+/// [`SECURITY_KEY_BASE`], `b'!'`, [`SECURITY_MIX_BYTES`] as 32 lowercase hex
+/// digits, `b'.'`.
+pub const SECURITY_KEY: &[u8; 74] =
+    b"p85ns4s719soo715rr06p50s11nq32628rq3pp91!b3be4f40f7547fc5fdff6ad2c2ebb70b.";
 
 /// The `crypto_hash` varstring sent by build `0.750.0.7502041`.
 ///
@@ -227,15 +237,6 @@ pub fn crypto_hash_seed(ticket: &[u8]) -> [u8; 32] {
 mod tests {
     use super::*;
 
-    fn hex(bytes: &[u8]) -> String {
-        let mut text = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            use std::fmt::Write as _;
-            let _ = write!(text, "{byte:02X}");
-        }
-        text
-    }
-
     #[test]
     fn place_nonce_matches_the_image_constant() {
         // `0x105aa0fbf` was executed from the relocated image:
@@ -249,23 +250,29 @@ mod tests {
 
     #[test]
     fn security_key_matches_the_build_vector() {
-        assert_eq!(SECURITY_KEY.len(), 58);
+        assert_eq!(SECURITY_KEY.len(), 74);
         assert_eq!(
-            hex(SECURITY_KEY),
-            "7038356E733473373139736F6F373135727230367035307331316E7133323632387271337070393121\
-             B3BE4F40F7547FC5FDFF6AD2C2EBB70B2E"
+            SECURITY_KEY,
+            b"p85ns4s719soo715rr06p50s11nq32628rq3pp91!b3be4f40f7547fc5fdff6ad2c2ebb70b."
         );
     }
 
     #[test]
     fn security_key_composes_from_the_recorded_words() {
-        let mut key = Vec::with_capacity(58);
-        key.extend_from_slice(SECURITY_KEY_BASE);
-        key.push(b'!');
+        let mut words = [0u8; 16];
+        let mut offset = 0;
         for shift in (0..32).step_by(8) {
             for word in [0xC2FD_F7B3u32, 0xEBFF_54BE, SECURITY_MIX_1, SECURITY_MIX_2] {
-                key.push((word >> shift) as u8);
+                words[offset] = (word >> shift) as u8;
+                offset += 1;
             }
+        }
+        assert_eq!(words, SECURITY_MIX_BYTES);
+        let mut key = Vec::with_capacity(74);
+        key.extend_from_slice(SECURITY_KEY_BASE);
+        key.push(b'!');
+        for byte in SECURITY_MIX_BYTES {
+            key.extend_from_slice(format!("{byte:02x}").as_bytes());
         }
         key.push(b'.');
         assert_eq!(key.as_slice(), SECURITY_KEY.as_slice());
