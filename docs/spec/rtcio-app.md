@@ -638,6 +638,33 @@ RCC advertises `RccVersion` `0.750.0.7502040` while the pinned client is
 constants, so that one-build skew is an open candidate, as is the server
 cross-checking the ticket `SessionId` (`join-ticket-encryption.md` §10 Q1).
 
+### 8.12 The probe switches do not reach the wire (2026-12-13)
+
+A measurement that invalidates earlier matrix results. With
+`RUSTBLOX_MATRIX_JOINTICKET=omit` the configuration reports
+`client_info.document_len() = 101`, yet the frame actually written to the
+reliable channel is **10,106 bytes with the same `__joinTicket`** as the
+default run. Every `RUSTBLOX_MATRIX_*` switch added for the live probes
+(`SESSIONID`, `HASH`, `NONCE`, `ORDER`, `JOINTICKET`) is applied by
+`PlaceJoin::join_data_json`, but the `0x90` that reaches the transport is built
+somewhere else and is byte-identical across all of them.
+
+Consequences, all of which now need re-testing once the probes are wired to the
+real document:
+
+* `HASH=raw` / `HASH=seed` / `NONCE=place` results are **not** evidence about
+  the wire; the identical outcomes they produced are explained by the probe
+  never applying.
+* Sizes measured on the wire are stable and can be used as a fingerprint:
+  `0x90` = 10,106 bytes (10,118 unwrapped), `0x92` = 10, `0x8A` = 1,706,
+  `0x8F` = 2, written within 1 ms of each other at 0.46–0.80 s.
+
+Current live outcome with the default document is the **join deadline close**
+(see §8.11 row 2) at 10.6 s with `reason: None`, not the 84 ms `BadHash` of
+§8.8. With `RUSTBLOX_RTCIO_ITEM_WRAPPER=1` the `0x90` is wrapped (`9000…`) and
+the close is unchanged at 10.8 s, so the item envelope is not what makes the
+join incomplete.
+
 ## 9. Keys: exporter labels, install and use
 
 ### 9.1 Export
