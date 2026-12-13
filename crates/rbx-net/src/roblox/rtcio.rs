@@ -385,12 +385,7 @@ impl RbxTransportJoin {
 /// first non-Retry packet keeps it talking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TokenAdoption {
-    /// Always send the join-time `TokenValue` with kind `0x01`.
-    ///
-    /// Default. A live join that keeps the join token completes the QUIC
-    /// handshake in 45 ms and exchanges the RtcIo startup, while both adoption
-    /// modes silence the edge.
-    #[default]
+    /// Always send the join-time token with kind `0x01`.
     KeepJoinToken,
     /// Echo the server token as soon as any reply arrives, including the
     /// Retry. The live probe showed this silences the edge.
@@ -398,9 +393,10 @@ pub enum TokenAdoption {
     /// Keep the join token through the Retry, then echo the server's
     /// kind-`0x02` token after the first non-Retry server datagram.
     ///
-    /// Measured live on 2026-12-13: with this mode the edge answers only with
-    /// Initial retransmissions and never reaches 1-RTT, so it is no longer the
-    /// default.
+    /// Default: the official client carries the kind-`0x02` token from the
+    /// datagram after the Retry, and the edge stops accepting kind-`0x01`
+    /// datagrams a few packets into the join (`rtcio-app.md` §8.14).
+    #[default]
     AdoptServerTokenAfterFirstServerPacket,
     /// Keep the join token for every long-header packet (Initial, Retry
     /// handling and Handshake) and echo the server's kind-`0x02` token once
@@ -515,10 +511,16 @@ impl RuppEnvelope {
     /// Builds the envelope from a join with an explicit token policy.
     pub fn from_join_with(join: &RbxTransportJoin, adoption: TokenAdoption) -> Self {
         Self::with_adoption(
-            *join.token(),
+            // The edge routes on the NetStack token: a kind-02 datagram that
+            // echoes the server's token is accepted only with it
+            // (`rtcio-app.md` §8.14).
+            join.sni_token.unwrap_or(*join.token()),
             crate::roblox::rupp::RuppHeader::endpoint_value(
                 join.machine_address(),
-                join.server_port(),
+                // TLV2 carries the NetStack port, which is also the dialled
+                // edge port; the official client's header names the same port
+                // it connected to.
+                join.edge_port(),
             ),
             adoption,
         )
@@ -750,6 +752,21 @@ impl RtcioHandshakeConfig {
     }
 }
 
+/// The reliable replication channels both peers open on a live join
+/// (`rtcio-app.md` §8.14); 3, 5, 6 and 11 are the unreliable ones the edge
+/// announces on `ctrl`.
+pub const RELIABLE_CHANNELS: [u32; 10] = [0, 1, 2, 4, 7, 8, 9, 10, 12, 13];
+
+/// The unreliable channels the official client announces on `ctrl`, as
+/// `(app, channel, wire id)`, in its send order (`rtcio-app.md` §8.14).
+pub const UNRELIABLE_ANNOUNCEMENTS: [(u8, u32, u32); 5] = [
+    (APP_REPLICATION, 3, 2),
+    (APP_CONTROL, 1, 10),
+    (APP_REPLICATION, 5, 4),
+    (APP_REPLICATION, 6, 6),
+    (APP_REPLICATION, 11, 8),
+];
+
 /// A [`Transport`] over one RtcIo connection using reliable channel messages.
 ///
 /// Construction sends startup on the app-0 and app-4 control streams.
@@ -765,6 +782,16 @@ pub struct RtcioTransport {
     control: Box<dyn RtcioSender>,
     /// Present once both applications have exchanged startup.
     data: Option<Box<dyn RtcioSender>>,
+    /// The data channel's stream, opened up front with the other reliable
+    /// channels and promoted to `data` once the peer is ready.
+    staged_data: Option<Box<dyn RtcioSender>>,
+    /// The other reliable channels of the application, opened before the
+    /// control streams as the official client does (`rtcio-app.md` §8.14).
+    /// Held so their streams stay open.
+    /// The other reliable channels opened up front. Their senders are held
+    /// only to keep those streams open for the session: dropping one resets
+    /// it, while the official client keeps every we opened.
+    _open_channels: Vec<Box<dyn RtcioSender>>,
     peer: Address,
     app: u8,
     channel: u32,
@@ -829,15 +856,47 @@ impl RtcioTransport {
         channel: u32,
         config: RtcioHandshakeConfig,
     ) -> Result<Self, RtcioError> {
-        let global_control = link.open_reliable(APP_CONTROL, CONTROL_CHANNEL_ID)?;
+        // The official client opens its reliable data channels first, then
+        // the two control streams (`rtcio-app.md` §8.14).
+        let mut staged_data = None;
+        let mut companions = Vec::new();
+        for reliable in RELIABLE_CHANNELS {
+            let sender = link.open_reliable(app, reliable)?;
+            if reliable == channel {
+                staged_data = Some(sender);
+            } else {
+                companions.push(sender);
+            }
+        }
+        let staged_data = match staged_data {
+            Some(sender) => sender,
+            None => link.open_reliable(app, channel)?,
+        };
         let control = link.open_reliable(app, CONTROL_CHANNEL_ID)?;
-        global_control.send(&ControlMessage::STARTUP)?;
+        let global_control = link.open_reliable(APP_CONTROL, CONTROL_CHANNEL_ID)?;
         control.send(&ControlMessage::STARTUP)?;
+        global_control.send(&ControlMessage::STARTUP)?;
+        // The official client announces its unreliable channels right after
+        // the startups: app 0 channel 1 and replication channels 3, 5, 6, 11
+        // (`rtcio-app.md` §8.14).
+        let announce = std::env::var_os("RUSTBLOX_MATRIX_NO_UNRELIABLE").is_none();
+        for (app_id, channel, wire) in UNRELIABLE_ANNOUNCEMENTS.into_iter().filter(|_| announce) {
+            let mut message = vec![0x02, app_id];
+            message.extend_from_slice(&channel.to_be_bytes());
+            message.extend_from_slice(&wire.to_be_bytes());
+            if app_id == APP_CONTROL {
+                global_control.send(&message)?;
+            } else if app_id == app {
+                control.send(&message)?;
+            }
+        }
         Ok(Self {
             link,
             global_control,
             control,
             data: None,
+            staged_data: Some(staged_data),
+            _open_channels: companions,
             peer,
             app,
             channel,
@@ -902,11 +961,7 @@ impl RtcioTransport {
     fn advance_handshake(&mut self) -> Result<(), TransportError> {
         let needed = (1u32 << APP_CONTROL) | (1u32 << self.app);
         if self.data.is_none() && self.peer_streams & self.peer_startups & needed == needed {
-            let data = self
-                .link
-                .open_reliable(self.app, self.channel)
-                .map_err(|error| TransportError::Rtcio(error.to_string()))?;
-            self.data = Some(data);
+            self.data = self.staged_data.take();
             log::debug!(
                 "rbx-net: rtcio data channel opened app={} channel={} after {} ms",
                 self.app,
@@ -1592,14 +1647,14 @@ mod tests {
         assert_eq!(&out[..4], &[0x01, 0x00, 0x00, 0x1f]);
         assert_eq!(&out[4..6], &[0x01, 0x11]);
         assert_eq!(out[6], 1);
-        assert_eq!(&out[7..23], &[0x11; 16]);
+        assert_eq!(&out[7..23], &[0x99; 16]);
         assert_eq!(&out[23..25], &[0x02, 0x06]);
-        assert_eq!(&out[25..31], &[10, 206, 17, 140, 0xcc, 0x20]);
+        assert_eq!(&out[25..31], &[10, 206, 17, 140, 0xe6, 0xa2]);
         assert_eq!(&out[31..], b"QUIC");
         assert_eq!(envelope.unwrap(&out), Some(b"QUIC".as_slice()));
         let (header, payload) = RuppHeader::decode(&out).expect("decode");
         assert_eq!(header.token_version, 1);
-        assert_eq!(header.token, [0x11; 16]);
+        assert_eq!(header.token, [0x99; 16]);
         assert_eq!(payload, b"QUIC");
     }
 
@@ -1647,7 +1702,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_keeps_the_join_token_through_the_server_flight() {
+    fn the_default_adopts_the_server_token_after_its_first_packet() {
         let endpoint = [10, 0, 0, 1, 0, 80];
         let envelope = RuppEnvelope::new([0x11; 16], endpoint);
         // A Retry carries the kind-2 token but must not be adopted yet.
@@ -1660,16 +1715,18 @@ mod tests {
         assert_eq!(out[6], 1);
         assert_eq!(&out[7..23], &[0x11; 16]);
 
-        // The server's first Initial carries the kind-2 token, but the default
-        // keeps sending the join token: adoption silenced the edge live.
+        // The server's Initial is its first non-Retry packet, so the token it
+        // carries is echoed from the next datagram on — what the official
+        // client does, and what the edge accepts past the few kind-01 packets
+        // it forwards (`rtcio-app.md` §8.14).
         let mut initial = vec![0x01, 0x00, 0x00, 0x17, 0x01, 0x11, 0x02];
         initial.extend_from_slice(&[0x77; 16]);
         initial.push(0xc6);
         assert!(envelope.unwrap(&initial).is_some());
         let mut out = Vec::new();
         envelope.wrap(b"x", &mut out);
-        assert_eq!(out[6], 1);
-        assert_eq!(&out[7..23], &[0x11; 16]);
+        assert_eq!(out[6], 2);
+        assert_eq!(&out[7..23], &[0x77; 16]);
     }
 
     #[test]
@@ -1810,21 +1867,32 @@ mod tests {
         let link = FakeLink::default();
         let state = Rc::clone(&link.state);
         let transport = open_test(link);
+        // The ten reliable channels are opened up front, then both control
+        // streams (rtcio-app.md §8.14).
+        let mut expected = vec![
+            (APP_REPLICATION, 0),
+            (APP_REPLICATION, 1),
+            (APP_REPLICATION, 2),
+            (APP_REPLICATION, 4),
+            (APP_REPLICATION, 7),
+            (APP_REPLICATION, 8),
+            (APP_REPLICATION, 9),
+            (APP_REPLICATION, 10),
+            (APP_REPLICATION, 12),
+            (APP_REPLICATION, 13),
+        ];
+        expected.push((APP_REPLICATION, CONTROL_CHANNEL_ID));
+        expected.push((APP_CONTROL, CONTROL_CHANNEL_ID));
+        assert_eq!(state.opened.borrow().as_slice(), expected.as_slice());
+        let sent = state.sent.borrow();
         assert_eq!(
-            state.opened.borrow().as_slice(),
+            &sent[..2],
             &[
-                (APP_CONTROL, CONTROL_CHANNEL_ID),
-                (APP_REPLICATION, CONTROL_CHANNEL_ID)
-            ],
-            "the data channel must wait for the control handshake"
-        );
-        assert_eq!(
-            state.sent.borrow().as_slice(),
-            &[
-                (APP_CONTROL, CONTROL_CHANNEL_ID, vec![0, 0]),
-                (APP_REPLICATION, CONTROL_CHANNEL_ID, vec![0, 0])
+                (APP_REPLICATION, CONTROL_CHANNEL_ID, vec![0, 0]),
+                (APP_CONTROL, CONTROL_CHANNEL_ID, vec![0, 0])
             ]
         );
+        assert_eq!(sent.len(), 2 + UNRELIABLE_ANNOUNCEMENTS.len());
         assert_eq!(
             transport.handshake_stage(),
             RtcioHandshakeStage::AwaitPeerControl
@@ -1865,8 +1933,11 @@ mod tests {
             transport.handshake_stage(),
             RtcioHandshakeStage::AwaitPeerControl
         );
-        assert_eq!(state.sent.borrow().len(), 2);
-        assert_eq!(state.opened.borrow().len(), 2);
+        assert_eq!(
+            state.sent.borrow().len(),
+            2 + UNRELIABLE_ANNOUNCEMENTS.len()
+        );
+        assert_eq!(state.opened.borrow().len(), 12);
 
         // The app-4 ack completes the gate.
         state
@@ -1880,17 +1951,18 @@ mod tests {
             });
         assert_eq!(transport.receive_message().expect("gate"), None);
         assert_eq!(transport.handshake_stage(), RtcioHandshakeStage::Ready);
-        assert_eq!(
-            state.opened.borrow().as_slice(),
-            &[
-                (APP_CONTROL, CONTROL_CHANNEL_ID),
-                (APP_REPLICATION, CONTROL_CHANNEL_ID),
-                (APP_REPLICATION, GAME_CHANNEL)
-            ]
-        );
+        assert_eq!(state.opened.borrow().len(), 12);
         let sent = state.sent.borrow();
-        assert_eq!(sent.len(), 3, "two startups and the queued join only");
-        assert_eq!(sent[2], (APP_REPLICATION, 1, vec![0x8a, 1, 2]));
+        assert_eq!(
+            sent.len(),
+            2 + UNRELIABLE_ANNOUNCEMENTS.len() + 1,
+            "two startups, the announcements and the queued join"
+        );
+        assert_eq!(
+            sent.last()
+                .map(|(_, channel, payload)| (*channel, payload.clone())),
+            Some((1, vec![0x8a, 1, 2]))
+        );
     }
 
     #[test]
@@ -1912,8 +1984,11 @@ mod tests {
                 data: vec![1, 8, 0, 0, 1, 1, 0, 0, 1, 1],
             });
         wire.receive().expect("receive");
-        assert_eq!(state.opened.borrow().len(), 2);
-        assert_eq!(state.sent.borrow().len(), 2);
+        assert_eq!(state.opened.borrow().len(), 12);
+        assert_eq!(
+            state.sent.borrow().len(),
+            2 + UNRELIABLE_ANNOUNCEMENTS.len()
+        );
         assert_eq!(
             wire.take_events(),
             vec![
@@ -1932,7 +2007,10 @@ mod tests {
         transport.receive_message().expect("handshake");
         transport.send_message(&[0x90, 0x01]).expect("send");
         let sent = state.sent.borrow();
-        assert_eq!(sent[2].2, vec![0x90, 0x01]);
+        assert_eq!(
+            sent.last().map(|(_, _, payload)| payload.clone()),
+            Some(vec![0x90, 0x01])
+        );
     }
 
     #[test]
@@ -1955,10 +2033,10 @@ mod tests {
         transport.send_message(&[0x8a, 0xbb]).expect("0x8a");
         let sent = state.sent.borrow();
         assert_eq!(
-            sent[2].2,
+            sent[sent.len() - 2].2,
             vec![0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x90, 0xaa]
         );
-        assert_eq!(sent[3].2, vec![0x8a, 0xbb]);
+        assert_eq!(sent[sent.len() - 1].2, vec![0x8a, 0xbb]);
     }
 
     #[test]
@@ -2051,12 +2129,16 @@ mod tests {
         let mut session = crate::roblox::ClientSession::new_rtcio(transport, config);
         let events = session.poll(0).expect("poll");
         assert!(events.contains(&crate::roblox::ClientEvent::Connected));
-        assert_eq!(state.sent.borrow().len(), 2, "only control startup");
+        assert_eq!(
+            state.sent.borrow().len(),
+            2 + UNRELIABLE_ANNOUNCEMENTS.len(),
+            "only the control startup and the channel announcements"
+        );
         push_peer_controls(&state);
         session.poll(1).expect("poll after handshake");
         let sent = state.sent.borrow();
         assert!(
-            sent.iter().skip(2).any(|(_, channel, payload)| {
+            sent.iter().any(|(_, channel, payload)| {
                 *channel == GAME_CHANNEL && payload.first() == Some(&0x8a)
             }),
             "no 0x8A join message on the data channel: {sent:?}"

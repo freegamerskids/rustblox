@@ -43,6 +43,8 @@
 //! is still recorded and exposed by [`crypto_hash_seed`] because it is the
 //! actual mixer output and future builds may carry a non-empty base string.
 
+use crate::roblox::messages::ClientInfoV1;
+
 /// The build word XORed into the `0x92` place nonce (`0x105aa0fbf`).
 ///
 /// The official `0x92` writer (`0x1057c772e`) draws one random 32-bit word,
@@ -56,6 +58,13 @@
 /// `0x47FD0700 ^ 0xF7B37F4F = 0xB04E784F`. The value is per build, not a
 /// secret; `docs/spec/join-ticket-encryption.md` §7 records the builder.
 pub const PLACE_NONCE_MIX: u32 = 0xB04E_784F;
+
+/// The Android build's `0x92` mix word.
+///
+/// Read from the official Android client's live `0x92` (`92 c38089a0c98ca46a`
+/// decodes to halves `0xFF95B7CD`/`0xB5FEDFDE`, whose XOR is this word);
+/// `docs/spec/rtcio-app.md` §8.14.
+pub const ANDROID_PLACE_NONCE_MIX: u32 = 0x4A6B_6813;
 
 /// Builds the `0x92` nonce bit pattern from one random 32-bit word.
 ///
@@ -204,6 +213,182 @@ pub fn ticket_hash(ticket: &[u8]) -> u64 {
     u64::from(mix32(xxh32(ticket, 1)))
 }
 
+/// The `security_key` the official Android client build `2.748.0.1527` sends.
+///
+/// Read from that client's own `0x8A` on a successful live join
+/// (`docs/spec/rtcio-app.md` §8.14). Like [`SECURITY_KEY`] it is a public
+/// per-build constant: every Android client of the build sends these bytes.
+pub const ANDROID_SECURITY_KEY: &[u8; 74] =
+    b"2e427f51c4dab762fe9e3471c6cfa1650841723b!108436f131d17236c0501b0a6f739404.";
+
+/// The ticket-hash mixer of the Android build `2.748.0.1527`.
+///
+/// Same construction as [`mix32`] with that build's words: the per-build word
+/// `C = 0x71375635` selects, through `C * 0x7DF4BBB0 = 0x4D87FB70`, a fixed
+/// path through the mixer (`docs/spec/rtcio-app.md` §8.14). Checked against
+/// the image on 5,000 random words and against the client's live `0x8A`.
+#[must_use]
+pub fn android_mix32(word: u32) -> u32 {
+    const C: u32 = 0x7137_5635;
+    const D: u32 = 0x557B_B5D7;
+
+    let a = word
+        .wrapping_add(D)
+        .rotate_left(25)
+        .wrapping_mul(D)
+        .wrapping_add(0xFC3C_456F)
+        .rotate_left(13);
+    let b = (C.wrapping_sub(a) ^ C).rotate_left(15);
+    let t = C.wrapping_add(D).wrapping_add(b).rotate_left(9);
+    t.wrapping_sub(C).wrapping_add(D).rotate_left(29) ^ C
+}
+
+/// The client version the Android build reports (`ClientRobloxVersion`).
+pub const ANDROID_CLIENT_VERSION: &str = "2.748.0.1527";
+
+/// The `0x90` capability bytes the Android build writes after the protocol
+/// word: `03`, then `0E` (the alternative value `64` is selected by a
+/// client-side switch that is off in the observed joins).
+pub const ANDROID_CLIENT_INFO_CAPABILITIES: [u8; 2] = [0x03, 0x0E];
+
+/// The synchronised flag names the Android build lists in `0x90`, in wire
+/// order, as observed on its live joins (`docs/spec/rtcio-app.md` §8.14).
+pub const ANDROID_CLIENT_INFO_SYNC_FLAGS: [&str; 54] = [
+    "AnimGraphServerAuthorityValueNodes",
+    "UserPlayerScriptsRefactor4",
+    "UserPlayerScriptsRefactor2",
+    "AnimGraphServerAuthorityPhaseSyncSkip",
+    "UserAbilitiesUserInterfaceF",
+    "UserPlayerScriptsCCLIntegrationF",
+    "UserServerAuthorityDontSetAutoRotate",
+    "CLI198718SyncVer",
+    "UserAbilitiesUserInterfaceC",
+    "UserPlayerScriptsSAuthDirectAPIs",
+    "AnimGraphServerAuthorityNodeIndices",
+    "UserPlayerScriptsTapToMoveUsesIAS2",
+    "UserPlayerScriptsImprovementA",
+    "EnableTextChatHistoryReplay2",
+    "CLI198718Ver",
+    "UserPlayerScriptsCCLIntegrationDGA",
+    "AnimGraphServerAuthorityFloatAttributes",
+    "PlayerUserStoresEffectiveId",
+    "UserAbilitiesUserInterfaceD",
+    "UserPlayerScriptsCCLIntegrationH",
+    "UserPlayerScriptsImprovementB",
+    "AnimGraphValueNodes2",
+    "UserPlayerScriptsSAuthDirectAPIs2",
+    "SunsetRejectCharacterDeletions",
+    "UserPlayerScriptsSupportTVRemoteKeycodes",
+    "DebugTextChatWindowPhase3Defer",
+    "UserPlayerScriptsPlayerControlState2GA",
+    "UserPlayerScriptsImprovementC",
+    "UserAbilitiesUserInterfaceG",
+    "UserAbilitiesUserInterfaceE",
+    "UserPlayerScriptsCCLIntegrationG",
+    "UserPlayerScriptsCCLIntegrationA",
+    "UserPlayerScriptsRefactor3",
+    "UserPlayerScriptsRefactor1",
+    "UserPlayerScriptsClassicThumbstickUsesIAS",
+    "UserPlayerScriptsDynamicThumbstickUsesIAS",
+    "UserPlayerScriptsCameraTouchUsesIAS",
+    "UserPlayerScriptsPlayerControlState",
+    "TerrainUndoUseCompressedChunks",
+    "UserPlayerScriptsCCLIntegrationE",
+    "TextChatWindowEnabledPhase2",
+    "UserPlayerScriptsThumbstickContext",
+    "UserPlayerScriptsUseScriptableBindings",
+    "StudioOpenWithStreaming",
+    "TextChatWindowEnabledPhase3",
+    "UserPlayerScriptsCCLIntegrationB",
+    "RCCChannelName",
+    "DebugAdaptivePVCompressor",
+    "SAuthLocallyPreservePVPosition",
+    "AnimGraphFixLoopedClipDoubleAdvance",
+    "AnimGraphFeatureMatch",
+    "UserPlayerScriptsCCLIntegrationC",
+    "UserPlayerScriptsImprovementD",
+    "UserAbilitiesUserInterfaceH",
+];
+
+/// The `0x90` trailer the Android build appends after the document: seven
+/// little-endian words, five literal and two mixed from the build word, all
+/// constant for the build.
+pub const ANDROID_CLIENT_INFO_TRAILER: [u32; 7] = [
+    0x6FC0_3110,
+    0x6FC0_3110,
+    0x7350_D184,
+    0x941B_7236,
+    0x6FC0_3110,
+    0x7B7B_1A25,
+    0x0E3C_475F,
+];
+
+/// A client build whose `0x8A` identity rustblox reproduces.
+///
+/// The server checks the platform, the security key and the ticket-hash pair
+/// together; each build derives the pair with its own mixer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClientBuild {
+    /// The pinned desktop build `0.750.0.7502041`.
+    #[default]
+    Desktop,
+    /// The Android build `2.748.0.1527`.
+    Android,
+}
+
+impl ClientBuild {
+    /// The `security_key` varstring.
+    #[must_use]
+    pub const fn security_key(self) -> &'static [u8] {
+        match self {
+            Self::Desktop => SECURITY_KEY,
+            Self::Android => ANDROID_SECURITY_KEY,
+        }
+    }
+
+    /// The `0x92` nonce bit pattern for one random word.
+    #[must_use]
+    pub const fn place_nonce(self, random: u32) -> u64 {
+        let mix = match self {
+            Self::Desktop => PLACE_NONCE_MIX,
+            Self::Android => ANDROID_PLACE_NONCE_MIX,
+        };
+        ((random as u64) << 32) | ((random ^ mix) as u64)
+    }
+
+    /// The `0x8A` ticket-hash pair for a client ticket.
+    #[must_use]
+    pub fn ticket_hash_words(self, ticket: &[u8]) -> (u64, u64) {
+        let word = xxh32(ticket, 1);
+        let hash = u64::from(match self {
+            Self::Desktop => mix32(word),
+            Self::Android => android_mix32(word),
+        });
+        (hash, ticket_hash_xor(hash))
+    }
+
+    /// The version-1 `0x90` envelope this build writes, or `None` for the
+    /// legacy one-byte form.
+    #[must_use]
+    pub fn client_info_v1(self, protocol_version: u32) -> Option<ClientInfoV1> {
+        match self {
+            Self::Desktop => None,
+            Self::Android => Some(ClientInfoV1 {
+                protocol_version,
+                capabilities: ANDROID_CLIENT_INFO_CAPABILITIES.to_vec(),
+                sync_flags: ANDROID_CLIENT_INFO_SYNC_FLAGS
+                    .iter()
+                    .map(|name| name.as_bytes().to_vec())
+                    .collect(),
+                trailer: ANDROID_CLIENT_INFO_TRAILER
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .collect(),
+            }),
+        }
+    }
+}
+
 /// The second wire ticket-hash word: `ticket_hash + 0xF4520FF3` mod 2^32.
 #[must_use]
 pub fn ticket_hash_xor(hash: u64) -> u64 {
@@ -276,6 +461,23 @@ mod tests {
         }
         key.push(b'.');
         assert_eq!(key.as_slice(), SECURITY_KEY.as_slice());
+    }
+
+    #[test]
+    fn android_mixer_matches_the_image() {
+        // Executed from the Android image's builder (C word 0x71375635).
+        for (word, mixed) in [
+            (0x0000_0000, 0x60C3_A877),
+            (0x0000_0001, 0xA8C3_A80D),
+            (0xDEAD_BEEF, 0xF1CA_699E),
+            (0x1234_5678, 0x0670_837F),
+            (0xFFFF_FFFF, 0x38C3_A80C),
+            // The live client's own pair: XXH32(ticket, 1) and its wire word.
+            (0x4467_2622, 0xE03E_559D),
+        ] {
+            assert_eq!(android_mix32(word), mixed, "{word:#010x}");
+        }
+        assert_eq!(ticket_hash_xor(0xE03E_559D), 0xD490_6590);
     }
 
     #[test]

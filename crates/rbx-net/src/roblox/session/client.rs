@@ -6,7 +6,7 @@ use crate::roblox::application::{
     ApplicationHandler, ApplicationMessage, BatchCompression, ID_DATA, ID_REPLIC_END,
     encode_batch_message, encode_chain,
 };
-use crate::roblox::build_security::{CRYPTO_HASH, SECURITY_KEY, ticket_hash, ticket_hash_xor};
+use crate::roblox::build_security::{CRYPTO_HASH, ClientBuild};
 use crate::roblox::error::{DecodeError, Error, JoinRejection};
 use crate::roblox::join::{JoinData, JoinSchema, NetValueLimits};
 use crate::roblox::join_security::{ChallengeSolver, SecurityError, TicketSealer};
@@ -39,6 +39,8 @@ pub struct ClientConfig {
     pub player_id: i64,
     /// Application protocol version word compared by the server.
     pub protocol_version: u32,
+    /// The client build whose ticket-hash mixer derives the `0x8A` pair.
+    pub build: ClientBuild,
     /// Opaque engine security key.
     pub security_key: Vec<u8>,
     /// Platform string.
@@ -49,8 +51,7 @@ pub struct ClientConfig {
     pub session_id: Vec<u8>,
     /// Explicit `0x8A` ticket-hash words, overriding the derived pair.
     ///
-    /// `None` writes `mix32(XXH32(ticket, 1))` and that word plus
-    /// `0xF4520FF3`, the pair the pinned build derives
+    /// `None` writes the pair [`ClientConfig::build`] derives from the ticket
     /// (`build_security`). A live probe sets an explicit pair to test which
     /// words the server accepts; neither word is secret.
     pub ticket_hash_words: Option<(u64, u64)>,
@@ -62,12 +63,15 @@ pub struct ClientConfig {
     pub client_info: ClientInfo,
     /// Optional `0x92` place/nonce.
     pub place_nonce: Option<PlaceNonce>,
-    /// `0x8F` spawn name; empty is legal.
-    pub spawn_name: Vec<u8>,
+    /// `0x8F` spawn name; empty is legal, `None` omits the message.
+    pub spawn_name: Option<Vec<u8>>,
     /// Send the `0x8F` spawn name before the `0x8A` ticket.
     pub spawn_before_ticket: bool,
     /// Optional `0xA7` early data.
     pub early_data: Option<EarlyData>,
+    /// Complete messages sent before the join request, in order (the
+    /// official client's `0xA8`, when one is available).
+    pub preamble: Vec<Vec<u8>>,
     /// Answer to a `0x9B` challenge, when one is expected.
     pub challenge_answer: Option<u32>,
     /// Report a validation timeout after this long without a completed join.
@@ -87,7 +91,8 @@ impl Default for ClientConfig {
             ticket: Vec::new(),
             player_id: 0,
             protocol_version: 36,
-            security_key: SECURITY_KEY.to_vec(),
+            build: ClientBuild::Desktop,
+            security_key: ClientBuild::Desktop.security_key().to_vec(),
             platform: b"rustblox".to_vec(),
             product_name: b"rustblox".to_vec(),
             session_id: Vec::new(),
@@ -95,9 +100,10 @@ impl Default for ClientConfig {
             crypto_hash: None,
             client_info: ClientInfo::new(b"{}"),
             place_nonce: None,
-            spawn_name: Vec::new(),
+            spawn_name: Some(Vec::new()),
             spawn_before_ticket: false,
             early_data: None,
+            preamble: Vec::new(),
             challenge_answer: None,
             join_timeout_ms: 30_000,
             keepalive_interval_ms: 10_000,
@@ -144,10 +150,9 @@ impl ClientConfig {
 
     /// Builds the `0x8A` value sent by this configuration.
     pub fn ticket_message(&self) -> SubmitTicket {
-        let (hash, hash_xor) = self.ticket_hash_words.unwrap_or_else(|| {
-            let hash = ticket_hash(&self.ticket);
-            (hash, ticket_hash_xor(hash))
-        });
+        let (hash, hash_xor) = self
+            .ticket_hash_words
+            .unwrap_or_else(|| self.build.ticket_hash_words(&self.ticket));
         SubmitTicket::Current(CurrentTicket {
             player_id: self.player_id,
             client_ticket: self.ticket.clone(),
@@ -663,10 +668,21 @@ impl ClientSession {
             client_info: &self.config.client_info,
             place_nonce: self.config.place_nonce,
             ticket: &ticket,
-            spawn_name: &self.config.spawn_name,
+            spawn_name: self.config.spawn_name.as_deref(),
             spawn_before_ticket: self.config.spawn_before_ticket,
         };
-        let messages = request.messages(&self.config.limits)?;
+        let mut messages = self.config.preamble.clone();
+        messages.extend(request.messages(&self.config.limits)?);
+        // Probe: write each outgoing join message to a private directory.
+        if let Some(dir) = std::env::var_os("RUSTBLOX_MATRIX_DUMP_DIR") {
+            for (index, message) in messages.iter().enumerate() {
+                let name = format!(
+                    "{index:02}-{:02x}.bin",
+                    message.first().copied().unwrap_or(0)
+                );
+                let _ = std::fs::write(std::path::Path::new(&dir).join(name), message);
+            }
+        }
         for mut message in messages {
             #[cfg(debug_assertions)]
             if message.first() == Some(&ID_SUBMIT_TICKET) {
@@ -707,6 +723,16 @@ impl ClientSession {
                 remaining: 0,
             }));
         };
+        // Probe: write received messages to a private directory.
+        if let Some(dir) = std::env::var_os("RUSTBLOX_MATRIX_DUMP_DIR") {
+            static RX_INDEX: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let index = RX_INDEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if index < 200 {
+                let name = format!("rx{index:03}-{id:02x}.bin");
+                let _ = std::fs::write(std::path::Path::new(&dir).join(name), payload);
+            }
+        }
         let limits = self.config.limits;
         match id {
             ID_FEATURE_REPLY => {

@@ -52,7 +52,9 @@ pub use application::{
     encode_chain,
 };
 pub use build_security::{
-    CRYPTO_HASH, PLACE_NONCE_MIX, SECURITY_KEY, SECURITY_KEY_BASE, SECURITY_MIX_1, SECURITY_MIX_2,
+    ANDROID_CLIENT_INFO_CAPABILITIES, ANDROID_CLIENT_INFO_SYNC_FLAGS, ANDROID_CLIENT_INFO_TRAILER,
+    ANDROID_CLIENT_VERSION, ANDROID_SECURITY_KEY, CRYPTO_HASH, ClientBuild, PLACE_NONCE_MIX,
+    SECURITY_KEY, SECURITY_KEY_BASE, SECURITY_MIX_1, SECURITY_MIX_2, android_mix32,
     crypto_hash_seed, mix32, place_nonce, ticket_hash, ticket_hash_xor, xxh32,
 };
 pub use error::{DecodeError, Error, JoinRejection, TransportError};
@@ -66,11 +68,12 @@ pub use join_security::{
 };
 pub use join_ticket::{JoinTicketError, decrypt_server_fields, public_point_for_scalar};
 pub use messages::{
-    CLIENT_INFO_FLAGS, Challenge, ChallengeAnswer, ClientInfo, CurrentTicket, EarlyData,
-    FeatureEntry, FeatureReply, Globals, JoinLimits, JoinReply, JoinRequest, LegacyTicket,
-    MARKER_LITTLE_ENDIAN, PlaceNonce, Referent, SCHEMA_MAGIC, SchemaInfo, ServiceEntry, SpawnName,
-    SubmitTicket, TICKET_HASH_OFFSET, decode_marker, decode_marker_ack, decode_schema_frame,
-    encode_marker, encode_marker_ack, encode_schema_frame,
+    CLIENT_INFO_FLAGS, Challenge, ChallengeAnswer, ClientInfo, ClientInfoV1, CurrentTicket,
+    EarlyData, FeatureEntry, FeatureReply, Globals, ID_TICKET_PROOF, JoinLimits, JoinReply,
+    JoinRequest, LegacyTicket, MARKER_LITTLE_ENDIAN, PlaceNonce, Referent, SCHEMA_MAGIC,
+    SchemaInfo, ServiceEntry, SpawnName, SubmitTicket, TICKET_HASH_OFFSET, decode_marker,
+    decode_marker_ack, decode_schema_frame, encode_marker, encode_marker_ack, encode_schema_frame,
+    encode_ticket_proof,
 };
 pub use physics::{
     AppliedMotion, ChildBody, ClientBody, HistoryFrame, HumanoidState, ID_PHYSICS, ID_TIMESTAMP,

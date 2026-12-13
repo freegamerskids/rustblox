@@ -37,9 +37,7 @@ use zeroize::Zeroize as _;
 use rbx_raknet::roblox::{BatchData, SchemaFormat};
 use rbx_raknet::wire::{Reader, Writer};
 
-use crate::roblox::build_security::{
-    CRYPTO_HASH, SECURITY_KEY, place_nonce, ticket_hash, ticket_hash_xor,
-};
+use crate::roblox::build_security::{CRYPTO_HASH, SECURITY_KEY, ticket_hash, ticket_hash_xor};
 use crate::roblox::error::{DecodeError, Error};
 
 /// Client information (`0x90`).
@@ -52,6 +50,8 @@ pub const ID_SUBMIT_TICKET: u8 = 0x8A;
 pub const ID_SPAWN_NAME: u8 = 0x8F;
 /// Early shared-string hashes / data ping (`0xA7`).
 pub const ID_EARLY_DATA: u8 = 0xA7;
+/// Ticket proof (`0xA8`), sent before `0x90`.
+pub const ID_TICKET_PROOF: u8 = 0xA8;
 /// Feature/network-settings reply (`0x93`).
 pub const ID_FEATURE_REPLY: u8 = 0x93;
 /// Luau challenge (`0x9B`).
@@ -295,13 +295,94 @@ impl EarlyData {
     }
 }
 
+/// The version-1 `0x90` envelope the current official clients write.
+///
+/// Layout after the id: `01`, the protocol version (`u32` LE), zero to two
+/// capability bytes, a `u16` LE count of synchronised flag names (each a
+/// one-byte length and the name), the JSON document as a varstring, and a
+/// per-build trailer of 32-bit words (`docs/spec/rtcio-app.md` §8.14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientInfoV1 {
+    /// The protocol version word, the same value `0x8A` carries.
+    pub protocol_version: u32,
+    /// The capability bytes between the version word and the flag list.
+    pub capabilities: Vec<u8>,
+    /// The synchronised flag names.
+    pub sync_flags: Vec<Vec<u8>>,
+    /// The per-build trailer after the document.
+    pub trailer: Vec<u8>,
+}
+
+/// Builds the `0xA8` ticket proof from a client ticket.
+///
+/// The ticket is `;`-separated: an ISO timestamp, three base64 fields and a
+/// decimal version. The message is `A8`, the version as one byte, then the
+/// decoded third and fourth fields, each behind a one-byte length
+/// (`docs/spec/rtcio-app.md` §8.14). Returns `None` when the ticket does not
+/// have that shape; the official client then sends no `0xA8`.
+#[must_use]
+pub fn encode_ticket_proof(ticket: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(ticket).ok()?;
+    let parts: Vec<&str> = text.split(';').collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let version = parts.last()?.parse::<u8>().ok()?;
+    let first = base64_decode(parts[2])?;
+    let second = base64_decode(parts[3])?;
+    let mut message = Vec::with_capacity(4 + first.len() + second.len());
+    message.push(ID_TICKET_PROOF);
+    message.push(version);
+    for field in [&first, &second] {
+        message.push(u8::try_from(field.len()).ok()?);
+        message.extend_from_slice(field);
+    }
+    Some(message)
+}
+
+/// Standard padded base64, as the ticket fields use.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let value = |byte: u8| -> Option<u32> {
+        Some(u32::from(match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        }))
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (index, chunk) in bytes.chunks(4).enumerate() {
+        let last = index + 1 == bytes.len() / 4;
+        let padding = chunk.iter().rev().take_while(|byte| **byte == b'=').count();
+        if padding > 2 || (padding > 0 && !last) {
+            return None;
+        }
+        let mut word = 0u32;
+        for byte in &chunk[..4 - padding] {
+            word = (word << 6) | value(*byte)?;
+        }
+        word <<= 6 * padding as u32;
+        let decoded = word.to_be_bytes();
+        out.extend_from_slice(&decoded[1..4 - padding]);
+    }
+    Some(out)
+}
+
 /// `0x90` client information: a flag list followed by an opaque JSON document.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClientInfo {
-    /// The flag bytes before the JSON document.
+    /// The flag bytes before the JSON document (legacy envelope only).
     pub flags: Vec<u8>,
     /// The opaque JSON document.
     pub json: Vec<u8>,
+    /// The version-1 envelope; `None` writes the legacy one-byte form.
+    pub v1: Option<ClientInfoV1>,
 }
 
 impl Drop for ClientInfo {
@@ -321,6 +402,7 @@ impl fmt::Debug for ClientInfo {
                 "json",
                 &format_args!("<redacted; {} bytes>", self.json.len()),
             )
+            .field("v1", &self.v1)
             .finish()
     }
 }
@@ -331,6 +413,16 @@ impl ClientInfo {
         Self {
             flags: vec![0; CLIENT_INFO_FLAGS],
             json: json.into(),
+            v1: None,
+        }
+    }
+
+    /// Builds a client info message in the version-1 envelope.
+    pub fn v1(json: impl Into<Vec<u8>>, envelope: ClientInfoV1) -> Self {
+        Self {
+            flags: Vec::new(),
+            json: json.into(),
+            v1: Some(envelope),
         }
     }
 
@@ -341,10 +433,13 @@ impl ClientInfo {
 
     /// Encodes the full message.
     pub fn encode(&self, limits: &JoinLimits) -> Result<Vec<u8>, Error> {
+        check_limit("client info", self.json.len(), limits.max_client_info_bytes)?;
+        if let Some(v1) = &self.v1 {
+            return encode_client_info_v1(&self.json, v1);
+        }
         if self.flags.len() != CLIENT_INFO_FLAGS {
             return Err(Error::State("client info must carry exactly one flag byte"));
         }
-        check_limit("client info", self.json.len(), limits.max_client_info_bytes)?;
         let mut writer = Writer::with_capacity(1 + self.flags.len() + 5 + self.json.len());
         writer
             .u8(ID_CLIENT_INFO)
@@ -356,12 +451,101 @@ impl ClientInfo {
     /// Decodes the full message.
     pub fn decode(message: &[u8], limits: &JoinLimits) -> Result<Self, DecodeError> {
         let body = strip_id(message, ID_CLIENT_INFO)?;
+        if body.first() == Some(&1) {
+            return decode_client_info_v1(body, limits);
+        }
         let mut reader = Reader::new(body);
         let flags = reader.bytes(CLIENT_INFO_FLAGS)?.to_vec();
         let json = reader.var_string(limits.max_client_info_bytes)?.to_vec();
         finish(&reader)?;
-        Ok(Self { flags, json })
+        Ok(Self {
+            flags,
+            json,
+            v1: None,
+        })
     }
+}
+
+/// The longest `0x90` version-1 trailer this decoder accepts.
+const CLIENT_INFO_V1_MAX_TRAILER: usize = 64;
+
+fn encode_client_info_v1(json: &[u8], v1: &ClientInfoV1) -> Result<Vec<u8>, Error> {
+    let count = u16::try_from(v1.sync_flags.len()).map_err(|_| Error::LimitExceeded {
+        field: "client info flags",
+        limit: usize::from(u16::MAX),
+    })?;
+    let names: usize = v1.sync_flags.iter().map(|name| 1 + name.len()).sum();
+    let mut writer = Writer::with_capacity(
+        8 + v1.capabilities.len() + names + 5 + json.len() + v1.trailer.len(),
+    );
+    writer
+        .u8(ID_CLIENT_INFO)
+        .u8(1)
+        .u32_le(v1.protocol_version)
+        .bytes(&v1.capabilities)
+        .u16_le(count);
+    for name in &v1.sync_flags {
+        let length = u8::try_from(name.len()).map_err(|_| Error::LimitExceeded {
+            field: "client info flag name",
+            limit: usize::from(u8::MAX),
+        })?;
+        writer.u8(length).bytes(name);
+    }
+    writer.var_string(json).bytes(&v1.trailer);
+    Ok(writer.into_inner())
+}
+
+/// Decodes a version-1 body. The capability bytes carry no length, so each
+/// width the writer can produce is tried and the first that parses wins.
+fn decode_client_info_v1(body: &[u8], limits: &JoinLimits) -> Result<ClientInfo, DecodeError> {
+    let mut last = DecodeError::InvalidField("client info envelope");
+    for capability_width in [2, 1, 0] {
+        match decode_client_info_v1_with(body, capability_width, limits) {
+            Ok(info) => return Ok(info),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+fn decode_client_info_v1_with(
+    body: &[u8],
+    capability_width: usize,
+    limits: &JoinLimits,
+) -> Result<ClientInfo, DecodeError> {
+    let mut reader = Reader::new(body);
+    reader.u8()?;
+    let protocol_version = reader.u32_le()?;
+    let capabilities = reader.bytes(capability_width)?.to_vec();
+    let count = usize::from(reader.u16_le()?);
+    let mut sync_flags = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        let length = usize::from(reader.u8()?);
+        let name = reader.bytes(length)?;
+        if name.is_empty() || !name.iter().all(u8::is_ascii_graphic) {
+            return Err(DecodeError::InvalidField("client info flag name"));
+        }
+        sync_flags.push(name.to_vec());
+    }
+    let json = reader.var_string(limits.max_client_info_bytes)?.to_vec();
+    if json.first() != Some(&b'{') {
+        return Err(DecodeError::InvalidField("client info document"));
+    }
+    let trailer_length = reader.remaining();
+    if trailer_length > CLIENT_INFO_V1_MAX_TRAILER {
+        return Err(DecodeError::InvalidField("client info trailer"));
+    }
+    let trailer = reader.bytes(trailer_length)?.to_vec();
+    Ok(ClientInfo {
+        flags: Vec::new(),
+        json,
+        v1: Some(ClientInfoV1 {
+            protocol_version,
+            capabilities,
+            sync_flags,
+            trailer,
+        }),
+    })
 }
 
 /// `0x92` place/nonce verification.
@@ -372,24 +556,23 @@ pub struct PlaceNonce {
 }
 
 impl PlaceNonce {
-    /// Builds the current build's `0x92` nonce from one fresh random word.
+    /// Builds `build`'s `0x92` nonce from one fresh random word.
     ///
     /// The official writer (`0x1057c772e`) draws a 32-bit random value and
     /// writes `(random << 32) | (random ^ build_word)` as a zigzag varint.
-    /// [`place_nonce`] and the build word are recorded in
-    /// [`crate::roblox::build_security`].
+    /// The per-build mixer is in [`crate::roblox::build_security`].
     #[must_use]
-    pub fn fresh() -> Option<Self> {
+    pub fn fresh(build: crate::roblox::ClientBuild) -> Option<Self> {
         let mut word = [0u8; 4];
         getrandom::fill(&mut word).ok()?;
-        Some(Self::from_random(u32::from_le_bytes(word)))
+        Some(Self::from_random(build, u32::from_le_bytes(word)))
     }
 
-    /// Builds the current build's `0x92` nonce from a supplied random word.
+    /// Builds `build`'s `0x92` nonce from a supplied random word.
     #[must_use]
-    pub fn from_random(random: u32) -> Self {
+    pub fn from_random(build: crate::roblox::ClientBuild, random: u32) -> Self {
         Self {
-            value: place_nonce(random) as i64,
+            value: build.place_nonce(random) as i64,
         }
     }
 
@@ -895,10 +1078,10 @@ impl FeatureReply {
                 })?;
         }
         let mut writer = Writer::with_capacity(1 + body_length);
-        writer.u8(ID_FEATURE_REPLY).u8(self.flags).u16_be(count);
+        writer.u8(ID_FEATURE_REPLY).u8(self.flags).u16_le(count);
         for entry in &self.entries {
-            writer.u16_be(entry.name.len() as u16).bytes(&entry.name);
-            writer.u16_be(entry.value.len() as u16).bytes(&entry.value);
+            writer.u16_le(entry.name.len() as u16).bytes(&entry.name);
+            writer.u16_le(entry.value.len() as u16).bytes(&entry.value);
         }
         Ok(writer.into_inner())
     }
@@ -911,7 +1094,7 @@ impl FeatureReply {
         if flags & !0x03 != 0 {
             return Err(DecodeError::InvalidField("feature reply reserved flags"));
         }
-        let count = usize::from(reader.u16_be()?);
+        let count = usize::from(reader.u16_le()?);
         if count > limits.max_feature_entries {
             return Err(DecodeError::LimitExceeded {
                 field: "feature entries",
@@ -920,7 +1103,7 @@ impl FeatureReply {
         }
         let mut entries = Vec::with_capacity(count.min(64));
         for _ in 0..count {
-            let name_length = usize::from(reader.u16_be()?);
+            let name_length = usize::from(reader.u16_le()?);
             if name_length > limits.max_feature_text_bytes {
                 return Err(DecodeError::LimitExceeded {
                     field: "feature name",
@@ -928,7 +1111,7 @@ impl FeatureReply {
                 });
             }
             let name = reader.bytes(name_length)?.to_vec();
-            let value_length = usize::from(reader.u16_be()?);
+            let value_length = usize::from(reader.u16_le()?);
             if value_length > limits.max_feature_text_bytes {
                 return Err(DecodeError::LimitExceeded {
                     field: "feature value",
@@ -1345,8 +1528,9 @@ pub struct JoinRequest<'a> {
     pub place_nonce: Option<PlaceNonce>,
     /// The `0x8A` join request.
     pub ticket: &'a SubmitTicket,
-    /// The `0x8F` spawn name.
-    pub spawn_name: &'a [u8],
+    /// The `0x8F` spawn name; `None` omits the message, as the Android
+    /// client does.
+    pub spawn_name: Option<&'a [u8]>,
     /// Send the spawn name before the `0x8A` ticket.
     pub spawn_before_ticket: bool,
 }
@@ -1363,16 +1547,19 @@ impl JoinRequest<'_> {
         if let Some(place_nonce) = self.place_nonce {
             messages.push(place_nonce.encode());
         }
-        let spawn = SpawnName {
-            name: self.spawn_name.to_vec(),
-        }
-        .encode(limits)?;
+        let spawn = self
+            .spawn_name
+            .map(|name| SpawnName {
+                name: name.to_vec(),
+            })
+            .map(|spawn| spawn.encode(limits))
+            .transpose()?;
         if self.spawn_before_ticket {
-            messages.push(spawn);
+            messages.extend(spawn);
             messages.push(self.ticket.encode(limits)?);
         } else {
             messages.push(self.ticket.encode(limits)?);
-            messages.push(spawn);
+            messages.extend(spawn);
         }
         Ok(messages)
     }
@@ -1459,13 +1646,14 @@ mod tests {
         let info = ClientInfo {
             flags: vec![0],
             json: b"{}".to_vec(),
+            v1: None,
         };
         let request = JoinRequest {
             early_data: None,
             client_info: &info,
             place_nonce: Some(PlaceNonce { value: 42 }),
             ticket: &ticket,
-            spawn_name: b"Spawn",
+            spawn_name: Some(b"Spawn"),
             spawn_before_ticket: false,
         };
         let messages = request.messages(&LIMITS).unwrap();
@@ -1479,6 +1667,34 @@ mod tests {
                  B4 24 A7 C4 C8 A2 FF FF FF FF FF 01 01 43 01 53 FE CA 01 C0")
         );
         assert_eq!(messages[3], hex("8F 05 53 70 61 77 6E"));
+    }
+
+    #[test]
+    fn client_info_v1_vector_and_round_trip() {
+        let info = ClientInfo::v1(
+            b"{}".to_vec(),
+            ClientInfoV1 {
+                protocol_version: 36,
+                capabilities: vec![0x03, 0x0E],
+                sync_flags: vec![b"AB".to_vec(), b"C".to_vec()],
+                trailer: vec![0x10, 0x31, 0xC0, 0x6F],
+            },
+        );
+        let encoded = info.encode(&LIMITS).unwrap();
+        assert_eq!(
+            encoded,
+            hex("90 01 24 00 00 00 03 0E 02 00 02 41 42 01 43 02 7B 7D 10 31 C0 6F")
+        );
+        assert_eq!(ClientInfo::decode(&encoded, &LIMITS).unwrap(), info);
+    }
+
+    #[test]
+    fn ticket_proof_decodes_the_third_and_fourth_fields() {
+        // "AQID" = 01 02 03, "BAU=" = 04 05.
+        let proof = encode_ticket_proof(b"2026-12-13T00:00:00Z;AAAA;AQID;BAU=;18").unwrap();
+        assert_eq!(proof, hex("A8 12 03 01 02 03 02 04 05"));
+        assert_eq!(encode_ticket_proof(b"1700000000;RkFLRQ==;VkVDVE9S"), None);
+        assert_eq!(encode_ticket_proof(b"t;a;A!==;BAU=;18"), None);
     }
 
     #[test]
@@ -1510,7 +1726,7 @@ mod tests {
         let encoded = reply.encode(&LIMITS).unwrap();
         assert_eq!(
             encoded,
-            hex("93 00 00 02 00 01 61 00 04 74 72 75 65 00 01 62 00 05 66 61 6C 73 65")
+            hex("93 00 02 00 01 00 61 04 00 74 72 75 65 01 00 62 05 00 66 61 6C 73 65")
         );
         assert_eq!(FeatureReply::decode(&encoded, &LIMITS).unwrap(), reply);
     }
@@ -1628,7 +1844,7 @@ mod tests {
             client_info: &info,
             place_nonce: None,
             ticket: &ticket,
-            spawn_name: b"",
+            spawn_name: Some(b""),
             spawn_before_ticket: false,
         };
         let messages = request.messages(&LIMITS).unwrap();

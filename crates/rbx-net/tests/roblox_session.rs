@@ -59,7 +59,7 @@ fn client_config() -> ClientConfig {
         ticket: b"TICKET".to_vec(),
         player_id: 12_345,
         place_nonce: Some(PlaceNonce { value: 42 }),
-        spawn_name: b"Spawn".to_vec(),
+        spawn_name: Some(b"Spawn".to_vec()),
         early_data: Some(EarlyData {
             hashes: vec![[7; 16]],
         }),
