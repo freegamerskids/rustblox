@@ -727,21 +727,33 @@ protocol error in our implementation (S1 §8.9.4 policy).
 
 ## 4. `0x9B` challenge
 
-### 4.1 Wire formats (S2 §4.2, S1 §8.5 MED)
+### 4.1 Wire formats (HIGH, two captured pairs)
 
-Server → client:
+Server → client, **little-endian** (captured over RbxTransport on 2026-12-13;
+the 0x93 feature reply is little-endian too, `rtcio-app.md` §8.14):
 
 ```
 u8 0x9B
-u32BE first_word      # observed non-zero "int1"
-u32BE challenge_id
-u32BE script_len
+u32LE first_word      # observed non-zero "int1"
+u32LE challenge_id
+u32LE script_len
 u8[script_len] program
-u8[32] signature?     # S2 says a 32-byte signature; S1's reader accepts its absence
 ```
 
-Client → server: `u8 0x9B ‖ u32BE challenge_id ‖ u32BE answer` (exactly 9
-bytes). Observed challenge size ~1.9–2.0 KB (S1 §8.9.1, S4).
+No trailing 32-byte signature in either capture: `1 + 4 + 4 + 4 + script_len`
+equals the captured length exactly (`2030` and `2039` bytes). Earlier
+summaries' `u32BE`/signature form is superseded.
+
+Captured pair: message `9b 1f7eb040 c4372cd0 ea070000` + 2026 program bytes —
+first word `0x40B07E1F`, id `0xD02C37C4`.
+
+Client → server: `u8 0x9B ‖ u32LE challenge_id ‖ u32LE answer` (exactly 9
+bytes). The capture answered that message with
+`9b c4372cd0 982a816e` — id `0xD02C37C4`, answer `0x6E812A98`. A second pair
+(id `0x93C9AC09`, first word `0x24816132`, 2026-byte program) answered
+`0x0A03F61E`. The answer is not a plain digest of the program: xxh32 with
+seeds 0, 1, the challenge id and the first word, crc32 and a byte sum were all
+tested against both pairs and none matched.
 
 ### 4.2 What the program is (LOW — public reports only)
 

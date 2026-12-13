@@ -762,16 +762,17 @@ full-size packet followed by a small one — exactly the tail of `0x93`. With
 the count delegated, `0x93` arrives intact. HIGH.
 
 **The edge closes after `0x93` with `262`.** A 2026-12-13 live probe with the
-corrected transport (below) reaches the `0x93`, then the server writes the
-`0x9B` on the *same* server uni stream: the stream carries `0x93` (2081 bytes
-of payload) plus the first 11 bytes of the next message, `80 00 07 ee 9b 9d
-9e` — a 2030-byte framed message starting with `9b`. The server then resets
-that stream and closes with domain `0x100`, reason `0x106` (`262`,
-`DisconnectSendPacketError`); no further data arrives. The `0x9B` therefore
-begins normally and is abandoned mid-send, which is an RCC-side send failure,
-not a rejection of the join messages: the same close appears with `0x92`
-omitted, with `0x8F` omitted and with four captured `rbx1` attestation keys
-replayed. HIGH for the observation, OPEN for the cause.
+corrected transport (below) reaches the `0x93` and nothing else: that server
+uni stream carries exactly one framed message (`80 00 08 25` + 2085 bytes,
+ending at the last byte of the stream), so the server sends **no** challenge
+bytes, then resets the stream and closes with domain `0x100`, reason `0x106`
+(`262`, `DisconnectSendPacketError`). Of the official client's post-`0x93`
+traffic (`0x92`, `0x8A`, `0x8F`, then the `0x9B` answer) only the `0x93`
+arrives, so the server's *next* send (the `0x9B` challenge, which the official
+receives immediately after the `0x93`) is where RCC fails. The same close
+appears with `0x92` omitted, with `0x8F` omitted and with four captured `rbx1`
+attestation keys replayed, so none of those messages is the trigger. HIGH for
+the observation, OPEN for the cause.
 
 **`0x9B` wire layout is little-endian (HIGH, two captured pairs).** The server
 message is `9b`, `u32` LE first word, `u32` LE challenge id, `u32` LE program
