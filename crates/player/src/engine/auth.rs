@@ -3398,14 +3398,16 @@ fn client_config_from_ticket(ticket: &PlaceTicket) -> Result<ClientConfig, LiveJ
     config.early_data = None;
     config.challenge_answer = None;
     eprintln!(
-        "rtcio-matrix join platform={} product={} session_id_len={} nonce={:?} spawn_first={} doc_len={} client_version={:?}",
+        "rtcio-matrix join platform={} product={} session_id_len={} nonce={:?} spawn_first={} \
+         doc_len={} client_version={:?} rcc_version={:?}",
         String::from_utf8_lossy(&config.platform),
         String::from_utf8_lossy(&config.product_name),
         config.session_id.len(),
         config.place_nonce.map(|nonce| nonce.value),
         config.spawn_before_ticket,
         config.client_info.document_len(),
-        matrix_var("CLIENT_VERSION")
+        matrix_var("CLIENT_VERSION"),
+        join.rcc_version.as_deref()
     );
     Ok(config)
 }

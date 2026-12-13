@@ -645,7 +645,7 @@ fn execute_join(
 /// the join reply, the next answers only the QUIC handshake. A retry costs one
 /// more single-use ticket and a few seconds; a silent first attempt otherwise
 /// fails the whole command. `RUSTBLOX_JOIN_ATTEMPTS` overrides the count.
-const JOIN_ATTEMPTS: u32 = 3;
+const JOIN_ATTEMPTS: u32 = 2;
 
 /// Delay between two live join attempts.
 const JOIN_RETRY_DELAY: RetryDuration = RetryDuration::from_secs(6);
