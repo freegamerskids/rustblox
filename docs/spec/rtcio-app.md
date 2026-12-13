@@ -598,6 +598,29 @@ ticket open**, and that is blocked on the P-256 scalar provenance
 `BadHash` rejection with the corrected nonce (§8.8) is therefore consistent
 with a server-side hash over the unmerged server fields.
 
+### 8.10 Live retry after the key-publication test (2026-12-13)
+
+Two fresh live RtcIo joins (place 920587237, current shared tree, zero render
+frames) were made after the join-ticket probing in
+`join-ticket-encryption.md` §5.8. Both ended differently from §8.8:
+
+| t (ms) | Direction | Observation |
+|---:|---|---|
+| 0–~100 | client | RUPP, QUIC/TLS `rbx-rtcio`, control startup, `0x90`, `0x92`, `0x8A`, `0x8F` sent exactly as in §8.8 (`session_id_len` 1100–1102, fresh `0x92` nonce) |
+| — | server | no 1-RTT application packet, no `0x93`/`0x81`/`0x97`, no close frame |
+| ~30,000 | client | `Disconnected(Local { reason: Some(520) })` |
+
+`520` is `JoinRejection::Timeout` (`0x0208`), i.e. the client's own join
+timeout, not an edge code; the edge never closed the connection in this run.
+The difference from the 84 ms `257` of §8.8 is environmental (the same code
+sent the same join burst) and is most likely edge-side rate limiting after the
+join probes, not a protocol change. No join data, schema or globals arrived in
+either run, so there is nothing new to decode. This does not change the
+acceptance analysis: `EncryptedServerFields` is still unopened (the account's
+ticket scalar is not available; `join-ticket-encryption.md` §5.8 keeps that
+open as issuer-provisioned material), and the `0x90` merge that would carry
+the server session id therefore does not happen.
+
 ## 9. Keys: exporter labels, install and use
 
 ### 9.1 Export

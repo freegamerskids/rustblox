@@ -341,7 +341,10 @@ Experiments, in cost order:
   public key embedded in the suspected channel (header/query/body) and see
   whether its `EncryptedServerFields.ephPubKey` changes to a point whose ECDH
   with our private scalar opens the tag. This is the end-to-end acceptance
-  test, not a source proof.
+  test, not a source proof. **Run 2026-12-13, negative:** §5.8 tests body
+  (`ClientPublicKeyData`, `clientPublicKeyData`), header and query with P-256
+  and X25519 values; the returned account document never changed and
+  `ephPubKey` stayed a server-generated P-256 point.
 
  ### 5.5 Static provenance result (HIGH for the negative; MED for the source class)
 
@@ -716,7 +719,7 @@ Resolved in this revision:
 
 Still open:
 
-1. **Client scalar provenance (Q1).** §5.4 E1–E4, §5.7. §5.5 rules out
+1. **Client scalar provenance (Q1).** §5.4 E1–E4, §5.7, §5.8. §5.5 rules out
    derivation from the join response, and §5.7 rules out the join body and the
    TCP/TLS client-certificate channel; the only P-256 keygen is the RtcIo
    WebTransport certificate, which is not installed in the ticket settings.
@@ -727,7 +730,10 @@ Still open:
    open the envelope. The envelope pipeline is implemented and tested
    (`rbx-net::roblox::join_ticket`), and the player accepts a caller-supplied
    scalar via `--join-ticket-key-file`; the provisioning channel is still the
-   open item.
+   open item. §5.8 closes the `ClientPublicKeyData` lead as a negative (the
+   template consumes server keys; body/header/query publication is ignored by
+   the join service) and re-tests the curve: 21/21 live `ephPubKey` values are
+   64-byte P-256 points.
 2. **RtcIo acceptance ordering (Q4).** §7: whether the server's control
    messages, channel ids, or the security-object `+0x40` pre-call are
    prerequisites.
@@ -876,3 +882,88 @@ own pair. `player` parses the envelope, merges the plaintext fields into
 into the `0x90` document, and lets the `0x8A` use the server-supplied session
 id; the scalar is supplied only through `--join-ticket-key-file` (base64 or
 hex, held in memory) until the provisioning channel above is identified.
+
+### 5.8 `ClientPublicKeyData` publication channel falsified; live publish test (2026-12-13)
+
+This revision answers §5.4's E1/E4 directly: the `ClientPublicKeyData`
+template is a **consumer of server-supplied keys**, not a client key
+publication channel, and a self-generated key sent in the Game Join request is
+not echoed.
+
+**Who fills the template (HIGH).** The RakNet template `0x1069a3a90` is
+formatted at `0x1058acf32` inside `RBX::PlayerConfigurer::configure`
+(`0x1058ac470`). The `%s` argument is not generated there: the function first
+reads the map entry named by the string at `0x106d28781`
+(`EphemeralEarlyPubKey`) through the config getter `0x10475a276`, copies it,
+and formats it into the template; the resulting document is parsed at
+`0x102569066` into the configuration object passed as the fifth argument and
+logged under the `DFLog::KeyRing` category (the format string
+`KeyRingClient%s` at `0x106d28796`). The official client's own log shows the
+pair of documents as `[DFLog::KeyRing] Parsed config created at: 11:59
+4/1/2024.` / `11:59 8/18/2025.` — the two template `creationTime` constants
+(`0x1069a3a90`, `0x1069a3b30`). The RbxTransport template `0x1069a3b30` is
+formatted at `0x1058ad1e4` from `NetStackConfig.ephemeralEarlyPublicKey`. Both
+inputs are join-script/server values; neither template is formatted from a
+locally generated key, and the parsed documents become *peer* KeyRing entries
+for the RakNet/OCR2 and RtcIo handshakes.
+
+**The Game Join request carries no key (HIGH).** The body builder
+`0x105568202` writes only `placeId`, `gameJoinAttemptId`, `joinOrigin`,
+`eventId`, `gamerTag`, `browserTrackerId`, `isoContext` and
+`gameIdToExclude` (plus the teleport/party variants), and the wrapper chain at
+`0x10556c800` appends no key field, header or query parameter: a
+RIP-relative string inventory of the whole wrapper (`0x10556c800`–`0x105571800`)
+finds no key name, and neither template address nor the
+`ClientPublicKeyData` literal (`0x1069a7e70`) is referenced anywhere in the
+join request path. The literals are referenced only by the PlayerConfigurer
+consumer (`0x1058acf32`, `0x1058ace46`) and by the ticket/KeyRing readers
+(`0x105a607dc`, `0x105a608d0`, `0x10583c80e`, `0x105ba40b0`).
+
+**Live falsification (HIGH).** Across five captured joins
+(2026-12-12/13) and sixteen fresh probe joins:
+
+* `joinScript.ClientPublicKeyData` is byte-identical every time:
+  `creationTime` `11:55 12/6/2022`, one `RakNetEarlyPublicKey` version
+  `id=5`, value 44 base64 chars (32 bytes), value fingerprint `d3c55b11`.
+  It is an account/deployment value, not a per-join one.
+* `joinScript.EphemeralEarlyPubKey` changes on **every** join (44
+  percent-encoded base64 chars, 32 bytes), i.e. the per-join key is generated
+  by the service, not supplied by the client.
+
+**Publish test (HIGH for the tested channels).** A fresh P-256 key pair was
+generated per request, its public point rendered into the `0x1069a3a90`
+template shape, and offered to the join service in four ordinary channels:
+body field `ClientPublicKeyData` (P-256 64-byte `X‖Y` and X25519 32-byte
+values), body field `clientPublicKeyData`, request header
+`ClientPublicKeyData`, and query parameter `?clientPublicKeyData=`. Every
+request returned `status=2` with the unchanged account document (`creationTime`
+`11:55 12/6/2022`, value fingerprint `d3c55b11`); the offered document's
+fingerprint never appeared and `EphemeralEarlyPubKey` remained a fresh server
+value. The service ignores all four channels.
+
+**Curve re-test (HIGH).** The earlier "on-curve for P-256" check used one
+sample; a random 64-byte value satisfies the curve equation with probability
+≈1/2, so that was not decisive. Twenty-one live `ephPubKey` samples (5
+captures + 16 fresh joins) are **all** exactly 64 bytes and satisfy the P-256
+curve equation (`rbx-net::roblox::join_ticket::is_p256_point`); under the
+random-64-byte null that is p ≈ 2⁻²¹. Neither 32-byte half equals
+`EphemeralEarlyPubKey`, `NetStackConfig.pubKey` or the account key, so the
+value is a single P-256 point, not two concatenated X25519 keys. An X25519
+key is 32 bytes and cannot occupy this 64-byte field. The decrypt path's
+`prime256v1` is therefore the right curve; an X25519 implementation is not
+needed and is not added. (Which curve *opens the tag* still cannot be tested
+directly: that requires the client scalar, which §5.7 shows is not available.)
+
+**Consequence.** The join ticket's client scalar is not published through
+`ClientPublicKeyData`; the template lead is closed as a negative. The
+remaining shape is issuer-provisioned account material (the scalar and the
+`+0x10a8` verification key arrive through a configuration path that the Game
+Join request and response do not carry). A from-scratch client that does not
+possess that material cannot open `EncryptedServerFields`; the envelope
+implementation and the `--join-ticket-key-file` seam remain the interop path.
+
+**Probe.** `crates/player/examples/join_matrix.rs` now exposes
+`--publish-key x25519|p256`, `--publish-field`, `--publish-header`,
+`--publish-query` and prints the returned document's `creationTime`, version
+ids and value fingerprint (`ours`/`other`), so the negative can be re-run
+without a rebuild.
