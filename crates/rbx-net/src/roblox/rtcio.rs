@@ -386,14 +386,21 @@ impl RbxTransportJoin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TokenAdoption {
     /// Always send the join-time `TokenValue` with kind `0x01`.
+    ///
+    /// Default. A live join that keeps the join token completes the QUIC
+    /// handshake in 45 ms and exchanges the RtcIo startup, while both adoption
+    /// modes silence the edge.
+    #[default]
     KeepJoinToken,
     /// Echo the server token as soon as any reply arrives, including the
     /// Retry. The live probe showed this silences the edge.
     AdoptServerToken,
     /// Keep the join token through the Retry, then echo the server's
-    /// kind-`0x02` token after the first non-Retry server datagram. This is
-    /// the official client's observed timing and the default.
-    #[default]
+    /// kind-`0x02` token after the first non-Retry server datagram.
+    ///
+    /// Measured live on 2026-12-13: with this mode the edge answers only with
+    /// Initial retransmissions and never reaches 1-RTT, so it is no longer the
+    /// default.
     AdoptServerTokenAfterFirstServerPacket,
 }
 
@@ -1596,7 +1603,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_adoption_waits_for_the_first_non_retry_packet() {
+    fn the_default_keeps_the_join_token_through_the_server_flight() {
         let endpoint = [10, 0, 0, 1, 0, 80];
         let envelope = RuppEnvelope::new([0x11; 16], endpoint);
         // A Retry carries the kind-2 token but must not be adopted yet.
@@ -1609,15 +1616,16 @@ mod tests {
         assert_eq!(out[6], 1);
         assert_eq!(&out[7..23], &[0x11; 16]);
 
-        // The server's first Initial is a non-Retry packet: adopt now.
+        // The server's first Initial carries the kind-2 token, but the default
+        // keeps sending the join token: adoption silenced the edge live.
         let mut initial = vec![0x01, 0x00, 0x00, 0x17, 0x01, 0x11, 0x02];
         initial.extend_from_slice(&[0x77; 16]);
         initial.push(0xc6);
         assert!(envelope.unwrap(&initial).is_some());
         let mut out = Vec::new();
         envelope.wrap(b"x", &mut out);
-        assert_eq!(out[6], 2);
-        assert_eq!(&out[7..23], &[0x77; 16]);
+        assert_eq!(out[6], 1);
+        assert_eq!(&out[7..23], &[0x11; 16]);
     }
 
     #[test]
