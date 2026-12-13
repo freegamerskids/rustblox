@@ -608,6 +608,36 @@ globals. This is not a second observation of the peer rejection in §8.8.
 Rate limiting is one hypothesis; the available evidence does not distinguish
 it from loss, receive-side issues or a peer waiting for more data.
 
+### 8.11 The two close shapes and the send-pacing limit (2026-12-13)
+
+An instrumented client that prints quinn's own `ConnectionError` separates two
+closes that both looked like "the server dropped us":
+
+| Shape | Wire | Meaning |
+|---|---|---|
+| `APPLICATION_CLOSE` `0x10100000101` plus the control close `01 08 00 00 01 01 00 00 01 01` on app-4 `ctrl` | domain `0x101`, reason-word `0x101` | `ConnectionError` 257, `DisconnectBadhash`. Arrives ~10 ms after the **last** datagram of the join burst, only when the whole burst was delivered (the server acked packets 5..=15) |
+| bare `APPLICATION_CLOSE` code `0` , empty reason | no control close | The server's join deadline firing at 10.0–10.3 s because the join message never completed; it carries no domain, so a status mapping that only looks at stream closes reports `Remote { reason: None }` |
+
+Rejection requires the complete `0x8A`. `0x90` and `0x92` never draw it, and
+whenever the tail of the burst is lost the connection simply idles to the 10 s
+deadline. The stalls before this measurement were a client bug, not a server
+behaviour: **quinn 0.11 does not pace sends**, so our eleven datagrams left
+back to back and the edge's per-flow queue dropped the tail, which quinn then
+never retransmitted (loss detection needs a later packet's ack, and PTO only
+sends PING). Measured per-flow burst limits on this edge: 4–11 datagrams,
+varying per connection and cooldown.
+
+`rbx-rtcio` now paces reliable writes (32 KB/s base, doubling every 4 KB, 4 MB/s
+cap, `RUSTBLOX_RTCIO_PACE_BPS` override) and reports both close shapes through
+`RUSTBLOX_RTCIO_IO_LOG=1`.
+
+BadHash still stands with the image-derived hash pair (`mix32(XXH32(ticket))`),
+and a `raw` hash with complete delivery drew silence rather than a join. The
+RCC advertises `RccVersion` `0.750.0.7502040` while the pinned client is
+`0.750.0.7502041`; the 58-byte security key and the hash mixer are build
+constants, so that one-build skew is an open candidate, as is the server
+cross-checking the ticket `SessionId` (`join-ticket-encryption.md` §10 Q1).
+
 ## 9. Keys: exporter labels, install and use
 
 ### 9.1 Export
