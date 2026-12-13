@@ -185,13 +185,35 @@ pub fn decrypt_server_fields(
     Ok(Zeroizing::new(plaintext))
 }
 
+/// Returns whether an `ephPubKey` value encodes a P-256 public point.
+///
+/// The join response carries the value as a raw 64-byte `X‖Y`; a 65-byte
+/// uncompressed or 33-byte compressed SEC1 point is also accepted, matching
+/// [`decrypt_server_fields`]. This is the curve test used by the live probe:
+/// a value that is not on P-256 cannot be the ticket's ECDH peer, and an
+/// X25519 key (32 bytes) is too short for this field.
+#[must_use]
+pub fn is_p256_point(eph_pub_key: &[u8]) -> bool {
+    let encoded = match eph_pub_key.len() {
+        64 => {
+            let mut point = Vec::with_capacity(65);
+            point.push(0x04);
+            point.extend_from_slice(eph_pub_key);
+            point
+        }
+        _ => eph_pub_key.to_vec(),
+    };
+    p256::PublicKey::from_sec1_bytes(&encoded).is_ok()
+}
+
 /// Returns the SEC1 encoding of a P-256 public point for a raw scalar.
 ///
 /// This is the counterpart of [`decrypt_server_fields`]: a client that
 /// generates its own key pair must publish the point the server encrypts to.
-/// In the official protocol that publication channel is OPEN
-/// (`docs/spec/join-ticket-encryption.md` §5), so this helper exists for
-/// implementations and tests that supply their own pair.
+/// The official Game Join request does not carry one
+/// (`docs/spec/join-ticket-encryption.md` §5.8), so this helper exists for
+/// implementations and tests that supply their own pair through a channel
+/// outside the join request.
 #[must_use]
 pub fn public_point_for_scalar(scalar: &[u8; SCALAR_LEN]) -> Option<[u8; 65]> {
     let secret = SecretKey::from_slice(scalar).ok()?;
@@ -280,6 +302,15 @@ mod tests {
             decrypt_server_fields(&scalar, &eph, &nonce, &ciphertext, &tag[..15]),
             Err(JoinTicketError::TagLength { len: 15 })
         );
+    }
+
+    #[test]
+    fn point_check_accepts_the_vector_and_rejects_non_coordinates() {
+        let (_, eph, _, _, _, _) = vector();
+        assert!(is_p256_point(&eph));
+        assert!(is_p256_point(&[&[0x04u8][..], &eph].concat()));
+        assert!(!is_p256_point(&[0xff; 64]));
+        assert!(!is_p256_point(&eph[..32]));
     }
 
     #[test]
