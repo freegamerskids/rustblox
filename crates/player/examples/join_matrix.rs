@@ -13,6 +13,14 @@
 //! Rows are named shapes in `ROWS`; `--extra k=v,k=v` adds body fields and
 //! `--header name=value` adds request headers, so a matrix can be driven from
 //! the shell without a rebuild. `--all` runs every row with one request each.
+//!
+//! `--publish-key x25519|p256` generates a fresh key pair and offers its
+//! `ClientPublicKeyData` document to the join service through a body field
+//! (`--publish-field`), a request header (`--publish-header`) or a query
+//! parameter (`--publish-query`); the report includes the returned document's
+//! `creationTime`, version ids and a value fingerprint marked `ours` or
+//! `other`, which is the echo test of `join-ticket-encryption.md` §5.8. It
+//! prints fingerprints and lengths, never a key value or a secret.
 
 // Dev-only diagnostics: the path/body tables are kept as readable tuples and
 // the ureq error type is passed by value rather than boxed.
@@ -62,6 +70,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut path = "/v1/join-game".to_owned();
     let mut all = false;
+    let mut publish: Option<PublishedKey> = None;
+    let mut publish_field = "ClientPublicKeyData".to_owned();
+    let mut publish_header: Option<String> = None;
+    let mut publish_query: Option<String> = None;
     let mut launcher = false;
     let mut instance = false;
     let mut game_id: Option<String> = None;
@@ -72,6 +84,30 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--credential-file" => credential_file = args.next(),
             "--row" => rows.push(args.next().ok_or("--row needs a name")?),
             "--all" => all = true,
+            "--publish-key" => {
+                let curve = args.next().ok_or("--publish-key needs x25519|p256")?;
+                publish = Some(build_published_key(&curve)?);
+            }
+            "--publish-field" => {
+                publish_field = args
+                    .next()
+                    .ok_or("--publish-field needs a name")?
+                    .to_owned();
+            }
+            "--publish-header" => {
+                publish_header = Some(
+                    args.next()
+                        .ok_or("--publish-header needs a name")?
+                        .to_owned(),
+                );
+            }
+            "--publish-query" => {
+                publish_query = Some(
+                    args.next()
+                        .ok_or("--publish-query needs a parameter name")?
+                        .to_owned(),
+                );
+            }
             "--launcher" => launcher = true,
             "--instance" => instance = true,
             "--game-id" => game_id = args.next(),
@@ -102,6 +138,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     "usage: join_matrix --place <ID> --credential-file <FILE> \
                      (--row <NAME> ... | --all | --launcher | --instance) \
                      [--extra k=v,...] [--header name=value ...] \
+                     [--publish-key x25519|p256] [--publish-field <body-field>] \
+                     [--publish-header <name>] [--publish-query <param>] \
                      [--path /v1/join-game] [--game-id <uuid>]"
                 );
                 println!("rows: {}", ROWS.join(" "));
@@ -132,8 +170,32 @@ fn main() -> Result<(), Box<dyn Error>> {
         "{:<24} {:>3} {:<4} {:<6} {:<6} {:<7} {:<6} {:<5} {:<6} {:<6} extra",
         "row", "st", "nsPort", "nsTok", "nsCfg", "udmux", "tok", "eph", "cpk", "port"
     );
+    if let Some(published) = &publish {
+        println!(
+            "publish curve={} field={} header={:?} doc={}b value={}b fp={}",
+            published.curve,
+            publish_field,
+            publish_header,
+            published.doc.len(),
+            published.value.len(),
+            published.fingerprint
+        );
+    }
     for row in &rows {
-        match run_row(&cookie, place, row.as_str(), &path, &extra, &headers) {
+        match run_row(
+            &cookie,
+            place,
+            row.as_str(),
+            &path,
+            &extra,
+            &headers,
+            publish.as_ref().map(|key| PublishChannel {
+                key,
+                field: publish_field.as_str(),
+                header: publish_header.as_deref(),
+                query: publish_query.as_deref(),
+            }),
+        ) {
             Ok(report) => println!("{row:<24} {report}"),
             Err(error) => println!("{row:<24} error: {error}"),
         }
@@ -215,7 +277,7 @@ fn join_summary(
         line.push_str(&format!(" cfg={}", describe_config(cfg)));
     }
     if let Some(doc) = join.get("ClientPublicKeyData").and_then(Value::as_str) {
-        line.push_str(&format!(" keydoc={}", describe_keydoc(doc)));
+        line.push_str(&format!(" keydoc={}", describe_keydoc(doc, None)));
     }
     Ok(format!("{line} {}", notes.join(" ")))
 }
@@ -316,7 +378,7 @@ fn launcher_probe(cookie: &[u8], place: i64, game_id: Option<&str>) -> Result<()
                 line.push_str(&format!(" cfg={}", describe_config(cfg)));
             }
             if let Some(doc) = join.get("ClientPublicKeyData").and_then(Value::as_str) {
-                line.push_str(&format!(" keydoc={}", describe_keydoc(doc)));
+                line.push_str(&format!(" keydoc={}", describe_keydoc(doc, None)));
             }
             println!("launcher {line} {}", notes.join(" "));
         }
@@ -334,6 +396,130 @@ fn read_body(response: ureq::Response) -> Result<Vec<u8>, Box<dyn Error>> {
     Ok(bytes)
 }
 
+struct PublishChannel<'a> {
+    key: &'a PublishedKey,
+    field: &'a str,
+    header: Option<&'a str>,
+    query: Option<&'a str>,
+}
+
+struct PublishedKey {
+    curve: String,
+    doc: String,
+    value: String,
+    fingerprint: String,
+}
+
+fn build_published_key(curve: &str) -> Result<PublishedKey, Box<dyn Error>> {
+    let mut random = [0u8; 32];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut random)?;
+    let value = match curve {
+        "x25519" => {
+            let pair = rbx_net::roblox::join_security::KeyPair::generate()
+                .map_err(|error| format!("x25519 keygen: {error}"))?;
+            base64_encode(pair.public())
+        }
+        "p256" => {
+            let mut point = None;
+            for counter in 0u8..64 {
+                random[0] = counter;
+                if let Some(encoded) =
+                    rbx_net::roblox::join_ticket::public_point_for_scalar(&random)
+                {
+                    point = Some(encoded);
+                    break;
+                }
+            }
+            let point = point.ok_or("p256 scalar rejected")?;
+            base64_encode(&point[1..])
+        }
+        "p256x" => {
+            let point = rbx_net::roblox::join_ticket::public_point_for_scalar(&random)
+                .ok_or("p256 scalar rejected")?;
+            base64_encode(&point)
+        }
+        other => return Err(format!("unknown curve {other}").into()),
+    };
+    let doc = format!(
+        "{{\"creationTime\":\"11:59 4/1/2024\",\"applications\":{{\"RakNetEarlyPublicKey\":{{\"versions\":[{{\"id\":5,\"value\":\"{value}\",\"allowed\":true}}],\"send\":5,\"revert\":5}}}}}}"
+    );
+    let fingerprint = fingerprint(&value);
+    Ok(PublishedKey {
+        curve: curve.to_owned(),
+        doc,
+        value,
+        fingerprint,
+    })
+}
+
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in text.bytes() {
+        if byte == b'=' {
+            break;
+        }
+        let index = ALPHABET.iter().position(|item| *item == byte)? as u32;
+        buffer = (buffer << 6) | index;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 3);
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn fingerprint(text: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(text.as_bytes());
+    digest[..4]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 fn run_row(
     cookie: &[u8],
     place: i64,
@@ -341,10 +527,20 @@ fn run_row(
     path: &str,
     extra: &[(String, Value)],
     headers: &[(String, String)],
+    published: Option<PublishChannel<'_>>,
 ) -> Result<String, Box<dyn Error>> {
     let cookie = std::str::from_utf8(cookie)?;
     let (body, row_headers) = shape(row, place)?;
-    let url = format!("{JOIN_HOST}{path}");
+    let mut url = format!("{JOIN_HOST}{path}");
+    if let Some(published) = &published
+        && let Some(parameter) = published.query
+    {
+        let separator = if path.contains('?') { '&' } else { '?' };
+        url.push(separator);
+        url.push_str(parameter);
+        url.push('=');
+        url.push_str(&percent_encode(&published.key.doc));
+    }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
@@ -354,6 +550,16 @@ fn run_row(
         if name.eq_ignore_ascii_case("user-agent") {
             ua = value.clone();
         }
+    }
+    let mut all_headers: Vec<(String, String)> = row_headers
+        .iter()
+        .cloned()
+        .chain(headers.iter().cloned())
+        .collect();
+    if let Some(published) = &published
+        && let Some(header) = published.header
+    {
+        all_headers.push((header.to_owned(), published.key.doc.clone()));
     }
     let send = |body: &[u8],
                 csrf: Option<&str>|
@@ -366,7 +572,7 @@ fn run_row(
             .set("Content-Type", "application/json")
             .set("Origin", "https://www.roblox.com")
             .set("Referer", "https://www.roblox.com/");
-        for (name, value) in row_headers.iter().chain(headers) {
+        for (name, value) in &all_headers {
             if name.eq_ignore_ascii_case("user-agent") {
                 continue;
             }
@@ -392,6 +598,9 @@ fn run_row(
     let mut body = body;
     for (key, value) in extra {
         body.insert(key.clone(), value.clone());
+    }
+    if let Some(published) = &published {
+        body.insert(published.field.to_owned(), json!(published.key.doc));
     }
     let bytes = serde_json::to_vec(&Value::Object(body))?;
     let (mut status, mut csrf, mut response) = send(&bytes, None)?;
@@ -434,7 +643,21 @@ fn run_row(
         notes.push(format!("cfg={}", describe_config(cfg)));
     }
     if let Some(doc) = join.get("ClientPublicKeyData").and_then(Value::as_str) {
-        notes.push(format!("keydoc={}", describe_keydoc(doc)));
+        notes.push(format!(
+            "keydoc={}",
+            describe_keydoc(
+                doc,
+                published
+                    .as_ref()
+                    .map(|channel| channel.key.fingerprint.as_str())
+            )
+        ));
+    }
+    if let Some(channel) = &published {
+        notes.push(format!(
+            "pub={}:{}:{}:{:?}",
+            channel.key.curve, channel.field, channel.key.fingerprint, channel.header
+        ));
     }
     if let Some(fqdn) = join.get("GameFqdn").and_then(Value::as_str) {
         notes.push(format!("fqdn={fqdn}"));
@@ -459,6 +682,23 @@ fn run_row(
             "eph_enc={:?}",
             ephemeral.chars().take(0).collect::<String>()
         ));
+    }
+    match value
+        .get("joinTicket")
+        .and_then(|ticket| ticket.get("EncryptedServerFields"))
+        .and_then(|fields| fields.get("ephPubKey"))
+        .and_then(Value::as_str)
+        .and_then(base64_decode)
+    {
+        Some(point) => {
+            let curve = if rbx_net::roblox::join_ticket::is_p256_point(&point) {
+                "yes"
+            } else {
+                "no"
+            };
+            notes.push(format!("eph_oncurve={curve} eph={}b", point.len()));
+        }
+        None => notes.push("eph_oncurve=missing".to_owned()),
     }
     notes.extend(response_notes(&value));
     if std::env::var_os("JOIN_MATRIX_TOP").is_some() {
@@ -651,10 +891,14 @@ fn fetch_script(agent: &ureq::Agent, cookie: &str, url: &str) -> Result<Value, B
 }
 
 /// Names the applications and version ids in the key document; never values.
-fn describe_keydoc(text: &str) -> String {
+fn describe_keydoc(text: &str, expected: Option<&str>) -> String {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return "unparsed".to_owned();
     };
+    let creation = value
+        .get("creationTime")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
     let Some(apps) = value.get("applications").and_then(Value::as_object) else {
         let keys: Vec<&str> = value
             .as_object()
@@ -684,12 +928,31 @@ fn describe_keydoc(text: &str) -> String {
                     .collect()
             })
             .unwrap_or_default();
+        let values: Vec<String> = app
+            .get("versions")
+            .and_then(Value::as_array)
+            .map(|versions| {
+                versions
+                    .iter()
+                    .filter_map(|entry| entry.get("value").and_then(Value::as_str))
+                    .map(|value| {
+                        let echo = match expected {
+                            Some(expected) if fingerprint(value) == expected => "ours",
+                            Some(_) => "other",
+                            None => "?",
+                        };
+                        format!("{}b/{}:{}", value.len(), fingerprint(value), echo)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         parts.push(format!(
-            "{name}(send={send:?},recv={receive:?},ids=[{}])",
-            ids.join(",")
+            "{name}(send={send:?},recv={receive:?},ids=[{}],vals=[{}])",
+            ids.join(","),
+            values.join(",")
         ));
     }
-    parts.join(";")
+    format!("ct={creation} {}", parts.join(";"))
 }
 
 /// Describes `NetStackConfig` keys and caps; never key text.
