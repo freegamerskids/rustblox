@@ -26,7 +26,7 @@ use quinn::{Endpoint, EndpointConfig, TokioRuntime};
 use rustls::pki_types::ServerName;
 use tokio::sync::mpsc as tokio_mpsc;
 
-use crate::channel::{CHANNEL_HEADER_LEN, ChannelHeader, MessageFramer, write_message};
+use crate::channel::{CHANNEL_HEADER_LEN, ChannelHeader, MessageFramer};
 use crate::config::ClientConfig;
 use crate::envelope::EdgeEnvelope;
 use crate::error::RtcioError;
@@ -145,25 +145,20 @@ pub enum RtcioEvent {
 #[derive(Debug)]
 pub struct ReliableChannel {
     tx: tokio_mpsc::Sender<StreamMsg>,
-    control: bool,
 }
 
 impl ReliableChannel {
     /// Frame `payload` with the stream size prefix and queue it.
     ///
-    /// Control streams use a four-byte length for short messages; data
-    /// streams use the smallest 1/2/4/8-byte prefix (rtcio-app §4). This never
+    /// Control and data streams both use the four-byte length the official
+    /// client writes (rtcio-app §4, §8.14). This never
     /// blocks: the framed message is copied into a bounded queue of 1024
     /// messages and written by the transport thread. It returns
     /// [`RtcioError::Backpressure`] when that queue is full and
     /// [`RtcioError::ConnectionClosed`] once the stream is gone.
     pub fn send(&self, payload: &[u8]) -> Result<(), RtcioError> {
         let mut message = Vec::with_capacity(payload.len() + 8);
-        if self.control {
-            crate::channel::write_control_message(payload, &mut message);
-        } else {
-            write_message(payload, &mut message);
-        }
+        crate::channel::write_native_message(payload, &mut message);
         self.tx
             .try_send(StreamMsg::Data(message))
             .map_err(send_error)
@@ -302,10 +297,7 @@ impl RtcioConnection {
                 RtcioError::ConnectionClosed("the transport thread is not running".to_owned())
             })?;
         match answer.recv_timeout(OPEN_STREAM_TIMEOUT) {
-            Ok(Ok(tx)) => Ok(ReliableChannel {
-                tx,
-                control: crate::channel::normalize_channel(channel) == crate::CONTROL_CHANNEL_SLOT,
-            }),
+            Ok(Ok(tx)) => Ok(ReliableChannel { tx }),
             Ok(Err(error)) => Err(error),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(RtcioError::Timeout),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(RtcioError::ConnectionClosed(
@@ -493,12 +485,11 @@ fn run(
                     channel,
                     response,
                 } => {
-                    let connection = connection.clone();
-                    let events = events.clone();
-                    tokio::spawn(async move {
-                        let result = open_stream(connection, app, channel, events).await;
-                        let _ = response.send(result);
-                    });
+                    // Opened in command order so stream ids follow the
+                    // caller's channel order, as the edge sees from the
+                    // official client (rtcio-app.md §8.14).
+                    let result = open_stream(connection.clone(), app, channel).await;
+                    let _ = response.send(result);
                 }
             }
         }
@@ -520,8 +511,40 @@ fn build_endpoint(params: &RuntimeParams) -> Result<Endpoint, RtcioError> {
     socket.set_nonblocking(true).map_err(RtcioError::Io)?;
     let inner = runtime.wrap_udp_socket(socket).map_err(RtcioError::Io)?;
     let socket = Arc::new(EnvelopeSocket::new(inner, params.envelope.clone()));
-    Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, socket, runtime)
+    // The official client uses 20-byte connection ids (rtcio-app.md §8.14).
+    let mut endpoint_config = EndpointConfig::default();
+    endpoint_config.cid_generator(|| Box::new(LongCidGenerator));
+    // The official client advertises no `max_udp_payload_size`, i.e. the
+    // 65527-byte default (rtcio-app.md §8.14).
+    endpoint_config
+        .max_udp_payload_size(65527)
+        .map_err(|_| RtcioError::InvalidConfig("max_udp_payload_size".to_owned()))?;
+    Endpoint::new_with_abstract_socket(endpoint_config, None, socket, runtime)
         .map_err(RtcioError::Io)
+}
+
+/// Issues random 20-byte connection ids, the length the official client uses.
+struct LongCidGenerator;
+
+/// The official client's connection-id length (rtcio-app.md §8.14).
+const CLIENT_CID_LEN: usize = 20;
+
+impl quinn::ConnectionIdGenerator for LongCidGenerator {
+    fn generate_cid(&mut self) -> quinn::ConnectionId {
+        let mut bytes = [0u8; CLIENT_CID_LEN];
+        // A failure leaves zeros, which only weakens unlinkability of this
+        // one id.
+        let _ = getrandom::fill(&mut bytes);
+        quinn::ConnectionId::new(&bytes)
+    }
+
+    fn cid_len(&self) -> usize {
+        CLIENT_CID_LEN
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// Build the QUIC client configuration: TLS 1.3, pinned leaf, configured ALPN.
@@ -564,6 +587,17 @@ fn build_client_config(params: &RuntimeParams) -> Result<quinn::ClientConfig, Rt
     mtu.upper_bound(1421);
     let mut transport = quinn::TransportConfig::default();
     transport.mtu_discovery_config(Some(mtu));
+    // The official client's transport parameters (`rtcio-app.md` §8.14): the
+    // server opens a unidirectional stream per outbound burst, so the
+    // default 100-stream credit runs out during the join and the server
+    // closes with reason 262. No bidirectional streams are offered.
+    transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(1024));
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(0));
+    transport.stream_receive_window(quinn::VarInt::from_u32(32_000_000));
+    transport.receive_window(quinn::VarInt::from_u32(224_010_000));
+    transport.max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(
+        20_000,
+    ))));
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     config.transport_config(Arc::new(transport));
     Ok(config)
@@ -605,23 +639,25 @@ fn resolve(config: &ClientConfig) -> Result<SocketAddr, RtcioError> {
         .ok_or_else(|| RtcioError::InvalidConfig("edge host resolved to no address".to_owned()))
 }
 
+/// Opens one client channel.
+///
+/// The official client writes every channel, `ctrl` included, on a
+/// unidirectional stream; the edge answers on unidirectional streams of its
+/// own (rtcio-app.md §8.14), so nothing is read back from this one.
 async fn open_stream(
     connection: quinn::Connection,
     app: u8,
     channel: u32,
-    events: InboundSender,
 ) -> Result<tokio_mpsc::Sender<StreamMsg>, RtcioError> {
-    let (mut send, recv) = connection
-        .open_bi()
+    let mut send = connection
+        .open_uni()
         .await
         .map_err(|error| RtcioError::Stream(format!("opening a stream: {error}")))?;
     send.write_all(&ChannelHeader::new(app, channel).encode())
         .await
         .map_err(|error| RtcioError::Stream(format!("writing the channel header: {error}")))?;
-    let stream = recv.id().index();
     let (payload_tx, payload_rx) = tokio_mpsc::channel(STREAM_QUEUE);
     tokio::spawn(write_stream(send, payload_rx));
-    tokio::spawn(read_stream(recv, app, channel, stream, events));
     Ok(payload_tx)
 }
 
@@ -1147,7 +1183,7 @@ mod tests {
                     let _ = connection.send_datagram(datagram);
                 }
 
-                if let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                if let Ok(mut recv) = connection.accept_uni().await {
                     let mut header = [0u8; CHANNEL_HEADER_LEN];
                     let mut stream_bytes = Vec::new();
                     let mut messages = Vec::new();
@@ -1176,10 +1212,6 @@ mod tests {
                         stream_bytes,
                         messages,
                     });
-                    let mut reply = Vec::new();
-                    write_message(b"pong", &mut reply);
-                    let _ = send.write_all(&reply).await;
-                    let _ = send.finish();
                 }
 
                 let _ = stop_rx.await;
@@ -1272,7 +1304,7 @@ mod tests {
         }
         let mut expected_bytes = Vec::new();
         for payload in payloads {
-            write_message(payload, &mut expected_bytes);
+            crate::channel::write_native_message(payload, &mut expected_bytes);
         }
         match next_server_event(&events) {
             ServerEvent::Stream {
@@ -1286,9 +1318,9 @@ mod tests {
                     "wire bytes must be the 7-byte header followed by framed messages"
                 );
                 assert_eq!(
-                    &stream_bytes[..6],
-                    &[0x05, b'h', b'e', b'l', b'l', b'o'],
-                    "the first message uses the one-byte length form"
+                    &stream_bytes[..9],
+                    &[0x80, 0x00, 0x00, 0x05, b'h', b'e', b'l', b'l', b'o'],
+                    "the first message uses the four-byte length form"
                 );
                 let expected_messages: Vec<Vec<u8>> =
                     payloads.iter().map(|payload| payload.to_vec()).collect();
@@ -1297,10 +1329,6 @@ mod tests {
             other => panic!("expected stream report, got {other:?}"),
         }
 
-        wait_for_event(
-            &connection,
-            |event| matches!(event, RtcioEvent::ReliableData { data, .. } if data == b"pong"),
-        );
         channel.finish().expect("finish channel");
 
         drop(channel);

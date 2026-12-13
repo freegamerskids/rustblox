@@ -211,8 +211,11 @@ pub fn write_message(payload: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(payload);
 }
 
-/// Native control messages use a four-byte size prefix even for `00 00`.
-pub(crate) fn write_control_message(payload: &[u8], out: &mut Vec<u8>) {
+/// Native stream messages use a four-byte size prefix even for `00 00`.
+///
+/// The official client writes this form on control *and* data streams: its
+/// 103-byte `0xA8` goes out as `80 00 00 67 a8 …` (rtcio-app.md §8.14).
+pub(crate) fn write_native_message(payload: &[u8], out: &mut Vec<u8>) {
     if payload.len() < 1 << 30 {
         out.extend_from_slice(&(0x8000_0000 | payload.len() as u32).to_be_bytes());
         out.extend_from_slice(payload);
@@ -568,7 +571,7 @@ mod tests {
         }
 
         let mut framed = Vec::new();
-        super::write_control_message(&ControlMessage::STARTUP, &mut framed);
+        super::write_native_message(&ControlMessage::STARTUP, &mut framed);
         assert_eq!(framed, [0x80, 0, 0, 2, 0, 0]);
         assert_eq!(ControlMessage::decode(&[1, 4, 0, 0, 0, 0]), None);
         assert_eq!(

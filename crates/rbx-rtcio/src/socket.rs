@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,9 +34,94 @@ pub fn receive_segment_counters() -> (u64, u64) {
     )
 }
 
+/// Spaces outbound datagrams so no burst exceeds what the edge forwards.
+///
+/// The edge polices each flow: a run of more than a few back-to-back
+/// datagrams loses its tail (measured 4–11, `rtcio-app.md` §8.11), and a
+/// client that opens its ten channels in ten tiny packets has every later
+/// acknowledgement dropped while the policer recovers (§8.14). A token bucket
+/// of [`BURST`] datagrams refilled every [`REFILL`] keeps the official
+/// client's burst shape.
+#[derive(Debug)]
+struct Shaper {
+    tokens: f64,
+    last: std::time::Instant,
+}
+
+/// Datagrams that may leave back to back.
+const BURST: f64 = 4.0;
+/// Time to earn one more datagram.
+const REFILL: std::time::Duration = std::time::Duration::from_micros(1500);
+
+impl Shaper {
+    fn new() -> Self {
+        Self {
+            tokens: BURST,
+            last: std::time::Instant::now(),
+        }
+    }
+
+    fn refill(&mut self) {
+        let now = std::time::Instant::now();
+        let earned = now.duration_since(self.last).as_secs_f64() / REFILL.as_secs_f64();
+        self.tokens = (self.tokens + earned).min(BURST);
+        self.last = now;
+    }
+
+    /// Takes one datagram's token, or returns how long until one is earned.
+    fn take(&mut self) -> Result<(), std::time::Duration> {
+        self.refill();
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            Ok(())
+        } else {
+            Err(REFILL.mul_f64(1.0 - self.tokens))
+        }
+    }
+}
+
+/// Wraps the inner poller so a send blocked by the [`Shaper`] resumes once a
+/// token is earned.
+struct ShapedPoller {
+    inner: Pin<Box<dyn UdpPoller>>,
+    shaper: Arc<Mutex<Shaper>>,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl fmt::Debug for ShapedPoller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShapedPoller").finish_non_exhaustive()
+    }
+}
+
+impl UdpPoller for ShapedPoller {
+    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let wait = {
+            let mut shaper = self
+                .shaper
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            shaper.refill();
+            (shaper.tokens < 1.0).then(|| REFILL.mul_f64(1.0 - shaper.tokens))
+        };
+        if let Some(wait) = wait {
+            let sleep = self
+                .sleep
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(wait)));
+            if sleep.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.sleep = None;
+        }
+        self.inner.as_mut().poll_writable(cx)
+    }
+}
+
 /// [`AsyncUdpSocket`] that applies [`EdgeEnvelope`] to every datagram.
 pub(crate) struct EnvelopeSocket {
     inner: Arc<dyn AsyncUdpSocket>,
+    /// Outbound burst shaping.
+    shaper: Arc<Mutex<Shaper>>,
     envelope: Arc<dyn EdgeEnvelope>,
     /// Scratch buffer reused for outbound wrapping on the single driver task.
     send_scratch: Mutex<Vec<u8>>,
@@ -73,6 +159,7 @@ impl EnvelopeSocket {
     pub(crate) fn new(inner: Arc<dyn AsyncUdpSocket>, envelope: Arc<dyn EdgeEnvelope>) -> Self {
         Self {
             inner,
+            shaper: Arc::new(Mutex::new(Shaper::new())),
             envelope,
             send_scratch: Mutex::new(Vec::with_capacity(1500)),
             pending: Mutex::new(VecDeque::new()),
@@ -113,8 +200,12 @@ impl EnvelopeSocket {
     /// Hands one enveloped datagram to the inner socket.
     fn send_one(&self, transmit: &Transmit<'_>, datagram: &[u8]) -> io::Result<()> {
         if self.log_io {
+            let head: String = datagram[..datagram.len().min(56)]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
             log::debug!(
-                "rbx-rtcio: tx datagram t={:.1}ms len={} to={}",
+                "rbx-rtcio: tx datagram t={:.1}ms len={} to={} head={head}",
                 self.start.elapsed().as_secs_f64() * 1000.0,
                 datagram.len(),
                 transmit.destination
@@ -150,10 +241,23 @@ impl fmt::Debug for EnvelopeSocket {
 
 impl AsyncUdpSocket for EnvelopeSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        AsyncUdpSocket::create_io_poller(self.inner.clone())
+        Box::pin(ShapedPoller {
+            inner: AsyncUdpSocket::create_io_poller(self.inner.clone()),
+            shaper: self.shaper.clone(),
+            sleep: None,
+        })
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        if self
+            .shaper
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .is_err()
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         let mut scratch = self
             .send_scratch
             .lock()
@@ -259,6 +363,20 @@ impl AsyncUdpSocket for EnvelopeSocket {
                     continue;
                 }
                 RX_SEGMENTS_QUEUED.fetch_add(1, Ordering::Relaxed);
+                if self.log_io {
+                    let head: String = segment[..offset.min(48)]
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect();
+                    log::debug!(
+                        "rbx-rtcio: rx segment raw={} stride={} total={} header={} inner={} hdr={head}",
+                        segment.len(),
+                        datagram_meta.stride,
+                        total,
+                        offset,
+                        inner_len
+                    );
+                }
                 queued.push_back(PendingDatagram {
                     data: segment[offset..offset + inner_len].to_vec(),
                     meta: RecvMeta {
@@ -286,6 +404,15 @@ impl AsyncUdpSocket for EnvelopeSocket {
 
     fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
         self.inner.local_addr()
+    }
+
+    /// The inner socket may coalesce received datagrams (GRO). Quinn sizes
+    /// its receive buffer from this count, so it must be the inner socket's:
+    /// the trait default of 1 leaves room for one datagram while the kernel
+    /// still writes several, cutting the second one short and failing its
+    /// decryption (rtcio-app.md §8.14).
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
     }
 
     fn may_fragment(&self) -> bool {

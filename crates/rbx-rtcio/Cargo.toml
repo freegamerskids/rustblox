@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+getrandom.workspace = true
 log.workspace = true
 quinn.workspace = true
 rustls.workspace = true
