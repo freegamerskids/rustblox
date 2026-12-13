@@ -177,6 +177,38 @@ empty. The cipher object's key-length field is `0x20` and its IV-length field
 is `0x0c` (struct at `0x10742c970`, offsets +8 and +0xc), so this is
 AES-256-GCM with a 12-byte nonce (HIGH).
 
+### 4.4b `SerializedClientFields` is plaintext base64 JSON (2026-12-13)
+
+Measured on a live Game Join for place 1818: `joinTicket.SerializedClientFields`
+is base64 over a **JSON object** (2,795 bytes) with 39 keys, not an opaque
+blob. Decoded keys:
+
+`AccountAge AnalyticsSessionId ChatStyle ClientPort ClientPublicKeyData
+CookieStoreEnabled CookieStoreFirstTimePlayKey CookieStoreFiveMinutePlayKey
+CountryCode CreatorId CreatorTypeEnum DataCenterId DirectServerReturn
+EphemeralEarlyPubKey GameId GameLocale HasVerifiedBadge
+ImageTranslationContentVariantType MachineAddress MembershipType NetStackConfig
+NetStackPort NetStackTokenValue PingInterval PingUrl PlaceId PlaceVersion
+SeleniumTestMode ServerConnections ServerDMRecording ServerPort SessionId
+ShowRobloxTranslations TokenValue TranslationDisplayMode UdmuxEndpoints
+UgcLocale UniverseId UserId`
+
+The object is exactly the set the server serialized and signed
+(`SerializedClientFieldsSignature` covers these bytes). Two consequences:
+
+* `SessionId` (a 1,093-character JSON-in-a-string) is **identical** in
+  `joinScript.SessionId` and in `SerializedClientFields.SessionId` on the same
+  join. A session-id mismatch is therefore **ruled out** as the cause of the
+  `0x8A` `DisconnectBadhash` rejection; both sources agree byte for byte.
+* Everything outside `EncryptedServerFields` is readable without the ECDH key,
+  so field-level comparisons against the official builder need no decryption.
+
+Fast measurement loop: `POST https://gamejoin.roblox.com/v1/join-game` with
+`{"placeId":<id>,"isTeleport":false,"browserTrackerId":0}` and the session
+cookie returns the whole join script in **1.8 s**, no CSRF handshake needed
+with the `Roblox/WinInet` user agent. That is the cheapest oracle for join-data
+experiments; the live client join costs ~10 s.
+
 ### 4.5 Plaintext JSON (HIGH for the key set; MED for types)
 
 The decrypted bytes are a JSON object. The client parses it at desktop
