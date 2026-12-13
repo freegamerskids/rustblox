@@ -1142,6 +1142,10 @@ pub struct Challenge {
 
 impl Challenge {
     /// Encodes the full message.
+    ///
+    /// Little-endian, as the edge writes it: a live `0x9B` began
+    /// `9b 1f7eb040 c4372cd0 ea070000` — first word `0x40B07E1F`, id
+    /// `0xD02C37C4`, 2026-byte program (`rtcio-app.md` §8.14).
     pub fn encode(&self, limits: &JoinLimits) -> Result<Vec<u8>, Error> {
         check_limit(
             "challenge script",
@@ -1156,9 +1160,9 @@ impl Challenge {
             Writer::with_capacity(1 + 12 + self.script.len() + self.signature.map_or(0, |_| 32));
         writer
             .u8(ID_CHALLENGE)
-            .u32_be(self.int1)
-            .u32_be(self.challenge)
-            .u32_be(script_length)
+            .u32_le(self.int1)
+            .u32_le(self.challenge)
+            .u32_le(script_length)
             .bytes(&self.script);
         if let Some(signature) = &self.signature {
             writer.bytes(signature);
@@ -1170,9 +1174,9 @@ impl Challenge {
     pub fn decode(message: &[u8], limits: &JoinLimits) -> Result<Self, DecodeError> {
         let body = strip_id(message, ID_CHALLENGE)?;
         let mut reader = Reader::new(body);
-        let int1 = reader.u32_be()?;
-        let challenge = reader.u32_be()?;
-        let length = reader.u32_be()? as usize;
+        let int1 = reader.u32_le()?;
+        let challenge = reader.u32_le()?;
+        let length = reader.u32_le()? as usize;
         if length > limits.max_challenge_bytes {
             return Err(DecodeError::LimitExceeded {
                 field: "challenge script",
@@ -1215,8 +1219,8 @@ impl ChallengeAnswer {
         let mut writer = Writer::with_capacity(9);
         writer
             .u8(ID_CHALLENGE)
-            .u32_be(self.challenge)
-            .u32_be(self.answer);
+            .u32_le(self.challenge)
+            .u32_le(self.answer);
         writer.into_inner()
     }
 
@@ -1227,8 +1231,8 @@ impl ChallengeAnswer {
             return Err(DecodeError::InvalidField("challenge answer length"));
         }
         let mut reader = Reader::new(body);
-        let challenge = reader.u32_be()?;
-        let answer = reader.u32_be()?;
+        let challenge = reader.u32_le()?;
+        let answer = reader.u32_le()?;
         Ok(Self { challenge, answer })
     }
 }
@@ -1732,6 +1736,24 @@ mod tests {
     }
 
     #[test]
+    fn the_captured_challenge_header_decodes() {
+        // The official Android client's `0x9B` on 2026-12-13: `9b`, first
+        // word `0x40B07E1F`, id `0xD02C37C4`, a 2026-byte program. Its answer
+        // was `9b c4372cd0 982a816e`.
+        let mut message = hex("9B 1F 7E B0 40 C4 37 2C D0 EA 07 00 00");
+        message.extend(std::iter::repeat_n(0x5a, 2026));
+        let challenge = Challenge::decode(&message, &LIMITS).unwrap();
+        assert_eq!(challenge.int1, 0x40B0_7E1F);
+        assert_eq!(challenge.challenge, 0xD02C_37C4);
+        assert_eq!(challenge.script.len(), 2026);
+        assert_eq!(challenge.signature, None);
+        assert_eq!(challenge.encode(&LIMITS).unwrap(), message);
+        let answer = ChallengeAnswer::decode(&hex("9B C4 37 2C D0 98 2A 81 6E")).unwrap();
+        assert_eq!(answer.challenge, 0xD02C_37C4);
+        assert_eq!(answer.answer, 0x6E81_2A98);
+    }
+
+    #[test]
     fn challenge_vectors() {
         let challenge = Challenge {
             int1: 1,
@@ -1740,7 +1762,7 @@ mod tests {
             signature: Some([0xAA; 32]),
         };
         let encoded = challenge.encode(&LIMITS).unwrap();
-        let prefix = hex("9B 00 00 00 01 11 22 33 44 00 00 00 02 68 69");
+        let prefix = hex("9B 01 00 00 00 44 33 22 11 02 00 00 00 68 69");
         assert_eq!(&encoded[..prefix.len()], &prefix[..]);
         assert_eq!(&encoded[prefix.len()..], &[0xAA; 32]);
         assert_eq!(Challenge::decode(&encoded, &LIMITS).unwrap(), challenge);
@@ -1754,7 +1776,7 @@ mod tests {
             challenge: 0x1122_3344,
             answer: 7,
         };
-        assert_eq!(answer.encode(), hex("9B 11 22 33 44 00 00 00 07"));
+        assert_eq!(answer.encode(), hex("9B 44 33 22 11 07 00 00 00"));
         assert_eq!(ChallengeAnswer::decode(&answer.encode()).unwrap(), answer);
     }
 
