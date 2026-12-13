@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rbx_net::roblox::ClientBuild;
 use rbx_net::roblox::UdpTransport;
 use rbx_net::roblox::{
     ClientConfig, ClientEvent, ClientInfo, ClientJoinInfo, ClientSession, JoinLimits,
@@ -57,17 +58,27 @@ fn matrix_var(name: &str) -> Option<String> {
     std::env::var(format!("RUSTBLOX_MATRIX_{name}")).ok()
 }
 
-/// The platform/product pair the join advertises.
+/// The client identity the join advertises: platform, product and the build
+/// whose security key and ticket-hash mixer sign the `0x8A`.
 ///
-/// The official desktop client reports the same pair in the `0x90` document
-/// and in the `0x8A` ticket, so one function feeds both: a mismatch between
-/// them is a fingerprint no official client produces. `PLATFORM` selects the
-/// Windows, Android or rustblox spellings for a probe.
-fn matrix_platform() -> (&'static str, &'static str) {
+/// The default is the Android build: its key and mixer are read from that
+/// client's own successful join, so the three `0x8A` fields agree the way an
+/// official client's do (`docs/spec/rtcio-app.md` §8.14). The same platform
+/// and product go into the `0x90` document; a mismatch between the two
+/// messages is a fingerprint no official client produces. `PLATFORM` selects
+/// the desktop or rustblox spellings for a probe.
+fn join_identity() -> (&'static str, String, ClientBuild) {
+    let product = || match matrix_var("PRODUCT") {
+        Some(value) if value == "client" => "Client".to_owned(),
+        Some(value) if !value.is_empty() => value,
+        // Both official images write a one-byte `?` product.
+        _ => "?".to_owned(),
+    };
     match matrix_var("PLATFORM").as_deref() {
-        Some("android") => ("Android", "Client"),
-        Some("rustblox") => ("rustblox", "rustblox"),
-        _ => ("Windows", "Client"),
+        Some("osx") => ("OSX", product(), ClientBuild::Desktop),
+        Some("windows") => ("Windows", product(), ClientBuild::Desktop),
+        Some("rustblox") => ("rustblox", "rustblox".to_owned(), ClientBuild::Desktop),
+        _ => ("Android", product(), ClientBuild::Android),
     }
 }
 
@@ -557,6 +568,17 @@ pub struct PlaceJoin {
     ephemeral_early_public_key: Option<String>,
     session_id: Option<Zeroizing<Vec<u8>>>,
     random_seed1: Option<Zeroizing<String>>,
+    /// The join-script fields the official client copies verbatim into its
+    /// `0x90` document ([`SCRIPT_ECHO_KEYS`]), as a compact JSON object.
+    /// Session material (it carries `APIsecurityToken` and `RandomSeed1`):
+    /// zeroized on drop and redacted from `Debug`.
+    script_echo: Option<Zeroizing<String>>,
+    /// The join script's `CountryCode`.
+    country_code: Option<String>,
+    /// The join script's `RobloxLocale`.
+    roblox_locale: Option<String>,
+    /// The join script's `IsUnknownOrUnder13`.
+    is_unknown_or_under13: Option<bool>,
     /// The decrypted `EncryptedServerFields` JSON, when a caller supplied the
     /// P-256 scalar and the envelope opened.
     ///
@@ -766,6 +788,84 @@ impl PlaceJoin {
         self
     }
 
+    /// The `0x90` document in the Android client's shape.
+    ///
+    /// The official Android client sends the join-script fields named in
+    /// `SCRIPT_ECHO_KEYS` unchanged, a fixed set of device/client facts, and
+    /// the Game Join `joinTicket` object serialized as a JSON *string* under
+    /// `__joinTicket`. It sends no place id, session id, platform or product
+    /// keys; those travel in `0x8A` (`docs/spec/rtcio-app.md` §8.14).
+    pub fn android_join_data_json(&self) -> Vec<u8> {
+        let mut map = match self
+            .script_echo
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        {
+            Some(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        insert_i64(
+            &mut map,
+            "CharacterAppearanceId",
+            self.character_appearance_id.or(self.user_id),
+        );
+        map.insert("ClientDeviceRamMegabytes".to_owned(), json!(8192));
+        map.insert(
+            "ClientJoinData".to_owned(),
+            json!(r#"{"LaunchData":"","ReferredByPlayerId":0}"#),
+        );
+        map.insert("ClientRobloxChannel".to_owned(), json!("production"));
+        map.insert(
+            "ClientRobloxVersion".to_owned(),
+            json!(rbx_net::roblox::ANDROID_CLIENT_VERSION),
+        );
+        insert_string(&mut map, "CountryRegionCode", self.country_code.as_deref());
+        map.insert("GameJoinContext".to_owned(), json!("{}"));
+        map.insert("IsTeleportedIn".to_owned(), json!(false));
+        if let Some(under13) = self.is_unknown_or_under13 {
+            map.insert("IsUnder13".to_owned(), json!(under13));
+        }
+        if let Some(locale) = self.roblox_locale.as_deref() {
+            let locale = locale.to_ascii_lowercase().replace('-', "_");
+            map.insert("LocaleId".to_owned(), json!(locale));
+            map.insert("LocaleIdInternal".to_owned(), json!(locale));
+        }
+        map.insert("OsPlatform".to_owned(), json!("Android"));
+        map.insert("OsPlatformName".to_owned(), json!("Android"));
+        map.insert("PreviousUniverseId".to_owned(), json!(0));
+        map.insert("RawJoinData".to_owned(), json!(""));
+        map.insert(
+            "TextChatRestrictionStatus".to_owned(),
+            json!("NotRestricted"),
+        );
+        map.insert("UdmuxToken".to_owned(), json!(0));
+        map.insert(
+            "UserAgentStr".to_owned(),
+            json!(format!(
+                "Mozilla/5.0 (8192MB; 1280x720; 160x160; 1280x720; rustblox) \
+                 AppleWebKit/537.36 (KHTML, like Gecko)  ROBLOX Android App {v} Phone \
+                 Hybrid()  RobloxApp/{v} (GlobalDist; rustblox)",
+                v = "2.748.1527"
+            )),
+        );
+        map.insert("VoiceMutingPlatformType".to_owned(), json!(0));
+        map.insert("VrDevice".to_owned(), json!(""));
+        if let Some(ticket) = self.join_ticket.as_deref() {
+            map.insert("__joinTicket".to_owned(), Value::String(ticket.to_string()));
+        }
+        // Probe: merge extra top-level fields from a JSON file.
+        if let Some(path) = matrix_var("EXTRA_JSON")
+            && let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(Value::Object(extra)) = serde_json::from_str::<Value>(&text)
+        {
+            map.extend(extra);
+        }
+        let mut value = Value::Object(map);
+        let bytes = serde_json::to_vec(&value).unwrap_or_default();
+        scrub_json(&mut value);
+        bytes
+    }
+
     /// The client-claim JSON document for `0x90`.
     ///
     /// Only fields the join response supplied are included. The opaque
@@ -784,7 +884,7 @@ impl PlaceJoin {
             "ClientVersion".to_owned(),
             json!(matrix_client_version(self.rcc_version.as_deref())),
         );
-        let (platform, product) = matrix_platform();
+        let (platform, product, _) = join_identity();
         map.insert("Platform".to_owned(), json!(platform));
         map.insert("ProductName".to_owned(), json!(product));
         let join_data = {
@@ -2574,9 +2674,64 @@ fn place_ticket_from_script(
             .map(|text| percent_decode(&text)),
         session_id,
         random_seed1,
+        script_echo: script_echo(script),
+        country_code: json_string(script, "CountryCode"),
+        roblox_locale: json_string(script, "RobloxLocale"),
+        is_unknown_or_under13: script.get("IsUnknownOrUnder13").and_then(Value::as_bool),
         server_fields: None,
     };
     Ok((ticket, join))
+}
+
+/// The join-script keys the Android client copies into its `0x90` document
+/// unchanged, observed on its live joins (`docs/spec/rtcio-app.md` §8.14).
+/// `AgeChecked` is copied as a decimal string.
+const SCRIPT_ECHO_KEYS: [&str; 24] = [
+    "APIsecurityToken",
+    "AccountAge",
+    "AgeChecked",
+    "CharacterAppearance",
+    "DisplayName",
+    "DomainUserId",
+    "FollowUserId",
+    "GameChatType",
+    "HasRobloxSubscription",
+    "HasVerifiedBadge",
+    "MatchmakingAttributes",
+    "MembershipType",
+    "PartyId",
+    "PrivateServerID",
+    "PrivateServerOwnerID",
+    "RandomSeed1",
+    "Rm3Tier0CadenceSeconds",
+    "ServerClaimedTime",
+    "SuperSafeChat",
+    "UserId",
+    "UserIdMode",
+    "UserName",
+    "VerifiedAMP",
+    "WhoCanWhisperChatWithMeInExperiences",
+];
+
+fn script_echo(script: &Value) -> Option<Zeroizing<String>> {
+    let mut map = Map::new();
+    for key in SCRIPT_ECHO_KEYS {
+        let Some(value) = script.get(key) else {
+            continue;
+        };
+        let value = match (key, value) {
+            ("AgeChecked", Value::Number(number)) => Value::String(number.to_string()),
+            _ => value.clone(),
+        };
+        map.insert(key.to_owned(), value);
+    }
+    if map.is_empty() {
+        return None;
+    }
+    let mut value = Value::Object(map);
+    let text = serde_json::to_string(&value).ok();
+    scrub_json(&mut value);
+    text.map(Zeroizing::new)
 }
 
 fn validate_ticket_bytes(ticket: &[u8], cap: usize) -> Result<(), TicketError> {
@@ -3390,10 +3545,18 @@ fn client_config_from_ticket(ticket: &PlaceTicket) -> Result<ClientConfig, LiveJ
             len: ticket.len(),
         }));
     }
-    let join_data = join.join_data_json();
+    let (_, _, build) = join_identity();
+    let join_data = match build {
+        ClientBuild::Android => join.android_join_data_json(),
+        ClientBuild::Desktop => join.join_data_json(),
+    };
     if join_data.len() > JoinLimits::DEFAULT.max_client_info_bytes {
         return Err(LiveJoinError::MissingMetadata("join data size"));
     }
+    let client_info = match build.client_info_v1(36) {
+        Some(envelope) => ClientInfo::v1(join_data, envelope),
+        None => ClientInfo::new(join_data),
+    };
     let session_id = match matrix_var("SESSIONID").as_deref() {
         Some("empty") => Vec::new(),
         Some("short") => b"00000000-0000-0000-0000-000000000000".to_vec(),
@@ -3406,7 +3569,7 @@ fn client_config_from_ticket(ticket: &PlaceTicket) -> Result<ClientConfig, LiveJ
     {
         return Err(LiveJoinError::MissingMetadata("SessionId"));
     }
-    let (platform, product_name) = matrix_platform();
+    let (platform, product_name, build) = join_identity();
     // The `0x8A` self-check pair is derived from the ticket
     // (`mix32(XXH32(ticket, 1))` and that word plus `0xF4520FF3`). HASH=raw
     // writes the unmixed XXH32 word instead, and HASH=seed fills the
@@ -3433,23 +3596,44 @@ fn client_config_from_ticket(ticket: &PlaceTicket) -> Result<ClientConfig, LiveJ
         Some("place") => Some(PlaceNonce {
             value: join.place_id,
         }),
-        _ => Some(PlaceNonce::fresh().ok_or(LiveJoinError::MissingMetadata("0x92 nonce entropy"))?),
+        _ => Some(
+            PlaceNonce::fresh(build).ok_or(LiveJoinError::MissingMetadata("0x92 nonce entropy"))?,
+        ),
     };
     let mut config = ClientConfig {
         ticket: ticket.as_bytes().to_vec(),
         player_id,
         protocol_version: 36,
+        build,
+        security_key: build.security_key().to_vec(),
         platform: platform.as_bytes().to_vec(),
         product_name: product_name.as_bytes().to_vec(),
         session_id,
-        client_info: ClientInfo::new(join_data),
+        client_info,
         ticket_hash_words,
         crypto_hash,
         place_nonce,
         spawn_before_ticket: matrix_var("ORDER").as_deref() == Some("spawn-first"),
         ..ClientConfig::default()
     };
-    config.spawn_name.clear();
+    // The Android client's join is `0xA8`, `0x90`, `0x92`, `0x8A` and an
+    // empty `0x8F` (`docs/spec/rtcio-app.md` §8.14).
+    config.spawn_name = Some(Vec::new());
+    if matrix_var("NO_9298").is_some() {
+        config.spawn_name = None;
+        config.place_nonce = None;
+    }
+    if build == ClientBuild::Android {
+        config
+            .preamble
+            .extend(rbx_net::roblox::encode_ticket_proof(&config.ticket));
+        // Probe: a complete message (hex) to send before `0x90`.
+        if let Some(hex) = matrix_var("PREAMBLE")
+            && let Some(bytes) = decode_hex(hex.trim().as_bytes())
+        {
+            config.preamble.push(bytes);
+        }
+    }
     config.early_data = None;
     config.challenge_answer = None;
     eprintln!(

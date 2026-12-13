@@ -756,8 +756,13 @@ fn a_canned_ticket_reaches_the_join_configuration_without_http() {
     assert!(http.requests().is_empty());
     let info: serde_json::Value =
         serde_json::from_slice(config.client_info_json()).expect("client info json");
-    assert_eq!(info["placeId"], 123_456_789);
-    assert_eq!(info["UserId"], 1);
+    // The Android `0x90` document carries device facts and the join-script
+    // echo only: no place id, user id or ticket (docs/spec/rtcio-app.md
+    // §8.14).
+    assert_eq!(info["OsPlatform"], "Android");
+    assert_eq!(info["OsPlatformName"], "Android");
+    assert_eq!(info["ClientRobloxVersion"], "2.748.0.1527");
+    assert!(info.get("placeId").is_none());
     assert!(info.get("ClientTicket").is_none());
 }
 

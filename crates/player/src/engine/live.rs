@@ -1463,7 +1463,11 @@ fn rtcio_transport(
     if quinn_log_enabled() {
         install_quinn_logger();
     }
-    let config = rtcio.client_config(RTCIO_ALPN);
+    let mut config = rtcio.client_config(RTCIO_ALPN);
+    // Probe: the edge-address SNI the official client writes.
+    if std::env::var("RUSTBLOX_RTCIO_SNI").as_deref() == Ok("ip") {
+        config.sni = rtcio.sni_ip();
+    }
     let adoption = match std::env::var("RUSTBLOX_RTCIO_TOKEN").ok().as_deref() {
         Some("keep") => TokenAdoption::KeepJoinToken,
         Some("adopt") => TokenAdoption::AdoptServerTokenAfterFirstServerPacket,

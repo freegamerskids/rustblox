@@ -893,7 +893,7 @@ fn connect_peer(
             session_id,
             client_info: ClientInfo::new(b"{}"),
             place_nonce: Some(PlaceNonce { value: 1 }),
-            spawn_name: Vec::new(),
+            spawn_name: Some(Vec::new()),
             early_data: None,
             challenge_answer: None,
             join_timeout_ms: JOIN_TIMEOUT_MS,

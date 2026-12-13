@@ -700,6 +700,107 @@ That reframes the next step: find what the server waits for *after* a
 well-formed echo. Candidates are an item-envelope response, a second message on
 the control channel, or a value it expects inside the echoed fields.
 
+### 8.14 The official Android client's join, observed in-process (2026-12-13)
+
+Source: the official Android client build `2.748.0.1527` (`libroblox.so`
+byte-identical to the analysed image) running under Cordial, joining place
+1818 successfully. Two instruments, both in our own preload library:
+`memcpy` sources matching a framed join message, and the stream data passed
+to the image's `ngtcp2_conn_writev_stream_versioned` (`0x277c8c0`; ngtcp2
+identified by its own diagnostic strings). Contents are recorded here only as
+layouts and per-build constants; session values (ticket, tokens, seeds) are
+never kept.
+
+**Streams.** Every client stream is *unidirectional* (`stream_id % 4 == 2`).
+In send order: headers for replication channels 0, 1, 2, 4, 7, 8, 9, 10, 12,
+13; the app-4 and app-0 `ctrl` headers; both startups; then on `ctrl` the
+unreliable-channel announcements `02 04 00000003 00000002`,
+`02 00 00000001 0000000a`, `02 04 00000005 00000004`,
+`02 04 00000006 00000006`, `02 04 0000000b 00000008`. The edge opens the same
+ten reliable channels and announces its own unreliable channels 3, 5, 6, 11.
+HIGH.
+
+**Framing.** Data messages use the four-byte size prefix (`80 00 xx xx`)
+whatever their length, like control messages. HIGH.
+
+**Join messages, all on channel 1, in order** (HIGH):
+
+| Id | Layout |
+|---|---|
+| `A8` | `A8`, the client ticket's last `;` field as one byte (18), then the base64-decoded third and fourth ticket fields (33 and 66 bytes), each behind a one-byte length. Builder `0x60f8281`; the fields are split from the ticket at `0x60fb1c0`. Sent only when the ticket has that shape. |
+| `90` | `90 01`, protocol word `u32` LE (36), capability bytes `03 0E`, `u16` LE count and one-byte-length names of 54 synchronised flags, the JSON document as a varstring, then seven constant `u32` LE words `6FC03110 6FC03110 7350D184 941B7236 6FC03110 7B7B1A25 0E3C475F`. Builder `0x60f394e`. |
+| `92` | the nonce varint |
+| `8A` | the current layout with platform `Android`, product `?`, the 74-byte key `2e427f51…739404.` and the ticket-hash pair from the Android mixer (C word `0x71375635`, path selected by `C * 0x7DF4BBB0`). Builder at `0x60f42a0`. |
+| `8F` | `8F 00` (empty spawn name) |
+| `9B` | the challenge answer, eight bytes after the id, sent after the server's challenge |
+
+**The `0x90` document** carries 24 join-script fields unchanged
+(`APIsecurityToken`, `AccountAge`, `AgeChecked` as a decimal string,
+`CharacterAppearance`, `DisplayName`, `DomainUserId`, `FollowUserId`,
+`GameChatType`, `HasRobloxSubscription`, `HasVerifiedBadge`,
+`MatchmakingAttributes`, `MembershipType`, `PartyId`, `PrivateServerID`,
+`PrivateServerOwnerID`, `RandomSeed1`, `Rm3Tier0CadenceSeconds`,
+`ServerClaimedTime`, `SuperSafeChat`, `UserId`, `UserIdMode`, `UserName`,
+`VerifiedAMP`, `WhoCanWhisperChatWithMeInExperiences`), device/client facts
+(`ClientRobloxVersion`, `OsPlatform`, `UserAgentStr`, locale fields, …), the
+Game Join `joinTicket` object serialized as a JSON **string** under
+`__joinTicket`, and four `rbx1<16 hex>` keys with base64 values whose names
+change per session and do not occur in the image. It carries no place id,
+session id, platform or product. HIGH for the key set; the `rbx1` values'
+origin is OPEN.
+
+**Server reply.** With this join the edge opens its channels and answers on
+channel 1 with `0x93` in a little-endian layout: `93`, flags byte, `u16` LE
+entry count, then name and value each behind a `u16` LE length. HIGH (two
+live replies decoded completely).
+
+**Client bug found on the way.** `rbx-rtcio`'s socket wrapper did not report
+the inner socket's GRO segment count, so quinn sized its receive buffer for
+one datagram (1,472 bytes) while the kernel still coalesced two. The second
+datagram was cut short and failed authentication, every time the edge sent a
+full-size packet followed by a small one — exactly the tail of `0x93`. With
+the count delegated, `0x93` arrives intact. HIGH.
+
+**The edge closes after `0x93` with `262`.** A 2026-12-13 live probe with the
+corrected transport (below) reaches the `0x93`, then the server writes the
+`0x9B` on the *same* server uni stream: the stream carries `0x93` (2081 bytes
+of payload) plus the first 11 bytes of the next message, `80 00 07 ee 9b 9d
+9e` — a 2030-byte framed message starting with `9b`. The server then resets
+that stream and closes with domain `0x100`, reason `0x106` (`262`,
+`DisconnectSendPacketError`); no further data arrives. The `0x9B` therefore
+begins normally and is abandoned mid-send, which is an RCC-side send failure,
+not a rejection of the join messages: the same close appears with `0x92`
+omitted, with `0x8F` omitted and with four captured `rbx1` attestation keys
+replayed. HIGH for the observation, OPEN for the cause.
+
+**`0x9B` wire layout is little-endian (HIGH, two captured pairs).** The server
+message is `9b`, `u32` LE first word, `u32` LE challenge id, `u32` LE program
+length, the program, and a trailing block. Captured: first word `0x24816132`,
+id `0x93c9ac09`, length 2026. The client's answer is nine bytes,
+`9b`, the same `u32` LE challenge id, and one `u32` LE answer (e.g.
+`9b c4 37 2c d0 98 2a 81 6e`). The answer is not a plain checksum of the
+program: xxh32 with seeds 0, 1, the challenge id and the first word, crc32 and
+a byte sum were all tested against a captured pair and none matched.
+
+**Token and port for the RbxTransport join (HIGH, live).** The edge routes
+kind-`0x02` datagrams on the **`NetStackTokenValue`**, not `TokenValue`, and
+RUPP TLV2 must name the **`NetStackPort`** — the port dialled, which the
+official client also writes in its own header. With `TokenValue` in the header
+the edge stops answering as soon as adoption starts; with the NetStack pair it
+answers the full join. Kind-`0x01` is forwarded for only the first handful of
+datagrams (roughly a dozen): a run that keeps it keeps working for ~1 s and
+then loses every acknowledgement, so the default policy adopts the server's
+token from its first non-Retry datagram.
+
+**Join tickets are single-use.** An authentic burst captured from the official
+client and replayed byte-for-byte over rustblox's transport is answered with
+`0x101/0x101` (`BadHash`), because the official client had already consumed
+that ticket. Content differences cannot be probed this way.
+
+**Still open.** Why RCC abandons its own `0x9B` write, and what the answer
+function is. Some joins are never answered at all (code-0 close at 10 s) on
+instances that answer others; that cause is likewise OPEN.
+
 ## 9. Keys: exporter labels, install and use
 
 ### 9.1 Export
@@ -932,7 +1033,8 @@ A Rust client that wants to join over native `rbx-rtcio`:
    datagram (see `quic-transport.md` §6.3).
 6. Why some rows close at ≈10 s with code 0 while others receive an
    explicit rejection. The idle control alone cannot distinguish a join
-   deadline from other causes.
+   deadline from other causes. §8.14 narrows the rejection: with the
+   Android join shape, `BadHash` stops and the edge answers with `0x93`.
 7. Whether 0.750 wraps app-4 items in a `MegaReplicator` envelope.
    The channel-0 prefix test in §8.6 is not decisive.
 
