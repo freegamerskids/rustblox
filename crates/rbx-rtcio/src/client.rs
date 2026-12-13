@@ -19,7 +19,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{Endpoint, EndpointConfig, TokioRuntime};
@@ -626,17 +626,103 @@ async fn open_stream(
 }
 
 async fn write_stream(mut send: quinn::SendStream, mut payloads: tokio_mpsc::Receiver<StreamMsg>) {
+    let mut pacer = Pacer::new();
     while let Some(message) = payloads.recv().await {
         match message {
             StreamMsg::Data(data) => {
-                if send.write_all(&data).await.is_err() {
-                    return;
+                for chunk in data.chunks(pacer.chunk()) {
+                    if pacer.rate() > 0 {
+                        pacer.wait(chunk.len()).await;
+                    }
+                    if send.write_all(chunk).await.is_err() {
+                        return;
+                    }
                 }
             }
             StreamMsg::Finish => break,
         }
     }
     let _ = send.finish();
+}
+
+/// Largest slice handed to [`quinn::SendStream::write_all`] in one call.
+///
+/// One slice fills one QUIC datagram at the default MTU, so the sender wakes
+/// between datagrams instead of emitting a whole congestion window in one
+/// burst.
+const PACE_CHUNK: usize = 1152;
+
+/// How a reliable stream spaces its writes.
+///
+/// Quinn 0.11 has no send pacing: a large write is emitted as a full
+/// congestion window of back-to-back datagrams. A 10 KB join request becomes
+/// eleven MTU datagrams in under a millisecond, which a policed path drops
+/// wholesale — and because the tail carries the highest packet numbers, no
+/// later acknowledgment can declare it lost, so the loss is never repaired.
+/// This pacer spreads the same bytes over time, mirroring the pacing a
+/// production QUIC sender applies, and ramps back up so bulk traffic is not
+/// held to the join rate.
+struct Pacer {
+    /// Bytes per second for the next write; zero disables pacing.
+    rate: u64,
+    /// Bytes written on this stream so far, for the ramp.
+    sent: u64,
+    /// Earliest instant the next write may start.
+    next: Option<Instant>,
+}
+
+impl Pacer {
+    /// Rate pacing starts at, in bytes per second.
+    const BASE_RATE: u64 = 32 * 1024;
+    /// Bytes of ramp before the rate doubles.
+    const RAMP_BYTES: u64 = 4 * 1024;
+    /// Rate the ramp stops at, in bytes per second.
+    const MAX_RATE: u64 = 4 * 1024 * 1024;
+
+    fn new() -> Self {
+        // `RUSTBLOX_RTCIO_PACE_BPS` sets the starting rate; `0` disables
+        // pacing entirely.
+        let rate = std::env::var("RUSTBLOX_RTCIO_PACE_BPS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(Self::BASE_RATE);
+        Self {
+            rate,
+            sent: 0,
+            next: None,
+        }
+    }
+
+    /// Slice size for the current write.
+    const fn chunk(&self) -> usize {
+        PACE_CHUNK
+    }
+
+    /// Current rate in bytes per second.
+    const fn rate(&self) -> u64 {
+        self.rate
+    }
+
+    /// Sleeps until `bytes` more may be written, then accounts them.
+    async fn wait(&mut self, bytes: usize) {
+        let now = Instant::now();
+        let start = self.next.map_or(now, |next| next.max(now));
+        if start > now {
+            tokio::time::sleep(start - now).await;
+        }
+        let seconds = bytes as f64 / self.rate as f64;
+        self.next = Some(start + Duration::from_secs_f64(seconds));
+        self.sent = self.sent.saturating_add(bytes as u64);
+        self.rate = Self::ramped_rate(self.sent);
+    }
+
+    /// Rate after `sent` bytes have been written on one stream.
+    fn ramped_rate(sent: u64) -> u64 {
+        let steps = (sent / Self::RAMP_BYTES).min(16);
+        Self::BASE_RATE
+            .saturating_mul(1u64 << steps)
+            .min(Self::MAX_RATE)
+    }
 }
 
 async fn read_stream(
@@ -859,6 +945,15 @@ fn describe_close(error: &quinn::ConnectionError) -> String {
 mod tests {
     use std::sync::mpsc;
     use std::time::Instant;
+
+    #[test]
+    fn the_pacer_ramps_its_rate_with_the_bytes_written() {
+        assert_eq!(Pacer::ramped_rate(0), 32 * 1024);
+        assert_eq!(Pacer::ramped_rate(4095), 32 * 1024);
+        assert_eq!(Pacer::ramped_rate(4096), 64 * 1024);
+        assert_eq!(Pacer::ramped_rate(8192), 128 * 1024);
+        assert_eq!(Pacer::ramped_rate(u64::MAX), 4 * 1024 * 1024);
+    }
 
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use sha2::{Digest, Sha256};

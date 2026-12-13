@@ -49,6 +49,8 @@ pub(crate) struct EnvelopeSocket {
     /// millisecond before quinn sees the next datagram, so a control message
     /// followed by `CONNECTION_CLOSE` in the same batch is not discarded.
     drain: bool,
+    /// When the adapter was created, for the datagram trace's timestamps.
+    start: std::time::Instant,
     /// Whether every outbound datagram is logged.
     ///
     /// `RUSTBLOX_RTCIO_IO_LOG=1` reports the wire length and destination of
@@ -77,6 +79,7 @@ impl EnvelopeSocket {
             yield_once: AtomicBool::new(false),
             drain: std::env::var_os("RUSTBLOX_RTCIO_DRAIN").is_some(),
             log_io: std::env::var_os("RUSTBLOX_RTCIO_IO_LOG").is_some(),
+            start: std::time::Instant::now(),
         }
     }
 
@@ -111,7 +114,8 @@ impl EnvelopeSocket {
     fn send_one(&self, transmit: &Transmit<'_>, datagram: &[u8]) -> io::Result<()> {
         if self.log_io {
             log::debug!(
-                "rbx-rtcio: tx datagram len={} to={}",
+                "rbx-rtcio: tx datagram t={:.1}ms len={} to={}",
+                self.start.elapsed().as_secs_f64() * 1000.0,
                 datagram.len(),
                 transmit.destination
             );
