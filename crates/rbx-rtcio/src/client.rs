@@ -663,6 +663,8 @@ const PACE_CHUNK: usize = 1152;
 /// production QUIC sender applies, and ramps back up so bulk traffic is not
 /// held to the join rate.
 struct Pacer {
+    /// Starting rate for this stream, from the environment or the default.
+    base: u64,
     /// Bytes per second for the next write; zero disables pacing.
     rate: u64,
     /// Bytes written on this stream so far, for the ramp.
@@ -682,12 +684,13 @@ impl Pacer {
     fn new() -> Self {
         // `RUSTBLOX_RTCIO_PACE_BPS` sets the starting rate; `0` disables
         // pacing entirely.
-        let rate = std::env::var("RUSTBLOX_RTCIO_PACE_BPS")
+        let base = std::env::var("RUSTBLOX_RTCIO_PACE_BPS")
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(Self::BASE_RATE);
         Self {
-            rate,
+            base,
+            rate: base,
             sent: 0,
             next: None,
         }
@@ -713,15 +716,13 @@ impl Pacer {
         let seconds = bytes as f64 / self.rate as f64;
         self.next = Some(start + Duration::from_secs_f64(seconds));
         self.sent = self.sent.saturating_add(bytes as u64);
-        self.rate = Self::ramped_rate(self.sent);
+        self.rate = Self::ramped_rate(self.base, self.sent);
     }
 
     /// Rate after `sent` bytes have been written on one stream.
-    fn ramped_rate(sent: u64) -> u64 {
+    fn ramped_rate(base: u64, sent: u64) -> u64 {
         let steps = (sent / Self::RAMP_BYTES).min(16);
-        Self::BASE_RATE
-            .saturating_mul(1u64 << steps)
-            .min(Self::MAX_RATE)
+        base.saturating_mul(1u64 << steps).min(Self::MAX_RATE)
     }
 }
 
@@ -948,11 +949,18 @@ mod tests {
 
     #[test]
     fn the_pacer_ramps_its_rate_with_the_bytes_written() {
-        assert_eq!(Pacer::ramped_rate(0), 32 * 1024);
-        assert_eq!(Pacer::ramped_rate(4095), 32 * 1024);
-        assert_eq!(Pacer::ramped_rate(4096), 64 * 1024);
-        assert_eq!(Pacer::ramped_rate(8192), 128 * 1024);
-        assert_eq!(Pacer::ramped_rate(u64::MAX), 4 * 1024 * 1024);
+        assert_eq!(Pacer::ramped_rate(Pacer::BASE_RATE, 0), 32 * 1024);
+        assert_eq!(Pacer::ramped_rate(Pacer::BASE_RATE, 4095), 32 * 1024);
+        assert_eq!(Pacer::ramped_rate(Pacer::BASE_RATE, 4096), 64 * 1024);
+        assert_eq!(Pacer::ramped_rate(Pacer::BASE_RATE, 8192), 128 * 1024);
+        assert_eq!(
+            Pacer::ramped_rate(Pacer::BASE_RATE, u64::MAX),
+            4 * 1024 * 1024
+        );
+        // An accelerated start keeps its multiplier all the way up.
+        assert_eq!(Pacer::ramped_rate(256 * 1024, 0), 256 * 1024);
+        assert_eq!(Pacer::ramped_rate(256 * 1024, 4096), 512 * 1024);
+        assert_eq!(Pacer::ramped_rate(u64::MAX, 0), Pacer::MAX_RATE);
     }
 
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
