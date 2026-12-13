@@ -751,9 +751,21 @@ Client → server: `u8 0x9B ‖ u32LE challenge_id ‖ u32LE answer` (exactly 9
 bytes). The capture answered that message with
 `9b c4372cd0 982a816e` — id `0xD02C37C4`, answer `0x6E812A98`. A second pair
 (id `0x93C9AC09`, first word `0x24816132`, 2026-byte program) answered
-`0x0A03F61E`. The answer is not a plain digest of the program: xxh32 with
-seeds 0, 1, the challenge id and the first word, crc32 and a byte sum were all
-tested against both pairs and none matched.
+`0x0A03F61E`.
+
+**The program bytes are not yet captured intact** (OPEN). An `LD_PRELOAD`
+`memcpy` probe only sees the challenge as separate chunks: the four-byte
+frame prefix, then the first 1152 bytes, then further pieces with unrelated
+allocations interleaved. Concatenating everything the probe logged after the
+prefix produced a buffer that contains the neighbouring `0x97` schema
+(`28 b5 2f fd` at offset 1237), i.e. it is not a valid program, so **no
+digest test against these pairs has been run on real program bytes**. Treat
+the answer derivation as untested: nothing is ruled out yet.
+
+Capture plan that would settle it: hook the RtcIo stream reader (the code that
+concatenates framed messages) or log `(stream_id, offset, payload)` per QUIC
+stream frame, so the 2039-byte message is reassembled by offset rather than by
+allocation order.
 
 ### 4.2 What the program is (LOW — public reports only)
 

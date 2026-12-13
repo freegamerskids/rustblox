@@ -776,12 +776,15 @@ the observation, OPEN for the cause.
 
 **`0x9B` wire layout is little-endian (HIGH, two captured pairs).** The server
 message is `9b`, `u32` LE first word, `u32` LE challenge id, `u32` LE program
-length, the program, and a trailing block. Captured: first word `0x24816132`,
-id `0x93c9ac09`, length 2026. The client's answer is nine bytes,
-`9b`, the same `u32` LE challenge id, and one `u32` LE answer (e.g.
-`9b c4 37 2c d0 98 2a 81 6e`). The answer is not a plain checksum of the
-program: xxh32 with seeds 0, 1, the challenge id and the first word, crc32 and
-a byte sum were all tested against a captured pair and none matched.
+length and the program; `1 + 4 + 4 + 4 + length` equals the captured message
+size exactly, so there is no trailing signature. Captured: first word
+`0x40B07E1F`, id `0xD02C37C4`, 2026-byte program; first word `0x24816132`, id
+`0x93C9AC09`, 2026-byte program. The client's answer is nine bytes, `9b`, the
+same `u32` LE challenge id, and one `u32` LE answer (`9b c4372cd0 982a816e`
+answered the first pair). The program bytes themselves are not yet captured
+intact — the `memcpy` probe sees the message in chunks with unrelated
+allocations interleaved (`join-security.md` §4.1), so the answer function is
+untested rather than ruled out.
 
 **Token and port for the RbxTransport join (HIGH, live).** The edge routes
 kind-`0x02` datagrams on the **`NetStackTokenValue`**, not `TokenValue`, and
