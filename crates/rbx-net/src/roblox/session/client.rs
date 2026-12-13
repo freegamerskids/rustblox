@@ -47,6 +47,17 @@ pub struct ClientConfig {
     pub product_name: Vec<u8>,
     /// Opaque session identity.
     pub session_id: Vec<u8>,
+    /// Explicit `0x8A` ticket-hash words, overriding the derived pair.
+    ///
+    /// `None` writes `mix32(XXH32(ticket, 1))` and that word plus
+    /// `0xF4520FF3`, the pair the pinned build derives
+    /// (`build_security`). A live probe sets an explicit pair to test which
+    /// words the server accepts; neither word is secret.
+    pub ticket_hash_words: Option<(u64, u64)>,
+    /// Explicit `0x8A` `crypto_hash` string, overriding the pinned build.
+    ///
+    /// `None` writes the pinned build's value, which is empty.
+    pub crypto_hash: Option<Vec<u8>>,
     /// The `0x90` client information document.
     pub client_info: ClientInfo,
     /// Optional `0x92` place/nonce.
@@ -80,6 +91,8 @@ impl Default for ClientConfig {
             platform: b"rustblox".to_vec(),
             product_name: b"rustblox".to_vec(),
             session_id: Vec::new(),
+            ticket_hash_words: None,
+            crypto_hash: None,
             client_info: ClientInfo::new(b"{}"),
             place_nonce: None,
             spawn_name: Vec::new(),
@@ -131,7 +144,10 @@ impl ClientConfig {
 
     /// Builds the `0x8A` value sent by this configuration.
     pub fn ticket_message(&self) -> SubmitTicket {
-        let hash = ticket_hash(&self.ticket);
+        let (hash, hash_xor) = self.ticket_hash_words.unwrap_or_else(|| {
+            let hash = ticket_hash(&self.ticket);
+            (hash, ticket_hash_xor(hash))
+        });
         SubmitTicket::Current(CurrentTicket {
             player_id: self.player_id,
             client_ticket: self.ticket.clone(),
@@ -140,8 +156,11 @@ impl ClientConfig {
             platform: self.platform.clone(),
             product_name: self.product_name.clone(),
             ticket_hash: hash,
-            ticket_hash_xor: ticket_hash_xor(hash),
-            crypto_hash: CRYPTO_HASH.to_vec(),
+            ticket_hash_xor: hash_xor,
+            crypto_hash: self
+                .crypto_hash
+                .clone()
+                .unwrap_or_else(|| CRYPTO_HASH.to_vec()),
             session_id: self.session_id.clone(),
         })
     }
