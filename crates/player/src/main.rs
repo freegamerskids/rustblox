@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration as RetryDuration;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -638,6 +639,40 @@ fn execute_join(
 /// merged client flags, localizations and scripted player module the local
 /// `play --headless` path uses; only the replica source differs (the server's
 /// join snapshot instead of a place file).
+/// Live join attempts one command may spend on a fresh ticket.
+///
+/// The RbxTransport edge is bimodal under load: one attempt reaches 1-RTT and
+/// the join reply, the next answers only the QUIC handshake. A retry costs one
+/// more single-use ticket and a few seconds; a silent first attempt otherwise
+/// fails the whole command. `RUSTBLOX_JOIN_ATTEMPTS` overrides the count.
+const JOIN_ATTEMPTS: u32 = 3;
+
+/// Delay between two live join attempts.
+const JOIN_RETRY_DELAY: RetryDuration = RetryDuration::from_secs(6);
+
+fn join_attempts() -> u32 {
+    std::env::var("RUSTBLOX_JOIN_ATTEMPTS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(JOIN_ATTEMPTS)
+}
+
+/// Whether a failed join left no server-side answer and is worth a retry.
+///
+/// A rejection is the server's verdict, and a configuration, security or
+/// snapshot error repeats identically; only a transport-level failure (silent
+/// edge, dead connection, expired join budget) is retried.
+fn join_failure_is_transient(error: &engine::live::LiveError) -> bool {
+    matches!(
+        error,
+        engine::live::LiveError::Timeout
+            | engine::live::LiveError::Disconnected(_)
+            | engine::live::LiveError::Rtcio(_)
+            | engine::live::LiveError::RbxTransport(_)
+    )
+}
+
 fn execute_join_headless(
     options: LiveJoinOptions,
     stdout: &mut impl Write,
@@ -647,10 +682,6 @@ fn execute_join_headless(
         .map_err(CliError::Credential)?;
     let mut provider =
         auth::LiveTicketProvider::new(auth::UreqTicketHttp::new(), auth::SystemTicketClock);
-    let ticket = provider
-        .place_ticket(&credential, &options.ticket.target())
-        .map_err(CliError::Auth)?;
-    let ticket = apply_join_ticket_key(ticket, options.ticket.join_ticket_key.as_deref(), stdout)?;
     let version = options
         .play
         .client_version
@@ -703,13 +734,37 @@ fn execute_join_headless(
         player_scripts_source,
         character_scripts,
     };
-    let mut client = engine::live::LiveClient::connect_with_content_and_boot_config_and_transport(
-        &ticket,
-        content,
-        boot,
-        options.ticket.transport,
-    )
-    .map_err(CliError::Live)?;
+    // A live join can fail before the server answers: the edge goes silent,
+    // the QUIC connection dies during the handshake, or the join reply never
+    // arrives. Each attempt takes a fresh ticket, because a place ticket is
+    // single-use (`docs/spec/join-ticket-encryption.md` §5).
+    let attempts = join_attempts();
+    let mut attempt = 0;
+    let mut client = loop {
+        attempt += 1;
+        let ticket = provider
+            .place_ticket(&credential, &options.ticket.target())
+            .map_err(CliError::Auth)?;
+        let ticket =
+            apply_join_ticket_key(ticket, options.ticket.join_ticket_key.as_deref(), stdout)?;
+        match engine::live::LiveClient::connect_with_content_and_boot_config_and_transport(
+            &ticket,
+            Rc::clone(&content),
+            boot.clone(),
+            options.ticket.transport,
+        ) {
+            Ok(client) => break client,
+            Err(error) if attempt < attempts && join_failure_is_transient(&error) => {
+                writeln!(
+                    stderr,
+                    "warning: live join attempt {attempt} of {attempts} failed ({error}); retrying"
+                )
+                .map_err(CliError::Output)?;
+                std::thread::sleep(JOIN_RETRY_DELAY);
+            }
+            Err(error) => return Err(CliError::Live(error)),
+        }
+    };
     writeln!(
         stdout,
         "joined: place_id={} player_id={} peer_id={} mtu={}",
@@ -2520,6 +2575,21 @@ mod tests {
 
     fn parse_args(args: &[&str]) -> Result<Invocation, String> {
         parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn only_transport_failures_are_retried() {
+        use player::engine::live::LiveError;
+        assert!(join_failure_is_transient(&LiveError::Timeout));
+        assert!(join_failure_is_transient(&LiveError::Disconnected(
+            rbx_raknet::DisconnectReason::Remote { reason: None }
+        )));
+        // A server verdict and a caller error repeat identically.
+        assert!(!join_failure_is_transient(&LiveError::NotJoined));
+        assert!(!join_failure_is_transient(&LiveError::MissingJoinData));
+        assert!(!join_failure_is_transient(&LiveError::Config(
+            "bad config".to_owned()
+        )));
     }
 
     #[test]
