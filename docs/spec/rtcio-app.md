@@ -638,32 +638,42 @@ RCC advertises `RccVersion` `0.750.0.7502040` while the pinned client is
 constants, so that one-build skew is an open candidate, as is the server
 cross-checking the ticket `SessionId` (`join-ticket-encryption.md` §10 Q1).
 
-### 8.12 The probe switches do not reach the wire (2026-12-13)
+### 8.12 The probe switches do reach the wire; the ticket echo drives the outcome
 
-A measurement that invalidates earlier matrix results. With
-`RUSTBLOX_MATRIX_JOINTICKET=omit` the configuration reports
-`client_info.document_len() = 101`, yet the frame actually written to the
-reliable channel is **10,106 bytes with the same `__joinTicket`** as the
-default run. Every `RUSTBLOX_MATRIX_*` switch added for the live probes
-(`SESSIONID`, `HASH`, `NONCE`, `ORDER`, `JOINTICKET`) is applied by
-`PlaceJoin::join_data_json`, but the `0x90` that reaches the transport is built
-somewhere else and is byte-identical across all of them.
+**Correction.** An earlier version of this section claimed the matrix switches
+never reached the transport. That was wrong: it compared a retry's log line
+with the previous attempt's frame. Re-measured with the same run printing both
+sides, the values agree:
 
-Consequences, all of which now need re-testing once the probes are wired to the
-real document:
+| `RUSTBLOX_MATRIX_JOINTICKET` | `client_info.document_len()` | `ClientInfo::encode` | frame written |
+|---|---:|---:|---:|
+| default | 10,091 | 10,091 | 10,095 |
+| `omit` | 2,660 | 2,660 | 2,664 |
 
-* `HASH=raw` / `HASH=seed` / `NONCE=place` results are **not** evidence about
-  the wire; the identical outcomes they produced are explained by the probe
-  never applying.
-* Sizes measured on the wire are stable and can be used as a fingerprint:
-  `0x90` = 10,106 bytes (10,118 unwrapped), `0x92` = 10, `0x8A` = 1,706,
-  `0x8F` = 2, written within 1 ms of each other at 0.46–0.80 s.
+Wire sizes of the four join messages, measured at the reliable channel:
+`0x90` 10,095, `0x92` 10, `0x8A` 1,706, `0x8F` 2. All four are **fully
+written** by 0.86 s from process start — the 10 KB document takes 211 ms at the
+pacer's rate — so nothing is stalled in flow control or dropped by the pacer.
 
-Current live outcome with the default document is the **join deadline close**
-(see §8.11 row 2) at 10.6 s with `reason: None`, not the 84 ms `BadHash` of
-§8.8. With `RUSTBLOX_RTCIO_ITEM_WRAPPER=1` the `0x90` is wrapped (`9000…`) and
-the close is unchanged at 10.8 s, so the item envelope is not what makes the
-join incomplete.
+What the variants do, with the echo's content as the only change:
+
+| Echo in `__joinTicket` | Outcome |
+|---|---|
+| omitted, or `{}` | `BadHash` rejection **1.5 s** after connect |
+| `SerializedClientFields` only | join deadline close at 10.6 s, `reason: None` |
+| `EncryptedServerFields` only | join deadline close at 10.6 s, `reason: None` |
+| the full object (default) | join deadline close at 10.6 s, `reason: None` |
+
+Two conclusions. First, our framing and parsing are sound: the server reads the
+`0x90` well enough to reject it on the missing ticket input within 1.5 s.
+Second, **any** echo that carries ticket material moves the server from the
+fast rejection to a 10.6 s wait, whether it carries the serialized fields, the
+encrypted fields, or both. So the server consumes the echo and then waits for
+something our client does not send; the wait is not a missing-ticket failure.
+
+That reframes the next step: find what the server waits for *after* a
+well-formed echo. Candidates are an item-envelope response, a second message on
+the control channel, or a value it expects inside the echoed fields.
 
 ## 9. Keys: exporter labels, install and use
 

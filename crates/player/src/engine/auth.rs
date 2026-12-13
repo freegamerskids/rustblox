@@ -854,10 +854,32 @@ impl PlaceJoin {
                 map.insert(key, value);
             }
         }
-        if let Some(text) = self.join_ticket.as_deref()
-            && let Ok(ticket) = serde_json::from_str::<Value>(text)
-        {
-            map.insert("__joinTicket".to_owned(), ticket);
+        match std::env::var("RUSTBLOX_MATRIX_JOINTICKET").ok().as_deref() {
+            Some("omit") => {}
+            Some("empty") => {
+                map.insert("__joinTicket".to_owned(), Value::Object(Map::new()));
+            }
+            Some("scf" | "esf") => {
+                if let Some(text) = self.join_ticket.as_deref()
+                    && let Ok(Value::Object(mut ticket)) = serde_json::from_str::<Value>(text)
+                {
+                    let keep =
+                        if std::env::var("RUSTBLOX_MATRIX_JOINTICKET").as_deref() == Ok("scf") {
+                            "SerializedClientFields"
+                        } else {
+                            "EncryptedServerFields"
+                        };
+                    ticket.retain(|key, _| key == keep);
+                    map.insert("__joinTicket".to_owned(), Value::Object(ticket));
+                }
+            }
+            _ => {
+                if let Some(text) = self.join_ticket.as_deref()
+                    && let Ok(ticket) = serde_json::from_str::<Value>(text)
+                {
+                    map.insert("__joinTicket".to_owned(), ticket);
+                }
+            }
         }
         let mut value = Value::Object(map);
         let result = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());

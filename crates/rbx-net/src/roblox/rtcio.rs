@@ -930,6 +930,13 @@ impl RtcioTransport {
         } else {
             None
         };
+        if std::env::var_os("RUSTBLOX_MATRIX_TXFRAME").is_some() {
+            eprintln!(
+                "txframe len={} wrapped={}",
+                payload.len(),
+                wrapper.is_some()
+            );
+        }
         let result = match wrapper {
             Some(wrapper) => {
                 log::debug!(
