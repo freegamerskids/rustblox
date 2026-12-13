@@ -1653,8 +1653,6 @@ mod tests {
         envelope.wrap(b"x", &mut out);
         assert_eq!(out[6], 1);
         assert_eq!(&out[7..23], &[0x11; 16]);
-
-
     }
 
     #[test]
@@ -1685,7 +1683,6 @@ mod tests {
         envelope.wrap(&[0x40, 0x00, 0x00, 0x00], &mut out);
         assert_eq!(out[6], 2);
         assert_eq!(&out[7..23], &[0x77; 16]);
-
     }
 
     #[test]
