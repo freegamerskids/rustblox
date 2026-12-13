@@ -1802,7 +1802,7 @@ pub fn probe_rtcio(ticket: &PlaceTicket, wait: Duration) -> Result<RtcioProbeRep
     };
     let max_attempts = max_probe_attempts();
     let mut attempts = Vec::new();
-    'outer: for sni in [RtcioSni::EdgeAddress, RtcioSni::Hostname] {
+    'outer: for sni in [RtcioSni::Hostname, RtcioSni::EdgeAddress] {
         let mut reached_tls = false;
         for token in [
             TokenAdoption::KeepJoinToken,

@@ -330,19 +330,28 @@ impl RbxTransportJoin {
         out
     }
 
-    /// Every SNI to try, edge address first.
+    /// Every SNI to try, qdmux hostname first.
+    ///
+    /// The hostname is first because it is the only form that produces a
+    /// `server_name` extension (an IP literal yields no extension at all).
     pub fn sni_candidates(&self) -> [String; 2] {
-        [self.sni_ip(), self.sni_hostname()]
+        [self.sni_hostname(), self.sni_ip()]
     }
 
     /// Builds the `rbx-rtcio` client configuration for this join.
     ///
-    /// The SNI is the edge address string (`rtcio-prefix.md` §4). Use
-    /// [`Self::client_config_with_sni`] to try the qdmux hostname fallback.
+    /// The SNI is the qdmux hostname of `quic-transport.md` §2.3.
+    ///
+    /// An IP literal cannot be used: RFC 6066 forbids an IP address in
+    /// `server_name`, and rustls omits the extension entirely when the name
+    /// parses as an address, so a connection made that way carries no SNI at
+    /// all. The edge routes on SNI. Use [`Self::client_config_with_sni`] to
+    /// try the edge address as a fallback.
+    ///
     /// The token in the returned configuration is copied once and redacted by
     /// `rbx-rtcio`'s `Debug`.
     pub fn client_config(&self, alpn: &[u8]) -> rbx_rtcio::config::ClientConfig {
-        self.client_config_with_sni(&self.sni_ip(), alpn)
+        self.client_config_with_sni(&self.sni_hostname(), alpn)
     }
 
     /// Builds the client configuration with an explicit SNI.
@@ -1400,8 +1409,12 @@ mod tests {
         assert_eq!(config.server_port, 52256);
         assert_eq!(config.cert_hashes, vec![[0x55; 32]]);
         assert_eq!(config.alpn, b"rbx-rtcio".to_vec());
-        // `rtcio-prefix.md` §4: the live ClientHello carried the edge address.
-        assert_eq!(config.sni, "128.116.5.33");
+        // An IP literal produces no server_name extension (RFC 6066), so the
+        // qdmux hostname is what the ClientHello must carry.
+        assert_eq!(
+            config.sni,
+            "99999999999999999999999999999999-0ace118c-cc20.80740521.qdmux.roblox.com"
+        );
         assert_eq!(
             join.sni_hostname(),
             "99999999999999999999999999999999-0ace118c-cc20.80740521.qdmux.roblox.com"
@@ -1409,9 +1422,9 @@ mod tests {
         assert_eq!(
             join.sni_candidates(),
             [
-                "128.116.5.33".to_owned(),
                 "99999999999999999999999999999999-0ace118c-cc20.80740521.qdmux.roblox.com"
-                    .to_owned()
+                    .to_owned(),
+                "128.116.5.33".to_owned()
             ]
         );
     }

@@ -276,6 +276,15 @@ authority; the SNI is. A client must send the full name, not the VIP.
 The binary validates the SNI and has an `Invalid QUIC SNI` rejection path.
 HIGH for the name form; MED for which labels the edge enforces.
 
+The name must be a DNS name, because an IP literal produces no extension at
+all: RFC 6066 forbids an IP address in `server_name`, and rustls drops the
+extension when the configured name parses as an address. Decrypting our own
+first Initial (stock QUIC v1 salt, wire DCID) showed a ClientHello with
+extensions `43 13 45 16 57 23 51 5 10 11` and **no** `server_name` whenever
+the configured SNI was the edge IPv4 address, so the earlier note that the
+live ClientHello "carried the edge address" was really a ClientHello carrying
+no SNI. With the qdmux hostname the same capture shows extension `0` present.
+
 ### 4.4 Server certificate and pinning
 
 Observed live leaf:

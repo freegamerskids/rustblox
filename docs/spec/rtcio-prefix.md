@@ -385,6 +385,8 @@ Confidence summary:
 | Token is echoed/validated, not used as a cipher key by the prefix processor | MED–HIGH |
 | Prefix lies outside QUIC header protection and AEAD | HIGH |
 | First Initial decrypts with stock QUIC v1 salt/DCID and carries a TLS ClientHello with ALPN `rbx-rtcio` | HIGH |
+| The ClientHello's `server_name` extension is present only when the configured SNI is a DNS name; an IPv4 literal yields no extension (RFC 6066, rustls) | HIGH (decrypted our own Initials both ways) |
+| Server Initials after the Retry: the `server in` header-protection key from the raw Retry SCID unmasks every one to `0xc3`, but the payload never passes AEAD under any of {original DCID, wire DCID, Retry SCID} × {client in, server in} × PN 0..65535 | OPEN |
 | Post-Retry Initial keys derive from the raw Retry SCID; `server in` for the server's Initial, `client in` for the client's | HIGH (22/22 controlled server Initials + earlier capture) |
 | The server Initial's wire DCID (our SCID) is not the Initial-key input | HIGH |
 | AEAD AAD must contain the HP-unmasked first byte, not the wire byte | HIGH (reproduces the earlier `InvalidTag`) |
